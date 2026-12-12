@@ -1,0 +1,877 @@
+-- tasks appear to be harder than expected xd (even simple tables comparison/save/load)
+-- I'll try to leave some explanation for obvious shetcode moments.
+
+local ini_task = task_manager.task_ini
+local sfind = string.find
+local ctime_to_t = utils_data.CTime_to_table
+local t_to_ctime = utils_data.CTime_from_table
+
+function pr(...)
+	if not (tmrs_tasks_mcm and tmrs_tasks_mcm.get_config and tmrs_tasks_mcm.get_config("task_debugx")) then return end
+	printf(...)
+end
+
+local function get_cfg(key, def)
+	if tmrs_tasks_mcm and tmrs_tasks_mcm.get_config then
+		return tmrs_tasks_mcm.get_config(key) or def
+	end
+	return def
+end
+
+-- ig time
+local type_timer = {
+-- dynamic (vanilla)
+	-- fetch func
+	["supplies:"] 					= { "fetch", get_cfg("supplies", 48) },
+	["weapons:"]					= { "fetch", get_cfg("weapons", 60) },
+	["artefacts:"] 				    = { "fetch", get_cfg("artefacts", 72) },
+	["mutant_meat:"] 			    = { "fetch", get_cfg("mutant_meat", 48) },
+	["mutant_parts:"] 			    = { "fetch", get_cfg("mutant_parts", 48) },
+	["patch"] 						= { "fetch", get_cfg("patch", 48) },
+	["utility"] 					= { "fetch", get_cfg("utility", 48) },
+	["repair:"] 					= { "fetch", get_cfg("repair", 60) },
+	["upgrade"]					    = { "fetch", get_cfg("upgrade", 60) },
+	-- status functor
+	["hostage"] 					= { "hostage", get_cfg("hostage", 36) },
+	["bounty_task"]			        = { "bounty", get_cfg("bounty_task", 48) },
+	["assault_task"] 			    = { "assault", get_cfg("assault_task", 48) },
+	["quest_item_task"] 		    = { "stash", get_cfg("quest_item_task", 60) },	-- stash
+	["delivery_task"] 			    = { "delivery", get_cfg("delivery_task", 48) }, -- email
+	["measure_task"] 			    = { "measure", get_cfg("measure_task", 36) }, 	-- anomaly measure
+	["fate_task"] 				    = { "fate", get_cfg("fate_task", 48) }, 	    -- missing squad
+	["spy_task"]					= { "spy", get_cfg("spy_task", 48) }, 	        -- save agent
+	-- mechanics & medic
+	["itm_basickit"]				= { "fetch", get_cfg("mechanics", 48) * 0.75 },
+	["itm_advancedkit"]		        = { "fetch", get_cfg("mechanics", 48) },
+	["itm_expertkit"]			    = { "fetch", get_cfg("mechanics", 48) * 1.25 },
+	["itm_drugkit"]				    = { "fetch", get_cfg("medics", 48) },
+
+	["brain_game"] 					= { "bounty", 24 },    
+	["urgent_orders"] 				= { "delivery", 5 },   
+	["hold_the_ground"] 			= { "assault", 24 },   
+	["mirage"] 						= { "assault", 48 },   
+	["mystery_of_the_swamps"] 		= { "fetch", 120 },    
+	["no_step_back"] 				= { "assault", 24 },   
+	["skyfall"] 					= { "assault", 24 },   
+	["house_of_horrors"] 			= { "assault", 24 },   
+	["baba_yaga"] 					= { "assault", 36 },   
+	["dead_night"] 					= { "assault", 24 },   
+	["intercept_artifact"] 			= { "get", 48 },       
+	["big_game"] 					= { "bounty", 48 },    
+	["vengence_amplified"] 			= { "bounty", 36 },    
+
+-- more dynamic tasks
+	["mutant_meat_common_x"] 	    = { "fetch", get_cfg("mutant_meat", 48) * 0.85 },
+	["mutant_meat_rare_x"] 			= { "fetch", get_cfg("mutant_meat", 48) },
+	["mutant_part_common_x"] 		= { "fetch", get_cfg("mutant_parts", 48) * 1.15 },
+	["mutant_part_medium_x"] 		= { "fetch", get_cfg("mutant_parts", 48) },
+	["mutant_part_rare_x"] 			= { "fetch", get_cfg("mutant_parts", 48) * 1.15 },
+	["mutant_hide_common_x"] 		= { "fetch", get_cfg("mutant_parts", 48) * 0.85 },
+	["mutant_hide_medium_x"] 		= { "fetch", get_cfg("mutant_parts", 48) },
+	["mutant_hide_rare_x"] 			= { "fetch", get_cfg("mutant_parts", 48) * 1.15 },
+	["medical_x"] 					= { "fetch", get_cfg("supplies", 48) * 1.15 },
+	["food_x"] 						= { "fetch", get_cfg("supplies", 48) * 0.85 },
+	["utils_x"] 					= { "fetch", get_cfg("supplies", 48) * 0.85 },
+	["junk_x"] 						= { "fetch", get_cfg("supplies", 48) * 0.8 },
+}
+
+local blacklisted_tasks = {
+	["task_fanat_training_1"] = true,
+	["task_fanat_training_2"] = true,
+	["task_fanat_training_3"] = true,
+	["devushka_1_give"] = true,
+	["devushka_3_give"] = true,
+	["devushka_4_give"] = true,
+	["devushka_5_give"] = true,
+	["devushka_help_1_give"] = true,
+	["devushka_help_2_give"] = true,
+	["hide_from_surge"] = true,
+	["hide_from_psi_storm"] = true,
+	["yan_stalker_sakharov_psi_helmet_upgrade"] = true,
+	["turn_off_brain_machine"] = true,
+	["barrier_defense_monolith"] = true,
+	["barrier_defense_zombie"] = true,
+	["mar_base_owl_stalker_trader_task_1"] = true,
+	["mar_base_owl_stalker_trader_task_2"] = true,
+}
+
+function save_state(m_data)
+    m_data.active_tasks = active_tasks
+end
+
+function load_state(m_data)
+    active_tasks = m_data.active_tasks or {}
+end
+
+
+local function get_wtf_cache(task_id)
+	if not (task_id and igi_generic_task) then return nil end
+	if igi_generic_task.get_cache then
+		local c = igi_generic_task.get_cache(task_id)
+		if c then return c end
+	end
+	if igi_generic_task.get_setup_cache then
+		local c = igi_generic_task.get_setup_cache(task_id)
+		if c then return c end
+	end
+	if igi_generic_task.TASKS_CACHE and igi_generic_task.TASKS_CACHE[task_id] then
+		return igi_generic_task.TASKS_CACHE[task_id]
+	end
+	if igi_generic_task.TASK_SETUP and igi_generic_task.TASK_SETUP[task_id] then
+		return igi_generic_task.TASK_SETUP[task_id]
+	end
+	return nil
+end
+
+local function get_wtf_task_category(CACHE)
+	if not CACHE then return "default", nil end
+
+	if CACHE.entities then
+		for _, entity in pairs(CACHE.entities) do
+			local ctrl = tostring(entity.CONTROLLER or ""):lower()
+			if sfind(ctrl, "assault") then return "assault", entity end
+			if sfind(ctrl, "kill") then return "kill", entity end
+			if sfind(ctrl, "shoot") then return "shoot", entity end
+			if sfind(ctrl, "escort") then return "escort", entity end
+			if sfind(ctrl, "visit") then return "visit", entity end
+			if sfind(ctrl, "return") then return "return", entity end
+			if sfind(ctrl, "get") then return "get", entity end
+			if sfind(ctrl, "fetch") then return "fetch", entity end
+		end
+	end
+
+	if CACHE.frames then
+		for _, frame in pairs(CACHE.frames) do
+			if frame.entities then
+				for _, entity in pairs(frame.entities) do
+					local ctrl = tostring(entity.CONTROLLER or ""):lower()
+					if sfind(ctrl, "assault") then return "assault", entity end
+					if sfind(ctrl, "kill") then return "kill", entity end
+					if sfind(ctrl, "shoot") then return "shoot", entity end
+					if sfind(ctrl, "escort") then return "escort", entity end
+					if sfind(ctrl, "visit") then return "visit", entity end
+					if sfind(ctrl, "return") then return "return", entity end
+					if sfind(ctrl, "get") then return "get", entity end
+					if sfind(ctrl, "fetch") then return "fetch", entity end
+				end
+			end
+		end
+	end
+
+	local q_name = ""
+	if CACHE.quest_id and CACHE.quest_id[2] then
+		q_name = tostring(CACHE.quest_id[2]):lower()
+	elseif CACHE.description_key then
+		q_name = tostring(CACHE.description_key):lower()
+	end
+
+	if sfind(q_name, "assault") then return "assault", nil end
+	if sfind(q_name, "kill") or sfind(q_name, "bounty") then return "kill", nil end
+	if sfind(q_name, "shoot") then return "shoot", nil end
+	if sfind(q_name, "escort") then return "escort", nil end
+	if sfind(q_name, "visit") or sfind(q_name, "scout") or sfind(q_name, "recon") then return "visit", nil end
+	if sfind(q_name, "return") then return "return", nil end
+	if sfind(q_name, "get") or sfind(q_name, "recover") or sfind(q_name, "stash") then return "get", nil end
+	if sfind(q_name, "fetch") or sfind(q_name, "bring") or sfind(q_name, "supplies") then return "fetch", nil end
+
+	return "default", nil
+end
+
+local function get_wtf_target_distance(entity)
+	if not entity then return 0 end
+	local target_id = entity.id or entity.smart_id
+	if not (target_id and type(target_id) == "number") then return 0 end
+
+	local se_obj = alife_object(target_id)
+	local target_level
+	if se_obj then
+		local gg = game_graph()
+		if gg and se_obj.m_game_vertex_id then
+			target_level = alife():level_name(gg:vertex(se_obj.m_game_vertex_id):level_id())
+		end
+	elseif SIMBOARD and SIMBOARD.smarts and SIMBOARD.smarts[target_id] then
+		local smrt = SIMBOARD.smarts[target_id].smrt
+		if smrt and smrt.m_game_vertex_id then
+			target_level = alife():level_name(game_graph():vertex(smrt.m_game_vertex_id):level_id())
+		end
+	end
+
+	if not target_level then return 0 end
+
+	if igi_finder and igi_finder.distance_by_level and igi_finder.distance_by_level[target_level] then
+		return igi_finder.distance_by_level[target_level] or 0
+	end
+
+	if level and level.name and level.name() == target_level then
+		return 0
+	end
+
+	return 1
+end
+
+local function calculate_wtf_timer_hours(task_id, CACHE)
+	local category, target_entity = get_wtf_task_category(CACHE)
+	local hours = 48
+
+	if category == "visit" then
+		hours = math.floor((get_cfg("measure_task", 36)) * 0.75) 
+	elseif category == "assault" then
+		hours = get_cfg("assault_task", 48)                     
+	elseif category == "kill" or category == "shoot" then
+		hours = get_cfg("bounty_task", 54)                      
+	elseif category == "escort" then
+		hours = get_cfg("hostage", 36)                          
+	elseif category == "get" or category == "return" then
+		hours = get_cfg("quest_item_task", 56)                  
+	elseif category == "fetch" then
+		local sec = target_entity and target_entity.section_name
+		if sec then
+			if (ini_sys:r_string_ex(sec, "kind") == "i_arty") or sfind(sec, "^af_") then
+				hours = get_cfg("artefacts", 72)                
+			elseif sfind(sec, "^mutant_part") or sfind(sec, "^meat_") then
+				hours = get_cfg("mutant_parts", 48)             
+			elseif sfind(sec, "^wpn_") or sfind(sec, "^toolkit") then
+				hours = get_cfg("weapons", 60)                  
+			else
+				hours = get_cfg("supplies", 48)                 
+			end
+		else
+			hours = get_cfg("supplies", 48)
+		end
+	else
+		hours = 50
+	end
+
+	local dist = get_wtf_target_distance(target_entity)
+	if dist > 0 then
+		hours = hours + math.min(dist * 12, 36)
+	end
+
+	local hash = 0
+	for i = 1, #task_id do
+		hash = (hash + string.byte(task_id, i) * i) % 9
+	end
+	hours = hours + (hash - 4)
+
+	return math.max(18, math.min(hours, 120))
+end
+
+--------------------------------------------------------------------------------
+
+function get_task_type_timer(task_id, get_type)
+	local our_timer
+	local task_type
+	local default_timer = 60 * 60 * get_cfg("default_task", 120)
+
+	local fetch_line = task_id and ini_task:r_string_ex(task_id, "fetch_func") or nil
+	local status_line = task_id and ini_task:r_string_ex(task_id, "status_functor") or nil
+
+	for str, t in pairs(type_timer) do
+		if (fetch_line and sfind(fetch_line, str)) or (status_line and sfind(status_line, str)) then
+			our_timer = t[2] and t[2] * 60 * 60
+			task_type = t[1]
+		end
+	end
+
+	local wtf_cache = get_wtf_cache(task_id)
+	local is_wtf = false
+	if not task_type and igi_generic_task then
+		local tm = task_manager.get_task_manager()
+		local tsk = tm and tm.task_info and tm.task_info[task_id]
+		if (tsk and tsk.type == "igi") or wtf_cache then
+			is_wtf = true
+		end
+	end
+
+	if is_wtf then
+		task_type = "wtf"
+		local wtf_hours = calculate_wtf_timer_hours(task_id, wtf_cache)
+		our_timer = wtf_hours * 3600
+	end
+
+	if not get_type then
+		return our_timer or default_timer
+	end
+
+	return task_type or "def"
+end
+
+function task_timer_text(task_id, colorful)
+	local clr = colorful and utils_xml.get_color("d_orange") or ""
+	local get_timer_hours = task_id and (get_task_type_timer(task_id) / 3600) or nil
+	local hrs = game.translate_string("st_new_game_hours")
+	local get_timer_text = ( clr .. " [" .. get_timer_hours .. " " .. hrs .. "]" ) or ""
+	return get_timer_text
+end
+
+-- fetch
+YoinkMsgFetch = tasks_fetch.postpone_fetch_for_next_frame
+function tasks_fetch.postpone_fetch_for_next_frame(task_id, section, amount)
+	if not (task_id and section) then return true end
+	task_id = string.sub(task_id,1,-7) or ""
+	amount = amount or 1
+	local extra = ""
+	if (ini_sys:r_string_ex(section,"kind") == "i_arty") then
+		extra = " " .. game.translate_string("st_ui_artefact")
+	end
+
+	local storyline_task = task_manager.task_ini:r_string_ex(task_id, "storyline")
+	local timer_text = task_id and task_timer_text(task_id, true)
+	local clr = utils_xml.get_color("pda_white")
+	local news_caption = game.translate_string("ui_inv_needs") .. ":"
+	local news_ico = task_manager.task_ini:r_string_ex(task_id, "icon") or "ui_inGame2_D_Sisshik"
+	local news_text = ui_item.get_sec_name(section) .. extra .. clr .. " (x" .. amount .. ")"
+
+	if not (storyline_task and storyline_task == "true") then
+		db.actor:give_talk_message2(news_caption, news_text .. timer_text, news_ico, "iconed_answer_item")
+	else
+		db.actor:give_talk_message2(news_caption, news_text, news_ico, "iconed_answer_item")
+	end
+	return true
+end
+
+-- measure
+YoinkMsgMeasure = tasks_measure.postpone_for_next_frame
+function tasks_measure.postpone_for_next_frame(task_id,level_target)
+	local news_caption = game.translate_string(task_manager.task_ini:r_string_ex(task_id, "title")) or "error"
+	local news_text = game.translate_string("st_location") .. " " .. game.translate_string(level_target)
+	local storyline_task = task_manager.task_ini:r_string_ex(task_id, "storyline")
+	local timer_text = task_id and task_timer_text(task_id, true)
+
+	if not (storyline_task and storyline_task == "true") then
+		db.actor:give_talk_message2(news_caption, news_text .. timer_text, "ui_inGame2_PD_Opitniy_stalker", "iconed_answer_item")
+	else
+		db.actor:give_talk_message2(news_caption, news_text, "ui_inGame2_PD_Opitniy_stalker", "iconed_answer_item")
+	end
+	return true
+end
+
+if xr_effects and xr_effects.setup_bounty_task then
+	local orig_setup_bounty_task = xr_effects.setup_bounty_task
+	function xr_effects.setup_bounty_task(actor, npc, p)
+		orig_setup_bounty_task(actor, npc, p)
+	end
+end
+
+-- assault
+YoinkMsgAssault = tasks_assault.postpone_for_next_frame
+function tasks_assault.postpone_for_next_frame(task_id, squad_id)
+	local is_hostage_task = (task_manager.task_ini:r_string_ex(task_id, "status_functor") == "hostage_task") and true or false
+	local squad = alife_object(squad_id)
+	if (squad) then
+		local location = alife():level_name(game_graph():vertex(squad.m_game_vertex_id):level_id())
+		for k in squad:squad_members() do
+			local se_obj = k.object or alife_object(k.id)
+			if se_obj then
+				location = dynamic_news_helper.GetPointDescription(se_obj)
+				break
+			end
+		end
+		local str_location = game.translate_string("st_location") .. " " .. game.translate_string(location)
+		
+		local str_comm = ""
+		local community = squad.player_id
+		if is_squad_monster[community] then
+			str_comm = game.translate_string("st_sq_type") .. " " .. game.translate_string(community)
+		else
+			str_comm = game.translate_string("st_mm_new_game_faction_2") .. " " .. game.translate_string(community)
+		end
+		
+		local news_caption = game.translate_string(task_manager.task_ini:r_string_ex(task_id, "title")) or "error"
+		local news_text, news_ico
+		if is_hostage_task then
+			news_text = str_location
+			news_ico = task_manager.task_ini:r_string_ex(task_id, "icon")
+		else
+			news_text = str_comm .. "\\n " .. str_location
+			news_ico = news_manager.tips_icons[squad.player_id]
+		end
+		if (not news_ico) then
+			news_ico = task_manager.task_ini:r_string_ex(task_id, "icon") or "ui_iconsTotal_mutant"
+		end
+
+		local storyline_task = task_manager.task_ini:r_string_ex(task_id, "storyline")
+		local timer_text = task_id and task_timer_text(task_id, true)
+
+		if not (storyline_task and storyline_task == "true") then
+			db.actor:give_talk_message2(news_caption, news_text .. timer_text, news_ico, "iconed_answer_item")
+		else
+			db.actor:give_talk_message2(news_caption, news_text, news_ico, "iconed_answer_item")
+		end
+	end
+	return true
+end
+
+-- item on corpse
+YoinkMsgItemOnCorpse = tasks_recover_item_on_corpse.on_descr
+function tasks_recover_item_on_corpse.on_descr(a,b,c)	
+	local function postpone_for_next_frame(x)
+		local news_caption = ''
+		local news_icon = 'ui_pda2_mtask_overlay'
+		local news_text = game.translate_string("st_location") .. " " .. game.translate_string(x)
+		local storyline_task = task_manager.task_ini:r_string_ex(c[1], "storyline")
+
+		if not (storyline_task and storyline_task == "true") then
+			db.actor:give_talk_message2(news_caption, news_text .. task_timer_text(c[1], true), news_icon, "iconed_answer_item")
+		else
+			db.actor:give_talk_message2(news_caption, news_text, news_icon, "iconed_answer_item")
+		end
+		return true
+	end
+	CreateTimeEvent(0,"on_descr_rioc",0,postpone_for_next_frame, utils_data.read_from_ini(task_manager.task_ini,c[1],'level_name','string'))
+end
+
+-- stash / documents
+local cache_stash = {}
+YoinkMsgStash = tasks_stash.xr_effects.drx_sl_create_quest_stash
+tasks_stash.xr_effects.drx_sl_create_quest_stash = function( actor, npc, p )
+	if not (p and p[1] and p[2]) then return end
+	local typ = tonumber(p[2])
+	if (not cache_stash[p[1]]) then
+		local stash_id = treasure_manager.get_random_stash(nil, nil, true, true)
+		if ( not stash_id ) then
+			printf( "! %s - Unable to get quest stash %s id !!", p[1], typ )
+		end
+		cache_stash[p[1]] = stash_id
+	end
+	
+	local target_id = cache_stash[p[1]]
+	local se_target = target_id and alife_object(target_id)
+	if not (se_target) then return end
+	
+	local level_target = alife():level_name(game_graph():vertex(se_target.m_game_vertex_id):level_id())
+	local level_task = level.name()
+	local tbl = {
+		lvl_task = level_task,
+		lvl_target = level_target,
+		target_id = target_id,
+		stash_type = typ,
+	}
+	save_var( db.actor, p[1], tbl )
+	
+	local function postpone_for_next_frame()
+		local news_caption = game.translate_string(task_manager.task_ini:r_string_ex(p[1], "title")) or "error"
+		local news_icon = task_manager.task_ini:r_string_ex(p[1], "icon") or "ui_inGame2_Poslednie_razrabotki"
+		local news_text = game.translate_string("st_location") .. " " .. game.translate_string(level_target)
+		local storyline_task = task_manager.task_ini:r_string_ex(p[1], "storyline")
+		if not (storyline_task and storyline_task == "true") then
+			db.actor:give_talk_message2(news_caption, news_text .. task_timer_text(p[1], true), news_icon, "iconed_answer_item")
+		else
+			db.actor:give_talk_message2(news_caption, news_text, news_icon, "iconed_answer_item")
+		end
+		return true
+	end
+	CreateTimeEvent(0,"setup_bounty_task",0,postpone_for_next_frame)
+end
+
+-- missing squad
+local fate_cache = {}
+YoinkMsgFate = tasks_fate.xr_effects.on_init_fate_task
+tasks_fate.xr_effects.on_init_fate_task = function(actor,npc,p)
+	if (not p) or (p and (#p < 4)) then return end
+	local var = p[1]
+	local item_1_sec = ini_sys:section_exist(p[2]) and p[2] or nil
+	local item_2_sec = ini_sys:section_exist(p[3]) and p[3] or nil
+	local freq = item_radio.get_random_freq()
+	local map = p[math.random(4,#p)]
+
+	local task_giver = mob_trade.GetTalkingNpc()
+	if not task_giver then
+		if npc and npc.id and npc:id() ~= AC_ID then
+			task_giver = npc
+		elseif ui_pda_taskboard_tab then
+			task_giver = ui_pda_taskboard_tab.currently_processed_npc
+			if not task_giver and ui_pda_taskboard_tab.currently_processed_npc_id then
+				task_giver = level.object_by_id(ui_pda_taskboard_tab.currently_processed_npc_id)
+					or (db.storage[ui_pda_taskboard_tab.currently_processed_npc_id] and db.storage[ui_pda_taskboard_tab.currently_processed_npc_id].object)
+			end
+		end
+	end
+
+	local task_giver_id = task_giver and task_giver:id()
+	if not task_giver_id and ui_pda_taskboard_tab and ui_pda_taskboard_tab.currently_processed_npc_id then
+		task_giver_id = ui_pda_taskboard_tab.currently_processed_npc_id
+	end
+
+	if not task_giver_id or task_giver_id == AC_ID then return end
+
+	local se_giver = alife_object(task_giver_id)
+	local task_giver_comm = (task_giver and character_community(task_giver)) or (se_giver and alife_character_community(se_giver)) or "stalker"
+	local task_giver_name = (task_giver and task_giver.character_name and task_giver:character_name()) or (se_giver and se_giver.character_name and se_giver:character_name()) or "Unknown"
+	
+	if fate_cache[var] and fate_cache[var][task_giver_id] then
+		map = fate_cache[var][task_giver_id]
+	else
+		if (not fate_cache[var]) then fate_cache[var] = {} end
+		fate_cache[var][task_giver_id] = map
+	end
+	
+	local tbl = { 
+		task_giver_comm = task_giver_comm,
+		task_giver_name = task_giver_name,
+		map = map,
+		freq = freq,
+		item_1_sec = item_1_sec,
+		item_2_sec = item_2_sec
+	}
+	save_var(db.actor, var, tbl)
+	
+	local function postpone_for_next_frame(map,freq)
+		local news_caption = game.translate_string(task_manager.task_ini:r_string_ex(p[1], "title")) or "error"
+		news_caption = utils_data.parse_string_keys(news_caption, { ["freq"]=freq } )
+		local news_text = game.translate_string("st_location") .. " " .. game.translate_string(map)
+		local storyline_task = task_manager.task_ini:r_string_ex(p[1], "storyline")
+		if not (storyline_task and storyline_task == "true") then
+			db.actor:give_talk_message2(news_caption, news_text .. task_timer_text(p[1], true), "ui_inGame2_PD_Torgovets_informatsiey", "iconed_answer_item")
+		else
+			db.actor:give_talk_message2(news_caption, news_text, "ui_inGame2_PD_Torgovets_informatsiey", "iconed_answer_item")
+		end
+		return true
+	end
+	CreateTimeEvent(0,"on_init_fate_task",0,postpone_for_next_frame,map,freq)
+end
+
+-- spy
+YoinkMsgSpy = tasks_agent_rescue.postpone_for_next_frame
+function tasks_agent_rescue.postpone_for_next_frame(task_id, squad_id)
+	local squad = alife_object(squad_id)
+	if (squad) then
+		local location = alife():level_name(game_graph():vertex(squad.m_game_vertex_id):level_id())
+		for k in squad:squad_members() do
+			local se_obj = k.object or alife_object(k.id)
+			if se_obj then
+				location = dynamic_news_helper.GetPointDescription(se_obj)
+				break
+			end
+		end
+		local str_location = game.translate_string("st_location") .. " " .. game.translate_string(location)
+		local str_comm = ""
+		local community = squad.player_id
+		if is_squad_monster[community] then
+			str_comm = game.translate_string("st_sq_type") .. " " .. game.translate_string(community)
+		else
+			str_comm = game.translate_string("st_mm_new_game_faction_2") .. " " .. game.translate_string(community)
+		end
+		
+		local news_caption = game.translate_string(task_manager.task_ini:r_string_ex(task_id, "title")) or "error"
+		local news_text = str_comm .. "\\n " .. str_location
+		local news_ico = news_manager.tips_icons[squad.player_id] or task_manager.task_ini:r_string_ex(task_id, "icon") or "ui_iconsTotal_mutant"
+		local storyline_task = task_manager.task_ini:r_string_ex(task_id, "storyline")
+
+		if not (storyline_task and storyline_task == "true") then
+			db.actor:give_talk_message2(news_caption, news_text .. task_timer_text(task_id, true), news_ico, "iconed_answer_item")
+		else
+			db.actor:give_talk_message2(news_caption, news_text, news_ico, "iconed_answer_item")
+		end
+	end
+	return true
+end
+
+-- delivery
+local faction_list = {
+	"stalker", "dolg", "freedom", "csky", "ecolog", "killer", "army", "bandit", "monolith", "isg", "renegade"
+}
+local delivery_cache = {}
+YoinkMsgDelivery = tasks_delivery.xr_effects.on_init_delivery_task
+tasks_delivery.xr_effects.on_init_delivery_task = function(actor,npc,p)
+	if (not p) or (p and (#p < 4)) then return end
+	local var = p[1]
+	local same_faction = (p[2] == "true")
+	local far_location = (p[3] == "true")
+	local item_1_sec = p[math.random(4,#p)]
+	
+	local task_giver = mob_trade.GetTalkingNpc()
+	if not task_giver then
+		if npc and npc.id and npc:id() ~= AC_ID then
+			task_giver = npc
+		elseif ui_pda_taskboard_tab then
+			task_giver = ui_pda_taskboard_tab.currently_processed_npc
+			if not task_giver and ui_pda_taskboard_tab.currently_processed_npc_id then
+				task_giver = level.object_by_id(ui_pda_taskboard_tab.currently_processed_npc_id)
+					or (db.storage[ui_pda_taskboard_tab.currently_processed_npc_id] and db.storage[ui_pda_taskboard_tab.currently_processed_npc_id].object)
+			end
+		end
+	end
+
+	local task_giver_id = task_giver and task_giver:id()
+	if not task_giver_id and ui_pda_taskboard_tab and ui_pda_taskboard_tab.currently_processed_npc_id then
+		task_giver_id = ui_pda_taskboard_tab.currently_processed_npc_id
+	end
+
+	if not task_giver_id or task_giver_id == AC_ID then return end
+
+	local se_giver = alife_object(task_giver_id)
+	local task_giver_comm = (task_giver and character_community(task_giver)) or (se_giver and alife_character_community(se_giver)) or "stalker"
+	local task_giver_name = (task_giver and task_giver.character_name and task_giver:character_name()) or (se_giver and se_giver.character_name and se_giver:character_name()) or "Unknown"
+	local target_id
+	
+	local sim = alife()
+	if delivery_cache[var] and delivery_cache[var][task_giver_id] then
+		target_id = delivery_cache[var][task_giver_id]
+	else
+		local blacklisted_maps = xr_effects.blacklisted_maps or {}
+		local faction_lookup = {}
+		faction_lookup[task_giver_comm] = true
+		if (not same_faction) then
+			for i=1,#faction_list do
+				if (faction_list[i] ~= task_giver_comm) and (not game_relations.is_factions_enemies(task_giver_comm, faction_list[i])) and (not game_relations.is_factions_enemies(character_community(db.actor), faction_list[i])) then
+					faction_lookup[faction_list[i]] = true
+				end
+			end
+		end
+		
+		local targets = {}
+		local gg = game_graph()
+		for i=1,65534 do 
+			local se_obj = sim:object(i)
+			if (se_obj and IsStalker(nil,se_obj:clsid()) and se_obj:alive() and sfind(se_obj:section_name(),"sim_default") and get_object_story_id(i) == nil) then
+				local comm = alife_character_community(se_obj)
+				if (faction_lookup[comm] == true) then
+					local squad = se_obj.group_id and se_obj.group_id ~= 65535 and alife_object(se_obj.group_id)
+					if squad and (squad:commander_id() == se_obj.id) and sfind(squad:section_name(),"sim_squad") and (squad.current_action == 1) then
+						local lvl_name = sim:level_name( gg:vertex(se_obj.m_game_vertex_id):level_id())
+						if (not blacklisted_maps[lvl_name]) and (not simulation_objects.is_on_the_same_level(sim:actor(), se_obj)) then
+							if far_location and (not simulation_objects.is_on_the_linked_level(sim:actor(), se_obj)) then 
+								targets[#targets + 1] = i
+							elseif (not far_location) then
+								targets[#targets + 1] = i
+							end
+						end
+					end
+				end
+			end
+		end
+		
+		if (#targets == 0) then return end
+		target_id = targets[math.random(#targets)]
+		if (not delivery_cache[var]) then delivery_cache[var] = {} end
+		delivery_cache[var][task_giver_id] = target_id
+	end
+	
+	local se_target = alife_object(target_id)
+	if (not se_target) then return end
+	local target_comm = alife_character_community(se_target)
+	local level_target = sim:level_name(game_graph():vertex(se_target.m_game_vertex_id):level_id())
+	local level_task = level.name()
+	local tbl = {
+		lvl_task = level_task,
+		lvl_target = level_target,
+		task_giver_comm = task_giver_comm,
+		task_giver_name = task_giver_name,
+		target_id = target_id,
+		target_comm = target_comm,
+		item_1_sec = item_1_sec 
+	}
+	save_var(db.actor, var, tbl)
+	
+	local function postpone_for_next_frame(target_id)
+		local news_caption = game.translate_string(task_manager.task_ini:r_string_ex(p[1], "title")) or "error"
+		local news_text = game.translate_string("st_mm_new_game_name") .. " " .. se_target:character_name() .. "\\n " .. game.translate_string("st_mm_new_game_faction_2") .. " " .. game.translate_string(se_target:community()) .. "\\n " .. game.translate_string("st_location") .. " " .. game.translate_string(level_target)
+		local storyline_task = task_manager.task_ini:r_string_ex(p[1], "storyline")
+		if not (storyline_task and storyline_task == "true") then
+			db.actor:give_talk_message2(news_caption, news_text .. task_timer_text(p[1], true), se_target:character_icon(), "iconed_answer_item")
+		else
+			db.actor:give_talk_message2(news_caption, news_text, se_target:character_icon(), "iconed_answer_item")
+		end
+		return true
+	end
+	CreateTimeEvent(0,"on_init_delivery_task",0,postpone_for_next_frame,target_id)
+end
+
+
+-------------------------- for PDA -----------------------------------
+function new_task_title(task_id, reset_timer)
+	if not (task_id) then return end
+	if not (active_tasks and active_tasks[task_id]) then return end
+
+	local task = db.actor:get_task(task_id, true)
+	if not (task) then
+		active_tasks[task_id] = nil
+		return
+	end
+
+	local get_task_timer = get_task_type_timer(task_id)
+
+	if not (active_tasks[task_id].title) then
+		active_tasks[task_id].title = game.translate_string(task:get_title())
+		pr("(not field) save original title: %s", active_tasks[task_id].title)
+	end
+
+	if (active_tasks[task_id].title == nil) then return end
+
+	if reset_timer then
+		task:set_title(active_tasks[task_id].title)
+		return
+	end
+
+	local cur_time = game.get_game_time()
+	local time_diff = ( get_task_timer - cur_time:diffSec(t_to_ctime(active_tasks[task_id].prev_task_timer)) ) / 3600
+	local hrs = game.translate_string("st_new_game_hours")
+	local time_msg = ( " [" .. round_idp(time_diff, 1) .. " " .. hrs .. "]" ) or ""
+	local new_title = tostring(active_tasks[task_id].title .. time_msg)
+	task:set_title(new_title)
+end
+
+-------------------------- get current targets -----------------------------------
+local target_funcs = {
+	["fetch"] = task_functor.general_fetch_task,
+	["hostage"] = task_functor.simulation_task_target,
+	["bounty"] = task_functor.general_bounty_task,
+	["assault"] = task_functor.assault_task_target_functor,
+	["stash"] = task_functor.drx_sl_quest_item_task_target,
+	["delivery"] = task_functor.general_delivery,
+	["measure"] = task_functor.general_measure,
+	["fate"] = task_functor.general_fate,
+	["spy"] = task_functor.spy_task_target_functor,
+}
+
+function current_target_is_giver(task_type, task_id, tsk)
+	if not task_type then return false end
+
+	if task_type == "wtf" or (tsk and tsk.type == "igi") then
+		if igi_generic_task and (type(igi_generic_task.quest_status) == "function") then
+			local ok, status = pcall(igi_generic_task.quest_status, task_id)
+			if ok and (status == "complete" or status == "reversed") then
+				return true
+			end
+		end
+		return false
+	end
+
+	local field, p = "target", ""
+	if target_funcs[task_type] then
+		local target_id = target_funcs[task_type](task_id, field, p, tsk)
+		if target_id and type(target_id) == "number" and tsk and target_id == tsk.task_giver_id then
+			return true
+		end
+	end
+
+	return false
+end
+
+-------------------------------- main ---------------------------------
+function manage_our_task_table()
+	if not (active_tasks) then return end
+
+	local task_mgr = task_manager.get_task_manager()
+	local tsk_info = task_mgr.task_info
+
+	pr("#----------------------- TASK SAVE --------------------------")
+	for task_id, info in pairs(tsk_info) do
+		local is_sub_marker = sfind(task_id, "^__wtf_temp") or (info and info.type == "wtf_tmp")
+		
+		if not is_sub_marker then
+			local storyline_task = ini_task:r_string_ex(task_id, "storyline") or (info and info.storyline)
+			local tsk_stage = info.stage or 0
+
+			local task_in_process = tsk_stage < 250
+			local not_storyline_task = not (storyline_task and (storyline_task == true or storyline_task == "true"))
+			local not_blacklisted_task = not (blacklisted_tasks[task_id])
+
+			local task_type = get_task_type_timer(task_id, true)
+
+			if (not (active_tasks[task_id] and active_tasks[task_id].active_task_timer)) and task_in_process and (not current_target_is_giver(task_type, task_id, info)) and not_storyline_task and not_blacklisted_task then
+				active_tasks[task_id] = {}
+				active_tasks[task_id].active_task_timer = get_task_type_timer(task_id)
+				active_tasks[task_id].task_type = task_type
+			end
+		end
+	end
+	pr("#-------------------------------------------------------------")
+
+	pr("#----------------------- ACTIVE TASKS --------------------------")
+	for task_id, timer_info in pairs(active_tasks) do
+		if sfind(task_id, "^__wtf_temp") then
+			active_tasks[task_id] = nil
+		else
+			local cur_time = game.get_game_time()
+			if not (timer_info.prev_task_timer) then
+				active_tasks[task_id].prev_task_timer = ctime_to_t(cur_time)
+			end
+
+			local is_ongoing = false
+			if tsk_info[task_id] then
+				if tsk_info[task_id].type == "igi" then
+					is_ongoing = (tsk_info[task_id].status ~= "failed" and tsk_info[task_id].status ~= "completed")
+				else
+					is_ongoing = (tsk_info[task_id].stage < 250)
+				end
+			end
+
+			if is_ongoing and timer_info.prev_task_timer and timer_info.active_task_timer then
+				new_task_title(task_id)
+				task_dbg_info(tsk_info, task_id)
+
+				if cur_time:diffSec(t_to_ctime(timer_info.prev_task_timer)) > timer_info.active_task_timer then
+					pr("! task_id [ %s ] is FAILED by timer", task_id)
+					task_mgr:set_task_failed(tostring(task_id))
+					active_tasks[task_id] = nil
+				end
+			end
+
+			local reward_stage = tsk_info[task_id] and current_target_is_giver(timer_info.task_type, task_id, tsk_info[task_id])
+			if reward_stage then
+				pr("! reward_stage, removing timer from: %s", task_id)
+				new_task_title(task_id, true)
+				active_tasks[task_id] = nil
+			end
+
+			if tsk_info[task_id] and (tsk_info[task_id].stage and tsk_info[task_id].stage > 250) then
+				active_tasks[task_id] = nil
+			end
+
+			if blacklisted_tasks[task_id] then
+				active_tasks[task_id] = nil
+			end
+		end
+	end
+	pr("#-------------------------------------------------------------")
+end
+
+----------------------- dbg -------------------------------------
+function task_dbg_info(tsk, task_id)
+	if not (tmrs_tasks_mcm and tmrs_tasks_mcm.get_config and tmrs_tasks_mcm.get_config("task_debugx")) then return end
+	local cur_time = game.get_game_time()
+	local task = db.actor:get_task(task_id, true)
+	local task_name = task and game.translate_string(task:get_title()) or "unknown"
+	local giver_id = tsk[task_id] and tsk[task_id].task_giver_id
+	local se_giver = giver_id and alife_object(giver_id)
+	local obj_giver = giver_id and level.object_by_id(giver_id)
+	local se_name = se_giver and se_giver.character_name and se_giver:character_name() or nil
+	local obj_name = obj_giver and obj_giver:character_name()
+	local obj_name2 = (type(obj_name) ~= "function") and obj_name or nil
+	local giver_name = se_name or (obj_name2) or "undefined"
+	pr("-------------- task_kind: [ %s ] || task_type: [ %s ] --------------", get_task_kind(task_id), active_tasks[task_id] and active_tasks[task_id].task_type or "none")
+	pr("~task_id: [ %s ] || timer: [ %s ] || time_limit: [ %s ]", task_id, active_tasks[task_id] and math.floor(cur_time:diffSec(t_to_ctime(active_tasks[task_id].prev_task_timer))) or 0, active_tasks[task_id] and active_tasks[task_id].active_task_timer or 0)
+	pr("~task_name: [ %s ] || giver_id: [ %s ] || giver_name: [ %s ]", task_name, tostring(giver_id), giver_name)
+end
+
+function get_task_kind(task_id)
+	local kind = "<empty>"
+	local fetch_line = task_id and ini_task:r_string_ex(task_id, "fetch_func") or nil
+	local status_line = task_id and ini_task:r_string_ex(task_id, "status_functor") or nil
+
+	for str, timer in pairs(type_timer) do
+		if (fetch_line and sfind(fetch_line, str)) or (status_line and sfind(status_line, str)) then
+			kind = str
+		end
+	end
+
+	return kind
+end
+
+-------------------------------------------------------------------
+function xcvb_writing_random_things()
+	local function manage_timers()
+		manage_our_task_table()
+		return true
+	end
+
+	CreateTimeEvent("active_tasks_id1", "active_tasks_id1", 1.5, manage_timers)
+end
+
+function on_game_start()
+	RegisterScriptCallback("save_state", save_state)
+	RegisterScriptCallback("load_state", load_state)
+	RegisterScriptCallback("actor_on_update", xcvb_writing_random_things)
+end
