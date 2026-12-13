@@ -1,0 +1,525 @@
+------------------------------- VARIABLES -------------------------------
+local helmet_slot_id = 12
+local no_helmet = -1
+
+local ini_blacklist = nil
+
+local equipped_helmet = no_helmet
+enable_animations = false
+is_anim_in_progress = false
+
+local headgear_hud_fov
+local cur_slot = nil
+local det_active = nil
+
+local is_deleyed_logic_handler_running = false
+local item_to_equip = nil
+local item_to_unequip = nil
+local te_counter = 0
+-- [XRMD-HA07] Ленивая инициализация чёрного списка и запасной IsHeadgear
+local function is_blacklisted(obj)
+	if not ini_blacklist then
+		ini_blacklist = ini_file("items\\items\\headgear_blacklist.ltx")
+	end
+	return ini_blacklist:section_exist(obj:section())
+end
+
+local function is_headgear_item(obj)
+	if not obj then return false end
+	if IsHeadgear then return IsHeadgear(obj) end
+	return ini_sys:r_string_ex(obj:section(), "kind") == "i_helmet"
+end
+
+-- [XRMD-HA06] Защита от отсутствующих API в разных сборках Anomaly / GAMMA
+local function get_sprint_key()
+	return key_bindings.kSPRINT or key_bindings.kSPRINT_TOGGLE
+end
+
+
+------------------------------- MONKEY PATCHES & ENGINE SAFEGUARDS -------------------------------
+local originalPIF = actor_effects.play_item_fx
+function actor_effects.play_item_fx(item)
+	if item == "helm" then return end
+	originalPIF(item)
+end
+
+-- [XRMD-HA01] Безопасная остановка HUD-анимации (лечит "invalid script_anim_part 255, must be < 3")
+-- game.stop_hud_motion() НЕ принимает аргументов. Если скриптовой анимации сейчас нет, C++-код
+-- player_hud::StopScriptAnim() пишет в лог "invalid script_anim_part 255". Это Msg() движка, а не
+-- исключение Lua, поэтому pcall его не перехватывает. Решение: не вызывать stop вхолостую.
+local original_stop_hud_motion = game and game.stop_hud_motion
+local original_play_hud_motion = game and game.play_hud_motion
+local hud_motion_started = false
+local hud_motion_end_time = 0
+local HUD_MOTION_MARGIN = 400 -- мс запаса после конца клипа
+
+local function hud_motion_is_active()
+	if not hud_motion_started then return false end
+	if time_global() > hud_motion_end_time then
+		hud_motion_started = false
+		return false
+	end
+	return true
+end
+
+local function engine_reports_hud_motion_busy()
+	if game and game.hud_motion_allowed then
+		local ok, allowed = pcall(game.hud_motion_allowed)
+		return ok and allowed == false
+	end
+	return false
+end
+
+-- Внутренняя версия: не смотрит на is_anim_in_progress (её использует сам мод шлемов)
+local function safe_stop_hud_motion()
+	if not original_stop_hud_motion then return false end
+	if not (hud_motion_is_active() or engine_reports_hud_motion_busy()) then return false end
+	hud_motion_started = false
+	pcall(original_stop_hud_motion)
+	return true
+end
+
+-- Публичная версия для lam2 и других модов: не сбивает анимацию шлема/маски
+function stop_hud_motion_safe()
+	if is_anim_in_progress then return false end
+	return safe_stop_hud_motion()
+end
+
+-- Запоминаем, когда закончится последняя скриптовая анимация
+if game and original_play_hud_motion then
+	game.play_hud_motion = function(hand, section, anim, mix_in, speed, ...)
+		local ret = original_play_hud_motion(hand, section, anim, mix_in, speed, ...)
+		local len_ms = tonumber(ret)
+		if (not len_ms or len_ms <= 0) and game.get_motion_length then
+			local ok, l = pcall(game.get_motion_length, section, anim, speed or 1)
+			len_ms = ok and tonumber(l) or nil
+		end
+		if not len_ms or len_ms <= 0 then len_ms = 15000 end
+		hud_motion_started = true
+		hud_motion_end_time = time_global() + len_ms + HUD_MOTION_MARGIN
+		return ret
+	end
+end
+
+-- Защита от вызова game.stop_hud_motion() сторонними скриптами во время анимации маски/шлема
+if game and original_stop_hud_motion then
+	game.stop_hud_motion = function(part)
+		if is_anim_in_progress and (part == nil or part == 2) then return end
+		if part ~= nil and (type(part) ~= "number" or part < 0 or part > 2) then return end
+		safe_stop_hud_motion()
+	end
+end
+
+
+
+------------------------------- CALLBACKS REGISTRATION -------------------------------
+function on_game_start()
+	RegisterScriptCallback("on_game_load", on_game_load)
+	RegisterScriptCallback("actor_on_net_destroy", reset_state)
+	RegisterScriptCallback("actor_on_before_death", reset_state)
+	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+
+	RegisterScriptCallback("actor_item_to_slot", on_item_to_slot)
+	RegisterScriptCallback("actor_item_to_ruck", on_item_to_ruck)
+	RegisterScriptCallback("actor_on_item_drop", on_item_drop)
+end
+
+------------------------------- CALLBACKS -------------------------------
+function on_game_load()
+	ini_blacklist = ini_file("items\\items\\headgear_blacklist.ltx")
+end
+
+function actor_on_first_update()
+	local helm = db.actor:item_in_slot(helmet_slot_id)
+	equipped_helmet = helm and helm:id() or no_helmet
+	Invoke("actor_on_first_update_te", 3, function() enable_animations = true end)
+end
+
+function on_item_to_slot(obj)
+	if is_headgear_item(obj) and obj:id() ~= equipped_helmet then
+		equipped_helmet = obj:id()
+
+		if not db.actor:alive() then return end
+		if not enable_animations then return end
+		if is_blacklisted(obj) then return end
+		if has_alife_info("bar_arena_fight") then return end
+		
+		item_to_equip = get_section_name(obj)
+		if not is_deleyed_logic_handler_running then
+			Invoke("on_item_to_slot_te", 0.1, deleyed_logic_handler)
+			is_deleyed_logic_handler_running = true
+			switch_mask_hud()
+		end
+	end
+end
+
+function on_item_to_ruck(obj)
+	if is_headgear_item(obj) and equipped_helmet == obj:id() then
+		equipped_helmet = no_helmet
+		
+		if not db.actor:alive() then return end
+		if not enable_animations then return end
+		if is_blacklisted(obj) then return end
+		if has_alife_info("bar_arena_fight") then return end
+
+		item_to_unequip = get_section_name(obj)
+		if not is_deleyed_logic_handler_running then
+			Invoke("on_item_to_ruck_te", 0.1, deleyed_logic_handler)
+			is_deleyed_logic_handler_running = true
+			switch_mask_hud()
+		end
+	end
+end
+
+function on_item_drop(obj)
+	if is_headgear_item(obj) and equipped_helmet == obj:id() then
+		equipped_helmet = no_helmet
+
+		if not db.actor:alive() then return end
+		if not enable_animations then return end
+		if is_blacklisted(obj) then return end
+		if has_alife_info("bar_arena_fight") then return end
+
+		item_to_unequip = get_section_name(obj)
+		if not is_deleyed_logic_handler_running then
+			Invoke("on_item_drop_te", 0.1, deleyed_logic_handler)
+			is_deleyed_logic_handler_running = true
+			switch_mask_hud()
+		end
+	end
+end
+
+------------------------------- PUBLIC METHODS USED BY HOTKEY TOGGLE SCRIPT -------------------------------
+function on_toggle_equip(obj)
+	if is_blacklisted(obj) then return end
+	if is_anim_in_progress then return end
+
+	if enable_animations then
+		play_mask_animation(get_section_name(obj), true, nil, function()
+			enable_animations = false
+			db.actor:move_to_slot(obj, 12)
+			Invoke("on_toggle_equip_te0", 0.1, function() enable_animations = true end)
+		end, false)
+	else
+		enable_animations = false
+		db.actor:move_to_slot(obj, 12)
+		Invoke("on_toggle_equip_te1", 0.1, function() enable_animations = true end)
+	end
+end
+
+function on_toggle_unequip(obj)
+	if is_blacklisted(obj) then return end
+	if is_anim_in_progress then return end
+
+	if enable_animations then
+		play_mask_animation(get_section_name(obj), false, switch_mask_hud, function()
+			enable_animations = false
+			db.actor:move_to_ruck(obj)
+			Invoke("on_toggle_unequip_te1", 0.1, function() enable_animations = true end)
+			Invoke("on_toggle_unequip_te2", 0.1, switch_mask_hud)
+		end, false)
+	else
+		enable_animations = false
+		db.actor:move_to_ruck(obj)
+		Invoke("on_toggle_unequip_te3", 0.1, function() enable_animations = true end)
+	end
+end
+
+------------------------------- MAIN -------------------------------
+function deleyed_logic_handler()
+	if item_to_unequip and item_to_equip then
+		local unequip_sec = item_to_unequip
+		local equip_sec = item_to_equip
+		item_to_unequip = nil
+		item_to_equip = nil
+		play_mask_animation(unequip_sec, false, nil, function()
+			play_mask_animation(equip_sec, true, nil, switch_mask_hud, false)
+		end, true)
+		is_deleyed_logic_handler_running = false
+	elseif item_to_unequip and not item_to_equip then
+		local unequip_sec = item_to_unequip
+		item_to_unequip = nil
+		play_mask_animation(unequip_sec, false, nil, switch_mask_hud, false)
+		is_deleyed_logic_handler_running = false
+	elseif not item_to_unequip and item_to_equip then
+		local equip_sec = item_to_equip
+		item_to_equip = nil
+		play_mask_animation(equip_sec, true, nil, switch_mask_hud, false)
+		is_deleyed_logic_handler_running = false
+	else
+		is_deleyed_logic_handler_running = false
+	end
+end
+
+-- [XRMD-HA04] play_mask_animation: защита от db.actor == nil (смерть / выход в меню во время анимации)
+-- и от пустых cam / snd в секции
+function play_mask_animation(m_section, is_equip, on_start_callback, on_end_callback, skip_restore)
+	if not db.actor then return end
+	prepare_for_animation(m_section)
+	wait_for_free_hands(function()
+		if not db.actor then return end
+		local ini_params = get_ini_params(m_section, is_equip)
+		local anm_length = get_animation_length(ini_params.section_name, ini_params.anim_type)
+		if ini_params.fade_use then
+			Invoke("play_mask_fade_start", ini_params.fade_start, function() level.add_pp_effector("deimos_short.ppe", 4288, false) end)
+			Invoke("play_mask_fade_end", ini_params.fade_end, function() level.remove_pp_effector(4288) end)
+		end
+		Invoke("play_mask_start", ini_params.anim_delay, function()
+			if not db.actor then return end
+			if on_start_callback then on_start_callback() end
+			-- Принудительно очищаем движковый HUD от визуала рюкзака прямо перед спавном шлема
+			safe_stop_hud_motion()
+			if ini_params.snd then
+				xr_effects.play_snd(db.actor, nil, {[1] = ini_params.snd})
+			end
+			if ini_params.cam then
+				level.add_cam_effector(ini_params.cam, 1300, false, "")
+			end
+			game.play_hud_motion(2, ini_params.section_name, ini_params.anim_type, false, 1)
+		end)
+		Invoke("play_mask_end", anm_length + ini_params.anim_delay + 0.25, function()
+			if not db.actor then return end
+			if not skip_restore then
+				restore_after_animation()
+			end
+			if on_end_callback then on_end_callback() end
+		end)
+	end)
+end
+
+
+------------------------------- HELPER FUNCTIONS -------------------------------
+local weapon_hidden_by_mod = false
+
+local function is_hud_item_completely_hidden(obj)
+	if not obj then return true end
+	if obj.get_state then
+		local st = obj:get_state()
+		-- Для оружия CWeapon состояние eHidden = 6
+		-- Для ножа, бинокля, болта и детектора CHudItem состояние eHidden = 3
+		return (st == 6 or st == 3)
+	end
+	return true
+end
+
+function prepare_for_animation(m_section)
+	-- Принудительно гасим и завершаем рюкзак FDDA Redone и очередь LAM2, освобождая HUD движка
+	if liz_fdda_redone_backpack and liz_fdda_redone_backpack.force_stop_backpack then
+		liz_fdda_redone_backpack.force_stop_backpack(false)
+	end
+	if lam2 and lam2.is_running and lam2.is_running() then
+		local ca = lam2.get_current_action and lam2.get_current_action()
+		if ca and (ca.tag == "backpack_open" or ca.tag == "backpack_try_open") then
+			lam2.abort()
+		end
+	end
+
+	-- Аппаратный сброс визуала на слое 2 через оригинальную движковую функцию
+	safe_stop_hud_motion() -- [XRMD-HA02]
+
+	is_anim_in_progress = true
+	enable_animations = false
+	if hide_hud_inventory then hide_hud_inventory() end
+	game.only_allow_movekeys(true)
+	if level and level.block_action and get_sprint_key() then level.block_action(get_sprint_key()) end
+	set_hud_fov(m_section)
+
+
+	-- Запоминаем слот только в начале цепочки анимаций
+	if cur_slot == nil then
+		local active_slot_id = db.actor:active_slot()
+		if active_slot_id and active_slot_id ~= 0 then
+			cur_slot = active_slot_id
+		end
+	end
+
+	if not det_active then
+		det_active = db.actor:active_detector() or nil
+		if det_active then 
+			if uni_anim_detectors then
+				uni_anim_detectors.force_quick = true
+			end
+			det_active:switch_state(2)
+		end
+	end
+
+	-- КРИТИЧЕСКИЙ ФИКС: если оружие уже скрыто этим скриптом в предыдущем шаге цепочки (снятие -> надевание),
+	-- мы не затираем флаг weapon_hidden_by_mod на false!
+	if not weapon_hidden_by_mod then
+		local already_hidden = false
+		if bind_stalker and bind_stalker.weapon_hide then
+			already_hidden = true
+		elseif db.actor.is_weapon_hidden and db.actor:is_weapon_hidden() and (db.actor:active_item() == nil) then
+			already_hidden = true
+		end
+
+		if not already_hidden then
+			weapon_hidden_by_mod = true
+			if bind_stalker and bind_stalker.hide_weapon then
+				bind_stalker.hide_weapon()
+			else
+				db.actor:hide_weapon()
+			end
+		end
+	end
+end
+
+function restore_after_animation()
+	enable_animations = true
+	if level and level.unblock_action and get_sprint_key() then level.unblock_action(get_sprint_key()) end
+	game.only_allow_movekeys(false)
+	restore_hud_fov()
+
+	if det_active then
+		det_active:switch_state(1)
+		det_active = nil
+	end
+
+	-- Восстанавливаем оружие, если скрытие производилось нашим модом
+	if weapon_hidden_by_mod then
+		if bind_stalker and bind_stalker.restore_weapon then
+			bind_stalker.restore_weapon()
+		else
+			db.actor:restore_weapon()
+		end
+		weapon_hidden_by_mod = false
+	end
+
+	-- Гарантированно возвращаем активный слот в руки игрока
+	if cur_slot and cur_slot ~= 0 then
+		db.actor:activate_slot(cur_slot)
+	end
+	cur_slot = nil
+
+	is_anim_in_progress = false
+end
+
+function set_hud_fov(m_section)
+	local m_hud_fov = ini_sys:r_float_ex(m_section, "headgear_fov")
+	if m_hud_fov ~= nil then
+		-- Сохраняем исходный пользовательский FOV только если он ещё не был сохранён ранее в цепочке
+		if headgear_hud_fov == nil then
+			headgear_hud_fov = ui_options.get("video/basic/hud_fov")
+		end
+		exec_console_cmd("hud_fov " .. m_hud_fov)
+	end
+end
+
+function restore_hud_fov()
+	if headgear_hud_fov == nil then return end
+	exec_console_cmd("hud_fov " .. headgear_hud_fov)
+	headgear_hud_fov = nil
+end
+
+
+-- [XRMD-HA05] Полный сброс состояния при смерти / выходе в меню / загрузке сейва во время анимации.
+-- Без него is_anim_in_progress остаётся true: хоткей и HUD-хуки заблокированы навсегда,
+-- only_allow_movekeys и блок спринта не снимаются.
+function reset_state()
+	local was_busy = is_anim_in_progress
+	is_anim_in_progress = false
+	enable_animations = false
+	is_deleyed_logic_handler_running = false
+	item_to_equip = nil
+	item_to_unequip = nil
+	cur_slot = nil
+	det_active = nil
+	weapon_hidden_by_mod = false
+	hud_motion_started = false
+
+	if was_busy and db.actor then
+		pcall(restore_hud_fov)
+		pcall(game.only_allow_movekeys, false)
+		local sk = key_bindings.kSPRINT or key_bindings.kSPRINT_TOGGLE
+		if sk and level and level.unblock_action then
+			pcall(level.unblock_action, sk)
+		end
+	end
+	headgear_hud_fov = nil
+end
+
+
+function wait_for_free_hands(action_to_perform)
+	local force_timer = 0
+	te_counter = te_counter + 1
+	local timer_name = "wait_for_free_hands_" .. tostring(te_counter)
+
+	CreateTimeEvent("headgear_animations", timer_name, 0, function()
+		local item = db.actor:active_item()
+		local det = db.actor:active_detector()
+		local fdda_busy = (enhanced_animations and enhanced_animations.used_item ~= nil)
+
+		local item_free = (item == nil) or is_hud_item_completely_hidden(item)
+		local det_free = (det == nil) or is_hud_item_completely_hidden(det)
+
+		if (item_free and det_free and not fdda_busy) or (force_timer > 2.5) then
+			action_to_perform()
+			return true
+		else
+			force_timer = force_timer + (device().time_delta / 1000)
+			return false
+		end
+	end)
+end
+
+function switch_mask_hud()
+	if ui_options.get("video/player/mask_hud") and actor_effects.switch_helm then
+		actor_effects.switch_helm()
+		if actor_effects.Update_Mask then actor_effects.Update_Mask(db.actor) end
+	end
+end
+
+function get_animation_length(section, animation_name)
+	local length = 0
+	if game and game.get_motion_length then
+		length = game.get_motion_length(section, animation_name, 1) / 1000
+	end
+	if length <= 0 then
+		length = 2.5
+	end
+	return length
+end
+
+function get_section_name(obj)
+	return obj:section() .. "_headgear_hud"
+end
+
+-- [XRMD-HA03] Параметры анимации с безопасными значениями по умолчанию (nil -> 0 / false)
+function get_ini_params(section, is_equip)
+	local m_section = ini_sys:section_exist(section) and section or "gasmask_headgear_hud"
+	local ini_params
+	if is_equip then
+		ini_params = {
+			section_name = m_section,
+			anim_type = "anm_equip",
+			anim_delay = 0,
+			cam = ini_sys:r_string_ex(m_section, "cam_equip"),
+			fade_use = ini_sys:r_bool_ex(m_section, "fade_use") == true,
+			fade_start = ini_sys:r_float_ex(m_section, "fade_equip_start") or 0,
+			fade_end = ini_sys:r_float_ex(m_section, "fade_equip_end") or 0,
+			snd = ini_sys:r_string_ex(m_section, "snd_equip"),
+		}
+	else
+		ini_params = {
+			section_name = m_section,
+			anim_type = "anm_unequip",
+			anim_delay = 0.4,
+			cam = ini_sys:r_string_ex(m_section, "cam_unequip"),
+			fade_use = ini_sys:r_bool_ex(m_section, "fade_use") == true,
+			fade_start = ini_sys:r_float_ex(m_section, "fade_unequip_start") or 0,
+			fade_end = ini_sys:r_float_ex(m_section, "fade_unequip_end") or 0,
+			snd = ini_sys:r_string_ex(m_section, "snd_unequip"),
+		}
+	end
+	return ini_params
+end
+
+function Invoke(name, time, action)
+	te_counter = te_counter + 1
+	local event_id = name .. "_" .. tostring(te_counter)
+	CreateTimeEvent("headgear_animations", event_id, time, function()
+		action()
+		return true
+	end)
+end
+
