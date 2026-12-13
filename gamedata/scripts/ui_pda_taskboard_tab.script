@@ -1,0 +1,609 @@
+local xml = CScriptXmlInit()
+xml:ParseFile("pda_taskboard.xml")
+
+local SINGLETON = nil
+function get_ui()
+	SINGLETON = SINGLETON or pda_taskboard_tab()
+	return SINGLETON
+end
+
+-- Constructor.
+class "pda_taskboard_tab" (CUIScriptWnd)
+function pda_taskboard_tab:__init() super()
+	self.rows = {}
+	self:InitControls()
+end
+
+-- Initialise the interface.
+function pda_taskboard_tab:InitControls()
+	self:SetWndRect(Frect():set(0, 0, 1024, 768))
+	
+	-- Main frame.
+	xml:ParseFile("pda_taskboard.xml")
+	xml:InitFrame("frame1", self)
+	xml:InitFrame("frame2", self)
+
+	-- Refresh tasks button
+	self.refresh_tasks_btn = xml:Init3tButton("btn_refresh_tasks", self)
+	self:Register(self.refresh_tasks_btn, "refresh_tasks_btn")
+	self:AddCallback("refresh_tasks_btn", ui_events.BUTTON_CLICKED, refresh_tasks_factory(self), self)
+
+	-- Taskboard
+	self.list = xml:InitScrollView("list", self)
+	self:Register(self.list, "list")
+end
+
+------------------- TASKBOARD ROW
+class "ui_taskboard_row" (CUIWindow)
+function ui_taskboard_row:__init(parent, row) super(parent, row)
+	self.frame = xml:InitFrame("frame2", self)
+
+	-- Subcomponents
+	self.task_category = xml:InitTextWnd("task_category", self)
+	self.icon_field = xml:InitStatic("icon_field", self)
+	self.stalker_info = xml:InitTextWnd("stalker_info", self)
+	self.task_icon_field = xml:InitStatic("task_icon_field", self)
+	self.task_details_field = xml:InitTextWnd("task_details_field", self)
+	self.task_full_description_field = xml:InitTextWnd("task_full_description_field", self)
+	self.task_accept_btn = xml:Init3tButton("btn_accept_task", self)
+	self.task_next_btn = xml:Init3tButton("btn_next_task", self)
+
+	-- Optional previous button (if defined in XML)
+	if xml:NavigateToNode("btn_previous_task", 0) then
+		self.task_previous_btn = xml:Init3tButton("btn_previous_task", self)
+		parent:Register(self.task_previous_btn, "task_previous_btn_" .. row)
+		parent:AddCallback("task_previous_btn_" .. row, ui_events.BUTTON_CLICKED, previous_task_in_category_callback_factory(parent, row), self)
+	end
+
+	self.task_limit_reached_btn = xml:Init3tButton("btn_task_limit_reached", self)
+	self.task_limit_reached_btn:Show(false)
+	self.task_limit_reached_btn:TextControl():SetTextColor(utils_xml.get_color("red", true))
+
+	parent.rows[row] = self
+
+	parent:Register(self.task_accept_btn, "task_accept_btn_" .. row)
+	parent:AddCallback("task_accept_btn_" .. row, ui_events.BUTTON_CLICKED, accept_task_callback_factory(parent, row), self)
+
+	parent:Register(self.task_next_btn, "task_next_btn_" .. row)
+	parent:AddCallback("task_next_btn_" .. row, ui_events.BUTTON_CLICKED, next_task_in_category_callback_factory(parent, row), self)
+end
+
+local prepared_tasks_data = {}
+local current_board_state = {}
+
+function reset_taskboard(pda_tab)
+	clear_taskboard_ui(pda_tab)
+	local npc_list = get_nearby_npcs()
+	trigger_generate_available_tasks(npc_list)
+	prepared_tasks_data = get_prepared_task_data(npc_list)
+
+	local sorted_keys = get_sorted_keys(prepared_tasks_data)
+	for _, task_effect in ipairs(sorted_keys) do
+		local task_data = prepared_tasks_data[task_effect] and prepared_tasks_data[task_effect][1]
+		if task_data then
+			prepare_task(task_data)
+		end
+	end
+
+	CreateTimeEvent("taskboard_delay_render", "taskboard_delay_render", 0.05, function ()
+		local i = 1
+		for _, task_effect in ipairs(sorted_keys) do
+			current_board_state[i] = {
+				task_effect = task_effect,
+				current_index = 1
+			}
+			local task_entry = prepared_tasks_data[task_effect] and prepared_tasks_data[task_effect][1]
+			if task_entry then
+				update_task_entry(pda_tab, i, task_entry)
+				i = i + 1
+			else
+				current_board_state[i] = nil
+			end
+		end
+		a_taskboard_utils.adjust_rows(pda_tab)
+		return true
+	end)
+end
+
+currently_processed_npc_id = nil
+currently_processed_npc = nil
+
+function prepare_task(task_data)
+	if not task_data or not task_data.task_id then return end
+	currently_processed_npc_id = task_data.npc_id
+	currently_processed_npc = level.object_by_id(task_data.npc_id) or (db.storage[task_data.npc_id] and db.storage[task_data.npc_id].object)
+
+	local on_job_descr = task_manager.task_ini:r_string_ex(task_data.task_id, "on_job_descr")
+	if on_job_descr then
+		local cond = xr_logic.parse_condlist(db.actor, "task_manager", "condlist", on_job_descr)
+		if cond then
+			xr_logic.pick_section_from_condlist(db.actor, currently_processed_npc or db.actor, cond)
+		end
+	end
+
+	local fetch = task_manager.task_ini:r_string_ex(task_data.task_id, "fetch_descr")
+	if fetch then
+		axr_task_manager.trigger_fetch_func(task_data.task_id)
+	end
+
+	task_data.task_description = get_long_task_description(task_data)
+	currently_processed_npc_id = nil
+	currently_processed_npc = nil
+end
+
+
+function get_long_task_description(task_data)
+	local is_mechanic_task = string.find(task_data.task_id, "mechanic_task")
+	local base_desc = (not is_mechanic_task and axr_task_manager.get_fetch_task_description(task_data.task_id)) or
+		axr_task_manager.get_task_job_description(task_data.task_id)
+
+	-- Поддержка описаний заданий NTA и сюжетных квестов без job_descr
+	if not base_desc or base_desc == "" then
+		base_desc = task_manager.task_ini:r_string_ex(task_data.task_id, "description")
+			or task_manager.task_ini:r_string_ex(task_data.task_id, "nta_task_details")
+			or ""
+	end
+
+	base_desc = game.translate_string(base_desc)
+	return strformat(base_desc, dialogs._FETCH_TEXT or "")
+end
+
+function accept_task_callback_factory(pda_tab, row_index)
+	return function()
+		accept_task(pda_tab, row_index)
+	end
+end
+
+function accept_task(pda_tab, row_index)
+	local entry_info = current_board_state[row_index]
+	if not entry_info then return end
+	local task_details = prepared_tasks_data[entry_info.task_effect][entry_info.current_index]
+	if not task_details then return end
+
+	currently_processed_npc_id = task_details.npc_id
+	currently_processed_npc = level.object_by_id(task_details.npc_id) or (db.storage[task_details.npc_id] and db.storage[task_details.npc_id].object)
+	task_manager.get_task_manager():give_task(task_details.task_id, task_details.npc_id)
+	currently_processed_npc_id = nil
+	currently_processed_npc = nil
+	clear_cached_data()
+	reset_taskboard(pda_tab)
+end
+
+
+function next_task_in_category_callback_factory(pda_tab, row_index)
+	return function()
+		next_task_in_category(pda_tab, row_index)
+	end
+end
+
+function next_task_in_category(pda_tab, row_index)
+	local entry_info = current_board_state[row_index]
+	if not entry_info then return end
+	local next_task = prepared_tasks_data[entry_info.task_effect][entry_info.current_index + 1]
+
+	if next_task then
+		local stalker = level.object_by_id(next_task.npc_id)
+		if stalker then
+			prepare_task(next_task)
+			CreateTimeEvent("next_task_delay", "next_task_delay", 0.05, function ()
+				entry_info.current_index = entry_info.current_index + 1
+				update_task_entry(pda_tab, row_index, next_task)
+				a_taskboard_utils.adjust_rows(pda_tab)
+				return true
+			end)
+		else
+			reset_taskboard(pda_tab)
+		end
+	end
+end
+
+function previous_task_in_category_callback_factory(pda_tab, row_index)
+	return function()
+		previous_task_in_category(pda_tab, row_index)
+	end
+end
+
+function previous_task_in_category(pda_tab, row_index)
+	local entry_info = current_board_state[row_index]
+	if not entry_info or entry_info.current_index <= 1 then return end
+	local prev_task = prepared_tasks_data[entry_info.task_effect][entry_info.current_index - 1]
+
+	if prev_task then
+		local stalker = level.object_by_id(prev_task.npc_id)
+		if stalker then
+			prepare_task(prev_task)
+			CreateTimeEvent("prev_task_delay", "prev_task_delay", 0.05, function ()
+				entry_info.current_index = entry_info.current_index - 1
+				update_task_entry(pda_tab, row_index, prev_task)
+				a_taskboard_utils.adjust_rows(pda_tab)
+				return true
+			end)
+		else
+			reset_taskboard(pda_tab)
+		end
+	end
+end
+
+function refresh_tasks_factory(pda_tab)
+	local refresh_disabled = false
+	local function temporary_disable_refresh()
+		refresh_disabled = true
+		CreateTimeEvent("reenable_refresh", "reenable_refresh", 2, function ()
+			refresh_disabled = false
+			return true
+		end)
+	end
+	return function ()
+		if not refresh_disabled then
+			temporary_disable_refresh()
+			clear_cached_data()
+			reset_taskboard(pda_tab)
+		end
+	end
+end
+
+function clear_cached_data()
+	if z_taskboard_overrides and z_taskboard_overrides.clear_tasks_info then
+		z_taskboard_overrides.clear_tasks_info()
+	end
+	prepared_tasks_data = {}
+	current_board_state = {}
+end
+
+function clear_taskboard_ui(pda_tab)
+	pda_tab.list:Clear()
+	pda_tab.rows = {}
+end
+
+local excluded_npc_sections = {"bar_duty_security_squad_leader"}
+function get_nearby_npcs()
+	local radius = config.scanning_range
+	local npc_list = {}
+	level.iterate_nearest(db.actor:position(), radius, function (obj)
+		local is_alive_friendly_stalker = IsStalker(obj) and obj:alive() and obj:relation(db.actor) ~= game_object.enemy
+		local is_excluded_npc = has_value(excluded_npc_sections, obj:section())
+		local is_companion = obj:has_info("npcx_is_companion")
+
+		if is_alive_friendly_stalker and not is_excluded_npc and (is_companion and config.companions_give_tasks or not is_companion) then
+			table.insert(npc_list, obj)
+		end
+	end)
+
+	local function add_by_sid(sid)
+		local id = story_objects.object_id_by_story_id[sid]
+		if id then
+			local npc = db.storage[id] and db.storage[id].object
+			if npc and db.actor:position():distance_to(npc:position()) <= radius then
+				table.insert(npc_list, npc)
+			end
+		end
+	end
+	add_by_sid("esc_m_trader")
+	add_by_sid("red_tech_forester")
+
+	return npc_list
+end
+
+local actually_is_sim = {
+	"bar_visitors_garik_stalker_guard",
+	"bar_visitors_zhorik_stalker_guard2",
+	"bar_arena_guard",
+	"bar_dolg_general_zoneguard_stalker",
+	"mil_smart_terrain_7_7_freedom_bodyguard_stalker",
+	"mil_smart_terrain_7_7_freedom_bodyguard2_stalker"
+}
+
+function trigger_generate_available_tasks(npc_list)
+	for _, npc in pairs(npc_list) do
+		local is_sim = string.find(npc:section(), "sim_")
+		currently_processed_npc_id = npc:id()
+		currently_processed_npc = npc
+		if has_value(actually_is_sim, npc:section()) then
+			axr_task_manager.generate_available_tasks(npc, not is_sim)
+		else
+			axr_task_manager.generate_available_tasks(npc, is_sim)
+		end
+		currently_processed_npc_id = nil
+		currently_processed_npc = nil
+	end
+end
+
+
+local excluded_tasks = {
+	"jup_b19_freedom_yar_task_1",
+	"merc_pri_a18_mech_mlr_task_1",
+	"agr_u_bandit_boss_task_1"
+}
+
+function get_prepared_task_data(npc_list)
+	local result = {}
+	for _, stalker in pairs(npc_list) do
+		local stalker_task_list = axr_task_manager.available_tasks[stalker:id()] or {}
+		for _, task_id in pairs(stalker_task_list) do
+			if not has_value(excluded_tasks, task_id) then
+				local task_effect, has_details = get_task_effect(task_id)
+				if not result[task_effect] then
+					result[task_effect] = {}
+				end
+				table.insert(result[task_effect], {
+					npc_id = stalker:id(),
+					task_id = task_id,
+					has_details = has_details
+				})
+			end
+		end
+	end
+	return result
+end
+
+-- Нормализатор эффектов и категорий
+normalizer = {
+	setup_supplies_fetch_task_lostzone_patch = "setup_fetch_task",
+	setup_generic_fetch_task = "setup_fetch_task",
+	drx_sl_create_quest_stash = "setup_bounty_task",
+	setup_dominance_task = "setup_assault_task",
+	multifetch_on_job_descr = "setup_fetch_task",
+	-- New Tasks Addon (NTA)
+	dispatch_nta_task_details = "rest",
+	dispatch_nta_stash_task_details = "setup_fetch_task",
+	dispatch_intercept_artifact_task_details = "setup_bounty_task",
+}
+
+function normalize_task_effect(task_effect)
+	return normalizer[task_effect] or task_effect
+end
+
+function get_task_effect(task_id)
+	local task_category_override = task_manager.task_ini:r_string_ex(task_id, "task_category_override")
+	if task_category_override then return task_category_override, false end
+
+	-- Проверка на квесты Weird Tasks Framework (WTF)
+	if (igi_generic_task and igi_generic_task.get_setup_cache and igi_generic_task.get_setup_cache(task_id))
+		or (igi_generic_task and igi_generic_task.get_cache and igi_generic_task.get_cache(task_id))
+		or string.find(task_id, "^igi_") then
+		return "rest", false
+	end
+
+	local raw_task_effect = task_manager.task_ini:r_string_ex(task_id, "on_job_descr") or task_manager.task_ini:r_string_ex(task_id, "fetch_func")
+	local task_effect = string.gmatch(raw_task_effect or "", "=(.*)%(")() or "rest"
+	task_effect = normalize_task_effect(task_effect)
+
+	-- Защита: если перевода категории нет в локализации, относим к "rest"
+	local category_str = game.translate_string('st_pda_caption_' .. task_effect)
+	if category_str == ('st_pda_caption_' .. task_effect) or string.find(category_str, "^st_pda_caption_") then
+		task_effect = "rest"
+	end
+
+	local is_real_fetch = (task_effect == "setup_fetch_task") or (task_manager.task_ini:r_string_ex(task_id, "fetch_func") ~= nil)
+	return task_effect, is_real_fetch
+end
+
+function update_task_entry(pda_tab, i, task_details)
+	if not pda_tab.rows[i] then
+		pda_tab.list:AddWindow(ui_taskboard_row(pda_tab, i))
+	end
+	local row = pda_tab.rows[i]
+	if not task_details then return end
+
+	local cur_cat = current_board_state[i] and current_board_state[i].task_effect or "rest"
+	row.task_category:SetText(game.translate_string('st_pda_caption_' .. cur_cat))
+
+	local stalker = level.object_by_id(task_details.npc_id)
+	local stalker_comm = stalker and stalker:character_community() or "stalker"
+	local stalker_icon = stalker and stalker:character_icon() or "ui\\ui_noise"
+	local stalker_name = stalker and stalker:character_name() or "Unknown"
+
+	stalker_icon = (stalker_icon and stalker_icon ~= "") and stalker_icon or "ui\\ui_noise"
+	row.icon_field:InitTexture(stalker_icon)
+
+	local stalker_info = stalker_name .. "\\n" ..
+		game.translate_string("ui_st_community") .. ": " .. game.translate_string(stalker_comm)
+	row.stalker_info:SetText(stalker_info)
+
+	local raw_title = task_manager.task_ini:r_string_ex(task_details.task_id, "title") or ""
+	local task_title = game.translate_string(raw_title)
+
+	-- Безопасная замена частоты радио без использования падающего parse_string_keys
+	if string.find(task_title, "%$freq") then
+		local fate_var = load_var(db.actor, task_details.task_id)
+		local freq_val = (fate_var and fate_var.freq) or (item_radio and item_radio.get_random_freq and item_radio.get_random_freq()) or 145.5
+		task_title = string.gsub(task_title, "%$freq", tostring(freq_val))
+	end
+
+	local task_icon = task_manager.task_ini:r_string_ex(task_details.task_id, "icon") or "ui_pda2_mtask_overlay"
+	local more_task_details = get_more_task_details(i) or {}
+	local is_wtf = igi_generic_task and ((igi_generic_task.get_setup_cache and igi_generic_task.get_setup_cache(task_details.task_id) ~= nil) or (igi_generic_task.get_cache and igi_generic_task.get_cache(task_details.task_id) ~= nil))
+
+	local details = ""
+	if is_wtf then
+		task_icon = more_task_details.task_icon or "ui_iconsTotal_mutant"
+		details = (more_task_details.task_title or "") .. "\\n" .. (more_task_details.task_details or "")
+	else
+		local vanilla_reward_text = (igi_task_manager and igi_task_manager.get_vanilla_task_rewards_text and igi_task_manager.get_vanilla_task_rewards_text(task_details.task_id)) or ""
+
+		-- Если у квеста NTA заданы детали в ini
+		local nta_details = task_manager.task_ini:r_string_ex(task_details.task_id, "nta_task_details")
+		if nta_details then
+			details = task_title .. "\\n" .. game.translate_string(nta_details) .. vanilla_reward_text
+		elseif cur_cat == "setup_fetch_task" and more_task_details.task_details then
+			task_icon = more_task_details.task_icon or task_icon
+			details = task_title .. "\\n" .. (string.gsub(more_task_details.task_details, "\\n ", "\\n")) .. vanilla_reward_text
+		else
+			details = task_title .. vanilla_reward_text
+		end
+	end
+
+	row.task_icon_field:InitTexture(task_icon)
+	row.task_details_field:SetText(details)
+
+	local full_desc = task_details.task_description or ""
+	local hrs_str = game.translate_string("st_new_game_hours")
+	local already_has_timer = (string.find(details, hrs_str, 1, true) ~= nil) or (string.find(full_desc, hrs_str, 1, true) ~= nil)
+
+	if not already_has_timer and tmrs_tasks and type(tmrs_tasks.task_timer_text) == "function" then
+		local timer_str = tmrs_tasks.task_timer_text(task_details.task_id, true)
+		if timer_str and timer_str ~= "" then
+			full_desc = full_desc .. "\\n \\n" .. timer_str
+		end
+	end
+
+	row.task_full_description_field:SetText(full_desc)
+	row.task_next_btn:Show(has_more_task_in_category(i))
+	if row.task_previous_btn then
+		row.task_previous_btn:Show(has_previous_task_in_category(i))
+	end
+
+	if stalker then
+		manage_accept_button(stalker, row)
+	end
+end
+
+function manage_accept_button(stalker, row)
+	local reached_limit = dialogs.has_tasks_by_npc(stalker)
+	if reached_limit then
+		row.task_limit_reached_btn:Show(true)
+		row.task_accept_btn:Show(false)
+	else
+		row.task_limit_reached_btn:Show(false)
+		row.task_accept_btn:Show(true)
+	end
+end
+
+function has_more_task_in_category(i)
+	local entry_info = current_board_state[i]
+	if not entry_info then return false end
+	local next_task = prepared_tasks_data[entry_info.task_effect] and prepared_tasks_data[entry_info.task_effect][entry_info.current_index + 1]
+	return not not next_task
+end
+
+function has_previous_task_in_category(i)
+	local entry_info = current_board_state[i]
+	if not entry_info then return false end
+	return entry_info.current_index > 1
+end
+
+function get_igi_task_details(task_id)
+	if not task_id or not igi_generic_task then return nil end
+
+	local CACHE = (igi_generic_task.get_setup_cache and igi_generic_task.get_setup_cache(task_id))
+		or (igi_generic_task.get_cache and igi_generic_task.get_cache(task_id))
+		or (igi_generic_task.TASK_SETUP and igi_generic_task.TASK_SETUP[task_id])
+		or (igi_generic_task.TASKS_CACHE and igi_generic_task.TASKS_CACHE[task_id])
+
+	if CACHE and igi_description and igi_description.get_task_text_values then
+		local ok, title, text, icon = pcall(igi_description.get_task_text_values, CACHE)
+		if ok and title then
+			return {
+				task_title = title,
+				task_details = text,
+				task_icon = icon or CACHE.icon or "ui_iconsTotal_mutant"
+			}
+		end
+	end
+	return nil
+end
+
+function get_more_task_details(i)
+	local entry_info = current_board_state[i]
+	if not entry_info then return nil end
+	local task_data = prepared_tasks_data[entry_info.task_effect] and prepared_tasks_data[entry_info.task_effect][entry_info.current_index]
+	if not task_data then return nil end
+
+	if igi_generic_task then
+		local is_wtf = (igi_generic_task.get_setup_cache and igi_generic_task.get_setup_cache(task_data.task_id))
+			or (igi_generic_task.get_cache and igi_generic_task.get_cache(task_data.task_id))
+			or string.find(task_data.task_id, "^igi_")
+		if is_wtf then
+			return get_igi_task_details(task_data.task_id)
+		end
+	end
+
+	if entry_info.task_effect ~= "setup_fetch_task" then
+		return nil
+	end
+
+	if task_data.has_details and z_taskboard_overrides and z_taskboard_overrides.tasks_info then
+		local target_idx = i - get_processed_tasks_with_no_info_count(i)
+		return z_taskboard_overrides.tasks_info[target_idx]
+	end
+
+	return nil
+end
+
+function get_processed_tasks_with_no_info_count(i)
+	local count = 0
+	for index, entry_info in ipairs(current_board_state) do
+		local task_data = prepared_tasks_data[entry_info.task_effect] and prepared_tasks_data[entry_info.task_effect][entry_info.current_index]
+		if index < i and (not task_data or not task_data.has_details) then
+			count = count + 1
+		end
+	end
+	return count
+end
+
+function has_value(tab, val)
+	for _, value in ipairs(tab) do
+		if value == val then
+			return true
+		end
+	end
+	return false
+end
+
+function get_sorted_keys(tab)
+	local result = {}
+	for key, _ in pairs(tab) do
+		table.insert(result, key)
+	end
+	table.sort(result)
+	return result
+end
+
+local function load_defaults()
+	local t = {}
+	local op = pda_taskboard_mcm.op
+	for _, v in ipairs(op.gr) do
+		if v.def ~= nil then
+			t[v.id] = v.def
+		end
+	end
+	return t
+end
+
+config = load_defaults()
+
+local function load_settings()
+	config = load_defaults()
+	if ui_mcm then
+		for k, _ in pairs(config) do
+			config[k] = ui_mcm.get("pda_taskboard/" .. k)
+		end
+	end
+end
+
+function on_key_release(key)
+	if key == config.taskboard_key then
+		local pda_menu = ActorMenu.get_pda_menu()
+		local pda3d = get_console_cmd(1, "g_3d_pda")
+		if not pda_menu:IsShown() and db.actor:item_in_slot(8) then
+			if pda3d then
+				db.actor:activate_slot(8)
+			else
+				pda_menu:ShowDialog(true)
+			end
+			pda_menu:SetActiveSubdialog("eptTaskboard")
+		elseif pda_menu:IsShown() then
+			if pda3d then
+				db.actor:activate_slot(0)
+			else
+				pda_menu:HideDialog()
+			end
+		end
+	end
+end
+
+function on_game_start()
+	RegisterScriptCallback("on_game_load", load_settings)
+	RegisterScriptCallback("on_option_change", load_settings)
+	RegisterScriptCallback("on_key_release", on_key_release)
+end
