@@ -1,0 +1,274 @@
+-- Inspect archived OGF through engine FS before native CCar::net_spawn can assert.
+local C=edt_world_common.api
+local P={};api=P
+local cache={}
+local function trim(s) return (s:gsub('^%s+',''):gsub('%s+$',''):gsub('^"',''):gsub('"$','')) end
+local function ini_parse(s,loader)
+    local active={};local expanded=0
+    local function normalize(path)
+        path=path:gsub('/', '\\')
+        if path:find(':',1,true) or path:sub(1,1)=='\\' then error('model_ini_include_path') end
+        local parts={}
+        for part in path:gmatch('[^\\]+') do
+            if part=='..' then if #parts==0 then error('model_ini_include_path') end;table.remove(parts)
+            elseif part~='.' then parts[#parts+1]=part end
+        end
+        return table.concat(parts,'\\')
+    end
+    local function expand(text,base,depth)
+        if depth>16 then error('model_ini_include_depth') end
+        local out={}
+        for line in (text..'\n'):gmatch('([^\r\n]*)[\r\n]') do
+            local include=line:match('^%s*#include%s+"([^"]+)"')
+            if include then
+                if not loader then error('model_ini_include_missing') end
+                local path=normalize(base..include);local key=path:lower()
+                if active[key] then error('model_ini_include_cycle') end
+                expanded=expanded+1;if expanded>64 then error('model_ini_include_count') end
+                local content=loader(path);if not content then error('model_ini_include_missing') end
+                active[key]=true;out[#out+1]=expand(content,path:match('^(.*\\)') or '',depth+1);active[key]=nil
+            elseif line:match('^%s*#') then error('model_ini_directive_unsupported')
+            else out[#out+1]=line end
+        end
+        return table.concat(out,'\n')
+    end
+    s=expand(s,'',0)
+    local sections={};local current
+    for line in (s..'\n'):gmatch('([^\r\n]*)[\r\n]') do
+        line=trim(line:gsub('^\239\187\191',''):gsub(';.*$',''):gsub('//.*$',''))
+        
+        local name,parents=line:match('^%[([^%]]+)%]%s*:?(.*)$')
+        if name then current={};sections[trim(name):lower()]=current;current.__parents=parents
+        elseif line~='' then
+            local key,value=line:match('^([^=]+)=(.*)$')
+            if not current then error('model_ini_invalid') end
+            -- Native LTX allows key-only list entries, e.g. [destroyed] part OGF paths.
+            if not key then key=line;value='' end
+            current[trim(key)]=trim(value)
+        end
+    end
+    local resolving={};local function inherit(name)
+        name=trim(name):lower();local sec=sections[name];if not sec then error('model_ini_parent_missing') end
+        if resolving[name] then error('model_ini_cycle') end
+        if not sec.__parents then return sec end;resolving[name]=true
+        local parents=sec.__parents;local own={}
+        for key in pairs(sec) do if key~="__parents" then own[key]=true end end
+        sec.__parents=nil
+        -- Native CInifile merges parents in order; later parents win, and
+        -- explicit child keys override all parents. Keys remain case-sensitive.
+        for parent in parents:gmatch('[^,%s]+') do for key,value in pairs(inherit(parent)) do if not own[key] then sec[key]=value end end end
+        resolving[name]=nil;return sec
+    end
+    for name in pairs(sections) do inherit(name) end
+    return sections
+end
+P.parse_ini=ini_parse
+local function bounded(reader,finish,bytes)
+    if bytes<0 or reader:r_tell()+bytes>finish then error('model_chunk_truncated') end
+end
+local function strz(reader,finish,max)
+    local bytes={}
+    for _=1,max do bounded(reader,finish,1);local b=reader:r_u8();if b==0 then return table.concat(bytes) end;bytes[#bytes+1]=string.char(b) end
+    error('model_string_unterminated')
+end
+function P.read(reader,loader)
+    local chunks={};local finish=reader:r_tell()+reader:r_elapsed()
+    while reader:r_tell()<finish do
+        bounded(reader,finish,8);local kind,size=reader:r_u32(),reader:r_u32()
+        bounded(reader,finish,size)
+        if kind>=2147483648 then
+            kind=kind-2147483648
+            if kind==1 or kind==13 or kind==16 or kind==17 then error('model_compressed_chunk_unsupported') end
+            kind=-1
+        end
+        chunks[kind]={at=reader:r_tell(),size=size};reader:r_advance(size)
+    end
+    local head=chunks[1];if not head or head.size<4 then error('model_header_missing') end
+    reader:r_seek(head.at);local version,kind=reader:r_u8(),reader:r_u8()
+    if version~=4 or (kind~=4 and kind~=10) then error('model_not_skeleton') end
+    local user=chunks[17];local bones=chunks[13];local ik=chunks[16]
+    if not user or user.size==0 or user.size>131072 then error('model_car_description_missing') end
+    if not bones or not ik then error('model_physics_missing') end
+    reader:r_seek(user.at);local ini=ini_parse(strz(reader,user.at+user.size,user.size),loader)
+    reader:r_seek(bones.at);bounded(reader,bones.at+bones.size,4);local count=reader:r_u32()
+    if count<2 or count>64 then error('model_bone_count') end
+    local names,ordered={},{}
+    for i=1,count do
+        local name=strz(reader,bones.at+bones.size,256):lower();local parent=strz(reader,bones.at+bones.size,256):lower()
+        if names[name] then error('model_duplicate_bone') end
+        names[name]={parent=parent};ordered[i]=name
+        bounded(reader,bones.at+bones.size,60);reader:r_advance(60)
+    end
+    local roots=0;for name,bone in pairs(names) do if bone.parent=='' then roots=roots+1 elseif not names[bone.parent] then error('model_parent_missing') end end
+    if roots~=1 then error('model_root_invalid') end
+    for name in pairs(names) do
+        local chain={};local node=name
+        while node~='' do if chain[node] then error('model_bone_cycle') end;chain[node]=true;node=names[node].parent end
+    end
+    reader:r_seek(ik.at)
+    for _,name in ipairs(ordered) do
+        local stop=ik.at+ik.size;bounded(reader,stop,4);local ver=reader:r_u32()
+        if ver>1 then error('model_ik_version') end
+        strz(reader,stop,256);bounded(reader,stop,112+72+(ver>0 and 4 or 0)+40)
+        local shape_at=reader:r_tell();local shape,flags=reader:r_u16(),reader:r_u16()
+        local valid_shape=false
+        local function positive() local n=reader:r_float();return C.finite(n) and n>0.00001 and n<10000 end
+        if shape==1 then
+            reader:r_seek(shape_at+52)
+            local x,y,z=positive(),positive(),positive();valid_shape=x and y and z
+        elseif shape==2 then reader:r_seek(shape_at+76);valid_shape=positive()
+        elseif shape==3 then
+            reader:r_seek(shape_at+92);local x,y,z=reader:r_float(),reader:r_float(),reader:r_float()
+            local radius,height=positive(),positive()
+            valid_shape=C.finite(x) and C.finite(y) and C.finite(z) and x*x+y*y+z*z>0.00001 and radius and height
+        elseif shape~=0 then error('model_shape_type') end
+        reader:r_seek(shape_at+112)
+        local joint=reader:r_u32();reader:r_advance(68+(ver>0 and 4 or 0)+24)
+        local mass=reader:r_float();reader:r_advance(12)
+        names[name].shape=shape;names[name].valid_shape=valid_shape;names[name].physics=math.floor(flags/4)%2==0
+        names[name].joint=joint;names[name].mass=mass
+    end
+    P.validate(ini,names)
+    return {ini=ini,bones=names}
+end
+local function numbers(value,n,positive)
+    if type(value)~='string' then return false end
+    local k=0;for part in (value..','):gmatch('([^,]*),') do local v=tonumber(trim(part));if not C.finite(v) or math.abs(v)>100000000 or positive and v<=0 then return false end;k=k+1 end
+    return k==n
+end
+function P.components(value,count)
+    if type(value)~='string' then return nil end
+    local out={}
+    for part in (value..','):gmatch('([^,]*),') do
+        local n=tonumber(trim(part))
+        -- CInifile::r_fvector3 uses sscanf and accepts annotation after Z.
+        if not n and #out==count-1 then n=tonumber(part:match('^%s*([+-]?[%d%.]+[eE]?[+-]?%d*)')) end
+        if not C.finite(n) then return nil end;out[#out+1]=n
+    end
+    if #out~=count then return nil end
+    return out
+end
+function P.validate(ini,bones)
+    local car=ini.car_definition;local explosion=ini.explosion;local gear=ini.transmission_gear_ratio
+    if not car or not explosion or not gear then error('model_car_sections_missing') end
+    for _,key in ipairs({'engine_power','max_engine_rpm','idling_engine_rpm','max_power_rpm','max_torque_rpm','steering_speed','main_gear_ratio','fuel_tank','reference_radius'}) do
+        if not numbers(car[key],1,true) then error('model_parameter_'..key) end
+    end
+    if tonumber(car.idling_engine_rpm)>=tonumber(car.max_engine_rpm) or tonumber(car.max_torque_rpm)>=tonumber(car.max_power_rpm) or tonumber(car.max_power_rpm)>tonumber(car.max_engine_rpm) then error('model_rpm_curve') end
+    for _,key in ipairs({'axle_friction','fuel_consumption'}) do if not numbers(car[key],1,false) or tonumber(car[key])<0 then error('model_parameter_'..key) end end
+    if not P.components(car.camera_pos,3) then error('model_camera_position') end
+    local auto=(car.auto_transmission or ''):lower()
+    if auto~='yes' and auto~='no' and auto~='true' and auto~='false' and auto~='on' and auto~='off' and auto~='1' and auto~='0' then error('model_transmission_flag') end
+    if not numbers(gear.R,3) or not numbers(gear.N1,3) or tonumber(gear.N1:match('[^,%s]+'))<=0 then error('model_gears_missing') end
+    -- Native CCar reads R and contiguous N1..Nn; unrelated helper keys
+    -- in the section do not describe a gear and must not block spawning.
+    for index=1,64 do
+        local value=gear['N'..index];if not value then break end
+        if not numbers(value,3) then error('model_gear_invalid') end
+    end
+    if car.power_neutral_factor and (not numbers(car.power_neutral_factor,1) or tonumber(car.power_neutral_factor)<=0.1 or tonumber(car.power_neutral_factor)>=1) then error('model_power_factor') end
+    local remote=(car.remote_control or ''):lower()
+    if remote=='true' or remote=='1' or remote=='yes' or remote=='on' then error('model_not_ground_car') end
+    local wheels={}
+    for _,key in ipairs({'driving_wheels','steering_wheels','breaking_wheels'}) do
+        local n=0;for name in (car[key] or ''):gmatch('[^,%s]+') do
+            local bone=bones[name:lower()];if not bone or bone.joint~=3 or not bone.valid_shape or not bone.physics or not C.finite(bone.mass) or bone.mass<=0 then error('model_invalid_wheel_'..name) end
+            wheels[name:lower()]=true;n=n+1
+        end
+        if n==0 then error('model_no_'..key) end
+    end
+    -- A valid skeleton may have a non-colliding helper root; its body
+    -- collision lives on a descendant (e.g. GAZ). Wheels alone are insufficient.
+    local body=false
+    for name,bone in pairs(bones) do
+        if not wheels[name] and bone.valid_shape and bone.physics and C.finite(bone.mass) and bone.mass>0 then body=true;break end
+    end
+    if not body then error('model_body_physics') end
+    for _,key in ipairs({'exhausts','doors'}) do for name in (car[key] or ''):gmatch('[^,%s]+') do if not bones[name:lower()] then error('model_bone_missing_'..name) end end end
+    if car.steer and not bones[car.steer:lower()] then error('model_steering_bone') end
+    if not car.damage or not ini[car.damage:lower()] then error('model_damage_section') end
+    for _,key in ipairs({'blast','blast_r','blast_impulse','frags','frags_r','frag_hit','frag_hit_impulse','up_throw_factor','wm_size','light_range','light_time','fragment_speed','explode_duration'}) do if not numbers(explosion[key],1) then error('model_explosion_'..key) end end
+    if tonumber(explosion.wm_size)<=0 then error('model_wallmark_size') end
+    if not numbers(explosion.light_color,3) then error('model_light_color') end
+    local hits={burn=true,strike=true,shock=true,wound=true,radiation=true,telepatic=true,chemical_burn=true,explosion=true,fire_wound=true,wound_2=true,light_burn=true}
+    if not hits[explosion.hit_type_blast] or not hits[explosion.hit_type_frag] then error('model_hit_type') end
+    if not explosion.explode_particles then error('model_explosion_particles') end
+    if ini.car_sound and ini.car_sound.snd_volume and not ini.car_sound.snd_name then error('model_engine_sound') end
+    if ini.wheels_params then for _,key in ipairs({'damping_factor','spring_factor','friction_factor'}) do if not numbers(ini.wheels_params[key],1) then error('model_wheel_factor') end end end
+    if ini.immunities then for _,key in ipairs({'burn_immunity','strike_immunity','shock_immunity','wound_immunity','radiation_immunity','telepatic_immunity','chemical_burn_immunity','explosion_immunity','fire_wound_immunity'}) do if not numbers(ini.immunities[key],1) then error('model_immunity_'..key) end end end
+    for name in pairs(ini.damage_items or {}) do if not wheels[name:lower()] and not (','..(car.doors or ''):lower()..','):find(name:lower(),1,true) then error('model_damage_bone') end end
+    return true
+end
+-- Bounds-checked little-endian reader; no native reader userdata ownership.
+function P.bytes(data)
+    local r={data=data,pos=0}
+    function r:r_tell() return self.pos end
+    function r:r_elapsed() return #self.data-self.pos end
+    function r:r_seek(n)
+        if n<0 or n>#self.data or n~=math.floor(n) then error('model_chunk_truncated') end
+        self.pos=n
+    end
+    function r:r_advance(n) self:r_seek(self.pos+n) end
+    function r:r_u8()
+        if self.pos>=#self.data then error('model_chunk_truncated') end
+        self.pos=self.pos+1;return self.data:byte(self.pos)
+    end
+    function r:r_u16() return self:r_u8()+self:r_u8()*256 end
+    function r:r_u32() return self:r_u16()+self:r_u16()*65536 end
+    function r:r_float()
+        local n=self:r_u32();local sign=n>=2147483648 and -1 or 1
+        local exponent=math.floor(n/8388608)%256;local fraction=n%8388608
+        if exponent==0 then return sign*fraction/8388608*2^-126 end
+        if exponent==255 then return fraction==0 and sign*math.huge or 0/0 end
+        return sign*(1+fraction/8388608)*2^(exponent-127)
+    end
+    return r
+end
+function P.check(section)
+    local ini=system_ini();if not ini:section_exist(section) then return false,'section_missing' end
+    local visual=ini:r_string_ex(section,'visual');if not visual or visual=='' then return false,'visual_missing' end
+    if cache[visual] then return cache[visual].ok,cache[visual].reason end
+    local fs=getFS();local path=visual:match('%.ogf$') and visual or visual..'.ogf'
+    if not fs:exist('$game_meshes$',path) then cache[visual]={ok=false,reason='model_missing'};return false,'model_missing' end
+    -- r_close(reader*&) is exported with a pointer-reference argument and
+    -- raises a C++ exception in the supplied engine. file_copy performs its
+    -- reader lifecycle inside C++, including archive extraction and close.
+    local temporary=fs:update_path('$app_data_root$','edt_car_probe.tmp')
+    local function clear_temporary()
+        if fs.rescan_path then fs:rescan_path('$app_data_root$') end
+        if fs.rescan_pathes then fs:rescan_pathes() end
+        fs:file_delete(temporary)
+        local check=io.open(temporary,'rb');if check then check:close();error('model_temp_cleanup_failed') end
+    end
+    local ok,reason=pcall(function()
+        local source=fs:update_path('$game_meshes$',path)
+        local size=fs:file_length(source)
+        if not C.finite(size) or size<8 or size>16*1024*1024 then error('model_size_invalid') end
+        clear_temporary()
+        fs:file_copy(source,temporary)
+        local file=io.open(temporary,'rb');if not file then error('model_open_failed') end
+        local data=file:read(size+1);file:close();clear_temporary()
+        if not data or #data~=size then error('model_copy_failed') end
+        return P.read(P.bytes(data),function(include)
+            if not fs:exist('$game_config$',include) then return nil end
+            local source=fs:update_path('$game_config$',include)
+            local length=fs:file_length(source)
+            if not C.finite(length) or length<1 or length>1024*1024 then error('model_ini_include_size') end
+            clear_temporary();fs:file_copy(source,temporary)
+            local f=io.open(temporary,'rb');if not f then error('model_ini_include_missing') end
+            local content=f:read(length+1);f:close();clear_temporary()
+            if not content or #content~=length then error('model_ini_include_copy') end
+            return content
+        end)
+    end)
+    local cleared,clear_error=pcall(clear_temporary)
+    if not cleared then ok=false;reason=clear_error end
+    cache[visual]={ok=ok,model=ok and reason or nil,reason=ok and 'ready' or tostring(reason):match('model_[%w_]+') or tostring(reason)}
+    return cache[visual].ok,cache[visual].reason
+end
+function P.metadata(section)
+    local ok=P.check(section);if not ok then return nil end
+    local visual=system_ini():r_string_ex(section,'visual')
+    return cache[visual] and cache[visual].model
+end
+function P.clear() cache={} end
