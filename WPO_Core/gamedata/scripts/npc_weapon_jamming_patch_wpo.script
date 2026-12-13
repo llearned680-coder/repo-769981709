@@ -1,0 +1,45 @@
+-- NPC Weapon Jamming v0.5.8 - Weapon Parts Overhaul patch (vanilla / non-GAMMA)
+-- WPO manages weapon condition on its own (via wpo_loot/death_manager).
+-- This patch uses the internally cached condition for jam chance calculations
+-- instead of reading the server-object condition, leaving loot condition to WPO.
+-- Stackable with all other patches.
+
+local function clamp(v, lo, hi)
+    return math.min(math.max(v, lo), hi)
+end
+
+-- B8: the previous `npc_weapon_jamming_apply_conditions` override was a no-op
+-- (it just called roll_fn, which the Core already does as its fallback). Removed
+-- to avoid dead code; the Core falls through to roll_and_cache_condition on its own.
+
+local function hooked_calculate_jam_chance(npc, wpn)
+    local cfg        = npc_weapon_jamming.npc_weapon_jamming_cfg()
+    local conditions = npc_weapon_jamming.npc_weapon_jamming_get_conditions and npc_weapon_jamming.npc_weapon_jamming_get_conditions()
+    local cached     = conditions and conditions[npc:id()]
+
+    local cond
+    if cached then
+        cond = cached
+    elseif wpn then
+        local ok, c = pcall(wpn.condition, wpn)
+        cond = (ok and c ~= nil) and clamp(c, 0, 1) or 1
+    else
+        cond = 1
+    end
+
+    local wear   = 1 - cond
+    local chance = cfg.base_jam_chance + (wear * cfg.condition_scale)
+    -- A3: call the global override (set by Core, optionally replaced by AlifePlus).
+    -- Previously this called `npc_weapon_jamming.npc_weapon_jamming_get_rank_modifier`,
+    -- which only existed when the AlifePlus patch was installed - so without AlifePlus,
+    -- WPO users silently lost all rank modifiers.
+    if npc_weapon_jamming_get_rank_modifier then
+        chance = chance + npc_weapon_jamming_get_rank_modifier(npc)
+    end
+    chance = chance + ((math.random() * 2 - 1) * cfg.variance_scale)
+    return clamp(chance, 0, 100)
+end
+
+_G.npc_weapon_jamming_calculate_jam_chance = hooked_calculate_jam_chance
+
+log("[NPC Weapon Jamming] WPO patch (vanilla) v0.5.8 loaded")
