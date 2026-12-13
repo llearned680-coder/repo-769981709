@@ -1,0 +1,433 @@
+--[[
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+-- Author: Orleonn
+-- Last Edit: 08.12.2022
+-- Food Degradation Mod For STALKER Anomaly
+--
+-- This mod, when a player detects food, registers it in its own storage ('food_storage' table) and creates its own unique (fake) condition scale for it, which does not affect the 'in-game' condition in anyway.
+--
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+--]]
+
+local gc = game.translate_string
+local random = math.random
+
+food_storage = {}
+AVAILABLE_FOOD = {}
+local DONT_RAD = {}
+
+SETTINGS = {
+	MIN_FOOD_CONDITION				= 5,
+	MAX_FOOD_CONDITION				= 85,
+	RAD_CHANCE						= 25,
+	COOK_COND_BONUS					= 25,
+	FOOD_DEGRATE_MULT				= 1,
+	DEBUG_MODE						= false,
+	RESET_MOD						= false,
+	DISPLAY_UI						= DIK_keys.DIK_NUMPAD6,
+	POISON_RANDOM_TIME				= false,
+	POISON_REDUCE_STATS				= 75,
+	POISON_DRAIN_POWER				= false,
+	POISON_DRAIN_POWER_MULT			= 1,
+	POISON_REDUCE_WEIGHT			= 8,
+	POISON_REDUCE_NEEDS				= 2,
+}
+
+ini_degratefood = ini_file("items\\settings\\food_degradation\\degradable_food\\importer.ltx")
+
+-- Initialize food
+ini_degratefood:section_for_each(function(section)
+	if (not AVAILABLE_FOOD[section]) then
+		local drate = ini_degratefood:r_float_ex(section,"degrate") or 0.0005
+		AVAILABLE_FOOD[section] = drate
+		--printf(string.format("Degradation food has been successfully loaded! | Section Name: %s, Degradation rate: %s", section, drate))
+	end
+	
+	if ini_degratefood:r_bool_ex(section,"dont_rad") then
+		DONT_RAD[section] = true
+		--printf(string.format("Don't radiation food has been successfully loaded! | Section Name: %s", section))
+	end
+end)
+
+local function update_settings()
+	if (ui_mcm and food_degradation_mcm) then
+		local settings_map = {
+			MIN_FOOD_CONDITION				= "main/",
+			MAX_FOOD_CONDITION				= "main/",
+			RAD_CHANCE						= "main/",
+			COOK_COND_BONUS					= "main/",
+			FOOD_DEGRATE_MULT				= "main/",
+			DEBUG_MODE						= "main/",
+			RESET_MOD						= "main/",
+			DISPLAY_UI						= "disease/",
+			POISON_RANDOM_TIME				= "disease/",
+			POISON_REDUCE_STATS				= "disease/",
+			POISON_DRAIN_POWER				= "disease/",
+			POISON_DRAIN_POWER_MULT			= "disease/",
+			POISON_REDUCE_WEIGHT			= "disease/",
+			POISON_REDUCE_NEEDS				= "disease/",
+		}
+		for name,_ in pairs(SETTINGS) do
+			-- [FIX] never overwrite a setting with nil (MCM has no value before its first save) and skip unknown keys
+			local grp = settings_map[name]
+			if grp then
+				local val = ui_mcm.get("food_degradation/"..grp..name)
+				if val ~= nil then SETTINGS[name] = val end
+			end
+		end
+	end
+end
+
+function print_dbg(text,...)
+	if (SETTINGS.DEBUG_MODE) then
+		printf(string.format("/ Food Degradation Mod | " .. text,...))
+	end
+end
+
+---------------------------------------------------------------------------------------------------------------------------------
+-- Food Registration Functions --------------------------------------------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------------------------
+function reg_food_new_condition(id, section)
+	if food_storage[id] or IsItem("multiuse",section) then return end
+	
+	if AVAILABLE_FOOD[section] then
+		food_storage[id] = {
+			name = section,
+			condition = 100,
+			rad = false,
+		}
+		print_dbg("Registration new food! | ID: [%s], Name: %s, Condition: %s, Degradation rate: %s", id, food_storage[id].name, food_storage[id].condition, AVAILABLE_FOOD[section])
+	end
+end
+
+-- [FIX] Registers food as brand new (100%, not radioactive). Unlike reg_food_new_condition it also OVERWRITES an
+-- existing record: used for items that were created / handed over by the Field Store (they must always be 100%).
+function reg_food_fresh(id, section)
+	if not id or not section or IsItem("multiuse",section) then return end
+	
+	if AVAILABLE_FOOD[section] then
+		food_storage[id] = {
+			name = section,
+			condition = 100,
+			rad = false,
+		}
+		print_dbg("Registration fresh (store) food! | ID: [%s], Name: %s", id, section)
+	end
+end
+
+function reg_food_random_condition(id, section)
+	if food_storage[id] or IsItem("multiuse",section) then return end
+	
+	if AVAILABLE_FOOD[section] then
+		-- [FIX] MCM allows MIN > MAX, math.random(min, max) then raises "interval is empty"
+		local c_min = math.min(SETTINGS.MIN_FOOD_CONDITION, SETTINGS.MAX_FOOD_CONDITION)
+		local c_max = math.max(SETTINGS.MIN_FOOD_CONDITION, SETTINGS.MAX_FOOD_CONDITION)
+		food_storage[id] = {
+			name = section,
+			condition = random(c_min, c_max),
+			rad = false,
+		}
+		if (not DONT_RAD[section]) then
+			if random(100) <= SETTINGS.RAD_CHANCE then
+				food_storage[id].rad = true
+			end
+		end
+		print_dbg("Registration food with random condition! | ID: [%s], Name: %s, Condition: %s, Degradation rate: %s, Rad. status: [%s]", id, food_storage[id].name, food_storage[id].condition, AVAILABLE_FOOD[section], food_storage[id].rad)
+	end
+end
+
+function reg_food_after_cooking(new_id, new_section, old_condition, old_rad_status)
+	if food_storage[new_id] or IsItem("multiuse",new_section) then return end
+	
+	if AVAILABLE_FOOD[new_section] then
+		food_storage[new_id] = {
+			name = new_section,
+			condition = (old_condition or 100) + SETTINGS.COOK_COND_BONUS,
+			rad = old_rad_status or false,
+		}
+		if (food_storage[new_id].condition > 100) then
+			food_storage[new_id].condition = 100
+		end
+		print_dbg("Registration new cooked food! | ID: [%s], Name: %s, Condition: %s, Condition Bonus: + %s, Rad. status: [%s]", new_id, food_storage[new_id].name, food_storage[new_id].condition, SETTINGS.COOK_COND_BONUS, food_storage[new_id].rad)
+	end
+end
+
+---------------------------------------------------------------------------------------------------------------------------------
+-- Update Foods Condition -------------------------------------------------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------------------------
+function update_food_condition()
+	for id,_ in pairs(food_storage) do
+		local degrate = AVAILABLE_FOOD[food_storage[id].name] or false
+		
+		if (degrate) then
+			food_storage[id].condition = food_storage[id].condition - degrate * SETTINGS.FOOD_DEGRATE_MULT
+			--print_dbg("Food condition changed! | ID: [%s], Name: %s, Condition: %s", id, food_storage[id].name, food_storage[id].condition)
+			
+			if food_storage[id].condition <= 0 then
+				local alife_food = alife_object(id)
+				if (not alife_food) then
+					food_storage[id] = nil
+				else
+					alife_release_id(id)
+				end
+			end
+		else
+			food_storage[id] = nil
+		end
+	end
+end
+
+---------------------------------------------------------------------------------------------------------------------------------
+-- Monkey Patches ---------------------------------------------------------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------------------------
+-- Change in the price of food depending on its condition
+GetItemCost = utils_item.get_item_cost
+function utils_item.get_item_cost(obj, profile)
+	if not (obj and profile) then
+		return nil
+	end
+
+	local id = obj:id()
+	if (not food_storage[id]) then return GetItemCost(obj, profile) end
+
+	local cost = obj:cost()
+	local discount = profile.discount
+	
+	-- Cost for food condition
+	local cond = food_storage[id].condition / 100 or 1
+	local exponent = profile.cond_exponent or 0
+	cost = cost * discount * math.pow((cond * 0.9 + 0.1), exponent > 0 and exponent or 0.75)
+	return cost
+end
+
+-- Monkey patch when you using whole Chocolate bar
+ChocolateUse = itms_manager.actor_on_item_use
+function itms_manager.actor_on_item_use(obj)
+	local sec = obj:section()
+	if (sec ~= "chocolate") then return ChocolateUse(obj) end
+	
+	local id = obj:id()
+	
+	if food_storage[id] then
+		local old_cond = food_storage[id].condition
+		local old_rad = food_storage[id].rad
+		
+		print_dbg("Player eating food! | Unregistration food... | ID: [%s], Name: %s", id, food_storage[id].name)
+		food_storage[id] = nil -- unregister Chocolate bar
+		
+		local se_obj = alife_create_item("chocolate_p", db.actor)
+		local new_id = se_obj.id
+		local new_sec = "chocolate_p"
+		if AVAILABLE_FOOD[new_sec] then
+			food_storage[new_id] = {
+				name = new_sec,
+				condition = old_cond,
+				rad = old_rad,
+			}
+			print_dbg("Registration new chocolate bar! | ID: [%s], Name: %s, Condition: %s, Degradation rate: %s", new_id, food_storage[new_id].name, food_storage[new_id].condition, AVAILABLE_FOOD[new_sec])
+		end
+	end
+end
+
+-- Description Header
+local clr_gray_1 = utils_xml.get_color("ui_gray_1")
+local clr_green = utils_xml.get_color("d_green")
+local clr_red = utils_xml.get_color("d_red")
+FoodHeader = ui_item.build_desc_header
+function ui_item.build_desc_header(obj, sec, str)
+	str = str or gc(ini_sys:r_string_ex(sec,"description"))
+	if (not str) then return "" end
+	
+	local _str = ""
+	local id = obj:id()
+	
+    if food_storage[id] then
+		local cond = round(food_storage[id].condition)
+		local clr = utils_xml.get_color_con(cond)
+		local function check_food_rad(rad)
+			if rad then
+				return " " .. gc("st_food_degradation_rad_food")
+			else
+				return ""
+			end
+		end
+		local rad = check_food_rad(food_storage[id].rad)
+		
+		_str = clr .. " • " .. clr_gray_1 .. gc("st_food_degradation_food_condition") .. ": " .. clr .. cond .. "% " .. clr_red .. rad .. " \\n \\n" .. clr_gray_1
+		str = _str  .. str
+	
+	elseif AVAILABLE_FOOD[sec] then
+		_str = clr_green .. " • " .. clr_gray_1 .. gc("st_food_degradation_food_condition") .. ": " .. clr_green .. "100%" .. " \\n \\n" .. clr_gray_1
+		str = _str  .. str
+    end
+	
+	return FoodHeader(obj, sec, str)
+end
+
+-- Monkey patch for "Anomaly Skill System" mod
+if haru_skills then
+	-- [FIX-ALIFE:FD-01]
+	local ScavangerEffect = haru_skills.scavanger_effect
+	if ScavangerEffect then
+		function haru_skills.scavanger_effect(npc)
+			ScavangerEffect(npc)
+
+			local npc_id = npc and npc.id and npc:id()
+			if not npc_id then return end
+
+			-- unique action id per NPC (a shared id silently drops every second NPC in the same frame)
+			CreateTimeEvent("fd_SkillSystemNPCLootAgain", "fd_SkillSystemNPCLoot_" .. tostring(npc_id), 0, function()
+				-- re-resolve the NPC: the captured game_object may be dangling if the NPC was released meanwhile
+				local target = alife_object(npc_id) and level.object_by_id(npc_id) or nil
+				if target then
+					target:iterate_inventory(function(owner, obj)
+						reg_food_random_condition(obj:id(), obj:section())
+					end, target)
+				end
+				return true
+			end)
+		end
+	end
+end
+
+---------------------------------------------------------------------------------------------------------------------------------
+-- Callbacks --------------------------------------------------------------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------------------------
+local function save_state(m_data)
+	if (not m_data.food_degradation_storage) then
+		m_data.food_degradation_storage = {}
+	end
+	
+	m_data.food_degradation_storage.food_storage = food_storage
+	m_data.food_degradation_storage.poisoning_status = food_degradation_disease.poisoning_status
+end
+
+local function load_state(m_data)
+	if (m_data.food_degradation_storage) then
+		food_storage = m_data.food_degradation_storage.food_storage or {}
+		local default_stats = food_degradation_disease.poisoning_status
+		food_degradation_disease.poisoning_status = m_data.food_degradation_storage.poisoning_status or default_stats
+	end
+end
+
+-- Registration food from World after taken
+local function actor_on_item_take(obj)
+	local sec = obj:section()
+	local id = obj:id()
+	
+	if (db.actor:has_info("trade_wnd_open"))	-- if actor is trading
+	or (db.actor:has_info("dialog_wnd_open"))	-- if actor is talking to an NPC
+	or (Check_UI("UIDebugISpawner"))			-- if the actor creates an item in his inventory via DebugSpawner
+	or (Check_UI("UIFieldStore"))				-- [FIX] if the actor is shopping in the Field Store window
+	then
+		reg_food_new_condition(id, sec)
+	else
+		reg_food_random_condition(id, sec)
+	end
+end
+
+-- Registration food from npc death body
+local function npc_on_use(npc, who)
+	if (who:id() == AC_ID) and IsStalker(npc) and (not npc:alive()) then
+		CreateTimeEvent("fd_AlreadyNPC", "fd_AlreadyNPC", 0, function()
+			npc:iterate_inventory(function(owner, obj)
+				reg_food_random_condition(obj:id(), obj:section())
+			end)
+			return true
+		end)
+	end
+end
+
+-- Registration food from box container
+local function physic_object_on_use_callback(box)
+	if (IsInvbox(box)) then
+		CreateTimeEvent("fd_AlreadyBox", "fd_AlreadyBox", 0, function()
+			box:iterate_inventory_box(function(owner, obj)
+				reg_food_random_condition(obj:id(), obj:section())
+			end)
+			return true
+		end)
+	end
+end
+
+-- [FIX] reset_or_delete_mod() unregisters these callbacks, but they were declared further down: inside it they were
+-- nil globals, so UnregisterScriptCallback never removed them and "Reset mod" left the mod running.
+local server_entity_on_unregister, actor_on_update, actor_on_sleep
+
+local function reset_or_delete_mod()
+	if (SETTINGS.RESET_MOD) then
+		if (ui_mcm) then
+			ui_mcm.set("food_degradation/main/RESET_MOD", false)
+		end
+		
+		UnregisterScriptCallback("save_state",save_state)
+		UnregisterScriptCallback("load_state",load_state)
+		UnregisterScriptCallback("server_entity_on_unregister", server_entity_on_unregister)
+		UnregisterScriptCallback("actor_on_update", actor_on_update)
+		UnregisterScriptCallback("actor_on_sleep", actor_on_sleep)
+		UnregisterScriptCallback("actor_on_item_take", actor_on_item_take)
+		UnregisterScriptCallback("npc_on_use", npc_on_use)
+		UnregisterScriptCallback("physic_object_on_use_callback", physic_object_on_use_callback)
+		
+		food_storage = {}
+		food_degradation_disease.reset_poisoning_status()
+		if (alife_storage_manager.get_state().food_degradation_storage) then
+			alife_storage_manager.get_state().food_degradation_storage = nil
+		end
+		news_manager.send_tip(db.actor, gc("st_food_degradation_reset_mod_msg"), 1, nil, 90000)
+	end
+end
+
+local update = 0
+local update_interval = 1000
+function actor_on_update()
+	if time_global() > update then
+		update = time_global() + update_interval
+		if (db.actor:has_info("actor_is_sleeping")) then return end		-- Disable update if actor is sleeping, 'actor_on_sleep' function is responsible for reducing the condition of food in sleep
+		
+		update_food_condition()
+	end
+end
+
+function actor_on_sleep(hours)
+	for id,_ in pairs(food_storage) do
+		local degrate = AVAILABLE_FOOD[food_storage[id].name] or false
+		
+		if (degrate) then
+			food_storage[id].condition = food_storage[id].condition - (degrate * (hours * 600)) * SETTINGS.FOOD_DEGRATE_MULT
+			
+			if food_storage[id].condition <= 0 then
+				local alife_food = alife_object(id)
+				if (not alife_food) then
+					food_storage[id] = nil
+				else
+					alife_release_id(id)
+				end
+			end
+		else
+			food_storage[id] = nil
+		end
+	end
+end
+
+function server_entity_on_unregister(se_obj, typ)
+	local id = se_obj.id
+	if food_storage[id] then
+		print_dbg("Food deleting from World. | Unregistering food... | ID: [%s], Name: %s", id, food_storage[id].name)
+		food_storage[id] = nil
+	end
+end
+
+function on_game_start()
+	RegisterScriptCallback("save_state", save_state)
+	RegisterScriptCallback("load_state", load_state)
+	RegisterScriptCallback("on_option_change", update_settings)
+	RegisterScriptCallback("server_entity_on_unregister", server_entity_on_unregister)
+	RegisterScriptCallback("actor_on_first_update", reset_or_delete_mod)
+	RegisterScriptCallback("actor_on_update", actor_on_update)
+	RegisterScriptCallback("actor_on_sleep", actor_on_sleep)
+	RegisterScriptCallback("actor_on_item_take", actor_on_item_take)
+	RegisterScriptCallback("npc_on_use", npc_on_use)
+	RegisterScriptCallback("physic_object_on_use_callback", physic_object_on_use_callback)
+	update_settings()
+end

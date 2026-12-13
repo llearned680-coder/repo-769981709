@@ -1,0 +1,429 @@
+--[[
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+-- Author: Orleonn
+-- Last Edit: 08.12.2022
+-- Food Degradation Mod For STALKER Anomaly
+--
+-- This script is responsible for food poisoning.
+--
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+--]]
+
+local gc = game.translate_string
+local random = math.random
+
+poisoning_status = {
+	["status"]				= false,
+	["healing_time_left"]	= 0,
+	["healing_item_left"]	= 0,
+}
+
+local healing_time_by_diff = {
+	["easy"]	= 600,		-- 10 hours
+	["medium"]	= 840,		-- 14 hours
+	["hard"]	= 1080,		-- 18 hours
+}
+
+healing_items = {}
+
+ini_healitems = ini_file("items\\settings\\food_degradation\\healing_items\\importer.ltx")
+
+-- Initialize healing items
+ini_healitems:section_for_each(function(section)
+	if (not healing_items[section]) then
+		local dur = ini_healitems:r_float_ex(section,"healing_duration") or 0
+		healing_items[section] = dur
+		--printf(string.format("Healing items has been successfully loaded! | Section Name: %s, Healing Duration: %s minutes.", section, dur))
+	end
+end)
+
+local print_dbg = food_degradation.print_dbg
+local add_weight = weight.add_weight
+local remove_weight = weight.remove_weight
+
+---------------------------------------------------------------------------------------------------------------------------------
+-- Poisoning Functions ----------------------------------------------------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------------------------
+function get_poisoning_status()
+	return poisoning_status["status"]
+end
+
+function get_healing_time_left()
+	return poisoning_status["healing_time_left"]
+end
+
+function get_healing_item_left()
+	return poisoning_status["healing_item_left"]
+end
+
+function set_poisoning_status_by_diff()
+	if get_poisoning_status() then
+		poisoning_status["healing_time_left"] = poisoning_status["healing_time_left"] + 240			-- +4 hours healing time
+		if get_healing_time_left() > 1440 then poisoning_status["healing_time_left"] = 1440 end		-- 24 hours healing time cap
+		return
+	end
+	
+	local SETTINGS = food_degradation.SETTINGS
+	if (SETTINGS.POISON_RANDOM_TIME) then
+		poisoning_status["healing_time_left"] = random(10,24) * 60		-- set from 10 to 24 hours
+	else
+		local difficulty = healing_time_by_diff["easy"]
+		local gameplay = alife_storage_manager.get_state().diff_game or {} -- [FIX] diff_game may be missing
+		local game_num = gameplay["type"] or 1
+		
+		if (game_num == 1) then difficulty = healing_time_by_diff["easy"]
+		elseif (game_num == 2) then difficulty = healing_time_by_diff["medium"]
+		elseif (game_num == 3) then difficulty = healing_time_by_diff["hard"]
+		end
+		poisoning_status["healing_time_left"] = difficulty
+	end
+	
+	poisoning_status["status"] = true
+end
+
+function reset_poisoning_status()
+	poisoning_status["status"] = false
+	poisoning_status["healing_time_left"] = 0
+	poisoning_status["healing_item_left"] = 0
+end
+
+local function condition_by_stage(cond)
+	if cond <= 25 then return 4
+	elseif cond <= 50 then return 3
+	elseif cond <= 75 then return 2
+	end
+	return 1
+end
+
+function attempt_poison(obj)
+	local id = obj:id()
+	local sec = obj:section()
+	local food_storage = food_degradation.food_storage
+	local ini_degratefood = food_degradation.ini_degratefood
+	if not food_storage[id] then return end -- [FIX] already unregistered
+	
+	if food_storage[id].rad then
+		local rad_value = random(30,220) / 1000		-- mSv in-game value = rad_value*10000*0.387
+		db.actor:change_radiation(rad_value)
+		print_dbg("Actor eating radioactive food! | Radiation received: %s mSv", rad_value*10000*0.387)
+	end
+	
+	local poison_chance = ini_degratefood:r_string_ex(sec,"poison_chance")
+	local stage = condition_by_stage(round(food_storage[id].condition))
+	print_dbg("Eating and unregistering food... | ID: [%s], Name: %s", id, food_storage[id].name)
+	food_storage[id] = nil
+	if (not poison_chance) then return end
+	local chance_tbl = str_explode(poison_chance,",")
+	local chance_val = tonumber(chance_tbl[stage]) or 0 -- [FIX] a short / broken poison_chance list gave nil here
+	if chance_val > 0 and random(100) <= chance_val then
+		if (not get_poisoning_status()) then
+			actor_menu.set_msg(2, gc("st_food_degradation_got_poisoned_msg"),8)
+			print_dbg("The actor got poisoned! | Poison chance percent: %s", chance_val)
+		else
+			actor_menu.set_msg(2, gc("st_food_degradation_got_poisoned_again_msg"),8)
+			print_dbg("The actor poisoned again! | RESET HEALING TIME!!!!!")
+		end
+		set_poisoning_status_by_diff()
+		level.add_pp_effector("bloody.ppe", 99697, false)
+	end
+end
+
+local FIRST_SYNC_TIME = false
+local CACHE_MIN = 0
+function update_healing_time()
+	if (not get_poisoning_status()) then return end
+	
+	local in_game_minutes = level.get_time_minutes()
+	
+	if (not FIRST_SYNC_TIME) then
+		FIRST_SYNC_TIME = true
+		CACHE_MIN = in_game_minutes
+	end
+	
+	if (CACHE_MIN ~= in_game_minutes) then
+		CACHE_MIN = in_game_minutes
+		
+		if (get_healing_time_left() <= 0) then
+			reset_poisoning_status()
+			reset_weight()
+			FIRST_SYNC_TIME = false
+			CACHE_MIN = 0
+			print_dbg("You recovered! | Reset poisoning status!")
+			return
+		elseif (get_healing_item_left() > 0) then
+			poisoning_status["healing_time_left"] = poisoning_status["healing_time_left"] - 1
+			poisoning_status["healing_item_left"] = poisoning_status["healing_item_left"] - 1
+			--print_dbg("Reduce healing time! | 'healing_time_left' = %s min., 'healing_item_left' = %s min.", poisoning_status["healing_time_left"], poisoning_status["healing_item_left"])
+		end
+		
+		reduce_needs()
+	end
+end
+
+function eat_healing_items(obj)
+	local sec = obj:section()
+	if healing_items[sec] and get_poisoning_status() then
+		if healing_items[sec] > get_healing_item_left() then
+			poisoning_status["healing_item_left"] = healing_items[sec]
+			print_dbg("Actor eating healing item! | Name: %s, 'healing_item_left' = %s min.", sec, poisoning_status["healing_item_left"])
+		end
+	end
+end
+
+local FIRST_UPDATE_WEIGHT = false
+function reduce_stats()
+	if (not get_poisoning_status()) then return end
+	
+	local actor = db.actor
+	local SETTINGS = food_degradation.SETTINGS
+	local threshold = SETTINGS.POISON_REDUCE_STATS / 100
+	-- Reduce Health
+	if actor.health > threshold then
+		actor:change_health(-0.005)
+	end
+	
+	-- Reduce Stamina
+	if actor.power > threshold then
+		actor:change_power(-0.005)
+	end
+	
+	-- Reduce Weight
+	if (not FIRST_UPDATE_WEIGHT) then
+		FIRST_UPDATE_WEIGHT = true
+		add_weight("food_degradation_reduce_weight", -SETTINGS.POISON_REDUCE_WEIGHT)
+	end
+end
+
+function reset_weight()
+	if FIRST_UPDATE_WEIGHT then
+		FIRST_UPDATE_WEIGHT = false
+		remove_weight("food_degradation_reduce_weight")
+	end
+end
+
+function reduce_needs()
+	local get_game_factor = game_difficulties.get_game_factor
+	local SETTINGS = food_degradation.SETTINGS
+	local stage = SETTINGS.POISON_REDUCE_NEEDS or 2
+	local fake_item_s = "tch_fake_food_stage_s_"..stage
+	local fake_item_t = "tch_fake_food_stage_t_"..stage
+	local eat_sleep = {
+		sec = fake_item_s,
+		section = function(self)
+			return self.sec
+		end
+	}
+	local eat_thirst = {
+		sec = fake_item_t,
+		section = function(self)
+			return self.sec
+		end
+	}
+	
+	if get_game_factor("thirst") then
+		actor_status_thirst.actor_on_item_use(eat_thirst)
+	end
+	
+	if get_game_factor("sleep") then
+		actor_status_sleep.actor_on_item_use(eat_sleep)
+	end
+end
+
+local MOVEMENT_STATES = {
+	Forward				= 0.00036,		-- mcFwd
+	Backward			= 0.00028,		-- mcBack
+	LeftRightStrafe		= 0.00032,		-- mcLStrafe and mcRStrafe
+}
+local MOVEMENT_MULT = {
+	Walking				= 1.63,			-- mcAccel
+	Sprint				= 1.96,			-- mcSprint
+	Crouch				= 1.48,			-- mcCrouch
+	Climb				= 1.77,			-- mcClimb
+}
+local MOVEMENT_MULT_RESULT = {
+	["Walking"] = {
+		Forward				= MOVEMENT_STATES.Forward / MOVEMENT_MULT.Walking,
+		Backward			= MOVEMENT_STATES.Backward / MOVEMENT_MULT.Walking,
+		LeftRightStrafe		= MOVEMENT_STATES.LeftRightStrafe / MOVEMENT_MULT.Walking
+	},
+	["Sprint"] = {
+		Forward				= MOVEMENT_STATES.Forward * MOVEMENT_MULT.Sprint,
+		Backward			= MOVEMENT_STATES.Backward * MOVEMENT_MULT.Sprint,
+		LeftRightStrafe		= MOVEMENT_STATES.LeftRightStrafe * MOVEMENT_MULT.Sprint
+	},
+	["Crouch"] = {
+		Forward				= MOVEMENT_STATES.Forward / MOVEMENT_MULT.Crouch,
+		Backward			= MOVEMENT_STATES.Backward / MOVEMENT_MULT.Crouch,
+		LeftRightStrafe		= MOVEMENT_STATES.LeftRightStrafe / MOVEMENT_MULT.Crouch
+	},
+	["Climb"] = {
+		Forward				= MOVEMENT_STATES.Forward * MOVEMENT_MULT.Climb,
+		Backward			= MOVEMENT_STATES.Backward * MOVEMENT_MULT.Climb,
+		LeftRightStrafe		= MOVEMENT_STATES.LeftRightStrafe * MOVEMENT_MULT.Climb
+	}
+}
+
+function drain_power_when_walking()
+	if (not get_poisoning_status()) then return end
+	
+	local SETTINGS = food_degradation.SETTINGS
+	if (not SETTINGS.POISON_DRAIN_POWER) then return end
+	if IsMoveState('mcJump') or IsMoveState('mcFall') then return end
+	
+	local result = 0
+	local state
+	
+	if IsMoveState('mcCrouch') then
+		state = MOVEMENT_MULT_RESULT["Crouch"]
+		
+		if IsMoveState('mcFwd') then
+			result = state.Forward
+		elseif IsMoveState('mcBack') then
+			result = state.Backward
+		elseif IsMoveState('mcLStrafe') or IsMoveState('mcRStrafe') then
+			result = state.LeftRightStrafe
+		end
+		
+	elseif IsMoveState('mcSprint') then
+		state = MOVEMENT_MULT_RESULT["Sprint"]
+		
+		if IsMoveState('mcFwd') then
+			result = state.Forward
+		elseif IsMoveState('mcBack') then
+			result = state.Backward
+		elseif IsMoveState('mcLStrafe') or IsMoveState('mcRStrafe') then
+			result = state.LeftRightStrafe
+		end
+		
+	elseif IsMoveState('mcAccel') then
+		state = MOVEMENT_MULT_RESULT["Walking"]
+		
+		if IsMoveState('mcFwd') then
+			result = state.Forward
+		elseif IsMoveState('mcBack') then
+			result = state.Backward
+		elseif IsMoveState('mcLStrafe') or IsMoveState('mcRStrafe') then
+			result = state.LeftRightStrafe
+		end
+		
+	elseif IsMoveState('mcClimb') then
+		state = MOVEMENT_MULT_RESULT["Climb"]
+		
+		if IsMoveState('mcFwd') then
+			result = state.Forward
+		elseif IsMoveState('mcBack') then
+			result = state.Backward
+		elseif IsMoveState('mcLStrafe') or IsMoveState('mcRStrafe') then
+			result = state.LeftRightStrafe
+		end
+		
+	else
+		if IsMoveState('mcFwd') then
+			result = MOVEMENT_STATES.Forward
+		elseif IsMoveState('mcBack') then
+			result = MOVEMENT_STATES.Backward
+		elseif IsMoveState('mcLStrafe') or IsMoveState('mcRStrafe') then
+			result = MOVEMENT_STATES.LeftRightStrafe
+		end
+	end
+	
+	result = result * SETTINGS.POISON_DRAIN_POWER_MULT
+	db.actor:change_power(-result)
+end
+
+---------------------------------------------------------------------------------------------------------------------------------
+-- Monkey Patches ---------------------------------------------------------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------------------------
+local HealActorInjury = dialogs.heal_actor_injury
+function dialogs.heal_actor_injury(a, b)
+	if (not get_poisoning_status()) then
+		return HealActorInjury(a, b)
+	end
+	
+	local SETTINGS = food_degradation.SETTINGS
+	local threshold = SETTINGS.POISON_REDUCE_STATS / 100
+	
+	dialogs.relocate_money_from_actor(a, b, 1850)
+	db.actor.health = threshold
+	db.actor.power = threshold
+	db.actor.bleeding = 1
+end
+
+local HealActorInjuryRadiation = dialogs.heal_actor_injury_radiation
+function dialogs.heal_actor_injury_radiation(a, b)
+	if (not get_poisoning_status()) then
+		return HealActorInjuryRadiation(a, b)
+	end
+	
+	local SETTINGS = food_degradation.SETTINGS
+	local threshold = SETTINGS.POISON_REDUCE_STATS / 100
+	
+	dialogs.relocate_money_from_actor(a, b, 3350)
+	db.actor.health = threshold
+	db.actor.power = threshold
+	db.actor.radiation = 0
+	db.actor.bleeding = 1
+end
+
+---------------------------------------------------------------------------------------------------------------------------------
+-- Callbacks --------------------------------------------------------------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------------------------
+local function actor_on_item_use(obj)
+	local food_storage = food_degradation.food_storage
+	if food_storage[obj:id()] then
+		attempt_poison(obj)
+	end
+	eat_healing_items(obj)
+end
+
+local function actor_on_update()
+	if (db.actor:has_info("actor_is_sleeping")) then return end
+	
+	update_healing_time()
+	reduce_stats()
+	drain_power_when_walking()
+end
+
+local function actor_on_sleep(hours)
+	if (not get_poisoning_status()) then return end
+	
+	if (get_healing_item_left() > 0) then
+		local sleep_min = hours * 60
+		
+		if (sleep_min >= get_healing_item_left()) then
+			poisoning_status["healing_time_left"] = poisoning_status["healing_time_left"] - poisoning_status["healing_item_left"]
+			poisoning_status["healing_item_left"] = 0
+		else
+			poisoning_status["healing_time_left"] = poisoning_status["healing_time_left"] - sleep_min
+			poisoning_status["healing_item_left"] = poisoning_status["healing_item_left"] - sleep_min
+		end
+		
+		if get_healing_time_left() < 0 then poisoning_status["healing_time_left"] = 0 end
+		print_dbg("Actor sleeping with poisoning | 'healing_time_left' = %s, 'healing_item_left' = %s", poisoning_status["healing_time_left"], poisoning_status["healing_item_left"])
+	end
+end
+
+-- Description Header
+local clr_gray_2 = utils_xml.get_color("ui_gray_2")
+local clr_cyan = utils_xml.get_color("d_cyan")
+HealingItemsHeader = ui_item.build_desc_header
+function ui_item.build_desc_header(obj, sec, str)
+	str = str or gc(ini_sys:r_string_ex(sec,"description"))
+	if (not str) then return "" end
+	
+	local _str = ""
+	
+	if healing_items[sec] then
+		local hrs = healing_items[sec] / 60
+		_str = clr_cyan .. "  •  " .. clr_gray_2 .. gc("st_food_degradation_healing_items_desc") .. ": " .. hrs .. " " .. gc("st_food_degradation_healing_items_desc_hrs") .. " \\n"
+		str = str .. _str
+    end
+	
+	return HealingItemsHeader(obj, sec, str)
+end
+
+function on_game_start()
+	RegisterScriptCallback("actor_on_item_use", actor_on_item_use)
+	RegisterScriptCallback("actor_on_update", actor_on_update)
+	RegisterScriptCallback("actor_on_sleep", actor_on_sleep)
+end
