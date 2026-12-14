@@ -1,0 +1,694 @@
+--[[
+    SCOPE BLACKLISTER 2.0 (Zero-Leak Edition)
+    Движок: X-Ray 1.6 / LuaJIT (Anomaly 1.5.x, Monolith)
+    Работает независимо от zzz_weapon_blacklister.script (общих переменных нет).
+
+    ЧТО ДЕЛАЕТ:
+    - Удаляет из мира запрещённые прицелы-предметы (земля, тайники, трупы,
+      сталкеры, торговцы, инвентарь игрока).
+    - Оружие с УЖЕ установленным запрещённым прицелом (секция вида
+      <parent_section>_<прицел>, см. item_weapon.script) не удаляется, а заменяется
+      на базовую секцию без прицела с сохранением состояния, патронов и апгрейдов.
+    - Блокирует подбор запрещённого прицела игроком.
+
+    ЧТО ИСПРАВЛЕНО относительно 1.0:
+    1. Удалён несуществующий колбэк trader_on_restock (в axr_main его нет).
+    2. Конвейер с проверкой результата и повторами (NPC подобрал обратно, релиз
+       отклонён, клон не удался): запись живёт, пока объект не исчезнет; после
+       MAX_ATTEMPTS уходит в кулдаун и возвращается свипом. Раньше failed_ids
+       блокировал объект навсегда.
+    3. Дополнительные каналы обнаружения: периодический свип всех ID, скан
+       инвентаря игрока, смерть NPC, подбор предметов (игрок/NPC/ящики).
+    4. Защита от двойного клонирования: если после клона старое оружие осталось,
+       оно просто удаляется, а не клонируется повторно.
+    5. Очередь не теряется при смене уровня.
+--]]
+
+-- ===================== НАСТРОЙКИ =====================
+local DEBUG_LOG = false
+-- false = снять прицел и оставить оружие (рекомендуется); true = удалять оружие целиком
+local DELETE_SCOPED_WEAPONS = false
+-- Показывать игроку сообщение, когда прицел изъят у него самого
+local NOTIFY_ACTOR = true
+local MAX_ACTIONS_PER_TICK = 5
+local MAX_ATTEMPTS = 8
+local FORCE_AFTER_ATTEMPTS = 5
+local SPAWN_DELAY_MS = 150
+local RELEASE_GRACE_MS = 1500
+local COOLDOWN_MS = 20000
+-- [PATCH:bl-quiet-scope] антиспам: экспоненциальная пауза и тихий режим консоли
+local COOLDOWN_MAX_MS = 300000       -- потолок паузы между циклами
+local QUIET_GIVEUP = true            -- true: несерьёзные неудачи в консоль не пишем
+local SERIOUS_GIVEUP_CYCLES = 6  -- столько проваленных циклов подряд = серьёзно, пишем ОДНО предупреждение
+local SWEEP_INTERVAL_MS = 150
+local SWEEP_IDS_PER_STEP = 600
+local FAST_SWEEP_IDS_PER_STEP = 6000
+local ACTOR_SCAN_INTERVAL_MS = 1000
+
+-- ===================== РЕЕСТР ЗАПРЕЩЕННЫХ ПРИЦЕЛОВ (секции предметов) =====================
+-- @@BLACKLIST_BEGIN
+local blacklisted_scopes = {
+    ["pso1m21"] = true,
+    ["ps01"] = true,
+    ["1pn93"] = true,
+    ["pn23fore"] = true,
+    ["pka"] = true,
+}
+-- @@BLACKLIST_END
+
+-- Запасные тексты (ASCII), если XML со строками не установлен
+local MSG_FALLBACK = {
+    ["st_scope_bl_item_removed"] = "The optics were unusable and have been discarded.",
+    ["st_scope_bl_scope_stripped"] = "The damaged scope has been removed from the weapon.",
+}
+
+-- ===================== СОСТОЯНИЕ =====================
+local MAX_ID = 65534
+local NO_PARENT = 65535
+local ACTOR_ID = 0
+local KIND_SCOPE, KIND_WEAPON = 1, 2
+
+local queue = {}          -- [id] = { sec, t, attempts, owner_id, released_at, cloned }
+local cooldown = {} -- [id] = { sec, t }
+local fail_cycles = {} -- [id] = { sec, n, warned } (счётчик проваленных циклов)
+local clone_fail_warned = {} -- [section] = true (clone failed печатаем один раз)
+local sec_cache = {}      -- [section] = false | { kind, parent }
+local pending_slots = {}  -- [new_id] = slot (вернуть оружие игрока в его слот)
+local stats = { scopes = 0, stripped = 0, deleted = 0, found = 0, gave_up = 0, blocked_pickups = 0 }
+local msg_key = nil
+local msg_next_time = 0
+local clone_warned = false
+
+local sweep_cursor = 1
+local sweep_next = 0
+local fast_sweep = false
+local sweep_found = 0
+local actor_scan_next = 0
+
+local function log_dbg(fmt, ...)
+    if DEBUG_LOG then
+        printf("[ScopeBlacklister] " .. fmt, ...)
+    end
+end
+
+local function trim(s)
+    return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
+end
+
+-- ===================== КЛАССИФИКАЦИЯ СЕКЦИЙ =====================
+-- Запрещённый прицел / оружие с запрещённым прицелом / ничего
+local function classify(sec)
+    if type(sec) ~= "string" or sec == "" then
+        return nil
+    end
+    local cached = sec_cache[sec]
+    if cached ~= nil then
+        return cached or nil
+    end
+
+    local res = false
+    if blacklisted_scopes[sec] then
+        res = { kind = KIND_SCOPE }
+    else
+        pcall(function()
+            if not ini_sys:section_exist(sec) then return end
+            if not ini_sys:line_exist(sec, "parent_section") then return end
+            local parent = ini_sys:r_string(sec, "parent_section")
+            if type(parent) ~= "string" then return end
+            parent = trim(parent)
+            if parent == "" or parent == sec then return end
+            if not ini_sys:section_exist(parent) then return end
+            local prefix = parent .. "_"
+            if string.sub(sec, 1, #prefix) ~= prefix then return end
+            local scope = string.sub(sec, #prefix + 1)
+            if blacklisted_scopes[scope] then
+                res = { kind = KIND_WEAPON, parent = parent }
+            end
+        end)
+    end
+
+    sec_cache[sec] = res
+    return res or nil
+end
+
+-- Публичная проверка (можно вызывать из других скриптов)
+function is_blacklisted(sec)
+    return classify(sec) ~= nil
+end
+
+-- ===================== ДОСТУП К ОБЪЕКТАМ =====================
+local function get_safe_se_obj(id)
+    if type(id) ~= "number" or id <= 0 or id >= NO_PARENT then
+        return nil
+    end
+    local sim = alife()
+    if not sim then
+        return nil
+    end
+    local ok, res = pcall(sim.object, sim, id)
+    if ok and res then
+        return res
+    end
+    return nil
+end
+
+-- Серверный объект только если его секция совпадает с ожидаемой
+local function get_expected_se_obj(id, expected_sec)
+    local se_obj = get_safe_se_obj(id)
+    if not se_obj then
+        return nil
+    end
+    local ok, sec = pcall(se_obj.section_name, se_obj)
+    if ok and sec == expected_sec then
+        return se_obj
+    end
+    return nil
+end
+
+local function is_stalker_clsid(c)
+    if not c or not IsStalker then
+        return false
+    end
+    local ok, res = pcall(IsStalker, nil, c)
+    return ok and res and true or false
+end
+
+local function is_trader_clsid(c)
+    if not c or not clsid then
+        return false
+    end
+    return (clsid.trader ~= nil and c == clsid.trader) or (clsid.script_trader ~= nil and c == clsid.script_trader)
+end
+
+-- ===================== СООБЩЕНИЯ ИГРОКУ =====================
+local function request_actor_message(key)
+    if NOTIFY_ACTOR then
+        msg_key = key
+    end
+end
+
+local function flush_actor_message(now)
+    if not msg_key or now < msg_next_time or not db.actor then
+        return
+    end
+    local key = msg_key
+    msg_key = nil
+    msg_next_time = now + 4000
+    pcall(function()
+        local text = game.translate_string(key)
+        if not text or text == "" or text == key then
+            text = MSG_FALLBACK[key] or ""
+        end
+        if text ~= "" and actor_menu and actor_menu.set_msg then
+            actor_menu.set_msg(1, text, 5)
+        end
+    end)
+end
+
+-- ===================== ОЧЕРЕДЬ =====================
+local function enqueue(id, sec, delay_ms)
+    if type(id) ~= "number" or id <= 0 or id >= NO_PARENT then
+        return
+    end
+    local now = time_global()
+    local existing = queue[id]
+    if existing and existing.sec == sec then
+        return
+    end
+    local cd = cooldown[id]
+    if cd and cd.sec == sec and now < cd.t then
+        return
+    end
+    queue[id] = { sec = sec, t = now + (delay_ms or 0), attempts = 0, owner_id = nil, released_at = nil, cloned = false }
+    stats.found = stats.found + 1
+    log_dbg("enqueue id=%s sec=%s", id, sec)
+end
+
+local function consider(id, sec, delay_ms)
+    if classify(sec) then
+        enqueue(id, sec, delay_ms)
+        return true
+    end
+    return false
+end
+
+local function requeue(id, entry, delay_ms)
+    entry.t = time_global() + delay_ms
+    queue[id] = entry
+end
+
+-- Серверное удаление через штатный безопасный менеджер, иначе напрямую
+local function request_release(se_obj)
+    local ok = pcall(function()
+        if safe_release_manager and safe_release_manager.release then
+            safe_release_manager.release(se_obj)
+        else
+            alife_release(se_obj)
+        end
+    end)
+    if ok then
+        return true
+    end
+    return (pcall(function()
+        alife_release(se_obj)
+    end))
+end
+
+local function release_and_wait(id, entry, se_obj, now, actor_owned, info)
+    local ok = request_release(se_obj)
+    log_dbg("release id=%s sec=%s ok=%s", id, entry.sec, tostring(ok))
+    entry.released_at = now
+    if ok and not entry.counted then
+        entry.counted = true
+        if info and info.kind == KIND_WEAPON then
+            stats.deleted = stats.deleted + 1
+        else
+            stats.scopes = stats.scopes + 1
+        end
+        if actor_owned then
+            request_actor_message("st_scope_bl_item_removed")
+        end
+    end
+    requeue(id, entry, RELEASE_GRACE_MS)
+end
+
+-- Слот игрока, в котором лежит предмет (nil, если предмет в рюкзаке)
+local function find_actor_slot(id)
+    if not db.actor then
+        return nil
+    end
+    for slot = 1, 5 do
+        local ok, item = pcall(db.actor.item_in_slot, db.actor, slot)
+        if ok and item and item:id() == id then
+            return slot
+        end
+    end
+    return nil
+end
+
+-- Замена оружия с прицелом на базовую секцию (состояние/патроны/апгрейды сохраняются)
+local function strip_scope(id, entry, se_obj, info)
+    if type(alife_clone_weapon) ~= "function" then
+        if not clone_warned then
+            clone_warned = true
+            printf("! [ScopeBlacklister] alife_clone_weapon not found, scoped weapons are left untouched")
+        end
+        return false
+    end
+
+    local cur_parent = se_obj.parent_id
+    local target_parent = nil -- nil = оставить текущего владельца/позицию
+
+    -- Предмет был выброшен владельцем на время замены: возвращаем владельцу, если он ещё жив
+    if entry.owner_id and entry.owner_id ~= ACTOR_ID and ((not cur_parent) or cur_parent == NO_PARENT) then
+        local se_owner = get_safe_se_obj(entry.owner_id)
+        if se_owner then
+            local ok_alive, is_alive = pcall(function() return se_owner:alive() end)
+            if (not ok_alive) or is_alive then
+                target_parent = entry.owner_id
+            end
+        end
+    end
+
+    local slot = nil
+    if cur_parent == ACTOR_ID then
+        slot = find_actor_slot(id)
+    end
+
+    local ok, se_new = pcall(alife_clone_weapon, se_obj, info.parent, target_parent)
+    if not ok then
+        if DEBUG_LOG or not clone_fail_warned[entry.sec] then
+            clone_fail_warned[entry.sec] = true
+            printf("! [ScopeBlacklister] clone failed id=%s sec=%s err=%s (further messages for this section muted)", id, entry.sec, tostring(se_new))
+        end
+        return false
+    end
+
+    if slot and se_new and type(se_new) ~= "boolean" and se_new.id then
+        pending_slots[se_new.id] = slot
+    end
+    log_dbg("strip id=%s %s -> %s", id, entry.sec, info.parent)
+    return true
+end
+
+-- Финальное действие над объектом
+local function finalize(id, entry, se_obj, info, now, actor_owned)
+    if info.kind == KIND_SCOPE then
+        release_and_wait(id, entry, se_obj, now, actor_owned, info)
+        return
+    end
+
+    if DELETE_SCOPED_WEAPONS or entry.cloned then
+        -- entry.cloned: клон уже создан, но старое оружие осталось - просто удаляем его
+        release_and_wait(id, entry, se_obj, now, actor_owned, info)
+        return
+    end
+
+    if strip_scope(id, entry, se_obj, info) then
+        entry.cloned = true
+        entry.released_at = now
+        stats.stripped = stats.stripped + 1
+        if actor_owned then
+            request_actor_message("st_scope_bl_scope_stripped")
+        end
+        requeue(id, entry, RELEASE_GRACE_MS)
+    else
+        requeue(id, entry, 1000)
+    end
+end
+
+-- Один шаг конвейера для записи очереди
+local function process_entry(id, entry, now)
+    local se_obj = get_expected_se_obj(id, entry.sec)
+    if not se_obj then
+        fail_cycles[id] = nil
+        return -- удалён/заменён или ID уже принадлежит другому объекту
+    end
+    local info = classify(entry.sec)
+    if not info then
+        return
+    end
+
+    if entry.released_at and now < entry.released_at + RELEASE_GRACE_MS then
+        requeue(id, entry, entry.released_at + RELEASE_GRACE_MS - now)
+        return
+    end
+
+    entry.attempts = entry.attempts + 1
+    if entry.attempts > MAX_ATTEMPTS then
+        local fc = fail_cycles[id]
+        if (not fc) or fc.sec ~= entry.sec then
+            fc = { sec = entry.sec, n = 0, warned = false }
+            fail_cycles[id] = fc
+        end
+        fc.n = fc.n + 1
+        local pause = COOLDOWN_MS * (2 ^ (fc.n - 1))
+        if pause > COOLDOWN_MAX_MS then
+            pause = COOLDOWN_MAX_MS
+        end
+        cooldown[id] = { sec = entry.sec, t = now + pause }
+        stats.gave_up = stats.gave_up + 1
+        if DEBUG_LOG or not QUIET_GIVEUP then
+            printf("! [ScopeBlacklister] cannot process id=%s sec=%s (retry in %s s)", id, entry.sec, pause / 1000)
+        elseif fc.n >= SERIOUS_GIVEUP_CYCLES and not fc.warned then
+            fc.warned = true
+            printf("! [ScopeBlacklister] persistent failure id=%s sec=%s parent_id=%s cycles=%s (further messages muted)", id, entry.sec, tostring(se_obj.parent_id), fc.n)
+        end
+        return
+    end
+
+    local parent_id = se_obj.parent_id
+
+    -- СИТУАЦИЯ 1: на земле (без владельца)
+    if (not parent_id) or parent_id == NO_PARENT then
+        finalize(id, entry, se_obj, info, now, false)
+        return
+    end
+
+    -- СИТУАЦИЯ 2: у игрока
+    if parent_id == ACTOR_ID then
+        if info.kind == KIND_WEAPON and db.actor and entry.attempts < FORCE_AFTER_ATTEMPTS then
+            local holstered = false
+            pcall(function()
+                local active_item = db.actor:active_item()
+                if active_item and active_item:id() == id then
+                    db.actor:activate_slot(0) -- мягкий хольстер, чтобы не ломать аниматор HUD
+                    holstered = true
+                end
+            end)
+            if holstered then
+                requeue(id, entry, 400)
+                return
+            end
+        end
+        finalize(id, entry, se_obj, info, now, true)
+        return
+    end
+
+    -- СИТУАЦИЯ 3: у торговца, сталкера, в ящике, в трупе
+    local se_parent = get_safe_se_obj(parent_id)
+    if se_parent then
+        local okc, p_clsid = pcall(se_parent.clsid, se_parent)
+        if not okc then
+            p_clsid = nil
+        end
+
+        -- Торговцы (CAI_Trader): сначала отбираем владение, потом удаляем/заменяем
+        if is_trader_clsid(p_clsid) then
+            local client_trader = level.object_by_id(parent_id)
+            if client_trader then
+                local client_item = level.object_by_id(id)
+                if client_item then
+                    pcall(client_trader.drop_item, client_trader, client_item)
+                end
+                entry.owner_id = parent_id
+                requeue(id, entry, 300)
+                return
+            end
+            -- торговец оффлайн: серверная операция безопасна
+        elseif info.kind == KIND_WEAPON and is_stalker_clsid(p_clsid) then
+            -- Живой сталкер в онлайне: оружие сначала выбрасывается (защита State Planner)
+            local client_npc = level.object_by_id(parent_id)
+            if client_npc then
+                local alive = false
+                pcall(function()
+                    alive = client_npc:alive() and true or false
+                end)
+                if alive and entry.attempts < FORCE_AFTER_ATTEMPTS then
+                    local client_item = level.object_by_id(id)
+                    if client_item then
+                        pcall(client_npc.drop_item, client_npc, client_item)
+                    end
+                    entry.owner_id = parent_id
+                    requeue(id, entry, 200)
+                    return
+                end
+            end
+        end
+    end
+
+    -- Ящик, труп, оффлайн-владелец, прицел в рюкзаке сталкера: серверная операция безопасна
+    finalize(id, entry, se_obj, info, now, false)
+end
+
+-- ===================== ДИСПЕТЧЕР =====================
+local function run_queue(now)
+    local ready = nil
+    local count = 0
+    -- Сначала собираем готовые записи: очередь нельзя менять во время обхода
+    for id, entry in pairs(queue) do
+        if now >= entry.t then
+            ready = ready or {}
+            count = count + 1
+            ready[count] = id
+            if count >= MAX_ACTIONS_PER_TICK then
+                break
+            end
+        end
+    end
+    if not ready then
+        return
+    end
+    for i = 1, count do
+        local id = ready[i]
+        local entry = queue[id]
+        queue[id] = nil
+        if entry then
+            local ok, err = pcall(process_entry, id, entry, now)
+            if not ok then
+                printf("! [ScopeBlacklister] process failed id=%s err=%s", id, tostring(err))
+                if entry.attempts <= MAX_ATTEMPTS then
+                    requeue(id, entry, 1000)
+                end
+            end
+        end
+    end
+end
+
+-- Порционный обход всех серверных объектов (последняя линия обороны)
+local function run_sweep(now)
+    if now < sweep_next then
+        return
+    end
+    local sim = alife()
+    if not sim then
+        return
+    end
+    local per_step = fast_sweep and FAST_SWEEP_IDS_PER_STEP or SWEEP_IDS_PER_STEP
+    sweep_next = now + (fast_sweep and 0 or SWEEP_INTERVAL_MS)
+
+    local last = sweep_cursor + per_step - 1
+    if last > MAX_ID then
+        last = MAX_ID
+    end
+    for i = sweep_cursor, last do
+        local ok, se_obj = pcall(sim.object, sim, i)
+        if ok and se_obj then
+            local ok2, sec = pcall(se_obj.section_name, se_obj)
+            if ok2 and sec and classify(sec) then
+                sweep_found = sweep_found + 1
+                enqueue(i, sec, 0)
+            end
+        end
+    end
+    sweep_cursor = last + 1
+
+    if sweep_cursor > MAX_ID then
+        sweep_cursor = 1
+        if fast_sweep then
+            fast_sweep = false
+            if sweep_found > 0 then
+                printf("[ScopeBlacklister] full scan: found %s objects to process", sweep_found)
+            end
+            sweep_found = 0
+        end
+    end
+end
+
+-- Инвентарь игрока
+local function run_actor_scan(now)
+    if now < actor_scan_next or not db.actor then
+        return
+    end
+    actor_scan_next = now + ACTOR_SCAN_INTERVAL_MS
+    local actor = db.actor
+    pcall(function()
+        actor:iterate_inventory(function(_, item)
+            if item then
+                consider(item:id(), item:section(), 0)
+            end
+        end, actor)
+    end)
+end
+
+local function on_actor_update()
+    local now = time_global()
+    pcall(run_queue, now)
+    pcall(run_sweep, now)
+    pcall(run_actor_scan, now)
+    pcall(flush_actor_message, now)
+end
+
+-- ===================== КАНАЛЫ ОБНАРУЖЕНИЯ =====================
+local function scan_inventory(owner, delay_ms)
+    if not owner then
+        return
+    end
+    pcall(function()
+        owner:iterate_inventory(function(_, item)
+            if item then
+                consider(item:id(), item:section(), delay_ms)
+            end
+        end, owner)
+    end)
+end
+
+-- Любой зарегистрированный серверный объект (спавн, лут, поставки торговцев, загрузка)
+local function on_server_entity_register(se_obj)
+    if not se_obj then
+        return
+    end
+    local ok, sec = pcall(se_obj.section_name, se_obj)
+    if ok and sec then
+        consider(se_obj.id, sec, SPAWN_DELAY_MS)
+    end
+end
+
+-- Новый мир (загрузка/новая игра/смена уровня): быстрый полный проход
+local function on_first_update()
+    sweep_cursor = 1
+    sweep_next = 0
+    sweep_found = 0
+    fast_sweep = true
+    actor_scan_next = 0
+end
+
+local function on_npc_death(victim)
+    scan_inventory(victim, 0)
+end
+
+local function on_npc_item_take(npc, item)
+    if item then
+        consider(item:id(), item:section(), 0)
+    end
+end
+
+local function on_npc_item_take_from_box(npc, box, item)
+    if item then
+        consider(item:id(), item:section(), 0)
+    end
+end
+
+local function on_actor_item_take_from_box(box, item)
+    if item then
+        consider(item:id(), item:section(), 0)
+    end
+end
+
+-- Подбор предмета игроком: возврат оружия в слот после замены + проверка секции
+local function on_actor_item_take(obj)
+    if not obj then
+        return
+    end
+    local id = obj:id()
+    consider(id, obj:section(), 0)
+
+    local slot = pending_slots[id]
+    if not slot then
+        return
+    end
+    pending_slots[id] = nil
+    if db.actor then
+        pcall(function()
+            local cur = db.actor:item_in_slot(slot)
+            if not cur then
+                db.actor:move_to_slot(obj, slot)
+            end
+        end)
+    end
+end
+
+-- Запрет подбора запрещённого прицела игроком
+local function on_actor_before_pickup(item, flags)
+    if not item then
+        return
+    end
+    local ok, sec = pcall(item.section, item)
+    if not ok then
+        return
+    end
+    local info = classify(sec)
+    if info then
+        if info.kind == KIND_SCOPE and flags then
+            flags.ret_value = false
+            stats.blocked_pickups = stats.blocked_pickups + 1
+        end
+        enqueue(item:id(), sec, 0)
+    end
+end
+
+-- ===================== СЕРВИСНЫЕ ФУНКЦИИ =====================
+function scan_now()
+    on_first_update()
+end
+
+function report()
+    local pending = 0
+    for _ in pairs(queue) do
+        pending = pending + 1
+    end
+    printf("[ScopeBlacklister] found=%s scopes=%s stripped=%s deleted=%s gave_up=%s blocked_pickups=%s pending=%s",
+        stats.found, stats.scopes, stats.stripped, stats.deleted, stats.gave_up, stats.blocked_pickups, pending)
+end
+
+function on_game_start()
+    RegisterScriptCallback("server_entity_on_register", on_server_entity_register)
+    RegisterScriptCallback("actor_on_first_update", on_first_update)
+    RegisterScriptCallback("actor_on_update", on_actor_update)
+    RegisterScriptCallback("npc_on_death_callback", on_npc_death)
+    RegisterScriptCallback("npc_on_item_take", on_npc_item_take)
+    RegisterScriptCallback("npc_on_item_take_from_box", on_npc_item_take_from_box)
+    RegisterScriptCallback("actor_on_item_take", on_actor_item_take)
+    RegisterScriptCallback("actor_on_item_take_from_box", on_actor_item_take_from_box)
+    RegisterScriptCallback("actor_on_item_before_pickup", on_actor_before_pickup)
+end
