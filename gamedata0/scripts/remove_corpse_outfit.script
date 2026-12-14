@@ -1,0 +1,126 @@
+--[[
+Strip Corpse Beta
+13JUN2021
+This work is licensed under a Creative Commons Attribution-NonCommercial-ShareAlike 3.0 Unported License
+Author: RavenAscendant, XCVB
+Contributors: Lucy/Rezy
+--]]
+
+
+
+
+
+
+ini_death = ini_file_ex("items\\settings\\death_outfits.ltx")
+
+visuals = {
+	default ={},
+	dolg ={},
+	army ={},
+	freedom ={},
+	csky ={},
+	stalker ={},
+	ecolog ={},
+	killer ={},
+	greh ={},
+	monolith ={},
+	isg ={},
+	bandit ={},
+	renegade ={},
+
+}
+path = "actors\\dynamic_npc_visuals\\"
+
+-- [PATCH] keep only *.ogf meshes, nil-safe file list
+function load_visuals()
+	local fs = getFS()
+	for comm, _ in pairs(visuals) do
+		local list = {}
+		local flist = fs:file_list_open("$game_meshes$", path .. comm .. "\\", bit_or(FS.FS_ListFiles, FS.FS_RootOnly))
+		if flist then
+			for it = 0, flist:Size() - 1 do
+				local file = flist:GetAt(it)
+				if file and string.find(string.lower(file), "%.ogf$") then
+					list[#list + 1] = path .. comm .. "\\" .. file
+				end
+			end
+		end
+		visuals[comm] = list
+	end
+	visuals.army_npc = visuals.army
+	visuals.greh_npc = visuals.greh
+end
+
+
+
+-- [PATCH] math.random(1, 0) raises "interval is empty" in LuaJIT, so the old
+-- 'or fallback' was dead code. Now: community list -> default list -> nil
+-- (caller keeps the original visual when nil is returned).
+function get_visual(comm)
+	local list = visuals[comm]
+	if not (list and #list > 0) then
+		list = visuals["default"]
+	end
+	if list and #list > 0 then
+		return list[math.random(1, #list)]
+	end
+	return nil
+end
+
+
+-- [PATCH] ActorMenu_on_item_after_move passes (npc_id, obj, mode, bag_from).
+-- React only to items taken OUT of a corpse, guard every nil, no global leaks.
+function actor_on_item_take_from_box(npc, item, mode, bag_from)
+	if bag_from ~= nil and EDDListType and bag_from ~= EDDListType.iDeadBodyBag then
+		return
+	end
+
+	if type(npc) == "number" then
+		npc = level.object_by_id(npc)
+	end
+
+	if not npc or npc:id() == 0 then return end --return on actor or nil npc
+	if not item then return end
+	if (not IsStalker(npc)) or npc:alive() then return end
+	if not IsOutfit(item) then return end
+	if get_object_story_id(npc:id()) ~= nil then return end
+
+	local o_npc_visual = ini_sys:r_string_ex(item:section(), "npc_visual")
+	if not o_npc_visual then return end
+
+	local vis_path_list = str_explode(o_npc_visual, "\\")
+	local vis_file = vis_path_list and vis_path_list[#vis_path_list]
+	local vis_name_list = vis_file and str_explode(vis_file, "%.")
+	local vis_key = vis_name_list and vis_name_list[1]
+	if not vis_key or vis_key == "" then return end
+
+	local vis_list = ini_death:r_string_ex("outfit_by_visual", vis_key)
+	if not vis_list then return end
+	local outfit = str_explode(vis_list, ",")[1]
+
+	if outfit == item:section() then
+		local comm = npc:character_community()
+		if not visuals[comm] then
+			printf("! RAX tell RavenAscendant that %s|%s|%s had a comm of %s", npc.character_name and npc:character_name() or "not human?", npc:name(), npc:section(), comm)
+		end
+		local new_visual = get_visual(comm)
+		if new_visual then
+			npc:set_visual_name(new_visual)
+		end
+	end
+end
+
+function npc_on_get_all_from_corpse(npc, corpse, item, really_take)
+	if really_take then
+		actor_on_item_take_from_box(corpse, item)
+	end
+end
+
+
+
+function on_game_start()
+	load_visuals()
+	RegisterScriptCallback("ActorMenu_on_item_after_move", actor_on_item_take_from_box)
+	RegisterScriptCallback("npc_on_get_all_from_corpse", npc_on_get_all_from_corpse)
+end
+
