@@ -1,0 +1,177 @@
+local original = actor_effects.play_item_fx
+function actor_effects.play_item_fx(item)
+	if item == "container_tool_lead_box_dummy" or item == "lead_box_dummy" then
+		return 
+	end
+	if original then
+		original(item)
+	end
+end
+
+local anim_item = nil
+local active_slot = nil
+local af = nil
+local pending_container = nil
+
+local banned_af = {
+	["af_monolith"] = true
+}
+
+local function safely_release_anim_item()
+	if not anim_item then
+		return
+	end
+	local obj = db.actor:object(anim_item)
+	if obj then
+		local se_obj = alife():object(obj:id())
+		if se_obj then
+			alife():release(se_obj, true)
+		end
+	end
+	anim_item = nil
+end
+
+function use_box()
+	game.only_allow_movekeys(true)
+	
+	if zzz_ea_addon_backpack and zzz_ea_addon_backpack.actor_on_item_use then
+		zzz_ea_addon_backpack.actor_on_item_use(db.actor)
+	end
+	
+	if zzz_ea_addon_backpack and zzz_ea_addon_backpack.anim_enabled then
+		zzz_ea_addon_backpack.det_active = nil
+		active_slot = zzz_ea_addon_backpack.active_slot
+	else
+		active_slot = db.actor:active_slot()
+	end
+	
+	get_hud():HideActorMenu()
+	
+	if not af then
+		game.only_allow_movekeys(false)
+		return
+	end
+
+	anim_item = "tch_lead_box_" .. af .. "_hud"
+	
+	if not ini_sys:section_exist(anim_item) then
+		if string.find(af, "holst_") then
+			anim_item = "tch_lead_box_holst_af_compass_hud"
+		else
+			anim_item = "tch_lead_box_af_compass_hud"
+		end
+	end
+
+	if not ini_sys:section_exist(anim_item) then
+		game.only_allow_movekeys(false)
+		return
+	end
+
+	alife_create_item(anim_item, db.actor)
+	
+	level.add_call(
+		function()
+			return db.actor:object(anim_item) ~= nil
+		end,
+		function()
+			db.actor:activate_slot(13)
+		end
+	)
+end
+
+local originalItms = itms_manager.use_arty_container
+function itms_manager.use_arty_container(obj)
+	if not obj then
+		return
+	end
+	local sec = obj:section()
+	if string.find(sec, "(lead.-_box)", 3) then
+		local break_arty = sec:gsub("_lead_box", "")
+		af = "holst_" .. break_arty
+		pending_container = obj
+		use_box()
+		return
+	end
+	if originalItms then
+		originalItms(obj)
+	end
+end
+
+function ActorMenu_on_item_drag_drop(obj_1, obj_2, slot_from, slot_to)
+	if not (obj_1 and obj_2) then
+		return
+	end
+	local sec_1 = obj_1:section()
+	local sec_2 = obj_2:section()
+
+	if banned_af[sec_1] then
+		return
+	end
+
+	if sec_2 == "lead_box" and ini_sys:r_string_ex(sec_1, "kind") == "i_arty" then
+		local cls = ini_sys:r_string_ex(sec_1, "class")
+		if cls == "ARTEFACT" or cls == "SCRPTART" then
+			af = sec_1
+			use_box()
+		end
+	end
+end
+
+function actor_on_hud_animation_end(item, section, motion, state, slot)
+	if motion == "anm_show" and anim_item and item and item:section() == anim_item then
+		safely_release_anim_item()
+		db.actor:activate_slot(0)
+	
+		level.add_call(
+			function()
+				return db.actor:active_slot() == 0
+			end,
+			function()
+				if active_slot then
+					db.actor:activate_slot(active_slot)
+				end
+				if pending_container and originalItms then
+					local container_to_open = pending_container
+					pending_container = nil
+					originalItms(container_to_open)
+				end
+				af = nil
+				active_slot = nil
+				game.only_allow_movekeys(false)
+			end
+		)
+	end
+end
+
+function actor_on_first_update()
+	local item_13 = db.actor:item_in_slot(13)
+	if item_13 and string.find(item_13:section(), "^tch_lead_box_") then
+		local se_obj = alife():object(item_13:id())
+		if se_obj then
+			alife():release(se_obj, true)
+		end
+	end
+	local item_14 = db.actor:item_in_slot(14)
+	if item_14 and string.find(item_14:section(), "^tch_lead_box_") then
+		local se_obj = alife():object(item_14:id())
+		if se_obj then
+			alife():release(se_obj, true)
+		end
+	end
+end
+
+function on_game_start()
+	RegisterScriptCallback("actor_on_hud_animation_end", actor_on_hud_animation_end)
+	RegisterScriptCallback("ActorMenu_on_item_drag_drop", ActorMenu_on_item_drag_drop)
+	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+end
+
+if haru_quick_action_wheel_mcm then 
+	local originalQuickWheel = haru_quick_action_wheel_mcm.open_radial_menu
+	function haru_quick_action_wheel_mcm.open_radial_menu(temp_tab)
+		if anim_item ~= nil then
+			return 
+		end
+		originalQuickWheel(temp_tab)
+	end
+end
