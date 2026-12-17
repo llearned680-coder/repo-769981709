@@ -1,0 +1,987 @@
+--[[
+	ZL Corpse Loot - полноэкранное окно обыска тела
+	Фазы:  search (анимация обыска)  ->  deal (карточки «раздаются» на стол)  ->  hub (всё доступно)
+	Клик по карточке открывает окно предметов категории (анимация «из карточки»), клик по предмету забирает его.
+	Горячие клавиши: ПРОБЕЛ - пропустить обыск / взять всё, ESC / E / I - назад или закрыть,
+	1-3 - вкладки досье, СТРЕЛКИ / PgUp / PgDn / колесо - прокрутка списка.
+]]
+
+local L = zl_corpse_loot
+local D = zl_corpse_dossier
+local g = zl_corpse_loot_gfx
+local G = g.G
+local U, up = L.u8, L.up
+local DOT = U("·")
+
+local C = {
+	bg = { 13, 13, 13 }, black = { 6, 6, 6 }, cream = { 232, 228, 216 }, cream_hi = { 250, 246, 232 },
+	cream_dim = { 118, 116, 108 }, white = { 245, 242, 235 }, gray = { 150, 146, 138 }, dim = { 92, 90, 85 },
+	orange = { 236, 112, 24 }, orange_dim = { 128, 62, 16 }, red = { 204, 66, 52 }, green = { 126, 178, 98 },
+	yellow = { 224, 184, 64 }, ink = { 22, 21, 19 }, body = { 62, 60, 56 }, lit = { 214, 120, 40 },
+}
+
+S = nil          -- состояние открытой сессии (nil = окно закрыто)
+GUI = nil        -- экземпляр окна (нужен для CloseAll_UI)
+
+local snd_open, snd_close, snd_tick
+
+local function play(name)
+	pcall(function()
+		local s
+		if name == "open" then snd_open = snd_open or sound_object([[interface\inv_open]]); s = snd_open
+		elseif name == "close" then snd_close = snd_close or sound_object([[interface\inv_close]]); s = snd_close
+		else snd_tick = snd_tick or sound_object([[interface\inv_slot]]); s = snd_tick end
+		s:play(db.actor, 0, sound_object.s2d)
+		s.volume = 0.8
+	end)
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Данные сессии
+-- ------------------------------------------------------------------------------------------
+local FLAVOR = {
+	"Прощупываю карманы куртки...", "Проверяю подсумки на поясе...", "Осматриваю рюкзак и подсумок...",
+	"Прохожусь по голенищам...", "Что-то твёрдое во внутреннем кармане...", "Читаю нашивки и жетон...",
+	"Сверяю номера на оружии...", "Вскрываю потайной карман...", "Пересчитываю патроны...",
+	"Снимаю КПК с ремня...", "Проверяю швы на подкладке...", "Слушаю: нет ли радиомаяка...",
+}
+local HOT = {   -- где светятся находки на силуэте (доли ширины/высоты тела)
+	weapon = { 0.60, 0.28 }, ammo = { 0.34, 0.66 }, gear = { 0.38, 0.50 }, meds = { 0.28, 0.38 },
+	food = { 0.46, 0.72 }, art = { 0.52, 0.52 }, tools = { 0.70, 0.66 }, docs = { 0.24, 0.30 }, misc = { 0.78, 0.50 },
+}
+
+local function recount()
+	local tot_n, tot_w, tot_v = 0, 0, 0
+	for _, c in ipairs(L.CATS) do
+		local b = S.by_cat[c.id]
+		local n, w, v = 0, 0, 0
+		for _, it in ipairs(b.list) do
+			if not it.taken then n = n + 1; w = w + it.weight; v = v + it.value end
+		end
+		b.count, b.weight, b.value = n, w, v
+		tot_n, tot_w, tot_v = tot_n + n, tot_w + w, tot_v + v
+	end
+	S.total_n, S.total_w, S.total_v = tot_n, tot_w, tot_v
+end
+
+function open(npc)
+	if S then return end
+	if not (npc and db.actor) then return end
+	local now = time_global() / 1000
+	local items, by_cat = L.collect(npc)
+	S = {
+		npc = npc, npc_id = npc:id(), items = items, by_cat = by_cat,
+		t0 = now, phase = "search", tab = 1, tab_t0 = -10, tab_dir = 1, open_ms = time_global(),
+		toast = nil, detail = nil, hint = nil, check_t = 0, taken_n = 0, flash = {},
+	}
+	S.dossier = D.build(npc, by_cat)
+	L.transfer_known_info(npc)
+	recount()
+
+	local nonempty = {}
+	for i, c in ipairs(L.CATS) do
+		if S.by_cat[c.id].count > 0 then nonempty[#nonempty + 1] = i end
+	end
+	local cfg = L.CFG
+	local dur = cfg.search_base + cfg.search_per_cat * #nonempty + cfg.search_per_item * #items
+	S.dur = g.clamp(dur, 1.2, cfg.search_max)
+
+	-- расписание событий обыска
+	local rnd = L.seeded(S.npc_id, 11)
+	S.reveal_t = {}
+	local ev = {}
+	local n = #nonempty
+	for j, ci in ipairs(nonempty) do
+		local t = 0.55 + (j - 1) * (S.dur * 0.84 - 0.55) / math.max(1, n)
+		S.reveal_t[ci] = t
+		local c = L.CATS[ci]
+		ev[#ev + 1] = { t = t, text = string.format("[%s] " .. U("найдено: %d"), up(U(c.title)), S.by_cat[c.id].count), hot = true }
+	end
+	local ft = 0.25
+	while ft < S.dur - 0.3 do
+		ev[#ev + 1] = { t = ft, text = U(FLAVOR[rnd(#FLAVOR)]) }
+		ft = ft + 0.55
+	end
+	if n == 0 then ev[#ev + 1] = { t = S.dur * 0.6, text = U("Карманы пусты. Здесь уже кто-то побывал."), hot = true } end
+	table.sort(ev, function(a, b) return a.t < b.t end)
+	S.events = ev
+
+	if not GUI then GUI = UIZLLoot() end
+	g.hide_all()
+	GUI:ShowDialog(true)
+	Register_UI("UIZLLoot", "zl_corpse_loot_ui")
+	_GUIs_keyfree["UIZLLoot"] = false
+	pcall(RegisterScriptCallback, "on_mouse_wheel", on_wheel)
+	pcall(function() actor_menu.actor_menu_mode(4) end)
+	play("open")
+end
+
+function close()
+	if not S then return end
+	local npc_id = S.npc_id
+	S = nil
+	pcall(UnregisterScriptCallback, "on_mouse_wheel", on_wheel)
+	if GUI then
+		pcall(function() if GUI:IsShown() then GUI:HideDialog() end end)
+		pcall(function() g.hide_all() end)
+	end
+	pcall(Unregister_UI, "UIZLLoot")
+	pcall(function() actor_menu.actor_menu_mode(0) end)
+	play("close")
+end
+
+function is_open() return S ~= nil end
+
+-- ------------------------------------------------------------------------------------------
+-- Действия
+-- ------------------------------------------------------------------------------------------
+local function toast(text)
+	S.toast = { text = text, t = G.now }
+end
+
+local function take_one(it, delay)
+	if it.taken then return false end
+	if L.take_item(S.npc, it) then
+		it.taken = true
+		it.taken_at = G.now + (delay or 0)
+		S.taken_n = S.taken_n + 1
+		return true
+	end
+	return false
+end
+
+local function take_cat(cat_id)
+	local b = S.by_cat[cat_id]
+	local n, i = 0, 0
+	for _, it in ipairs(b.list) do
+		if not it.taken then
+			if take_one(it, i * 0.045) then n = n + 1 end
+			i = i + 1
+		end
+	end
+	recount()
+	if n > 0 then toast(string.format(U("Забрано предметов: %d"), n)) end
+end
+
+local function take_everything()
+	local n = 0
+	for _, c in ipairs(L.CATS) do
+		for _, it in ipairs(S.by_cat[c.id].list) do
+			if not it.taken and take_one(it, 0) then n = n + 1 end
+		end
+	end
+	recount()
+	if n > 0 then toast(string.format(U("Забрано всё: %d предм."), n)) else toast(U("Нечего брать")) end
+end
+
+local function open_detail(idx, x, y, w, h)
+	if S.detail then return end
+	S.detail = { idx = idx, cat = L.CATS[idx], t0 = G.now, closing = false, from = { x, y, w, h }, scroll = 0 }
+	play("tick")
+end
+
+local function close_detail()
+	local d = S.detail
+	if d and not d.closing then
+		d.closing = true
+		d.tc = G.now
+	end
+end
+
+local function skip_search()
+	if S.phase == "search" then
+		S.phase = "deal"
+		S.deal_t0 = G.now
+	end
+end
+
+local function set_tab(i)
+	if S.tab ~= i then
+		S.tab_dir = (i > S.tab) and 1 or -1
+		S.tab = i
+		S.tab_t0 = G.now
+		play("tick")
+	end
+end
+
+function on_wheel(dir)
+	if not S or not S.detail then return end
+	local d = S.detail
+	d.scroll = math.max(0, d.scroll - (dir > 0 and 1 or -1))
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Раскладка
+-- ------------------------------------------------------------------------------------------
+local function layout()
+	local k, W, H = G.k, G.W, G.H
+	local R = { k = k, W = W, H = H }
+	R.M = 34 * k
+	R.y0 = 206 * k
+	R.y1 = H - R.M
+	R.dx, R.dy = R.M, R.y0
+	R.dw = math.min(560 * k, W * 0.31)
+	R.dh = R.y1 - R.y0
+	R.gx = R.dx + R.dw + 26 * k
+	R.gy = R.y0
+	R.gw = W - R.M - R.gx
+	R.gh = R.dh
+	R.cg = 22 * k
+	R.cw = (R.gw - 2 * R.cg) / 3
+	R.ch = (R.gh - 2 * R.cg) / 3
+	return R
+end
+
+local function card_rect(R, i)
+	local col = (i - 1) % 3
+	local row = math.floor((i - 1) / 3)
+	return R.gx + col * (R.cw + R.cg), R.gy + row * (R.ch + R.cg), R.cw, R.ch
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Кнопка в стиле «рваной бумаги»
+-- ------------------------------------------------------------------------------------------
+local function button(x, y, w, h, label, key, fn, a, fill_orange)
+	local hv = g.hover(x, y, w, h, key, fn)
+	local base = fill_orange and C.orange or C.cream
+	local col = g.mix(base, fill_orange and C.cream_hi or C.orange, hv)
+	g.torn(x, y - hv * 2 * G.k, w, h, string.byte(key, 1) * 3 + #key, col, a, C.bg, 2)
+	g.text("m", label, x, y + (h - G.LH.m) / 2 - hv * 2 * G.k, w, C.ink, a, 2)
+end
+
+local function heading(x, y, w, label, a)
+	g.text("s", label, x, y, w, C.orange, a)
+	local tw = g.text_w("s", label)
+	g.rect(x + tw + 14 * G.k, y + G.LH.s * 0.55, w - tw - 14 * G.k, math.max(1, G.k), C.dim, a)
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Фон и шапка
+-- ------------------------------------------------------------------------------------------
+-- ZLPATCH:clean_bg  (v2: без зерна/помех, без виньетки)
+local function draw_background(R)
+	g.rect(0, 0, R.W, R.H, C.bg, 255)
+end
+
+local function draw_header(R, a)
+	local d = S.dossier
+	local k = R.k
+	local tag = string.format(U("ОБЫСК ТЕЛА  ·  ДЕЛО № %04d"), d.case)
+	local tw = g.text_w("s", tag) + 36 * k
+	g.torn(R.M, R.M, tw, 38 * k, 5, C.cream, a, C.bg, 2)
+	g.text("s", tag, R.M, R.M + (38 * k - G.LH.s) / 2, tw, C.ink, a, 2)
+
+	local name = up(d.name)
+	local size = "xxl"
+	local maxw = R.W * 0.55
+	if g.text_w("xxl", name) > maxw then size = "xl" end
+	g.text(size, name, R.M, R.M + 46 * k, maxw, C.white, a)
+	local sub = up(string.format("%s  " .. DOT .. "  %s  " .. DOT .. "  %s", d.comm_label, d.rank, d.reputation))
+	g.text("m", sub, R.M, R.M + 46 * k + G.LH[size] * 1.02, maxw, C.orange, a)
+
+	-- кнопки справа
+	local bw, bh = 200 * k, 46 * k
+	local bx = R.W - R.M - bw
+	button(bx, R.M, bw, bh, up(U("Закрыть · Esc")), "btn_close", function() if S.detail then close_detail() else close() end end, a)
+	button(bx - bw - 16 * k, R.M, bw, bh, up(U("Взять всё")), "btn_all", take_everything, a, true)
+
+	-- сводка
+	local sx0 = R.W - R.M - 3 * 190 * k
+	local function stat(i, label, value)
+		local x = sx0 + (i - 1) * 190 * k
+		g.text("xs", label, x, R.M + 74 * k, 180 * k, C.gray, a, 1)
+		g.text("l", value, x, R.M + 74 * k + G.LH.xs * 1.2, 180 * k, C.orange, a, 1)
+	end
+	stat(1, up(U("предметов")), tostring(S.total_n))
+	stat(2, up(U("вес, кг")), string.format("%.1f", S.total_w))
+	stat(3, up(U("оценка")), L.money_str(S.total_v))
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Досье (левая панель)
+-- ------------------------------------------------------------------------------------------
+local function scramble(len, now)
+	local chars = "#%&@0123456789ABCDEF"
+	local t = math.floor(now * 12)
+	local out = {}
+	for i = 1, len do
+		local n = ((t * 31 + i * 17 + i * i) % #chars) + 1
+		out[i] = chars:sub(n, n)
+	end
+	return table.concat(out)
+end
+
+local function field_row(x, y, w, f, a, idx)
+	local k = G.k
+	local d_a = a * g.clamp((G.now - S.dossier_t0 - idx * 0.07) / 0.25, 0, 1)
+	if d_a <= 0 then return end
+	g.text("xs", up(f.label), x, y, w, f.hot and C.orange or C.gray, d_a)
+	local vy = y + G.LH.xs * 1.15
+	if f.open then
+		g.wrap(f.value, x, vy, w, G.LH.s * 2.4, C.white, d_a)
+	else
+		local bh = G.LH.s * 1.25
+		g.rect(x, vy, w, bh, C.orange_dim, d_a * 0.35)
+		g.tex("hatch", x, vy, w, bh, C.orange, d_a * 0.28, { 256 + (math.floor(G.now * 14) % 16), 128, 256 + (math.floor(G.now * 14) % 16) + 112, 192 })
+		g.text("s", scramble(math.min(26, math.floor(w / (8 * k))), G.now), x + 8 * k, vy + (bh - G.LH.s) / 2, w, C.orange_dim, d_a * 0.9)
+		local lock = f.lvl == 4 and up(U("все ключи")) or up(string.format(U("ключ %d"), f.lvl))
+		g.text("xs", up(U("засекречено")) .. "  " .. DOT .. "  " .. lock, x, vy + (bh - G.LH.xs) / 2, w - 8 * k, C.orange, d_a, 1)
+	end
+end
+
+local function draw_tab_profile(R, x, y, w, a, xo)
+	local d, k = S.dossier, R.k
+	x = x + xo
+	local ps = 196 * k
+	-- портрет
+	g.rect(x - 3 * k, y - 3 * k, ps + 6 * k, ps + 6 * k, C.cream, a)
+	g.rect(x, y, ps, ps, C.black, a)
+	g.portrait(d.icon, x, y, ps, ps, a, { 178, 172, 164 })
+	local bar = 26 * k
+	g.rect(x, y + ps - bar, ps, bar, C.orange, a)
+	g.text("xs", up(string.format(U("досье № %04d"), d.case)), x, y + ps - bar + (bar - G.LH.xs) / 2, ps, C.ink, a, 2)
+
+	-- справа: имя и реквизиты
+	local rx = x + ps + 22 * k
+	local rw = w - ps - 22 * k
+	g.text("l", g.fit("l", d.name, rw), rx, y - 4 * k, rw, C.white, a)
+	g.text("m", U("«") .. d.callsign .. U("»"), rx, y + G.LH.l * 1.05, rw, C.orange, a)
+	local ry = y + G.LH.l * 1.05 + G.LH.m * 1.5
+	local function kv(label, value)
+		g.text("xs", up(label), rx, ry, rw, C.gray, a)
+		g.text("s", g.fit("s", value, rw), rx, ry + G.LH.xs * 1.1, rw, C.white, a)
+		ry = ry + G.LH.xs * 1.1 + G.LH.s * 1.45
+	end
+	kv(U("группировка"), d.comm_label)
+	kv(U("ранг"), d.rank)
+	kv(U("репутация"), d.reputation)
+
+	-- обстоятельства
+	local cy = y + ps + 30 * k
+	heading(x, cy, w, up(U("обстоятельства смерти")), a)
+	cy = cy + G.LH.s * 1.7
+	g.text("l", g.fit("l", up(d.cause_title), w), x, cy, w, C.white, a)
+	cy = cy + G.LH.l * 1.2
+	for _, line in ipairs(d.cause_lines) do
+		g.wrap(line, x, cy, w, G.LH.s * 2.4, C.gray, a)
+		cy = cy + G.LH.s * 1.25 * (#line * G.LH.s * 0.5 > w and 2 or 1)
+	end
+	cy = cy + 8 * k
+	for i = 3, 4 do
+		local f = d.fields[i]
+		g.text("xs", up(f.label), x, cy, w, C.orange, a)
+		g.wrap(f.value, x, cy + G.LH.xs * 1.15, w, G.LH.s * 2.4, C.white, a)
+		cy = cy + G.LH.xs * 1.15 + G.LH.s * 1.7
+	end
+end
+
+local function draw_tab_file(R, x, y, w, a, xo)
+	local d, k = S.dossier, R.k
+	x = x + xo
+	heading(x, y, w, up(string.format(U("допуск %d из 3"), d.clearance)), a)
+	local cy = y + G.LH.s * 1.8
+	local gap = 10 * k
+	local kw = (w - 2 * gap) / 3
+	local kh = 72 * k
+	for i, key in ipairs(d.keys) do
+		local kx = x + (i - 1) * (kw + gap)
+		local hv = g.hover(kx, cy, kw, kh, "key" .. i, function() S.hint = key.hint end)
+		local col = key.ok and C.green or C.red
+		g.rect(kx, cy, kw, kh, key.ok and { 24, 36, 20 } or { 34, 17, 15 }, a)
+		g.frame(kx, cy, kw, kh, col, a * (0.55 + 0.45 * hv))
+		g.text("xs", up(string.format(U("ключ %d"), i)), kx + 10 * k, cy + 8 * k, kw, C.gray, a)
+		g.text("s", g.fit("s", key.title, kw - 16 * k), kx + 10 * k, cy + 8 * k + G.LH.xs * 1.15, kw - 12 * k, C.white, a)
+		g.text("xs", key.ok and up(U("получен")) or up(U("нет")), kx + 10 * k, cy + kh - G.LH.xs * 1.5, kw - 20 * k, col, a, 1)
+	end
+	-- подсказка к ключам
+	local hint = S.hint or U("Наведите курсор на ключ, чтобы узнать условие.")
+	g.wrap(hint, x, cy + kh + 8 * k, w, G.LH.s * 2.4, C.dim, a)
+	cy = cy + kh + 10 * k + G.LH.s * 2.4
+
+	local rows = 0
+	for i = 5, #d.fields do
+		rows = rows + 1
+		field_row(x, cy, w, d.fields[i], a, rows)
+		cy = cy + G.LH.xs * 1.15 + G.LH.s * 2.15
+	end
+end
+
+local function node_row(x, y, w, n, a, last, idx)
+	local k = G.k
+	local d_a = a * g.clamp((G.now - S.dossier_t0 - 0.2 - idx * 0.12) / 0.3, 0, 1)
+	if d_a <= 0 then return end
+	local mx = x + 16 * k
+	if not last then g.rect(mx - 1.5 * k, y + 30 * k, 3 * k, 52 * k, C.dim, d_a) end
+	local col = (n.kind == "now") and C.orange or (n.visible and C.cream or C.dim)
+	local pulse = (n.kind == "now") and (0.5 + 0.5 * math.sin(G.now * 4)) or 0
+	g.tex("disc", mx - 14 * k, y + 2 * k, 28 * k, 28 * k, col, d_a * (n.visible and 1 or 0.6))
+	if n.kind == "now" then g.tex("ring", mx - (20 + 8 * pulse) * k, y - (4 + 8 * pulse) * k + 0 * k, (40 + 16 * pulse) * k, (40 + 16 * pulse) * k, C.orange, d_a * (1 - pulse) * 0.9) end
+	local tx = x + 46 * k
+	local tw = w - 46 * k
+	local head
+	if n.kind == "next" then head = up(U("заказчик"))
+	elseif n.kind == "now" then head = up(string.format(U("это дело № %04d"), n.case))
+	else head = up(string.format(U("дело № %04d"), n.case)) end
+	g.text("xs", head, tx, y, tw, n.kind == "now" and C.orange or C.gray, d_a)
+	if n.visible then
+		g.text("m", g.fit("m", n.name, tw), tx, y + G.LH.xs * 1.15, tw, C.white, d_a)
+		g.text("xs", n.comm, tx, y + G.LH.xs * 1.15 + G.LH.m * 1.1, tw, C.gray, d_a)
+	else
+		local bh = G.LH.m * 1.1
+		g.rect(tx, y + G.LH.xs * 1.15, tw * 0.8, bh, C.orange_dim, d_a * 0.35)
+		g.tex("hatch", tx, y + G.LH.xs * 1.15, tw * 0.8, bh, C.orange, d_a * 0.25, { 256 + (math.floor(G.now * 14) % 16), 128, 256 + (math.floor(G.now * 14) % 16) + 112, 192 })
+		g.text("s", up(U("засекречено")), tx + 8 * k, y + G.LH.xs * 1.15 + (bh - G.LH.s) / 2, tw, C.orange, d_a)
+	end
+end
+
+local function draw_tab_chain(R, x, y, w, a, xo)
+	local d, k = S.dossier, R.k
+	x = x + xo
+	heading(x, y, w, up(U("цепочка связей")), a)
+	local cy = y + G.LH.s * 1.9
+	local rowh = 82 * k
+	for i, n in ipairs(d.chain) do
+		node_row(x, cy, w, n, a, i == #d.chain, i)
+		cy = cy + rowh
+	end
+	cy = cy + 6 * k
+	heading(x, cy, w, up(U("оперативный вывод")), a)
+	cy = cy + G.LH.s * 1.7
+	if d.solved then
+		g.wrap(d.verdict, x, cy, w, G.LH.s * 4.8, C.white, a)
+	else
+		local n = d.clearance
+		g.wrap(string.format(U("Вывод засекречен. Получено ключей: %d из 3. Обыскивайте тела и сверяйте дела - цепочка раскроется сама."), n), x, cy, w, G.LH.s * 4.8, C.gray, a)
+	end
+	cy = cy + G.LH.s * 4.2
+	if d.solved then
+		local bw, bh = w, 48 * k
+		if d.closed then
+			g.torn(x, cy, bw, bh, 33, C.cream_dim, a, C.bg, 2)
+			g.text("m", up(U("дело закрыто")), x, cy + (bh - G.LH.m) / 2, bw, C.ink, a, 2)
+		else
+			local label = d.reward > 0 and (up(U("закрыть дело")) .. "  +" .. L.money_str(d.reward)) or up(U("закрыть дело"))
+			button(x, cy, bw, bh, label, "btn_claim", function()
+				if D.claim_reward(d.id, d.reward) then
+					d.closed = true
+					toast(d.reward > 0 and (U("Награда получена: ") .. L.money_str(d.reward)) or U("Дело закрыто"))
+				end
+			end, a, true)
+		end
+	end
+end
+
+local function draw_dossier(R, a)
+	local k = R.k
+	local d = S.dossier
+	g.torn(R.dx, R.dy, R.dw, R.dh, 7, C.cream, a, C.bg)
+	local ins = 14 * k
+	g.rect(R.dx + ins, R.dy + ins, R.dw - 2 * ins, R.dh - 2 * ins, C.black, a)
+	local pad = 24 * k
+	local x, w = R.dx + ins + pad, R.dw - 2 * (ins + pad)
+	local ty = R.dy + ins + 16 * k
+
+	-- вкладки
+	local labels = { U("Профиль"), U("Досье"), U("Цепочка") }
+	local gap = 8 * k
+	local tw = (w - 2 * gap) / 3
+	local th = 40 * k
+	for i, lab in ipairs(labels) do
+		local tx = x + (i - 1) * (tw + gap)
+		local hv = g.hover(tx, ty, tw, th, "tab" .. i, function() set_tab(i) end)
+		local active = S.tab == i
+		if active then
+			g.rect(tx, ty, tw, th, C.cream, a)
+			g.rect(tx, ty + th - 4 * k, tw, 4 * k, C.orange, a)
+		else
+			g.rect(tx, ty, tw, th, C.orange_dim, a * 0.25 * hv)
+			g.frame(tx, ty, tw, th, g.mix(C.dim, C.orange, hv), a)
+		end
+		local text_col = active and C.ink or g.mix(C.gray, C.orange, hv)
+		g.text("s", i .. "  " .. up(lab), tx, ty + (th - G.LH.s) / 2, tw, text_col, a, 2)
+		if i == 2 then
+			g.text("xs", d.clearance .. "/3", tx, ty + 3 * k, tw - 8 * k, active and C.orange_dim or C.orange, a, 1)
+		elseif i == 3 and d.solved and not d.closed then
+			g.text("xs", "!", tx, ty + 3 * k, tw - 8 * k, active and C.orange_dim or C.orange, a * (0.5 + 0.5 * math.sin(G.now * 6)), 1)
+		end
+	end
+
+	local cy = ty + th + 22 * k
+	local p = g.ease_out((G.now - S.tab_t0) / 0.30)
+	local xo = (1 - p) * 60 * k * S.tab_dir
+	local ca = a * p
+	if S.tab == 1 then draw_tab_profile(R, x, cy, w, ca, xo)
+	elseif S.tab == 2 then draw_tab_file(R, x, cy, w, ca, xo)
+	else draw_tab_chain(R, x, cy, w, ca, xo) end
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Анимация обыска
+-- ------------------------------------------------------------------------------------------
+local function draw_search(R, a, t)
+	local k = R.k
+	local x, y, w, h = R.gx, R.gy, R.gw, R.gh
+	g.torn(x, y, w, h, 91, C.cream, a, C.bg)
+	local ins = 14 * k
+	local ix, iy, iw, ih = x + ins, y + ins, w - 2 * ins, h - 2 * ins
+	g.rect(ix, iy, iw, ih, C.black, a)
+
+	-- сетка
+	local gs = 64 * k
+	for gx = 1, math.floor(iw / gs) do g.rect(ix + gx * gs, iy, math.max(1, k), ih, C.cream, a * 0.035) end
+	for gy = 1, math.floor(ih / gs) do g.rect(ix, iy + gy * gs, iw, math.max(1, k), C.cream, a * 0.035) end
+
+	g.text("xs", up(U("протокол обыска")) .. string.format("  " .. DOT .. "  %04d", S.dossier.case), ix + 28 * k, iy + 22 * k, iw, C.orange, a)
+	g.text("xl", up(U("Обыск тела")), ix + 28 * k, iy + 22 * k + G.LH.xs * 1.3, iw * 0.6, C.white, a)
+	g.text("m", up(S.dossier.name), ix + 28 * k, iy + 22 * k + G.LH.xs * 1.3 + G.LH.xl * 1.05, iw * 0.6, C.gray, a)
+
+	-- тело
+	local bw = math.min(iw * 0.6, ih * 1.05)
+	local bh = bw / 2
+	local bx = ix + (iw - bw) / 2
+	local by = iy + ih * 0.22
+	local cxm, cym = bx + bw / 2, by + bh / 2
+	for i = 0, 2 do
+		local ph = (t * 0.42 + i / 3) % 1
+		local s = (0.35 + 0.95 * ph) * bw
+		g.tex("ring", cxm - s / 2, cym - s / 2, s, s, C.orange, a * (1 - ph) * 0.35)
+	end
+	g.tex("body", bx, by, bw, bh, C.body, a * 0.95)
+	-- проход сканера: подсвеченная часть тела слева от луча
+	local pass = 2.1
+	local f = (t / pass) % 1
+	g.tex("body", bx, by, bw * f, bh, C.lit, a * 0.75, { 256, 0, 256 + 256 * f, 128 })
+	local bmw = 54 * k
+	g.tex("beam", bx + bw * f - bmw / 2, by - bh * 0.18, bmw, bh * 1.36, C.orange, a)
+	g.rect(bx, by + bh * 1.2, bw, math.max(1, k), C.dim, a * 0.5)
+
+	-- находки
+	local found = 0
+	for ci, c in ipairs(L.CATS) do
+		local rt = S.reveal_t[ci]
+		if rt and t >= rt then
+			found = found + S.by_cat[c.id].count
+			local hp = HOT[c.id] or { 0.5, 0.5 }
+			local px, py = bx + bw * hp[1], by + bh * hp[2]
+			local age = t - rt
+			local pulse = 0.5 + 0.5 * math.sin(t * 6 + ci)
+			local s = (18 + 5 * pulse) * k
+			g.tex("disc", px - s / 2, py - s / 2, s, s, C.orange, a)
+			local rs = (22 + 80 * g.clamp(age / 0.9, 0, 1)) * k
+			g.tex("ring", px - rs / 2, py - rs / 2, rs, rs, C.orange, a * (1 - g.clamp(age / 0.9, 0, 1)))
+			g.text("xs", c.n .. "  x" .. S.by_cat[c.id].count, px + 14 * k, py - G.LH.xs * 1.7, 140 * k, C.white, a * g.clamp(age / 0.3, 0, 1))
+		end
+	end
+
+	-- счётчик найденного
+	g.text("xs", up(U("найдено предметов")), ix, iy + 22 * k, iw - 28 * k, C.gray, a, 1)
+	g.text("xxl", tostring(found), ix, iy + 22 * k + G.LH.xs * 1.2, iw - 28 * k, C.orange, a, 1)
+
+	-- журнал
+	local ly = by + bh * 1.2 + 34 * k
+	local shown = {}
+	for _, e in ipairs(S.events) do
+		if e.t <= t then shown[#shown + 1] = e end
+	end
+	local rows = math.max(3, math.min(6, math.floor((iy + ih - 120 * k - ly) / (G.LH.s * 1.3))))
+	for i = math.max(1, #shown - rows + 1), #shown do
+		local e = shown[i]
+		local age = t - e.t
+		local fa = g.clamp(age / 0.2, 0, 1)
+		local pos = i - math.max(1, #shown - rows + 1)
+		local col = e.hot and C.orange or C.gray
+		local la = a * fa * (0.45 + 0.55 * (pos + 1) / rows)
+		local txt = e.text
+		if age < 0.45 then txt = txt:sub(1, math.max(1, math.floor(#txt * age / 0.45))) end
+		g.text("s", "> " .. txt, ix + 28 * k, ly + pos * G.LH.s * 1.3, iw * 0.7, col, la)
+	end
+
+	-- прогресс
+	local prog = g.clamp(t / S.dur, 0, 1)
+	local py = iy + ih - 76 * k
+	g.text("xs", up(U("прогресс обыска")), ix + 28 * k, py - G.LH.xs * 1.4, iw, C.gray, a)
+	g.text("xs", string.format("%d%%", math.floor(prog * 100)), ix, py - G.LH.xs * 1.4, iw - 28 * k, C.orange, a, 1)
+	local bwid = iw - 56 * k
+	g.frame(ix + 28 * k, py, bwid, 22 * k, C.cream, a * 0.8)
+	g.rect(ix + 32 * k, py + 4 * k, (bwid - 8 * k) * prog, 14 * k, C.orange, a)
+	local sh = math.floor(t * 18) % 16
+	g.tex("hatch", ix + 32 * k, py + 4 * k, (bwid - 8 * k) * prog, 14 * k, C.ink, a * 0.35, { 256 + sh, 128, 256 + sh + math.max(16, math.min(112, math.floor((bwid - 8 * k) * prog / k))), 192 })
+	if L.CFG.allow_skip then
+		g.text("xs", up(U("пробел / клик - пропустить")), ix, iy + ih - 34 * k, iw - 28 * k, C.dim, a * (0.5 + 0.5 * math.sin(t * 5)), 1)
+	end
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Карточки категорий
+-- ------------------------------------------------------------------------------------------
+local function card_progress(i, now)
+	if S.phase == "search" then return 0 end
+	return g.clamp((now - S.deal_t0 - (i - 1) * 0.1) / 0.55, 0, 1)
+end
+
+-- ZLPATCH:cards  (v2: фото-карточки без лишней статистики)
+-- Фото лежат в textures\ui\ui_zl_cat_<id>.dds (weapon, ammo, gear, meds, food, art, tools, docs, misc)
+local CARD_PHOTO = "ui\\ui_zl_cat_"
+
+local function draw_card(R, i, now)
+	local cat = L.CATS[i]
+	local p = card_progress(i, now)
+	if p <= 0 then return end
+	if not S.card_snd then S.card_snd = {} end
+	if not S.card_snd[i] then S.card_snd[i] = true; play("tick") end
+	local k = R.k
+	local e = g.ease_out(p)
+	local a = 255 * e
+	local x, y, w, h = card_rect(R, i)
+	y = y + (1 - e) * 80 * k
+	local b = S.by_cat[cat.id]
+	local empty = b.count == 0
+	local ready = p >= 0.9
+
+	local hv = g.hover(x, y, w, h, "card" .. i, (ready and not empty) and function() open_detail(i, x, y, w, h) end or nil)
+	if empty then hv = 0 end
+	local lift = hv * 7 * k
+	y = y - lift
+
+	-- ровная светлая рамка; при наведении подсвечивается оранжевым
+	local frame_col = empty and C.cream_dim or g.mix(C.cream, C.orange, hv)
+	g.torn(x, y, w, h, 100 + i, frame_col, a, C.bg)
+	local ins = 13 * k
+	local ix, iy, iw, ih = x + ins, y + ins, w - 2 * ins, h - 2 * ins
+	g.rect(ix, iy, iw, ih, C.black, a)
+
+	-- фото категории (чёрно-белое, затемнение к тексту запечено в текстуру)
+	local tone = empty and 78 or (178 + 77 * hv)
+	g.portrait(CARD_PHOTO .. cat.id, ix, iy, iw, ih, a, { tone, tone, tone })
+
+	-- счётчик: единственная цифра на карточке
+	local cnt_p = g.clamp((now - S.deal_t0 - (i - 1) * 0.1 - 0.25) / 0.55, 0, 1)
+	local shown = math.floor(b.count * g.ease_out(cnt_p) + 0.0001)
+	if cnt_p < 1 then shown = math.min(b.count, shown) end
+
+	local pad = 20 * k
+	g.text("xxl", tostring(shown), ix + iw * 0.45, iy + ih - pad - G.LH.xxl * 1.05, iw * 0.55 - pad, empty and C.gray or C.orange, a * (empty and 0.55 or 0.95), 1)
+
+	-- заголовок и описание
+	local title = up(U(cat.title))
+	local tsz = "xl"
+	if g.text_w("xl", title) > iw - 2 * pad then tsz = "l" end
+	local ty = iy + 16 * k
+	g.text(tsz, title, ix + pad, ty, iw - 2 * pad, empty and C.gray or C.white, a)
+	local dy = ty + G.LH[tsz] * 1.15
+	g.wrap(U(cat.desc), ix + pad, dy, iw - 2 * pad, G.LH.xs * 3.4, empty and C.gray or C.cream, a * (empty and 0.7 or 0.92))
+
+	if not empty and hv > 0.02 then
+		g.text("xs", up(U("открыть  >")), ix + pad, iy + ih - 12 * k - G.LH.xs, iw * 0.5, C.orange, a * hv)
+	end
+
+	-- вспышка при появлении
+	local fl = 1 - g.clamp((now - S.deal_t0 - (i - 1) * 0.1 - 0.45) / 0.35, 0, 1)
+	if fl > 0 and p > 0.4 then
+		g.set_layer(3)
+		g.rect(x, y, w, h, C.cream_hi, a * fl * 0.45)
+		g.set_layer(1)
+	end
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Окно предметов категории
+-- ------------------------------------------------------------------------------------------
+local function draw_detail(R, now)
+	local d = S.detail
+	local k = R.k
+	local cat = d.cat
+	local b = S.by_cat[cat.id]
+
+	local p
+	if d.closing then
+		p = 1 - g.ease_in_out((now - d.tc) / 0.24)
+		if now - d.tc >= 0.24 then S.detail = nil; return end
+	else
+		p = g.ease_out((now - d.t0) / 0.36)
+	end
+
+	g.set_layer(2)
+	G.modal = false
+	g.rect(0, 0, R.W, R.H, C.black, 215 * p)
+	if not d.closing then g.hit(0, 0, R.W, R.H, "backdrop", close_detail) end
+
+	local fw = math.min(1180 * k, R.W - 2 * R.M)
+	local fh = math.min(820 * k, R.H - 2 * R.M)
+	local fx, fy = (R.W - fw) / 2, (R.H - fh) / 2
+	local f = d.from
+	local x = g.lerp(f[1], fx, p)
+	local y = g.lerp(f[2], fy, p)
+	local w = g.lerp(f[3], fw, p)
+	local h = g.lerp(f[4], fh, p)
+	g.torn(x, y, w, h, 200 + d.idx, C.cream, 255, C.bg)
+	local ins = 14 * k
+	g.rect(x + ins, y + ins, w - 2 * ins, h - 2 * ins, C.black, 255)
+
+	local ca = 255 * g.clamp((p - 0.6) / 0.4, 0, 1)
+	if ca <= 1 then return end
+	local pad = 30 * k
+	local ix, iy, iw, ih = x + ins + pad, y + ins + 24 * k, w - 2 * (ins + pad), h - 2 * ins - 40 * k
+
+	-- шапка
+	g.text("xs", up(U("категория ")) .. cat.n .. "  " .. DOT .. "  " .. U(cat.sub), ix, iy, iw, C.orange, ca)
+	local title = up(U(cat.title))
+	g.text("xl", title, ix, iy + G.LH.xs * 1.4, iw * 0.55, C.white, ca)
+	local bw2, bh2 = 190 * k, 44 * k
+	button(ix + iw - bw2, iy - 4 * k, bw2, bh2, up(U("Назад · Esc")), "d_back", close_detail, ca)
+	button(ix + iw - 2 * bw2 - 14 * k, iy - 4 * k, bw2, bh2, up(U("Взять всё")), "d_all", function() take_cat(cat.id) end, ca, true)
+	local sy2 = iy + G.LH.xs * 1.4 + G.LH.xl * 1.15
+	g.text("s", string.format(up(U("предметов: %d")) .. "   " .. DOT .. "   " .. U("ВЕС: %.1f КГ") .. "   " .. DOT .. "   " .. up(U("оценка: ")) .. "%s", b.count, b.weight, L.money_str(b.value)), ix, sy2, iw, C.orange, ca)
+	local ly = sy2 + G.LH.s * 1.6
+	g.rect(ix, ly - 8 * k, iw, math.max(1, k), C.dim, ca)
+
+	-- список
+	local rowh = 88 * k
+	local area_h = iy + ih - ly - 6 * k
+	local vis = math.max(1, math.floor(area_h / rowh))
+	local list = {}
+	for _, it in ipairs(b.list) do
+		if (not it.taken) or (it.taken_at and now - it.taken_at < 0.28) then list[#list + 1] = it end
+	end
+	-- чистим окончательно забранные
+	local clean = {}
+	for _, it in ipairs(b.list) do
+		if not (it.taken and it.taken_at and now - it.taken_at >= 0.28) then clean[#clean + 1] = it end
+	end
+	b.list = clean
+
+	local maxs = math.max(0, #list - vis)
+	if d.scroll > maxs then d.scroll = maxs end
+	if #list == 0 then
+		g.text("l", up(U("Здесь больше ничего нет")), ix, ly + area_h / 2 - G.LH.l, iw, C.gray, ca, 2)
+		return
+	end
+	local sbw = 8 * k
+	local rw = iw - sbw - 14 * k
+	for vi = 1, vis do
+		local it = list[d.scroll + vi]
+		if not it then break end
+		local ry = ly + (vi - 1) * rowh
+		local appear = g.clamp((now - d.t0 - 0.30 - (vi - 1) * 0.045) / 0.22, 0, 1)
+		local ta = 0
+		local xo = 0
+		if it.taken and it.taken_at then
+			ta = g.clamp((now - it.taken_at) / 0.26, 0, 1)
+			if now < it.taken_at then ta = 0 end
+		end
+		local ra = ca * appear * (1 - ta)
+		xo = ta * 120 * k + (1 - g.ease_out(appear)) * 30 * k
+		if ra > 2 then
+			local rx = ix + xo
+			local clickable = (not it.taken) and (not d.closing)
+			local hv = g.hover(ix, ry, rw, rowh - 6 * k, "row" .. it.id, clickable and function()
+				if take_one(it, 0) then
+					recount()
+					toast(U("Взято: ") .. it.name)
+				end
+			end or nil)
+			g.rect(rx, ry, rw, rowh - 6 * k, hv > 0.01 and C.orange_dim or { 16, 16, 15 }, ra * (0.28 + 0.5 * hv))
+			g.frame(rx, ry, rw, rowh - 6 * k, g.mix(C.dim, C.orange, hv), ra * 0.8, math.max(1, k))
+			-- иконка
+			local ib = rowh - 18 * k
+			local iw2 = 160 * k
+			g.rect(rx + 8 * k, ry + 6 * k, iw2, ib, { 24, 24, 22 }, ra)
+			g.icon(it.sec, rx + 14 * k, ry + 10 * k, iw2 - 12 * k, ib - 8 * k, ra)
+			-- имя / описание
+			local tx = rx + iw2 + 26 * k
+			local tw = rw - iw2 - 26 * k - 470 * k
+			g.text("m", g.fit("m", it.name, tw), tx, ry + 12 * k, tw, C.white, ra)
+			local sub = string.format("%.2f " .. U("кг"), it.weight)
+			if it.count then sub = sub .. "   " .. DOT .. "   " .. it.count .. " " .. U("шт.") end
+			g.text("xs", sub, tx, ry + 12 * k + G.LH.m * 1.15, tw, C.gray, ra)
+			-- состояние
+			local cx0 = rx + rw - 460 * k
+			if it.worn then
+				g.text("xs", up(U("состояние")), cx0, ry + 12 * k, 130 * k, C.gray, ra)
+				local bwc = 130 * k
+				g.rect(cx0, ry + 12 * k + G.LH.xs * 1.4, bwc, 8 * k, { 40, 40, 36 }, ra)
+				local cc = it.cond > 0.66 and C.green or (it.cond > 0.33 and C.yellow or C.red)
+				g.rect(cx0, ry + 12 * k + G.LH.xs * 1.4, bwc * it.cond, 8 * k, cc, ra)
+				g.text("xs", string.format("%d%%", math.floor(it.cond * 100 + 0.5)), cx0, ry + 12 * k + G.LH.xs * 2.7, bwc, cc, ra)
+			end
+			g.text("xs", up(U("оценка")), cx0 + 160 * k, ry + 12 * k, 140 * k, C.gray, ra)
+			g.text("m", L.money_str(it.value), cx0 + 160 * k, ry + 12 * k + G.LH.xs * 1.3, 150 * k, C.orange, ra)
+			-- кнопка
+			local bx2, bw3 = rx + rw - 140 * k, 126 * k
+			g.torn(bx2, ry + (rowh - 6 * k - 42 * k) / 2, bw3, 42 * k, it.id, g.mix(C.cream, C.orange, hv), ra, C.bg, 2)
+			g.text("s", up(U("взять")), bx2, ry + (rowh - 6 * k - G.LH.s) / 2, bw3, C.ink, ra, 2)
+		end
+	end
+	-- полоса прокрутки
+	if #list > vis then
+		local th2 = vis * rowh
+		g.rect(ix + iw - sbw, ly, sbw, th2, { 30, 30, 28 }, ca)
+		local thumb = math.max(30 * k, th2 * vis / #list)
+		local ty = ly + (th2 - thumb) * (d.scroll / maxs)
+		g.rect(ix + iw - sbw, ty, sbw, thumb, C.orange, ca)
+		g.text("xs", string.format("%d-%d / %d", d.scroll + 1, math.min(#list, d.scroll + vis), #list), ix, iy + ih - G.LH.xs * 1.5, iw, C.dim, ca, 1)
+	end
+end
+
+local function draw_toast(R, now)
+	local t = S.toast
+	if not t then return end
+	local age = now - t.t
+	if age > 2.2 then S.toast = nil; return end
+	local a = 255 * g.clamp(math.min(age / 0.2, (2.2 - age) / 0.4), 0, 1)
+	g.set_layer(3)
+	local k = R.k
+	local w = g.text_w("m", t.text) + 56 * k
+	local x = (R.W - w) / 2
+	local y = R.H - R.M - 74 * k - (1 - g.ease_out(age / 0.2)) * -20 * k
+	g.torn(x, y, w, 44 * k, 77, C.cream, a, C.bg, 2)
+	g.text("m", t.text, x, y + (44 * k - G.LH.m) / 2, w, C.ink, a, 2)
+	g.set_layer(1)
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Кадр
+-- ------------------------------------------------------------------------------------------
+local function frame()
+	g.begin_frame()
+	local now = G.now
+	local R = layout()
+	local t = now - S.t0
+
+	if S.phase == "search" and t >= S.dur then
+		S.phase = "deal"
+		S.deal_t0 = now
+	end
+	if S.phase == "deal" and not S.deal_init then
+		S.deal_init = true
+		S.deal_t0 = S.deal_t0 or now
+		S.dossier_t0 = now + 0.1
+	end
+	if S.phase == "deal" and now - S.deal_t0 > 1.6 then S.phase = "hub" end
+
+	G.modal = S.detail ~= nil and not S.detail.closing
+	if S.detail and S.detail.closing then G.modal = false end
+	if S.detail then G.modal = true end
+
+	-- слой 1: фон, шапка, досье, карточки
+	g.set_layer(1)
+	draw_background(R)
+	local ui_a = (S.phase == "search") and 255 * g.clamp(t / 0.4, 0, 1) or 255
+	draw_header(R, ui_a)
+	if S.phase == "search" then
+		S.dossier_t0 = S.dossier_t0 or (S.t0 + 99999)
+		draw_dossier(R, ui_a * 0.55)
+		local fade = 1
+		draw_search(R, 255 * g.clamp(t / 0.35, 0, 1) * fade, t)
+	else
+		draw_dossier(R, 255)
+		if S.phase == "deal" then
+			local fo = 1 - g.clamp((now - S.deal_t0) / 0.35, 0, 1)
+			if fo > 0 then draw_search(R, 255 * fo, S.dur) end
+		end
+		for i = 1, #L.CATS do draw_card(R, i, now) end
+	end
+
+	-- слой 2: окно предметов
+	if S.detail then
+		draw_detail(R, now)
+	end
+	G.modal = false
+
+	draw_toast(R, now)
+
+	-- вход: затемнение
+	local fin = 1 - g.clamp(t / 0.35, 0, 1)
+	if fin > 0 then
+		g.set_layer(3)
+		g.rect(0, 0, R.W, R.H, C.black, 255 * fin)
+	end
+	g.end_frame()
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Окно (CUIScriptWnd)
+-- ------------------------------------------------------------------------------------------
+class "UIZLLoot" (CUIScriptWnd)
+
+function UIZLLoot:__init() super()
+	self:SetWndRect(Frect():set(0, 0, 1024, 768))
+	self.xml = CScriptXmlInit()
+	self.xml:ParseFile("ui_zl_loot.xml")
+	g.init(self, self.xml)
+end
+
+function UIZLLoot:__finalize() end
+
+function UIZLLoot:Close()
+	close()
+end
+
+function UIZLLoot:Update()
+	CUIScriptWnd.Update(self)
+	if not S then return end
+	if not self:IsShown() then
+		close()
+		return
+	end
+	local ok, err = pcall(frame)
+	if not ok then
+		printf("[zl_corpse_loot_ui] frame error: %s", tostring(err))
+		close()
+		return
+	end
+	-- контроль: игрок жив, труп на месте
+	if G.now - S.check_t > 0.5 then
+		S.check_t = G.now
+		if not (db.actor and db.actor:alive()) or not level.object_by_id(S.npc_id) then
+			close()
+		end
+	end
+end
+
+function UIZLLoot:OnKeyboard(dik, action)
+	CUIScriptWnd.OnKeyboard(self, dik, action)
+	if not S then return true end
+	local ok, res = pcall(function()
+		local K = DIK_keys
+		local press = (action == ui_events.WINDOW_KEY_PRESSED)
+		if dik == K.MOUSE_1 then
+			if press then
+				if S.phase == "search" and L.CFG.allow_skip then skip_search() else g.click() end
+			end
+			return true
+		end
+		if dik == K.MOUSE_2 or dik == K.MOUSE_3 then
+			if press and S.detail then close_detail() end
+			return true
+		end
+		if not press then return true end
+		if dik == K.DIK_ESCAPE then
+			if S.detail then close_detail() else close() end
+		elseif dik == K.DIK_SPACE or dik == K.DIK_RETURN or dik == K.DIK_NUMPADENTER then
+			if S.phase == "search" then
+				if L.CFG.allow_skip then skip_search() end
+			elseif S.detail and not S.detail.closing then
+				take_cat(S.detail.cat.id)
+			end
+		elseif dik == K.DIK_1 then set_tab(1)
+		elseif dik == K.DIK_2 then set_tab(2)
+		elseif dik == K.DIK_3 then set_tab(3)
+		elseif dik == K.DIK_UP then if S.detail then S.detail.scroll = math.max(0, S.detail.scroll - 1) end
+		elseif dik == K.DIK_DOWN then if S.detail then S.detail.scroll = S.detail.scroll + 1 end
+		elseif dik == K.DIK_PRIOR then if S.detail then S.detail.scroll = math.max(0, S.detail.scroll - 5) end
+		elseif dik == K.DIK_NEXT then if S.detail then S.detail.scroll = S.detail.scroll + 5 end
+		else
+			local bind = dik_to_bind(dik)
+			if (bind == key_bindings.kUSE or bind == key_bindings.kINVENTORY) and time_global() - S.open_ms > 350 then
+				if S.detail then close_detail() else close() end
+			end
+		end
+		return true
+	end)
+	if not ok then
+		printf("[zl_corpse_loot_ui] key error: %s", tostring(res))
+		return true
+	end
+	return res
+end
