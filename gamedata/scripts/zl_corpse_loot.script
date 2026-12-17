@@ -1,0 +1,585 @@
+--[[
+	ZL Corpse Loot  |  S.T.A.L.K.E.R. Anomaly 1.5.x  (X-Ray 1.6, LuaJIT)
+	-------------------------------------------------------------------
+	Ядро мода: перехват обыска трупа NPC, категории предметов, сбор данных, утилиты.
+	  * zl_corpse_loot.script          - (этот файл) перехват, категории, утилиты, передача предметов
+	  * zl_corpse_dossier.script       - как погиб NPC, архив дел, засекреченная цепочка, досье
+	  * zl_corpse_loot_ui.script       - полноэкранное окно: обыск, карточки категорий, окно предметов
+
+	Как это работает (без правки движка и без правки чужих скриптов):
+	  1. Движок (CUIGameSP::StartCarBody) перед открытием ванильного окна вызывает
+	     actor_menu_inventory.CUIActorMenu_OnMode_DeadBodySearch -> callback "ActorMenu_on_before_init_mode".
+	     Мы ставим flags.ret = true -> ванильное окно не открывается, открывается наше.
+	  2. Если в сборке включён ui_inventory.script (замена инвентаря), его start() тоже перехватывается
+	     (monkey patch на actor_on_first_update), чтобы окна не открывались одновременно.
+	  3. Контейнеры (inventory_box), мутанты и живые NPC НЕ затрагиваются - только трупы сталкеров.
+
+	Файлы скриптов в UTF-8. Все русские литералы проходят через u8() -> CP1251 прямо во время игры.
+]]
+
+-- ------------------------------------------------------------------------------------------
+-- Настройки (при желании выносятся в MCM)
+-- ------------------------------------------------------------------------------------------
+CFG = {
+	enabled         = true,   -- false = вернуть ванильный обыск
+	search_base     = 2.2,    -- базовое время анимации обыска (сек)
+	search_per_cat  = 0.55,   -- + на каждую категорию карточек
+	search_per_item = 0.06,   -- + на каждый предмет
+	search_max      = 8.0,    -- верхний предел
+	allow_skip      = true,   -- пропуск анимации кликом / Пробелом
+	bg_texture      = "ui\\ui_zl_bg_2",  -- ZLPATCH2: единственный фон (выбор убран)
+	panel_alpha     = 0.78,   -- ZLPATCH2: прозрачность панелей (1 = непрозрачные)
+	reward_enabled  = true,   -- награда за полностью раскрытое дело
+	reward_base     = 1500,   -- RU за раскрытое дело (умножается на ранг NPC)
+	tip_icon        = "ico_wpn_kit",
+}
+
+-- ------------------------------------------------------------------------------------------
+-- UTF-8 -> CP1251 (скрипты хранятся в UTF-8, шрифты игры - CP1251)
+-- ------------------------------------------------------------------------------------------
+local U8C = {}
+function u8(s)
+	if not s then return "" end
+	local cached = U8C[s]
+	if cached then return cached end
+	if not s:find("[\194-\244]") then
+		U8C[s] = s
+		return s
+	end
+	local out, i, n = {}, 1, #s
+	while i <= n do
+		local b = s:byte(i)
+		local c2 = s:byte(i + 1)
+		if b < 128 then
+			out[#out + 1] = string.char(b)
+			i = i + 1
+		elseif b == 208 and c2 then
+			if c2 == 129 then out[#out + 1] = "\168"
+			elseif c2 >= 144 and c2 <= 191 then out[#out + 1] = string.char(c2 + 48)
+			else out[#out + 1] = "?" end
+			i = i + 2
+		elseif b == 209 and c2 then
+			if c2 >= 128 and c2 <= 143 then out[#out + 1] = string.char(c2 + 112)
+			elseif c2 == 145 then out[#out + 1] = "\184"
+			else out[#out + 1] = "?" end
+			i = i + 2
+		elseif b == 194 and c2 then
+			if c2 == 171 or c2 == 187 or c2 == 183 or c2 == 176 then out[#out + 1] = string.char(c2)
+			elseif c2 == 160 then out[#out + 1] = " "
+			else out[#out + 1] = "?" end
+			i = i + 2
+		elseif b == 195 and c2 then
+			out[#out + 1] = (c2 == 151) and "x" or "?"
+			i = i + 2
+		elseif b == 226 and c2 and s:byte(i + 2) then
+			local c3 = s:byte(i + 2)
+			if c2 == 128 and (c3 == 147 or c3 == 148 or c3 == 145) then out[#out + 1] = "-"
+			elseif c2 == 128 and c3 == 162 then out[#out + 1] = "\149"
+			elseif c2 == 128 and c3 == 166 then out[#out + 1] = "..."
+			elseif c2 == 128 and (c3 == 156 or c3 == 157) then out[#out + 1] = "\""
+			elseif c2 == 128 and (c3 == 152 or c3 == 153) then out[#out + 1] = "'"
+			elseif c2 == 128 and c3 == 186 then out[#out + 1] = ">"
+			elseif c2 == 132 and c3 == 150 then out[#out + 1] = "\185"
+			elseif c2 == 137 and c3 == 136 then out[#out + 1] = "~"
+			elseif c2 == 134 and c3 == 146 then out[#out + 1] = ">"
+			elseif c2 == 134 and c3 == 144 then out[#out + 1] = "<"
+			elseif c2 == 150 then out[#out + 1] = "#"
+			elseif c2 == 156 and c3 == 147 then out[#out + 1] = "+"
+			else out[#out + 1] = "?" end
+			i = i + 3
+		else
+			out[#out + 1] = "?"
+			i = i + 1
+		end
+	end
+	local res = table.concat(out)
+	U8C[s] = res
+	return res
+end
+
+-- верхний регистр для CP1251
+function up(s)
+	local r = s:upper():gsub("[\224-\255\184]", function(c)
+		local b = c:byte()
+		return string.char(b == 184 and 168 or b - 32)
+	end)
+	-- FIX: upper() превращает спецификаторы формата (%d, %s, %.1f) в %D, %S и т.п.,
+	-- из-за чего string.format падал: invalid option '%D' to 'format'. Возвращаем их в нижний регистр.
+	r = r:gsub("%%([%-%+#0]*%d*%.?%d*)([A-Z])", function(flags, c)
+		return "%" .. flags .. c:lower()
+	end)
+	return r
+end
+
+function money_str(v)
+	local n = math.floor((v or 0) + 0.5)
+	local s = tostring(math.abs(n))
+	local out = s:reverse():gsub("(%d%d%d)", "%1 "):reverse():gsub("^%s+", "")
+	return (n < 0 and "-" or "") .. out .. " RU"
+end
+
+function seeded(id, salt)
+	-- детерминированный псевдослучайный генератор по id NPC: каждый труп всегда "помнит" одно и то же
+	local x = ((id or 1) * 73856093 + (salt or 0) * 19349663 + 83492791) % 2147483647
+	x = (x * 1103515245 + 12345) % 2147483647
+	return function(a, b)
+		x = (x * 1103515245 + 12345) % 2147483647
+		local r = (x % 100000) / 100000
+		if a and b then return a + math.floor(r * (b - a + 1)) end
+		if a then return 1 + math.floor(r * a) end
+		return r
+	end
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Категории (девять карточек)
+-- ------------------------------------------------------------------------------------------
+CATS = {
+	{ id = "weapon", n = "01", title = "Оружие",          sub = "СТВОЛЫ, КЛИНКИ, ОБВЕСЫ",
+	  desc = "Всё, что стреляет, режет или крепится к стволу. Осмотри состояние перед тем как брать.", accent = { 232, 124, 28 } },
+	{ id = "ammo",   n = "02", title = "Боезапас",        sub = "ПАТРОНЫ И ГРАНАТЫ",
+	  desc = "Коробки патронов, гранаты, взрывчатка и болты. Чужой калибр тоже пригодится на продажу.", accent = { 232, 124, 28 } },
+	{ id = "gear",   n = "03", title = "Броня и рюкзаки", sub = "ЗАЩИТА И СНАРЯЖЕНИЕ",
+	  desc = "Комбинезоны, шлемы, рюкзаки и пояса. Износ определяет цену и защиту.", accent = { 232, 124, 28 } },
+	{ id = "meds",   n = "04", title = "Медицина",        sub = "АПТЕЧКИ И ПРЕПАРАТЫ",
+	  desc = "Аптечки, бинты, антирады и стимуляторы. Чужая аптечка иногда спасает жизнь.", accent = { 232, 124, 28 } },
+	{ id = "food",   n = "05", title = "Провиант",        sub = "ЕДА И НАПИТКИ",
+	  desc = "Тушёнка, хлеб, водка, энергетики. В Зоне голодный сталкер - мёртвый сталкер.", accent = { 232, 124, 28 } },
+	{ id = "art",    n = "06", title = "Артефакты",       sub = "ДОБЫЧА ИЗ АНОМАЛИЙ",
+	  desc = "Контейнеры и артефакты. Проверь радиацию до того как прятать в рюкзак.", accent = { 232, 124, 28 } },
+	{ id = "tools",  n = "07", title = "Приборы", sub = "ДЕТЕКТОРЫ, НАБОРЫ, ЗАПЧАСТИ",
+	  desc = "Детекторы, ремкомплекты, инструменты и детали для мастеров.", accent = { 232, 124, 28 } },
+	{ id = "docs",   n = "08", title = "Документы и связь", sub = "КПК, ЗАПИСКИ, ДЕНЬГИ",
+	  desc = "Бумаги, рецепты, карты, КПК и наличные. Именно здесь лежат ключи к досье.", accent = { 232, 124, 28 } },
+	{ id = "misc",   n = "09", title = "Прочее",          sub = "ХЛАМ И ТРОФЕИ",
+	  desc = "Всё остальное: мутантные части, мелочёвка и то, что не поддаётся классификации.", accent = { 232, 124, 28 } },
+}
+CAT_INDEX = {}
+for i, c in ipairs(CATS) do CAT_INDEX[c.id] = i end
+
+local function sys_str(sec, key)
+	if not ini_sys:section_exist(sec) then return nil end
+	if not ini_sys:line_exist(sec, key) then return nil end
+	return ini_sys:r_string(sec, key)
+end
+
+local function in_itm(typ, sec)
+	local ok, v = pcall(function() return IsItem(typ, sec) end)
+	return ok and v or false
+end
+
+local KIND_CAT = {
+	i_medical = "meds",
+	i_food = "food", i_drink = "food", i_mutant_cooked = "food",
+	i_arty = "art", i_arty_junk = "art", i_arty_cont = "art",
+	i_backpack = "gear", i_mutant_belt = "gear",
+	i_attach = "weapon",
+	i_device = "tools", i_tool = "tools", i_kit = "tools", i_repair = "tools", i_part = "tools", i_upgrade = "tools",
+	i_letter = "docs", i_quest = "docs",
+}
+
+function categorize(obj)
+	local sec = obj:section()
+	local cls = obj:clsid()
+	local kind = sys_str(sec, "kind") or ""
+
+	if IsWeapon(nil, cls) then return "weapon" end
+	if IsAmmo(nil, cls) or IsGrenade(nil, cls) or IsExplosive(nil, cls) or IsBolt(nil, cls) or in_itm("ammo", sec) then return "ammo" end
+	if IsOutfit(nil, cls) or IsHeadgear(nil, cls) or in_itm("backpack", sec) or in_itm("outfit", sec) or in_itm("helmet", sec) then return "gear" end
+	if IsArtefact(nil, cls) then return "art" end
+	if in_itm("sil", sec) or in_itm("scope", sec) or in_itm("gl", sec) then return "weapon" end
+	if in_itm("money", sec) or in_itm("letter", sec) or in_itm("recipe", sec) or in_itm("map", sec) or sec:find("pda") or sec:find("^document") or sec:find("^notebook") then
+		return "docs"
+	end
+	local c = KIND_CAT[kind]
+	if c then return c end
+	if in_itm("eatable", sec) then return "food" end
+	if in_itm("device", sec) or in_itm("repair", sec) or in_itm("craft", sec) or in_itm("disassemble", sec) or in_itm("cook", sec) then return "tools" end
+	return "misc"
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Информация о предмете и иконки
+-- ------------------------------------------------------------------------------------------
+local ICON_CACHE = {}
+function icon_rect(sec)
+	local cached = ICON_CACHE[sec]
+	if cached ~= nil then return cached end
+	if not ini_sys:section_exist(sec) then
+		ICON_CACHE[sec] = false
+		return false
+	end
+	local texture = sys_str(sec, "icons_texture")
+	local gx, gy = ini_sys:r_float_ex(sec, "inv_grid_x"), ini_sys:r_float_ex(sec, "inv_grid_y")
+	local gw, gh = ini_sys:r_float_ex(sec, "inv_grid_width") or 1, ini_sys:r_float_ex(sec, "inv_grid_height") or 1
+	if not (gx and gy) then
+		local parent = sys_str(sec, "parent_section")
+		if parent and ini_sys:section_exist(parent) then
+			texture = texture or sys_str(parent, "icons_texture")
+			gx, gy = ini_sys:r_float_ex(parent, "inv_grid_x"), ini_sys:r_float_ex(parent, "inv_grid_y")
+			gw, gh = ini_sys:r_float_ex(parent, "inv_grid_width") or gw, ini_sys:r_float_ex(parent, "inv_grid_height") or gh
+		end
+	end
+	if not (gx and gy) then
+		ICON_CACHE[sec] = false
+		return false
+	end
+	texture = (texture or "ui\\ui_icon_equipment"):gsub("%.dds$", "")
+	local r = { tex = texture, x = gx * 50, y = gy * 50, w = gw * 50, h = gh * 50 }
+	ICON_CACHE[sec] = r
+	return r
+end
+
+local function safe(fn, default)
+	local ok, v = pcall(fn)
+	if ok and v ~= nil then return v end
+	return default
+end
+
+function item_info(obj, cat)
+	local sec = obj:section()
+	local nm = sys_str(sec, "inv_name")
+	local name = nm and game.translate_string(nm) or sec
+	local cond = safe(function() return obj:condition() end, 1)
+	local weight = safe(function() return obj:weight() end, 0)
+	local cost = safe(function() return obj:cost() end, 0)
+	local cnt
+	if cat == "ammo" and IsAmmo(obj) then
+		cnt = safe(function() return obj:ammo_get_count() end, nil)
+	else
+		local uses = safe(function() return obj:get_remaining_uses() end, nil)
+		local max_uses = safe(function() return obj.get_max_uses and obj:get_max_uses() end, nil)
+		if uses and max_uses and max_uses > 1 then cnt = uses end
+	end
+	local worn = (cat == "weapon" or cat == "gear" or cat == "tools" or cat == "art")
+	local value = cost
+	if worn and cond < 1 then value = cost * (0.35 + 0.65 * cond) end
+	return {
+		obj = obj, id = obj:id(), sec = sec, name = name, cat = cat, cond = cond, weight = weight,
+		cost = cost, value = value, count = cnt, worn = worn, icon = icon_rect(sec),
+	}
+end
+
+-- ZLFIX2:collect_safe  один «битый» предмет больше не обрывает обыск и не пропадает из списка
+local function category_of(obj)
+	local ok, cat = pcall(categorize, obj)
+	if ok and CAT_INDEX[cat] then return cat end
+	return "misc"
+end
+
+local function fallback_info(obj, cat)
+	local sec = "?"
+	pcall(function() sec = obj:section() end)
+	return {
+		obj = obj, id = obj:id(), sec = sec, name = sec, cat = cat, cond = 1, weight = 0, cost = 0,
+		value = 0, count = nil, worn = false, icon = false,
+	}
+end
+
+-- стабильная сортировка (последний ключ - id) - table.sort не падает на равных элементах
+function sort_list(list)
+	table.sort(list, function(a, c)
+		if a.value ~= c.value then return a.value > c.value end
+		if a.name ~= c.name then return a.name < c.name end
+		return a.id < c.id
+	end)
+end
+
+-- Собирает всё содержимое трупа и раскладывает по категориям.
+function collect(npc)
+	local items, by_cat = {}, {}
+	for _, c in ipairs(CATS) do
+		by_cat[c.id] = { id = c.id, list = {}, count = 0, weight = 0, value = 0 }
+	end
+	local npc_id = npc:id()
+	local raw = {}
+	npc:iterate_inventory(function(owner, obj)
+		if obj then raw[#raw + 1] = obj end
+		return false
+	end, npc)
+	local seen = {}
+	for _, obj in ipairs(raw) do
+		local ok_id, id = pcall(function() return obj:id() end)
+		if ok_id and id and id ~= npc_id and not seen[id] then
+			seen[id] = true
+			local cat = category_of(obj)
+			local ok, info = pcall(item_info, obj, cat)
+			if not ok or type(info) ~= "table" then
+				info = fallback_info(obj, cat)
+			end
+			items[#items + 1] = info
+			local b = by_cat[cat]
+			b.list[#b.list + 1] = info
+			b.count = b.count + 1
+			b.weight = b.weight + (info.weight or 0)
+			b.value = b.value + (info.value or 0)
+		end
+	end
+	for _, b in pairs(by_cat) do sort_list(b.list) end
+	return items, by_cat
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Передача предмета игроку
+-- ------------------------------------------------------------------------------------------
+-- ZLFIX2:transfer_queue
+-- npc:transfer_item() в движке асинхронный: он лишь шлёт события GE_TRADE_SELL / GE_TRADE_BUY.
+-- Раньше предмет помечался «забранным» сразу и никогда не перепроверялся - при сбое он терялся.
+-- Теперь: очередь + проверка владельца (obj:parent()) + повторные попытки двумя способами
+-- (transfer_item / take_item) + бюджет отправок за кадр. Очередь живёт и после закрытия окна.
+local snd_take = nil
+local last_snd_ms = 0
+local function play_take()
+	local t = time_global()
+	if t - last_snd_ms < 90 then return end   -- не более одного звука за пачку
+	last_snd_ms = t
+	pcall(function()
+		snd_take = snd_take or sound_object([[interface\inv_ruck]])
+		snd_take:play(db.actor, 0, sound_object.s2d)
+		snd_take.volume = 1
+	end)
+end
+
+-- ZLPATCH2:queue
+-- Очередь передачи предметов v3.
+-- Причина «не всё в рюкзаке»: движок (CActor::OnEvent GE_OWNERSHIP_TAKE) вызывает inventory().Take(obj, false, strict_placement = true).
+-- Предмет из слота / с пояса NPC занимает слот / пояс игрока (оружие, броня, артефакты), SelectBestWeapon берёт ствол в руки,
+-- а предметы, которые движок отклонил (CanTakeItem), падают на землю. Теперь:
+--   1) передача идёт через transfer_item (или take_item, если NPC недоступен) с повторами;
+--   2) после появления предмета у игрока ВСЕГДА вызывается actor:move_to_ruck(item) (3 прохода - повтор безопасен: если предмет уже в рюкзаке, движок ничего не делает);
+--   3) предмет, упавший на землю, подбирается через actor:take_item().
+local QUEUE = {}
+STATS = { queued = 0, ok = 0, failed = 0, lost = 0, retries = 0, ruck = 0 }
+local SEND_BUDGET, RETRY_MS, MAX_TRIES = 8, 700, 10
+local RUCK_PASSES, RUCK_GAP_MS = 3, 250
+local warn_left = 10
+local function warn(fmt, ...)
+	if warn_left <= 0 then return end   -- защита от спама в консоль
+	warn_left = warn_left - 1
+	printf("[zl_corpse_loot] " .. fmt, ...)
+end
+
+function reset_queue()
+	QUEUE = {}
+end
+
+function pending_count()
+	return #QUEUE
+end
+
+-- где сейчас предмет: "actor" | "npc" | "free" | "other" | "gone"
+function item_location(id, npc_id)
+	local o = level.object_by_id(id)
+	if not o then return "gone", nil end
+	local p = o:parent()
+	if not p then return "free", o end
+	local pid = p:id()
+	if db.actor and pid == db.actor:id() then return "actor", o end
+	if pid == npc_id then return "npc", o end
+	return "other", o
+end
+
+local function send_transfer(q, o, loc)
+	local actor = db.actor
+	if not actor then return end
+	if loc == "free" then
+		pcall(function() actor:take_item(o) end)
+		return
+	end
+	local npc = level.object_by_id(q.npc_id)
+	if npc then
+		local ok, err = pcall(function() npc:transfer_item(o, actor) end)
+		if not ok then warn("transfer_item: %s", tostring(err)) end
+	else
+		local ok, err = pcall(function() actor:take_item(o) end)
+		if not ok then warn("take_item: %s", tostring(err)) end
+	end
+end
+
+-- принудительно в рюкзак (no-op, если предмет уже там)
+local function to_ruck(o)
+	local actor = db.actor
+	if not (actor and o) then return end
+	local ok, err = pcall(function() actor:move_to_ruck(o) end)
+	if not ok then warn("move_to_ruck: %s", tostring(err)) end
+end
+
+-- вызывается каждый кадр (actor_on_update и из окна)
+function pump()
+	if #QUEUE == 0 or not db.actor then return end
+	local now = time_global()
+	local sent = 0
+	local i = 1
+	while i <= #QUEUE do
+		local q = QUEUE[i]
+		local info = q.info
+		local loc, o = item_location(q.id, q.npc_id)
+		local finished = false
+		if loc == "actor" then
+			if not q.arrived then
+				q.arrived = true
+				q.ruck_n, q.ruck_t = 0, 0
+				info.state = "done"
+				STATS.ok = STATS.ok + 1
+			end
+			if q.ruck_n < RUCK_PASSES then
+				if q.ruck_n == 0 or (now - q.ruck_t) >= RUCK_GAP_MS then
+					to_ruck(o)
+					q.ruck_n = q.ruck_n + 1
+					q.ruck_t = now
+					STATS.ruck = STATS.ruck + 1
+				end
+			else
+				finished = true
+			end
+		elseif q.arrived then
+			finished = true   -- предмет уже был у игрока (потом его использовали / выбросили) - дело сделано
+		elseif loc == "gone" then
+			info.state = "lost"
+			STATS.lost = STATS.lost + 1
+			finished = true
+		elseif loc == "other" then
+			info.state = "failed"
+			STATS.failed = STATS.failed + 1
+			finished = true
+		elseif q.tries == 0 or (now - q.t) >= RETRY_MS then
+			if q.tries >= MAX_TRIES then
+				info.state = "failed"
+				STATS.failed = STATS.failed + 1
+				warn("не удалось забрать id=%s (%s) за %d попыток", tostring(q.id), tostring(info.sec), q.tries)
+				finished = true
+			elseif sent < SEND_BUDGET then
+				send_transfer(q, o, loc)
+				if q.tries > 0 then STATS.retries = STATS.retries + 1 end
+				q.tries = q.tries + 1
+				q.t = now
+				sent = sent + 1
+			end
+		end
+		if finished then table.remove(QUEUE, i) else i = i + 1 end
+	end
+end
+
+-- true - предмет поставлен в очередь на передачу
+function take_item(npc, info)
+	if not (npc and info) then return false end
+	if info.state == "queued" or info.state == "done" then return false end
+	local id = info.id
+	if not id and info.obj then
+		local ok, v = pcall(function() return info.obj:id() end)
+		id = ok and v or nil
+	end
+	if not id then return false end
+	info.state = "queued"
+	STATS.queued = STATS.queued + 1
+	QUEUE[#QUEUE + 1] = { id = id, npc_id = npc:id(), info = info, tries = 0, t = 0 }
+	play_take()
+	pump()
+	return true
+end
+
+-- Перенос "known_info" мёртвого NPC игроку (как в оригинальном ui_inventory)
+function transfer_known_info(npc)
+	pcall(function()
+		local custom_data = sys_str(npc:section(), "custom_data")
+		local char_ini = custom_data and ini_file(custom_data)
+		local known_info = char_ini and char_ini:r_string_ex("logic", "known_info")
+		if known_info and char_ini:section_exist(known_info) then
+			local n = char_ini:line_count(known_info)
+			for i = 0, n - 1 do
+				local _, id = char_ini:r_line(known_info, i, "", "")
+				if id and npc:has_info(id) then
+					npc:disable_info_portion(id)
+					give_info(id)
+				end
+			end
+		end
+	end)
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Перехват обыска
+-- ------------------------------------------------------------------------------------------
+function should_handle(obj)
+	if not CFG.enabled then return false end
+	if not (obj and db.actor and db.actor:alive()) then return false end
+	if IsInvbox(obj) then return false end
+	if not IsStalker(obj) then return false end
+	if obj:id() == 0 then return false end
+	if obj:alive() then return false end
+	return true
+end
+
+-- ZLFIX2:open_fallback  если наше окно не открылось - сразу открывается ванильное (труп не «блокируется»)
+function open_for(obj)
+	if not should_handle(obj) then return false end
+	local ok, res = pcall(function() return zl_corpse_loot_ui.open(obj) end)
+	if not ok then
+		printf("[zl_corpse_loot] ERROR open: %s", tostring(res))
+		pcall(function() zl_corpse_loot_ui.reset() end)
+		return false
+	end
+	return res and true or false
+end
+
+local function on_before_init_mode(mode, flags, obj)
+	if mode ~= "loot" then return end
+	if not should_handle(obj) then return end
+	if open_for(obj) then flags.ret = true end
+end
+
+local patched = false
+local function patch_ui_inventory()
+	if patched then return end
+	local ui_inv = rawget(_G, "ui_inventory")
+	if not (ui_inv and type(ui_inv.start) == "function") then return end
+	patched = true
+	local original = ui_inv.start
+	ui_inv.start = function(mode, obj, ...)
+		if mode == "loot" and should_handle(obj) and open_for(obj) then
+			return
+		end
+		return original(mode, obj, ...)
+	end
+end
+
+local function on_first_update()
+	patch_ui_inventory()
+	reset_queue()
+end
+
+-- ------------------------------------------------------------------------------------------
+-- ZLFIX2:wheel  Колесо мыши: движок вызывает _G.COnMouseWheel (MOUSE_INPUT_CALLBACKS).
+-- Возврат false = ввод поглощён (колесо не переключает оружие). Никаких AddScriptCallback /
+-- RegisterScriptCallback("on_mouse_wheel") - в axr_main такого перехвата нет, и каждый вызов
+-- печатал в консоль "![axr_main ...] callback on_mouse_wheel doesn't exist" + callstack.
+local function install_wheel()
+	if rawget(_G, "ZL_WHEEL_HOOK") then return end
+	rawset(_G, "ZL_WHEEL_HOOK", true)
+	local prev = rawget(_G, "COnMouseWheel")
+	rawset(_G, "COnMouseWheel", function(dir)
+		local ok, opened = pcall(function() return zl_corpse_loot_ui.is_open() end)
+		if ok and opened then
+			pcall(function() zl_corpse_loot_ui.on_wheel(dir) end)
+			return false
+		end
+		if prev then
+			local ok2, res = pcall(prev, dir)
+			if ok2 and res == false then return false end
+		end
+		return true
+	end)
+end
+
+local function on_actor_update()
+	pump()
+end
+
+-- ------------------------------------------------------------------------------------------
+function on_game_start()
+	install_wheel()
+	RegisterScriptCallback("ActorMenu_on_before_init_mode", on_before_init_mode)
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+	RegisterScriptCallback("actor_on_update", on_actor_update)
+	-- zl_corpse_dossier.script и zl_corpse_loot_ui.script регистрируют свои callback'и в собственных on_game_start
+end
