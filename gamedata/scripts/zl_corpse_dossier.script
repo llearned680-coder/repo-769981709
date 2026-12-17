@@ -1,0 +1,586 @@
+--[[
+	ZL Corpse Dossier
+	-----------------
+	Хранит "как погиб NPC" (запись смерти), архив обысканных тел игрока и строит досье
+	с засекреченными данными и цепочкой связей между делами.
+
+	Цепочка "ключей":
+	  КЛЮЧ 1 «Личные бумаги»      - на теле найдены документы / КПК / записки / деньги
+	  КЛЮЧ 2 «Служебный прибор»   - на теле найден прибор, инструмент или артефакт
+	  КЛЮЧ 3 «Перекрёстный архив» - в личном архиве игрока уже есть минимум два других дела
+	Каждый ключ расшифровывает свою группу полей. Все три ключа -> дело раскрыто,
+	показывается заказчик, и (если включено) выплачивается награда. Всё сохраняется в сейве.
+]]
+
+local U = zl_corpse_loot.u8
+local seeded = zl_corpse_loot.seeded
+local money_str = zl_corpse_loot.money_str
+
+-- ------------------------------------------------------------------------------------------
+-- Хранилище (в сейве: m_data.zl_loot)
+-- ------------------------------------------------------------------------------------------
+DEATHS = {}                       -- [npc_id] = запись смерти
+DEATH_ORDER = {}                  -- порядок записей для обрезки
+ARCH = { n = 0, list = {}, by_id = {} }   -- архив дел игрока
+local LAST = {}                   -- [npc_id] = последнее полученное попадание (только в рантайме)
+
+local MAX_DEATHS, MAX_ARCH = 400, 250
+
+local function save_state(m_data)
+	-- by_id не сохраняем (общие ссылки): индекс восстанавливается при загрузке
+	m_data.zl_loot = { deaths = DEATHS, order = DEATH_ORDER, arch = { n = ARCH.n, list = ARCH.list } }
+end
+
+local function load_state(m_data)
+	local s = m_data.zl_loot
+	DEATHS, DEATH_ORDER = {}, {}
+	ARCH = { n = 0, list = {}, by_id = {} }
+	if s then
+		DEATHS = s.deaths or {}
+		DEATH_ORDER = s.order or {}
+		if s.arch then
+			ARCH.n = s.arch.n or 0
+			ARCH.list = s.arch.list or {}
+			for _, e in ipairs(ARCH.list) do ARCH.by_id[e.id] = e end
+		end
+	end
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Время
+-- ------------------------------------------------------------------------------------------
+local function time_tbl()
+	local t = game.get_game_time()
+	local Y, M, D, h, m, s, ms = 0, 0, 0, 0, 0, 0, 0
+	Y, M, D, h, m, s, ms = t:get(Y, M, D, h, m, s, ms)
+	return { Y, M, D, h, m, s }
+end
+
+local function tbl_secs(t)
+	if not t then return nil end
+	return ((t[1] * 372 + t[2] * 31 + t[3]) * 24 + t[4]) * 3600 + t[5] * 60 + t[6]
+end
+
+local function ago_str(secs)
+	if not secs then return U("неизвестно") end
+	secs = math.max(0, secs)
+	if secs < 90 then return U("только что") end
+	if secs < 3600 then return string.format(U("≈ %d мин. назад"), math.floor(secs / 60 + 0.5)) end
+	if secs < 86400 then return string.format(U("≈ %d ч. назад"), math.floor(secs / 3600 + 0.5)) end
+	return string.format(U("≈ %d сут. назад"), math.floor(secs / 86400 + 0.5))
+end
+
+local function clock_str(t)
+	if not t then return "--:--" end
+	return string.format("%02d:%02d", t[4], t[5])
+end
+
+local function date_str(t)
+	if not t then return "--.--.----" end
+	return string.format("%02d.%02d.%04d", t[3], t[2], t[1])
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Справочники
+-- ------------------------------------------------------------------------------------------
+local COMM_NAMES = {
+	stalker = "Одиночки", bandit = "Бандиты", dolg = "Долг", freedom = "Свобода", army = "Военные",
+	monolith = "Монолит", ecolog = "Учёные", killer = "Наёмники", csky = "Чистое Небо",
+	renegade = "Ренегаты", greh = "Грех", isg = "ИСГ", zombied = "Зомбированные", trader = "Торговцы",
+	greh_npc = "Грех", army_npc = "Военные", monster = "Мутанты", none = "Без группировки",
+}
+local RANK_NAMES = {
+	novice = "Новичок", trainee = "Стажёр", experienced = "Опытный", professional = "Профессионал",
+	veteran = "Ветеран", expert = "Эксперт", master = "Мастер", legend = "Легенда",
+}
+local RANK_MULT = { novice = 1, trainee = 1.2, experienced = 1.6, professional = 2, veteran = 2.6, expert = 3.2, master = 4, legend = 5 }
+
+local LEVELS = {
+	l01_escape = "Кордон", l02_garbage = "Свалка", l03_agroprom = "Агропром", l03u_agr_underground = "Подземелья Агропрома",
+	l04_darkvalley = "Тёмная долина", l04u_labx18 = "Лаборатория X-18", l05_bar = "Бар", l06_rostok = "Росток",
+	l07_military = "Армейские склады", l08_yantar = "Янтарь", l08u_brainlab = "Лаборатория X-16", l09_deadcity = "Мёртвый город",
+	l10_limansk = "Лиманск", l10_radar = "Радар", l10_red_forest = "Рыжий лес", l11_pripyat = "Припять",
+	l12_stancia = "ЧАЭС", l12_stancia_2 = "ЧАЭС-2", k00_marsh = "Болота", k01_darkscape = "Тёмная лощина",
+	k02_trucks_cemetery = "Кладбище грузовиков", jupiter = "Юпитер", zaton = "Затон", pripyat = "Южная Припять",
+	labx8 = "Лаборатория X-8", jupiter_underground = "Подземка Юпитера",
+}
+local ROUTE_POOL = {
+	"Кордон", "Свалка", "Агропром", "Тёмная долина", "Бар", "Росток", "Янтарь", "Радар", "Рыжий лес",
+	"Болота", "Кладбище грузовиков", "Затон", "Юпитер", "Армейские склады", "Мёртвый город",
+}
+
+local MONSTERS = {
+	{ "bloodsucker", "кровососа" }, { "snork", "снорка" }, { "pseudodog", "псевдособаки" }, { "psy_dog", "пси-собаки" },
+	{ "dog", "слепой собаки" }, { "boar", "кабана" }, { "flesh", "плоти" }, { "chimera", "химеры" },
+	{ "burer", "бюрера" }, { "controller", "контролёра" }, { "poltergeist", "полтергейста" }, { "gigant", "псевдогиганта" },
+	{ "zombie", "зомби" }, { "tushkano", "тушкана" }, { "rat", "крыс" }, { "cat", "кота" }, { "fracture", "излома" },
+	{ "karlik", "карлика" }, { "lurker", "ловца" }, { "psysucker", "пси-сосуна" }, { "tark", "тарка" }, { "rotan", "ротана" },
+}
+
+local CONTACTS = {
+	stalker = { "бармен из «Сто рентген»", "проводник по кличке «Лис»", "старый торговец с Кордона" },
+	bandit = { "барыга из Тёмной долины", "вербовщик у ангара", "«Крёстный» с Ростока" },
+	dolg = { "сержант с блокпоста Бара", "куратор арсенала «Долга»", "связной из штаба «Долга»" },
+	freedom = { "интендант с Армейских складов", "«Ворон» из лагеря «Свободы»", "радист базы на Янтаре" },
+	army = { "лейтенант с блокпоста", "снабженец склада №3", "радист с вертолётной площадки" },
+	monolith = { "голос в записи на КПК", "«Пастырь» у Выжигателя", "посыльный из-под купола" },
+	ecolog = { "лаборант с Янтаря", "профессор из бункера Сахарова", "полевой техник группы «Альфа»" },
+	killer = { "посредник из Бара", "заказчик в чёрном плаще", "офицер-наниматель" },
+	csky = { "«Лебедев» с болот", "связной «Чистого Неба»", "старый проводник с Юпитера" },
+	renegade = { "контрабандист с Радара", "«Хромой» с Росточа", "поставщик патронов" },
+	greh = { "голос в наушнике", "брат-проповедник", "«Тихий» из Припяти" },
+	isg = { "куратор группы «Омега»", "связной ИСГ", "оператор радиоканала «Страж»" },
+	default = { "неизвестный связной", "человек в капюшоне", "голос в эфире" },
+}
+
+local HIDDEN = {
+	"записку, зашитую в подкладку куртки", "половину карты - вторая половина осталась у другого",
+	"список из шести имён, четыре из них зачёркнуты", "ключ от ячейки на заброшенном вокзале",
+	"расписку на крупную сумму без подписи получателя", "фото в рамке с чужой фамилией на обороте",
+	"радиочастоту, записанную на ладони", "схему обхода аномального поля",
+}
+
+local CODENAMES = {
+	"Архивариус", "Кукловод", "Смотритель", "Картограф", "Бухгалтер", "Тихий", "Седой", "Нотариус",
+	"Гроссмейстер", "Ключник", "Бригадир", "Следопыт",
+}
+local CALLSIGNS = {
+	"Сухарь", "Шмель", "Бродяга", "Седой", "Тихоня", "Гвоздь", "Лис", "Крот", "Ворон", "Пижон", "Штопор",
+	"Дым", "Чижик", "Колдун", "Ржавый", "Борода", "Сивый", "Клещ", "Мотыль", "Кастет", "Помидор", "Батон",
+	"Малой", "Хмурый", "Леший", "Грач", "Бирюк", "Тень", "Скрипач", "Ёрш",
+}
+
+local CAUSE_TITLES = {
+	fire_wound = "Огнестрельное ранение", wound = "Колото-резаное ранение", wound_2 = "Колото-резаное ранение",
+	strike = "Тяжёлая тупая травма", explosion = "Взрывная травма", burn = "Термический ожог",
+	light_burn = "Термический ожог", chemical_burn = "Химический ожог", shock = "Электрический разряд",
+	radiation = "Лучевая болезнь", telepatic = "Пси-воздействие",
+}
+local ANOMALY_HINT = {
+	burn = "вероятно, «Жарка» или костёр", light_burn = "вероятно, «Жарка» или костёр",
+	chemical_burn = "вероятно, «Кислота» или «Жгучий пух»", shock = "вероятно, «Электра»",
+	radiation = "смертельная доза фона", telepatic = "вероятно, пси-излучение или контролёр",
+	explosion = "граната или взрыв аномалии", strike = "падение или «Трамплин»",
+}
+
+local ZONES = {
+	{ "в голову", { "bip01_head" } }, { "в шею", { "bip01_neck" } }, { "в грудь", { "bip01_spine2" } },
+	{ "в живот", { "bip01_spine1", "bip01_spine" } }, { "в таз", { "bip01_pelvis" } },
+	{ "в левую руку", { "bip01_l_clavicle", "bip01_l_upperarm", "bip01_l_forearm", "bip01_l_hand" } },
+	{ "в правую руку", { "bip01_r_clavicle", "bip01_r_upperarm", "bip01_r_forearm", "bip01_r_hand" } },
+	{ "в левую ногу", { "bip01_l_thigh", "bip01_l_calf", "bip01_l_foot" } },
+	{ "в правую ногу", { "bip01_r_thigh", "bip01_r_calf", "bip01_r_foot" } },
+}
+
+local HT -- [hit.<const>] = name
+local function hit_name(t)
+	if not HT then
+		HT = {}
+		for _, n in ipairs({ "burn", "shock", "chemical_burn", "radiation", "telepatic", "wound", "fire_wound", "strike", "explosion", "wound_2", "light_burn" }) do
+			local v = hit[n]
+			if v ~= nil then HT[v] = n end
+		end
+	end
+	return HT[t]
+end
+
+local function zone_of(npc, bone_id)
+	if not bone_id then return nil end
+	for _, z in ipairs(ZONES) do
+		for _, bn in ipairs(z[2]) do
+			local ok, id = pcall(function() return npc:get_bone_id(bn) end)
+			if ok and id == bone_id then return z[1], (bn == "bip01_head" or bn == "bip01_neck") end
+		end
+	end
+	return nil
+end
+
+local function weapon_name(sec)
+	if not sec or not ini_sys:section_exist(sec) then return nil end
+	local nm = ini_sys:line_exist(sec, "inv_name_short") and ini_sys:r_string(sec, "inv_name_short")
+		or (ini_sys:line_exist(sec, "inv_name") and ini_sys:r_string(sec, "inv_name"))
+	return nm and game.translate_string(nm) or sec
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Запись смерти
+-- ------------------------------------------------------------------------------------------
+local function on_before_hit(npc, shit, bone_id, flags)
+	if not (npc and shit) then return end
+	local power = shit.power or 0
+	if power <= 0.0001 then return end
+	local id = npc:id()
+	local e = LAST[id]
+	if not e then
+		e = { hits = 0, total = 0 }
+		LAST[id] = e
+	end
+	e.hits = e.hits + 1
+	e.total = e.total + power
+	e.type = shit.type
+	e.bone = bone_id
+	e.power = power
+	local d = shit.draftsman
+	if d then
+		e.who_id = d:id()
+		pcall(function() e.dist = d:position():distance_to(npc:position()) end)
+		pcall(function()
+			if IsStalker(d) then
+				local w = d:active_item()
+				if w then e.weapon = w:section() end
+			end
+		end)
+	end
+end
+
+local function trim_deaths()
+	while #DEATH_ORDER > MAX_DEATHS do
+		local old = table.remove(DEATH_ORDER, 1)
+		DEATHS[old] = nil
+	end
+end
+
+local function on_death(victim, who)
+	if not (victim and IsStalker(victim)) then return end
+	local id = victim:id()
+	if id == 0 then return end
+	local e = LAST[id] or {}
+	LAST[id] = nil
+
+	local k = { kind = "none" }
+	local killer = who
+	if not killer and e.who_id then
+		killer = level.object_by_id(e.who_id)
+	end
+	if killer then
+		if killer:id() == 0 then
+			k.kind = "actor"
+		elseif IsStalker(killer) then
+			k.kind = "stalker"
+			pcall(function()
+				k.name = killer:character_name()
+				k.comm = killer:character_community()
+			end)
+		elseif IsMonster(killer) then
+			k.kind = "monster"
+			local sec = killer:section()
+			for _, m in ipairs(MONSTERS) do
+				if sec:find(m[1], 1, true) then k.species = m[2] break end
+			end
+			k.species = k.species or "неизвестного мутанта"
+		else
+			k.kind = "other"
+		end
+		if not e.weapon and k.kind ~= "monster" then
+			pcall(function()
+				local w = killer:active_item()
+				if w and IsWeapon(w) then e.weapon = w:section() end
+			end)
+		end
+	end
+
+	local zone, vital = zone_of(victim, e.bone)
+	local smart
+	pcall(function()
+		local se = alife_object(id)
+		if se and se.m_smart_terrain_id and se.m_smart_terrain_id ~= 65535 then
+			local st = alife_object(se.m_smart_terrain_id)
+			if st then smart = smart_terrain.get_smart_terrain_name(st) end
+		end
+	end)
+
+	DEATHS[id] = {
+		t = time_tbl(), cause = hit_name(e.type), zone = zone, vital = vital or false,
+		hits = e.hits or 0, power = e.power, dist = e.dist and math.floor(e.dist + 0.5) or nil,
+		weapon = e.weapon, killer = k, level = level.name(), smart = smart,
+	}
+	DEATH_ORDER[#DEATH_ORDER + 1] = id
+	trim_deaths()
+end
+
+local function on_destroy(obj)
+	if obj then LAST[obj:id()] = nil end
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Идентичность
+-- ------------------------------------------------------------------------------------------
+local function comm_of(npc)
+	local c = "stalker"
+	pcall(function() c = npc:character_community() end)
+	return c
+end
+
+local function comm_title(c)
+	return U(COMM_NAMES[c] or COMM_NAMES[(c or ""):gsub("^actor_", "")] or COMM_NAMES.none)
+end
+
+local function rank_of(npc)
+	local name = "novice"
+	pcall(function() name = ranks.get_obj_rank_name(npc) or "novice" end)
+	return name
+end
+
+local function reputation_title(npc)
+	local txt = "-"
+	pcall(function()
+		local rn = utils_obj.get_reputation_name(npc:character_reputation())
+		if rn then
+			local tr = game.translate_string(rn)
+			txt = tr ~= rn and tr or rn:gsub("st_reputation_", "")
+		end
+	end)
+	return txt
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Архив дел
+-- ------------------------------------------------------------------------------------------
+local function archive_add(id, entry)
+	ARCH.n = ARCH.n + 1
+	entry.case = ARCH.n
+	entry.id = id
+	ARCH.list[#ARCH.list + 1] = entry
+	ARCH.by_id[id] = entry
+	while #ARCH.list > MAX_ARCH do
+		local old = table.remove(ARCH.list, 1)
+		if old and ARCH.by_id[old.id] == old then ARCH.by_id[old.id] = nil end
+	end
+	return entry
+end
+
+local function find_link(id, comm)
+	-- связываем дело с последним подходящим: сначала той же группировки, иначе любым
+	local any
+	for i = #ARCH.list, 1, -1 do
+		local e = ARCH.list[i]
+		if e.id ~= id then
+			if e.comm == comm then return e end
+			any = any or e
+		end
+	end
+	return any
+end
+
+local function other_cases(id)
+	local n = 0
+	for _, e in ipairs(ARCH.list) do
+		if e.id ~= id then n = n + 1 end
+	end
+	return n
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Построение досье
+-- ------------------------------------------------------------------------------------------
+local function describe_death(npc, rec)
+	local lines = {}
+	local title
+	local k = rec.killer or { kind = "none" }
+
+	if k.kind == "monster" then
+		title = U("Растерзан мутантом")
+		lines[#lines + 1] = U("Следы когтей и зубов " .. (k.species or "мутанта") .. ".")
+	elseif rec.cause then
+		title = U(CAUSE_TITLES[rec.cause] or "Причина не установлена")
+		if rec.cause == "fire_wound" or rec.cause == "wound" or rec.cause == "wound_2" or rec.cause == "strike" then
+			local s = rec.zone and ("Попадание " .. rec.zone .. ".") or "Точка поражения не определена."
+			if rec.dist and rec.cause == "fire_wound" then s = s .. " Выстрел с " .. rec.dist .. " м." end
+			lines[#lines + 1] = U(s)
+		else
+			lines[#lines + 1] = U("Следы воздействия: " .. (ANOMALY_HINT[rec.cause] or "характер неясен") .. ".")
+		end
+	else
+		title = U("Причина не установлена")
+		lines[#lines + 1] = U("Видимых ранений нет. Возможна аномалия, выброс или остановка сердца.")
+	end
+
+	if k.kind == "actor" then
+		lines[#lines + 1] = U("Устранён вами.")
+	elseif k.kind == "stalker" then
+		local who = (k.name or U("неизвестный"))
+		lines[#lines + 1] = U("Устранён: ") .. who .. " (" .. comm_title(k.comm or "stalker") .. ")."
+	elseif k.kind == "monster" then
+		-- уже описано
+	else
+		lines[#lines + 1] = U("Убийца не опознан.")
+	end
+
+	if rec.weapon then
+		local w = weapon_name(rec.weapon)
+		if w then lines[#lines + 1] = U("Оружие: ") .. w .. "." end
+	end
+	if rec.hits and rec.hits > 1 then
+		lines[#lines + 1] = string.format(U("Всего попаданий: %d."), rec.hits)
+	end
+	if rec.vital then
+		lines[#lines + 1] = U("Смерть наступила мгновенно.")
+	end
+	return title, lines
+end
+
+local function location_str(rec)
+	local lvl = rec and rec.level or level.name()
+	local name = U(LEVELS[lvl] or lvl)
+	if rec and rec.smart then
+		local sm = rec.smart
+		local tr = game.translate_string(sm)
+		return name .. " / " .. (tr ~= sm and tr or sm)
+	end
+	return name
+end
+
+function build(npc, by_cat)
+	local id = npc:id()
+	local rnd = seeded(id, 7)
+	local rec = DEATHS[id]
+	local comm = comm_of(npc)
+	local rank = rank_of(npc)
+	local name = "?"
+	pcall(function() name = npc:character_name() end)
+
+	-- ---- архив / номер дела
+	local entry = ARCH.by_id[id]
+	local first_time = false
+	if not entry then
+		first_time = true
+		local link = find_link(id, comm)
+		entry = archive_add(id, {
+			name = name, comm = comm, rank = rank, link = link and link.id or nil,
+			cause = rec and rec.cause or nil, closed = false, level = rec and rec.level or level.name(),
+			clock = tbl_secs(time_tbl()),
+		})
+	end
+
+	-- ---- ключи
+	local docs_cnt = by_cat.docs.count
+	local device_cnt = by_cat.tools.count + by_cat.art.count
+	local arch_cnt = other_cases(id)
+	local keys = {
+		{ id = 1, title = U("Личные бумаги"),      ok = docs_cnt > 0,   hint = U("нужен хотя бы один документ, КПК или записка на теле") },
+		{ id = 2, title = U("Служебный прибор"),   ok = device_cnt > 0, hint = U("нужен прибор, инструмент или артефакт на теле") },
+		{ id = 3, title = U("Перекрёстный архив"), ok = arch_cnt >= 2,  hint = U("обыщите ещё тела: в архиве должно быть 2 других дела") },
+	}
+	local clearance = 0
+	for _, kx in ipairs(keys) do if kx.ok then clearance = clearance + 1 end end
+	local solved = clearance == 3
+	entry.clearance = clearance
+
+	-- ---- личность
+	local callsign = CALLSIGNS[rnd(#CALLSIGNS)]
+	local age = rnd(23, 57)
+	local comm_label = comm_title(comm)
+	local rank_label = U(RANK_NAMES[rank] or rank)
+	local contacts = CONTACTS[comm] or CONTACTS.default
+	local contact = contacts[rnd(#contacts)]
+	local hidden = HIDDEN[rnd(#HIDDEN)]
+	local r1, r2, r3 = ROUTE_POOL[rnd(#ROUTE_POOL)], ROUTE_POOL[rnd(#ROUTE_POOL)], ROUTE_POOL[rnd(#ROUTE_POOL)]
+	local codename = CODENAMES[rnd(#CODENAMES)]
+	local mark = string.format("ZL-%04X-%02d", (id * 2654435761) % 65536, entry.case % 100)
+
+	local title, cause_lines = (function()
+		if rec then return describe_death(npc, rec) end
+		return U("Причина не установлена"), { U("Запись о гибели утеряна: тело найдено до установки мода.") }
+	end)()
+
+	local death_secs = rec and tbl_secs(rec.t) or nil
+	local ago = death_secs and ago_str(tbl_secs(time_tbl()) - death_secs) or U("неизвестно")
+	local when = rec and (date_str(rec.t) .. "  " .. clock_str(rec.t)) or "--"
+
+	-- ---- поля досье: lvl = 0 всегда видно, иначе нужен ключ lvl
+	local F = {}
+	local function add(label, value, lvl, hot)
+		F[#F + 1] = { label = U(label), value = value, lvl = lvl or 0, hot = hot or false,
+			open = (lvl or 0) == 0 or (lvl == 4 and solved) or (lvl and lvl <= 3 and keys[lvl] and keys[lvl].ok) }
+	end
+	add("Позывной", U("«" .. callsign .. "»"), 0)
+	add("Возраст", tostring(age), 0)
+	add("Время смерти", when .. "  (" .. ago .. ")", 0)
+	add("Место", location_str(rec), 0)
+	add("Номер дела", string.format(U("№ %04d  /  %s"), entry.case, mark), 0)
+	add("Последний контакт", U(contact), 1)
+	add("Скрывал при себе", U(hidden), 1, true)
+	add("Маршрут суток", U(r1 .. " > " .. r2 .. " > " .. r3), 2)
+	add("Шифр-метка", mark .. "-K2", 2, true)
+	add("Связи в архиве", string.format(U("совпадений с другими делами: %d"), arch_cnt), 3)
+	add("Заказчик", U("«" .. codename .. "»"), 4, true)
+	add("Оплата заказа", money_str(rnd(10, 90) * 100), 4)
+
+	-- итоговый вывод
+	local verdict
+	do
+		local km = (rec and rec.killer and rec.killer.kind) or "none"
+		local motive
+		if km == "actor" then motive = "След ведёт к вам: заказчик получил ровно то, что хотел."
+		elseif km == "stalker" then motive = "Убит по заказу либо из-за личных счётов - стрелявший был из своих."
+		elseif km == "monster" then motive = "Зона просто забрала долг, но маршрут говорит - он шёл не за хабаром."
+		else motive = "Случайность? В Зоне такое слово не в ходу." end
+		verdict = U("ВЫВОД: " .. motive .. " Нить тянется к «" .. codename .. "».")
+	end
+
+	-- ---- цепочка связей
+	local chain = {}
+	do
+		local nodes = {}
+		local cur = entry
+		local guard = 0
+		while cur and cur.link and guard < 3 do
+			local nx = ARCH.by_id[cur.link]
+			if not nx then break end
+			nodes[#nodes + 1] = nx
+			cur = nx
+			guard = guard + 1
+		end
+		-- старейший слева
+		for i = #nodes, 1, -1 do
+			local depth = i -- 1 = ближайший к текущему
+			local visible = (depth == 1) or (depth == 2 and clearance >= 2) or (depth >= 3 and solved)
+			chain[#chain + 1] = {
+				kind = "past", case = nodes[i].case, name = nodes[i].name, comm = comm_title(nodes[i].comm or "stalker"),
+				visible = visible,
+			}
+		end
+		chain[#chain + 1] = { kind = "now", case = entry.case, name = name, comm = comm_label, visible = true }
+		chain[#chain + 1] = { kind = "next", case = nil, name = U("«" .. codename .. "»"), comm = U("заказчик"), visible = solved }
+	end
+
+	-- ---- награда
+	local reward = 0
+	if solved and zl_corpse_loot.CFG.reward_enabled then
+		reward = math.floor(zl_corpse_loot.CFG.reward_base * (RANK_MULT[rank] or 1))
+	end
+
+	return {
+		id = id, name = name, callsign = U(callsign), comm = comm, comm_label = comm_label, rank = rank_label,
+		reputation = reputation_title(npc), icon = (function() local ic; pcall(function() ic = npc:character_icon() end) return ic end)(),
+		case = entry.case, mark = mark, cause_title = title, cause_lines = cause_lines,
+		fields = F, keys = keys, clearance = clearance, solved = solved, closed = entry.closed, verdict = verdict,
+		chain = chain, reward = reward, first_time = first_time, ago = ago,
+	}
+end
+
+function claim_reward(npc_id, amount)
+	local e = ARCH.by_id[npc_id]
+	if not e or e.closed then return false end
+	e.closed = true
+	if amount and amount > 0 and db.actor then
+		pcall(function() db.actor:give_money(amount) end)
+		pcall(function()
+			news_manager.send_tip(db.actor, U("Дело закрыто. Награда: ") .. money_str(amount), nil, "leatherman_tool", 6000)
+		end)
+	end
+	return true
+end
+
+function archive_size()
+	return ARCH.n
+end
+
+-- ------------------------------------------------------------------------------------------
+function on_game_start()
+	RegisterScriptCallback("save_state", save_state)
+	RegisterScriptCallback("load_state", load_state)
+	RegisterScriptCallback("npc_on_before_hit", on_before_hit)
+	RegisterScriptCallback("npc_on_death_callback", on_death)
+	RegisterScriptCallback("npc_on_net_destroy", on_destroy)
+end
