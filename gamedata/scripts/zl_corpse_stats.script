@@ -1,0 +1,330 @@
+--[[
+	ZL Corpse Stats  |  S.T.A.L.K.E.R. Anomaly 1.5.x (X-Ray 1.6, LuaJIT)
+	-------------------------------------------------------------------
+	[ZLP9] Характеристики и описание предмета для окна осмотра (стиль блока характеристик «Field Store»).
+	Чужие скрипты не правятся. Всё, что не удалось прочитать, молча пропускается (pcall).
+
+	API:  zl_corpse_stats.build(info) -> {
+		name, tag, desc,            -- desc: чистый текст описания (без цветовых кодов и списков)
+		list_text,                  -- «ХАРАКТЕРИСТИКИ: / • пункт» одной строкой с переводами строк (для окна «Подробнее»)
+		bullets = { { head, t } },  -- те же пункты списком
+		rows  = { { label, value, hot } },          -- компактные строки
+		tiles = { { label, value, v } } | nil,      -- крупные плитки (урон / точность / магазин, броня / вес / слоты)
+		bars  = { { label, text, v, hot } },        -- полоски (темп стрельбы, удобство, защита брони)
+		bar   = 0..1 | nil                          -- состояние (ТОЛЬКО если у предмета оно есть)
+	}
+]]
+
+local L = zl_corpse_loot
+local U = L.u8
+local up = L.up
+
+local function s_of(sec, key)
+	if not (sec and ini_sys:section_exist(sec) and ini_sys:line_exist(sec, key)) then return nil end
+	local ok, v = pcall(function() return ini_sys:r_string(sec, key) end)
+	if ok and v and v ~= "" then return v end
+	return nil
+end
+
+-- число из строки вида "0.52" или "0.52, 0.52, 0.52" (первое значение)
+local function num(sec, key)
+	local s = s_of(sec, key)
+	if not s then return nil end
+	return tonumber(s:match("%-?%d+%.?%d*"))
+end
+
+local function tr(key)
+	if not key then return nil end
+	local ok, v = pcall(game.translate_string, key)
+	if ok and v and v ~= key then return v end
+	return nil
+end
+
+local function fmt(v, d)
+	if v == nil then return "-" end
+	d = d or 2
+	if d == 0 then return tostring(math.floor(v + 0.5)) end
+	return string.format("%." .. d .. "f", v)
+end
+
+local function clamp01(v)
+	if v < 0 then return 0 elseif v > 1 then return 1 end
+	return v
+end
+
+local function strip_codes(s)
+	if not s then return "" end
+	s = s:gsub("%%c%[[^%]]*%]", "")
+	return s
+end
+
+-- { key, подпись, знаков, множитель, суффикс }
+local P_FOOD = {
+	{ "eat_health", "здоровье", 0, 100, "%" }, { "eat_power", "выносливость", 0, 100, "%" },
+	{ "eat_satiety", "сытость", 0, 100, "%" }, { "eat_thirst", "жажда", 0, 100, "%" },
+	{ "eat_radiation", "радиация", 0, 100, "%" }, { "eat_psy_health", "пси-здоровье", 0, 100, "%" },
+	{ "eat_alcohol", "алкоголь", 0, 100, "%" }, { "eat_sleepiness", "бодрость", 0, 100, "%" },
+	{ "wounds_heal_perc", "заживление ран", 0, 100, "%" }, { "boost_time", "длительность, с", 0, 1, "" },
+}
+local P_ART = {
+	{ "health_restore_speed", "рег. здоровья", 2, 1000, "" }, { "radiation_restore_speed", "радиация", 2, 1000, "" },
+	{ "satiety_restore_speed", "рег. сытости", 2, 1000, "" }, { "power_restore_speed", "рег. выносливости", 2, 1000, "" },
+	{ "bleeding_restore_speed", "кровотечение", 2, 1000, "" }, { "additional_inventory_weight", "доп. вес, кг", 1, 1, "" },
+	{ "burn_immunity", "защита: ожог", 0, 100, "%" }, { "shock_immunity", "защита: электро", 0, 100, "%" },
+	{ "chemical_burn_immunity", "защита: хим.", 0, 100, "%" }, { "telepatic_immunity", "защита: пси", 0, 100, "%" },
+}
+local PROT = {
+	{ "Burn", "ожог" }, { "Shock", "электричество" }, { "ChemicalBurn", "химия" }, { "Radiation", "радиация" },
+	{ "Telepatic", "пси" }, { "Wound", "порез" }, { "FireWound", "пуля" }, { "Strike", "удар" }, { "Explosion", "взрыв" },
+}
+local O_BARS = {
+	{ "fire_wound_protection", "пулестойкость" }, { "wound_protection", "защита от порезов" },
+	{ "strike_protection", "защита от ударов" }, { "explosion_protection", "защита от взрыва" },
+	{ "burn_protection", "защита от ожогов" }, { "shock_protection", "защита от электричества" },
+	{ "chemical_burn_protection", "химзащита" }, { "radiation_protection", "защита от радиации" },
+	{ "telepatic_protection", "пси-защита" },
+}
+local TAGS = { weapon = "ОРУЖИЕ", ammo = "БОЕЗАПАС", gear = "СНАРЯЖЕНИЕ", meds = "МЕДИЦИНА", food = "ПРОВИАНТ",
+	art = "АРТЕФАКТ", tools = "ПРИБОР", docs = "ДОКУМЕНТ", misc = "ПРОЧЕЕ" }
+
+local function add_params(rows, sec, list)
+	for _, p in ipairs(list) do
+		local v = num(sec, p[1])
+		if v and math.abs(v) > 0.00001 then
+			local shown = v * p[4]
+			local sign = (shown > 0 and p[5] == "%") and "+" or ""
+			rows[#rows + 1] = { label = U(p[2]), value = sign .. fmt(shown, p[3]) .. p[5], hot = (p[1] == "eat_radiation" and shown > 0) }
+		end
+	end
+end
+
+local function ammo_names(sec)
+	local s = s_of(sec, "ammo_class")
+	if not s then return nil end
+	local out, n = {}, 0
+	for a in s:gmatch("[^,%s]+") do
+		if not (a:find("_bad") or a:find("_verybad")) then
+			n = n + 1
+			if n <= 3 then
+				local nm = s_of(a, "inv_name")
+				out[#out + 1] = (nm and tr(nm)) or a
+			end
+		end
+	end
+	if n == 0 then return nil end
+	local r = table.concat(out, ", ")
+	if n > 3 then r = r .. string.format(" (+%d)", n - 3) end
+	return r
+end
+
+local function mag_loaded(obj)
+	local mb = rawget(_G, "magazine_binder")
+	if not (mb and obj) then return nil end
+	local ok, data = pcall(function()
+		if mb.get_mag_loaded then return mb.get_mag_loaded(obj:id()) end
+		return mb.get_data(obj:id())
+	end)
+	if ok and type(data) == "table" and type(data.loaded) == "table" then return #data.loaded end
+	return nil
+end
+
+-- ---------- данные из utils_ui (то же, что показывает ванильный инвентарь) ----------
+local function uu() return rawget(_G, "utils_ui") end
+
+local function prop(fname, sec)
+	local u = uu()
+	local f = u and u[fname]
+	if not f then return nil end
+	local ok, v = pcall(f, nil, sec)
+	if ok and type(v) == "number" then return clamp01(v) end
+	return nil
+end
+
+local function weapon_damage(sec)
+	local u = uu()
+	if u then
+		pcall(function() if u.prepare_stats_table then u.prepare_stats_table() end end)
+		local gr = u.stats_table and u.stats_table.weapon and u.stats_table.weapon["damage"]
+		if gr and u.get_stats_string_value then
+			local ok, str = pcall(u.get_stats_string_value, nil, sec, gr, "damage", true)
+			if ok and type(str) == "string" then
+				local n = strip_codes(str):match("(%d+)")
+				if n and tonumber(n) then return tonumber(n) end
+			end
+		end
+		if u.prop_damage then
+			local ok, v = pcall(u.prop_damage, nil, sec)
+			if ok and type(v) == "number" and v > 0 then return math.floor(v * 100 + 0.5) end
+		end
+	end
+	local hp = num(sec, "hit_power")
+	if hp then return math.floor(hp * 100 + 0.5) end
+	return nil
+end
+
+local function outfit_stat(sec, id)
+	local u = uu()
+	if not (u and u.get_stats_value) then return nil, nil end
+	local v, txt
+	pcall(function()
+		if u.prepare_stats_table then u.prepare_stats_table() end
+		local gr = u.stats_table and u.stats_table.outfit and u.stats_table.outfit[id]
+		if not gr then return end
+		local x = u.get_stats_value(nil, sec, gr, id)
+		if type(x) == "number" then
+			v = gr.track and clamp01(math.abs(x) * (gr.magnitude or 1)) or (x * (gr.magnitude or 1))
+		end
+		if u.get_stats_string_value then
+			local s = u.get_stats_string_value(nil, sec, gr, id, true)
+			if type(s) == "string" then txt = strip_codes(s):gsub("^%s+", ""):gsub("%s+$", "") end
+		end
+	end)
+	return v, txt
+end
+
+-- ---------- разбор описания: текст + заголовки + пункты списка ----------
+local function is_bullet(l) return l:sub(1, 1) == "\149" or l:sub(1, 3) == "\226\128\162" end
+local function strip_bullet(l)
+	if l:sub(1, 1) == "\149" then return l:sub(2) end
+	return l:sub(4)
+end
+local function is_heading(l) return l:sub(-1) == ":" and #l <= 40 and up(l) == l end
+
+local function parse_desc(raw)
+	local d = strip_codes(raw or ""):gsub("\\n", "\n")
+	local text, list = {}, {}
+	for l in d:gmatch("[^\n]+") do
+		l = l:gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " ")
+		if l ~= "" then
+			if is_heading(l) then
+				list[#list + 1] = { head = true, t = l:sub(1, -2) }
+			elseif is_bullet(l) then
+				list[#list + 1] = { t = (strip_bullet(l):gsub("^%s+", "")) }
+			else
+				text[#text + 1] = l
+			end
+		end
+	end
+	local keep = {}
+	for i, e in ipairs(list) do
+		if not (e.head and (not list[i + 1] or list[i + 1].head)) then keep[#keep + 1] = e end
+	end
+	return table.concat(text, " "), keep
+end
+
+function build(info)
+	local sec, obj, cat = info.sec, info.obj, info.cat
+	local rows, bars = {}, {}
+	local function add(label, value, hot) rows[#rows + 1] = { label = U(label), value = value, hot = hot } end
+	local out = { rows = rows, bars = bars, name = info.name }
+
+	local d_key = s_of(sec, "description")
+	local desc = d_key and tr(d_key)
+	if not desc then
+		local p = s_of(sec, "parent_section")
+		local dk = p and s_of(p, "description")
+		desc = dk and tr(dk)
+	end
+	local text, bullets = parse_desc(desc or U("Описание отсутствует."))
+	if text == "" then text = U("Описание отсутствует.") end
+	out.desc, out.bullets = text, bullets
+	local lt = {}
+	for _, e in ipairs(bullets) do
+		lt[#lt + 1] = e.head and (up(e.t) .. ":") or ("\149 " .. e.t)
+	end
+	out.list_text = table.concat(lt, "\n")
+	out.tag = U(TAGS[cat] or "ПРЕДМЕТ")
+
+	if info.worn then add("состояние", string.format("%d%%", math.floor((info.cond or 1) * 100 + 0.5)), (info.cond or 1) < 0.35) end
+	add("вес", string.format("%.2f %s", info.weight or 0, U("кг")))
+	add("цена", L.money_str(info.cost or 0))
+	if info.worn and (info.cond or 1) < 0.999 then add("с износом", L.money_str(info.value or 0), true) end
+	if info.count and info.count > 1 then add("количество", tostring(info.count)) end
+
+	if cat == "weapon" then
+		local dmg = weapon_damage(sec)
+		local acc = prop("prop_accuracry", sec)
+		local magn = num(sec, "ammo_mag_size")
+		local tiles = {}
+		if dmg and dmg > 0 then tiles[#tiles + 1] = { label = U("урон"), value = tostring(dmg), v = clamp01(dmg / 100) } end
+		if acc then tiles[#tiles + 1] = { label = U("точность"), value = tostring(math.floor(acc * 100 + 0.5)), v = acc } end
+		if magn then tiles[#tiles + 1] = { label = U("магазин"), value = fmt(magn, 0), v = clamp01(magn / 60) } end
+		if #tiles > 0 then out.tiles = tiles end
+		local rpm = num(sec, "rpm")
+		local rate = prop("prop_rpm", sec)
+		if rpm then bars[#bars + 1] = { label = U("темп стрельбы"), text = fmt(rpm, 0) .. U(" выстр/мин"), v = rate or clamp01(rpm / 900) } end
+		local hnd = prop("prop_handling", sec)
+		if hnd then bars[#bars + 1] = { label = U("удобство"), text = tostring(math.floor(hnd * 100 + 0.5)), v = hnd } end
+		local disp = num(sec, "fire_dispersion_base")
+		if disp then add("разброс", fmt(disp, 2) .. U("°")) end
+		local dist = num(sec, "fire_distance")
+		if dist then add("дальность", fmt(dist, 0) .. U(" м")) end
+		local spd = num(sec, "bullet_speed")
+		if spd then add("скорость пули", fmt(spd, 0) .. U(" м/с")) end
+		if rpm then add("скорострельность", fmt(rpm, 0) .. U(" в/м")) end
+		local ac = ammo_names(sec)
+		if ac then add("патроны", ac) end
+		if obj then
+			local ok, n = pcall(function() return obj:get_ammo_in_magazine() end)
+			if ok and n then add("заряжено", tostring(n), n > 0) end
+			local ad = {}
+			if pcall(function() return utils_item.has_attached_scope(obj) end) and utils_item.has_attached_scope(obj) then ad[#ad + 1] = U("прицел") end
+			if pcall(function() return utils_item.has_attached_silencer(obj) end) and utils_item.has_attached_silencer(obj) then ad[#ad + 1] = U("глушитель") end
+			if pcall(function() return utils_item.has_attached_gl(obj) end) and utils_item.has_attached_gl(obj) then ad[#ad + 1] = U("подствольник") end
+			add("обвесы", #ad > 0 and table.concat(ad, ", ") or U("нет"), #ad > 0)
+		end
+	elseif cat == "ammo" then
+		local kh = num(sec, "k_hit")
+		if kh then add("множитель урона", "x" .. fmt(kh, 2)) end
+		local ap = num(sec, "k_ap")
+		if ap then add("бронебойность", fmt(ap, 2)) end
+		local kd = num(sec, "k_disp")
+		if kd then add("множитель разброса", "x" .. fmt(kd, 2)) end
+		local box = num(sec, "box_size")
+		if box then add("в пачке", fmt(box, 0)) end
+		local cap = num(sec, "max_mag_size")
+		if cap then
+			add("ёмкость магазина", fmt(cap, 0))
+			local n = mag_loaded(obj)
+			if n then add("заряжено патронов", tostring(n), n > 0) end
+		end
+	elseif cat == "gear" then
+		-- плитки: броня / доп. вес / слоты артефактов
+		local tiles = {}
+		local fv, ft = outfit_stat(sec, "fire_wound_protection")
+		if fv then tiles[#tiles + 1] = { label = U("броня"), value = ft or tostring(math.floor(clamp01(fv) * 100 + 0.5)), v = clamp01(fv) } end
+		local aw = num(sec, "additional_inventory_weight")
+		if aw and aw > 0 then tiles[#tiles + 1] = { label = U("доп. вес"), value = "+" .. fmt(aw, 0), v = clamp01(aw / 40) } end
+		local ac = num(sec, "artefact_count")
+		if ac and ac > 0 then tiles[#tiles + 1] = { label = U("слоты арт."), value = fmt(ac, 0), v = clamp01(ac / 6) } end
+		if #tiles > 0 then out.tiles = tiles end
+		-- полоски защиты (как в инвентаре)
+		for _, p in ipairs(O_BARS) do
+			local v, txt = outfit_stat(sec, p[1])
+			if v and math.abs(v) > 0.0001 then
+				local label = tr("ui_inv_outfit_" .. p[1]) or U(p[2])
+				bars[#bars + 1] = { label = label, text = txt or (fmt(math.abs(v) * 100, 0) .. "%"), v = clamp01(math.abs(v) <= 1 and math.abs(v) or math.abs(v) / 100) }
+			end
+		end
+		if #bars == 0 then       -- запасной путь через utils_item
+			for _, p in ipairs(PROT) do
+				local ok, r = pcall(function() return utils_item.get_outfit_protection(obj, sec, p[1]) end)
+				if ok and type(r) == "number" and math.abs(r) > 0.0001 then
+					if math.abs(r) <= 2 then add(p[2], fmt(r * 100, 0) .. "%") else add(p[2], fmt(r, 0)) end
+				end
+			end
+		end
+		if aw and aw > 0 and not out.tiles then add("доп. вес", "+" .. fmt(aw, 1) .. U(" кг"), true) end
+	elseif cat == "meds" or cat == "food" then
+		add_params(rows, sec, P_FOOD)
+	elseif cat == "art" then
+		add_params(rows, sec, P_ART)
+	elseif cat == "tools" then
+		local uses = num(sec, "max_uses")
+		if uses and uses > 1 then add("использований", fmt(uses, 0)) end
+	end
+
+	-- полоска состояния - только если у предмета оно действительно есть
+	if info.worn then out.bar = info.cond or 1 end
+	return out
+end
