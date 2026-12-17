@@ -1,0 +1,696 @@
+-- ======================================================================================
+--  PRO HUD INDICATORS  (pih)  |  pih_ui.script  |  drawing toolkit
+--  Virtual screen is 1024x768. All helpers work in virtual units and snap to real pixels.
+--  Source is pure ASCII on purpose: every localized string lives in configs/text/*/ui_st_pih.xml
+-- ======================================================================================
+
+local floor, max, min = math.floor, math.max, math.min
+
+local SX, SY, RX = 1, 1, 0.75
+
+-- ----------------------------------------------------------------------------- metrics
+function refresh_metrics()
+	local d = device()
+	if d and d.width and d.height and d.width > 0 and d.height > 0 then
+		SX = d.width / 1024
+		SY = d.height / 768
+		RX = (d.height / d.width) / 0.75
+	end
+	return SX, SY, RX
+end
+
+function get_rx() return RX end
+function get_sx() return SX end
+function get_sy() return SY end
+
+-- ----------------------------------------------------------------------------- colors
+function argb(c, am)
+	local a = (c[4] or 255) * (am or 1)
+	if a < 0 then a = 0 elseif a > 255 then a = 255 end
+	return GetARGB(floor(a + 0.5), c[1], c[2], c[3])
+end
+
+function rgba(r, g, b, a)
+	return { r, g, b, a or 255 }
+end
+
+function lerp_color(c1, c2, t)
+	return {
+		floor(c1[1] + (c2[1] - c1[1]) * t + 0.5),
+		floor(c1[2] + (c2[2] - c1[2]) * t + 0.5),
+		floor(c1[3] + (c2[3] - c1[3]) * t + 0.5),
+		floor((c1[4] or 255) + ((c2[4] or 255) - (c1[4] or 255)) * t + 0.5),
+	}
+end
+
+-- ----------------------------------------------------------------------------- fonts
+local FONT_FUNCS = {
+	s  = { "GetFontLetterica16Russian", "GetFontSmall" },
+	m  = { "GetFontLetterica18Russian", "GetFontMedium" },
+	l  = { "GetFontGraffiti19Russian", "GetFontLetterica18Russian", "GetFontMedium" },
+	xl = { "GetFontGraffiti22Russian", "GetFontGraffiti19Russian", "GetFontMedium" },
+}
+local FONT_AVG = { s = 6.4, m = 7.2, l = 9.0, xl = 10.8 }
+local font_cache = {}
+
+function get_font(key)
+	local cached = font_cache[key]
+	if cached ~= nil then
+		return cached or nil
+	end
+	local list = FONT_FUNCS[key] or FONT_FUNCS.m
+	for i = 1, #list do
+		local fn = _G[list[i]]
+		if type(fn) == "function" then
+			local ok, f = pcall(fn)
+			if ok and f then
+				font_cache[key] = f
+				return f
+			end
+		end
+	end
+	font_cache[key] = false
+	return nil
+end
+
+-- ----------------------------------------------------------------------------- text helpers
+-- CP1251 aware upper-case (game strings are CP1251 bytes)
+function ucase(s)
+	if not s then return s end
+	return (s:upper():gsub("[\224-\255\184]", function(c)
+		local b = c:byte()
+		if b == 184 then return "\168" end
+		return string.char(b - 32)
+	end))
+end
+
+local meas = nil
+local meas_cache = {}
+local meas_n = 0
+
+function text_w(fontkey, s)
+	if not s or s == "" then return 0 end
+	local ck = fontkey .. "|" .. s
+	local v = meas_cache[ck]
+	if v then return v end
+	local w = #s * (FONT_AVG[fontkey] or 7)
+	local ok, res = pcall(function()
+		if not meas then
+			meas = CUITextWnd()
+			meas:SetAutoDelete(false)
+			meas:SetTextComplexMode(false)
+		end
+		local f = get_font(fontkey)
+		if f then meas:SetFont(f) end
+		meas:SetWndSize(vector2():set(1000, 40))
+		meas:SetText(s)
+		meas:AdjustWidthToText()
+		return meas:GetWidth()
+	end)
+	if ok and res and res > 1 and res < 950 then
+		w = res * 1.03
+	end
+	if meas_n > 600 then
+		meas_cache = {}
+		meas_n = 0
+	end
+	meas_cache[ck] = w
+	meas_n = meas_n + 1
+	return w
+end
+
+function fit_text(fontkey, s, maxw)
+	if not s or s == "" then return s end
+	if text_w(fontkey, s) <= maxw then return s end
+	local n = #s
+	while n > 1 and text_w(fontkey, s:sub(1, n) .. "...") > maxw do
+		n = n - 1
+	end
+	return s:sub(1, n) .. "..."
+end
+
+-- ----------------------------------------------------------------------------- key labels
+local DIK_LABELS = {
+	[1] = "Esc", [2] = "1", [3] = "2", [4] = "3", [5] = "4", [6] = "5", [7] = "6", [8] = "7", [9] = "8", [10] = "9", [11] = "0",
+	[12] = "-", [13] = "=", [14] = "Bksp", [15] = "Tab",
+	[16] = "Q", [17] = "W", [18] = "E", [19] = "R", [20] = "T", [21] = "Y", [22] = "U", [23] = "I", [24] = "O", [25] = "P",
+	[26] = "[", [27] = "]", [28] = "Enter", [29] = "Ctrl",
+	[30] = "A", [31] = "S", [32] = "D", [33] = "F", [34] = "G", [35] = "H", [36] = "J", [37] = "K", [38] = "L",
+	[39] = ";", [40] = "'", [41] = "`", [42] = "Shift", [43] = "\\",
+	[44] = "Z", [45] = "X", [46] = "C", [47] = "V", [48] = "B", [49] = "N", [50] = "M",
+	[51] = ",", [52] = ".", [53] = "/", [54] = "Shift", [55] = "Num*", [56] = "Alt", [57] = "Space", [58] = "Caps",
+	[59] = "F1", [60] = "F2", [61] = "F3", [62] = "F4", [63] = "F5", [64] = "F6", [65] = "F7", [66] = "F8", [67] = "F9", [68] = "F10",
+	[87] = "F11", [88] = "F12",
+	[71] = "Num7", [72] = "Num8", [73] = "Num9", [74] = "Num-", [75] = "Num4", [76] = "Num5", [77] = "Num6", [78] = "Num+",
+	[79] = "Num1", [80] = "Num2", [81] = "Num3", [82] = "Num0", [83] = "Num.",
+	[156] = "Enter", [157] = "Ctrl", [181] = "Num/", [184] = "Alt", [199] = "Home", [200] = "Up", [201] = "PgUp",
+	[203] = "Left", [205] = "Right", [207] = "End", [208] = "Down", [209] = "PgDn", [210] = "Ins", [211] = "Del",
+	[256] = "LMB", [257] = "RMB", [258] = "MMB", [259] = "M4", [260] = "M5", [261] = "M6", [262] = "M7", [263] = "M8",
+}
+
+function dik_label(dik)
+	if not dik then return "F" end
+	return DIK_LABELS[dik] or ("K" .. tostring(dik))
+end
+
+local key_cache_tg = 0
+local key_cache = "F"
+
+-- label of the "use" key, refreshed twice a second (player can rebind at any time)
+function use_key_label()
+	local tg = time_global()
+	-- time_global() restarts from zero in every new game / load: trust the stored deadline only if it is really
+	-- within the next 500 ms, otherwise a deadline of the previous session would freeze the label for minutes
+	if tg < key_cache_tg and (key_cache_tg - tg) <= 500 then
+		return key_cache
+	end
+	key_cache_tg = tg + 500
+	local ok, dik = pcall(function()
+		if key_bindings and key_bindings.kUSE and bind_to_dik then
+			return bind_to_dik(key_bindings.kUSE)
+		end
+	end)
+	if ok and dik then
+		key_cache = dik_label(dik)
+	end
+	return key_cache
+end
+
+-- ----------------------------------------------------------------------------- window
+class "pih_hud_wnd" (CUIScriptWnd)
+function pih_hud_wnd:__init() super()
+	self:SetWndRect(Frect():set(0, 0, 1024, 768))
+end
+
+function new_window()
+	return pih_hud_wnd()
+end
+
+-- [PIH-FIX 4A] ---------------------------------------------------------------------------------------------
+-- Robust attachment of a mod window to the HUD render list.
+-- Root causes of "widgets sometimes do not show up" (new game / load / level change):
+--   * RemoveDialogToRender() also calls Enable(false) on the window, AddDialogToRender() only calls Show(true),
+--     so a window that was removed once came back disabled;
+--   * the HUD (CUIGameSP) is re-created by the engine, the old render list is gone, but the script still
+--     believed "shown = true" and never added the window to the new HUD again.
+-- attach_window() is idempotent (the engine ignores a window that is already in the list) and is safe to call
+-- every few hundred milliseconds, so the window is always put back where it belongs.
+function attach_window(w)
+	if not w then return false end
+	local hud = get_hud()
+	if not hud then return false end
+	local ok = pcall(function()
+		hud:AddDialogToRender(w)
+		w:Show(true)
+		w:Enable(true)
+	end)
+	return ok
+end
+
+function detach_window(w)
+	if not w then return end
+	pcall(function()
+		local hud = get_hud()
+		if hud then hud:RemoveDialogToRender(w) end
+	end)
+end
+
+-- [PIH-FIX 4A] HUD gate. The vanilla main_hud_shown() also depends on _HUD_STATE and on the Check_UI() list of
+-- script GUIs; if any other script leaves one of them in a wrong state (typical after a new game) the whole mod
+-- stayed invisible for the entire session. The vanilla answer is still trusted when it says "yes"; when it says
+-- "no" the real reasons (hidden indicators, inventory / PDA / dialog open, zoom) are verified one by one.
+local function engine_flag(name)
+	local ok, v = pcall(get_console_cmd, 1, name)
+	if not ok or v == nil then return true end
+	if type(v) == "number" then return v ~= 0 end
+	return v and true or false
+end
+
+-- [[PIH-MODAL BEGIN]]
+-- [PIH-FIX 5B] Модальные окна поверх HUD. Виджеты мода висят в списке рендера HUD (AddDialogToRender) и продолжают
+-- рисоваться поверх ЛЮБОГО диалога, пока script-гейт считает HUD видимым. Окно новой торговли (field_store_ui),
+-- диалог разговора, инвентарь/торговля ванили и любой другой диалог с input receiver теперь явно блокируют виджеты.
+-- После закрытия окна действует «хвост» 350 мс: перекрывает щель между закрытием диалога и открытием магазина.
+local modal_tail = nil
+local MODAL_TAIL_MS = 350
+
+local function modal_now()
+	-- новая торговля. rawget: не подгружаем скрипт только ради вопроса «открыт ли он»
+	local fs = rawget(_G, "field_store_ui")
+	if fs and type(fs.is_open) == "function" then
+		local ok, v = pcall(fs.is_open)
+		if ok and v then return true end
+	end
+	local a = db.actor
+	if a then
+		local ok, talking = pcall(a.is_talking, a)
+		if ok and talking then return true end
+	end
+	local am = _G.actor_menu
+	if am and type(am.get_last_mode) == "function" then
+		local ok, mode = pcall(am.get_last_mode)
+		if ok and type(mode) == "number" and mode ~= 0 then return true end
+	end
+	local lv = _G.level
+	if lv then
+		local names = { "main_input_receiver", "top_input_receiver" }
+		for i = 1, #names do
+			local fn = lv[names[i]]
+			if type(fn) == "function" then
+				local ok, rec = pcall(fn)
+				if ok and rec then return true end
+			end
+		end
+	end
+	return false
+end
+
+function modal_open()
+	local now = time_global()
+	if modal_tail and now < modal_tail then modal_tail = nil end -- time_global() начался заново (новая сессия)
+	if modal_now() then
+		modal_tail = now
+		return true
+	end
+	if modal_tail and (now - modal_tail) < MODAL_TAIL_MS then return true end
+	return false
+end
+-- [[PIH-MODAL END]]
+
+function hud_allowed()
+	local a = db.actor
+	if not a then return false end
+	local ok, alive = pcall(a.alive, a)
+	if not ok or not alive then return false end
+	if not engine_flag("hud_draw") then return false end
+	if modal_open() then return false end -- [PIH-FIX 5B]
+
+	local fn = _G.main_hud_shown
+	if type(fn) == "function" then
+		local ok2, vis = pcall(fn)
+		if ok2 and vis then return true end
+	end
+
+	if _G._HUD_STATE == false then return false end
+
+	local am = _G.actor_menu
+	if am then
+		local ok3, mode
+		if type(am.get_last_mode) == "function" then
+			ok3, mode = pcall(am.get_last_mode)
+		else
+			ok3, mode = true, am.last_mode
+		end
+		if ok3 and type(mode) == "number" and mode ~= 0 then return false end
+	end
+
+	local pd = _G.pda
+	if pd and pd.dialog_closed == false then return false end
+
+	local lv = _G.level
+	if lv then
+		local f = lv.top_input_receiver or lv.main_input_receiver
+		if type(f) == "function" then
+			local ok4, rec = pcall(f)
+			if ok4 and rec then return false end
+		end
+	end
+
+	local axr = _G.axr_main
+	if axr and (axr.binoc_is_zoomed or axr.scoped_weapon_is_zoomed) then return false end
+	return true
+end
+
+-- ----------------------------------------------------------------------------- parts (CUIStatic)
+function new_part(parent, tex)
+	local st = CUIStatic()
+	st:SetAutoDelete(false)
+	st:InitTexture(tex)
+	st:SetStretchTexture(true)
+	st:Show(false)
+	parent:AttachChild(st)
+	return { w = st, tex = tex, vis = false, x1 = -1, y1 = -1, x2 = -1, y2 = -1, col = -1 }
+end
+
+function part_tex(p, tex)
+	if p.tex ~= tex then
+		p.tex = tex
+		p.w:InitTexture(tex)
+		p.w:SetStretchTexture(true)
+	end
+end
+
+function part_hide(p)
+	if p.vis then
+		p.vis = false
+		p.w:Show(false)
+	end
+end
+
+function part_set(p, x1, y1, x2, y2, col)
+	if not col or (x2 - x1) <= 0.01 or (y2 - y1) <= 0.01 then
+		return part_hide(p)
+	end
+	local a = floor(x1 * SX + 0.5) / SX
+	local b = floor(y1 * SY + 0.5) / SY
+	local c = floor(x2 * SX + 0.5) / SX
+	local d = floor(y2 * SY + 0.5) / SY
+	if c <= a or d <= b then
+		return part_hide(p)
+	end
+	if p.x1 ~= a or p.y1 ~= b or p.x2 ~= c or p.y2 ~= d then
+		p.x1, p.y1, p.x2, p.y2 = a, b, c, d
+		p.w:SetWndPos(vector2():set(a, b))
+		p.w:SetWndSize(vector2():set(c - a, d - b))
+	end
+	if p.col ~= col then
+		p.col = col
+		p.w:SetTextureColor(col)
+	end
+	if not p.vis then
+		p.vis = true
+		p.w:Show(true)
+	end
+end
+
+-- ----------------------------------------------------------------------------- box (rect / rounded rect)
+local BOX_KEYS = { "c", "l", "r", "tl", "tr", "bl", "br" }
+
+function new_box(parent)
+	return {
+		c  = new_part(parent, "pih_solid"),
+		l  = new_part(parent, "pih_solid"),
+		r  = new_part(parent, "pih_solid"),
+		tl = new_part(parent, "pih_qc_tl"),
+		tr = new_part(parent, "pih_qc_tr"),
+		bl = new_part(parent, "pih_qc_bl"),
+		br = new_part(parent, "pih_qc_br"),
+	}
+end
+
+function box_hide(b)
+	for i = 1, #BOX_KEYS do
+		part_hide(b[BOX_KEYS[i]])
+	end
+end
+
+function box_set(b, x1, y1, x2, y2, rad, col)
+	if not col then return box_hide(b) end
+	if rad and rad > 0.5 then
+		local w, h = x2 - x1, y2 - y1
+		local cw = min(rad * RX, w * 0.5)
+		local ch = min(rad, h * 0.5)
+		part_set(b.c, x1 + cw, y1, x2 - cw, y2, col)
+		part_set(b.l, x1, y1 + ch, x1 + cw, y2 - ch, col)
+		part_set(b.r, x2 - cw, y1 + ch, x2, y2 - ch, col)
+		part_set(b.tl, x1, y1, x1 + cw, y1 + ch, col)
+		part_set(b.tr, x2 - cw, y1, x2, y1 + ch, col)
+		part_set(b.bl, x1, y2 - ch, x1 + cw, y2, col)
+		part_set(b.br, x2 - cw, y2 - ch, x2, y2, col)
+	else
+		part_set(b.c, x1, y1, x2, y2, col)
+		part_hide(b.l) part_hide(b.r)
+		part_hide(b.tl) part_hide(b.tr) part_hide(b.bl) part_hide(b.br)
+	end
+end
+
+-- ----------------------------------------------------------------------------- frame (1px outline, rect only)
+function new_frame(parent)
+	return {
+		t = new_part(parent, "pih_solid"),
+		b = new_part(parent, "pih_solid"),
+		l = new_part(parent, "pih_solid"),
+		r = new_part(parent, "pih_solid"),
+	}
+end
+
+function frame_hide(f)
+	part_hide(f.t) part_hide(f.b) part_hide(f.l) part_hide(f.r)
+end
+
+-- tpx = thickness in real screen pixels
+function frame_set(f, x1, y1, x2, y2, tpx, col)
+	if not col then return frame_hide(f) end
+	local ty, tx = (tpx or 1) / SY, (tpx or 1) / SX
+	part_set(f.t, x1, y1, x2, y1 + ty, col)
+	part_set(f.b, x1, y2 - ty, x2, y2, col)
+	part_set(f.l, x1, y1 + ty, x1 + tx, y2 - ty, col)
+	part_set(f.r, x2 - tx, y1 + ty, x2, y2 - ty, col)
+end
+
+-- ----------------------------------------------------------------------------- label (CUITextWnd)
+function new_label(parent)
+	local t = CUITextWnd()
+	t:SetAutoDelete(false)
+	t:SetTextComplexMode(false)
+	pcall(function() t:SetVTextAlignment(1) end)
+	pcall(function() t:SetEllipsis(false) end)
+	parent:AttachChild(t)
+	t:Show(false)
+	return { w = t, vis = false, txt = nil, col = -1, font = nil, al = nil, x1 = -1, y1 = -1, x2 = -1, y2 = -1 }
+end
+
+function label_hide(l)
+	if l.vis then
+		l.vis = false
+		l.w:Show(false)
+	end
+end
+
+local AL = { left = 0, center = 2, right = 1 }
+local function align_value(a)
+	if CGameFont then
+		if a == "center" and CGameFont.alCenter then return CGameFont.alCenter end
+		if a == "right" and CGameFont.alRight then return CGameFont.alRight end
+		if a == "left" and CGameFont.alLeft then return CGameFont.alLeft end
+	end
+	return AL[a] or 0
+end
+
+function label_set(l, s, x1, y1, x2, y2, fontkey, col, align)
+	if not s or s == "" or not col then
+		return label_hide(l)
+	end
+	local a = floor(x1 * SX + 0.5) / SX
+	local b = floor(y1 * SY + 0.5) / SY
+	local c = floor(x2 * SX + 0.5) / SX
+	local d = floor(y2 * SY + 0.5) / SY
+	if l.font ~= fontkey then
+		l.font = fontkey
+		local f = get_font(fontkey)
+		if f then l.w:SetFont(f) end
+	end
+	if l.al ~= align then
+		l.al = align
+		l.w:SetTextAlignment(align_value(align or "left"))
+	end
+	if l.x1 ~= a or l.y1 ~= b or l.x2 ~= c or l.y2 ~= d then
+		l.x1, l.y1, l.x2, l.y2 = a, b, c, d
+		l.w:SetWndPos(vector2():set(a, b))
+		l.w:SetWndSize(vector2():set(max(1, c - a), max(1, d - b)))
+	end
+	if l.txt ~= s then
+		l.txt = s
+		l.w:SetText(s)
+	end
+	if l.col ~= col then
+		l.col = col
+		l.w:SetTextColor(col)
+	end
+	if not l.vis then
+		l.vis = true
+		l.w:Show(true)
+	end
+end
+
+-- label + 1px drop shadow pair (shadow drawn first so it ends up behind)
+function new_shadowed(parent)
+	local sh = new_label(parent)
+	local tx = new_label(parent)
+	return { sh = sh, tx = tx }
+end
+
+function shadowed_hide(p)
+	label_hide(p.sh)
+	label_hide(p.tx)
+end
+
+function shadowed_set(p, s, x1, y1, x2, y2, fontkey, col, align, shadow_col)
+	if shadow_col then
+		local ox, oy = 1 / SX, 1 / SY
+		label_set(p.sh, s, x1 + ox, y1 + oy, x2 + ox, y2 + oy, fontkey, shadow_col, align)
+	else
+		label_hide(p.sh)
+	end
+	label_set(p.tx, s, x1, y1, x2, y2, fontkey, col, align)
+end
+
+-- ----------------------------------------------------------------------------- item helpers
+local name_cache = {}
+
+function item_name(sec)
+	if not sec then return "" end
+	local n = name_cache[sec]
+	if n then return n end
+	local key = nil
+	if ini_sys and ini_sys:section_exist(sec) and ini_sys:line_exist(sec, "inv_name") then
+		key = ini_sys:r_string_ex(sec, "inv_name")
+	end
+	if key and key ~= "" then
+		n = game.translate_string(key)
+		-- some sections ship their names wrapped in quotes: "name" -> name
+		n = (string.gsub(n, '^%s*"(.*)"%s*$', "%1"))
+	else
+		n = sec
+	end
+	name_cache[sec] = n
+	return n
+end
+
+-- technical / placeholder inventory items ("dummy", "don't spawn, dummy no sound item", ...)
+-- must never produce a prompt or a "picked up" toast
+local JUNK_SEC = { "dummy", "nosound", "no_sound", "fake_", "_fake", "placeholder", "debug", "^test_", "_test$" }
+local JUNK_TXT = { "dummy", "don't spawn", "dont spawn", "no sound", "do not spawn" }
+local junk_cache = {}
+
+function is_junk_item(sec)
+	if not sec or sec == "" then return true end
+	local c = junk_cache[sec]
+	if c ~= nil then return c end
+	local junk = false
+	local low = string.lower(sec)
+	for i = 1, #JUNK_SEC do
+		if string.find(low, JUNK_SEC[i]) then
+			junk = true
+			break
+		end
+	end
+	if not junk then
+		if not (ini_sys and ini_sys:section_exist(sec) and ini_sys:line_exist(sec, "inv_name")) then
+			junk = true
+		else
+			local key = ini_sys:r_string_ex(sec, "inv_name")
+			if not key or key == "" then
+				junk = true
+			else
+				local name = game.translate_string(key) or key
+				if name == key and not string.find(key, "%s") then
+					junk = true -- no translation: would show a raw string id
+				else
+					local lname = string.lower(name)
+					for i = 1, #JUNK_TXT do
+						if string.find(lname, JUNK_TXT[i], 1, true) then
+							junk = true
+							break
+						end
+					end
+				end
+			end
+		end
+	end
+	junk_cache[sec] = junk
+	return junk
+end
+
+function item_short_name(sec)
+	if ini_sys and sec and ini_sys:section_exist(sec) and ini_sys:line_exist(sec, "inv_name_short") then
+		local key = ini_sys:r_string_ex(sec, "inv_name_short")
+		if key and key ~= "" then
+			return game.translate_string(key)
+		end
+	end
+	return item_name(sec)
+end
+
+-- maps ini "kind" / class helpers to a coarse category used for tint + tag
+local KIND_MAP = {
+	i_medical = "medical", i_food = "food", i_drink = "food", i_mutant_cooked = "food", i_mutant_raw = "food",
+	i_device = "device", i_tool = "device", i_repair = "device", i_kit = "device",
+	i_arty = "artefact", i_arty_junk = "artefact", i_arty_cont = "artefact",
+	i_mutant_part = "mutant", i_mutant_belt = "mutant",
+	i_backpack = "outfit", o_helmet = "outfit", o_light = "outfit", o_medium = "outfit", o_heavy = "outfit", o_sci = "outfit",
+	w_ammo = "ammo", i_quest = "quest", i_letter = "quest", i_upgrade = "device",
+}
+
+function item_kind(obj, sec)
+	local ok, res = pcall(function()
+		if IsArtefact(obj) then return "artefact" end
+		if IsAmmo(obj) then return "ammo" end
+		if IsOutfit(obj) or IsHeadgear(obj) then return "outfit" end
+		if IsGrenade(obj) or IsExplosive(obj) then return "explosive" end
+		if IsWeapon(obj) then return "weapon" end
+		local kind = ini_sys:r_string_ex(sec, "kind")
+		if kind then
+			if KIND_MAP[kind] then return KIND_MAP[kind] end
+			if kind:sub(1, 2) == "w_" then return "weapon" end
+			if kind:sub(1, 2) == "o_" then return "outfit" end
+		end
+		return "misc"
+	end)
+	if ok and res then return res end
+	return "misc"
+end
+
+function fmt_weight(w)
+	if not w or w <= 0 then return nil end
+	if w >= 10 then
+		return string.format("%.0f %s", w, game.translate_string("pih_unit_kg"))
+	end
+	return string.format("%.2f %s", w, game.translate_string("pih_unit_kg"))
+end
+
+function safe(fn, ...)
+	local ok, a, b, c = pcall(fn, ...)
+	if ok then return a, b, c end
+	return nil
+end
+
+-- ----------------------------------------------------------------------------- [PIH-FIX 2/3] localization + session helpers
+-- The global has_translation() does not exist in Anomaly, so every "has_translation and ..." check of the old code
+-- was silently false (this is why every NPC was tagged with the fallback "Stalker"). has_tr() asks the engine itself.
+function has_tr(id)
+	if type(id) ~= "string" or id == "" then return false end
+	local ok, r = pcall(function()
+		if game and game.has_translation then return game.has_translation(id) end
+		if _G.has_translation then return _G.has_translation(id) end
+		return nil
+	end)
+	if ok and r ~= nil then return r and true or false end
+	local ok2, s = pcall(game.translate_string, id)
+	return (ok2 and type(s) == "string" and s ~= "" and s ~= id) and true or false
+end
+
+local faction_cache = {}
+-- first the strings of this mod (pih_faction_<id>), then the vanilla / other mods string ids
+local FACTION_KEYS = { "pih_faction_%s", "st_faction_%s", "ui_st_faction_%s", "ui_st_%s" }
+
+-- readable (localized) name of a character community: "stalker" -> "Loners", "dolg" -> "Duty", ...
+function faction_label(comm)
+	if type(comm) ~= "string" or comm == "" then return nil end
+	local c = string.lower(comm)
+	c = (c:gsub("^actor_", ""))
+	if c == "" or c == "actor" or c == "none" or c == "monster" then return nil end
+	local hit = faction_cache[c]
+	if hit ~= nil then return hit or nil end
+	for i = 1, #FACTION_KEYS do
+		local key = string.format(FACTION_KEYS[i], c)
+		if has_tr(key) then
+			local txt = game.translate_string(key)
+			if txt and txt ~= "" then
+				faction_cache[c] = txt
+				return txt
+			end
+		end
+	end
+	-- unknown faction of some other mod: show its id instead of a wrong generic word
+	local nice = c:sub(1, 1):upper() .. c:sub(2):gsub("_", " ")
+	faction_cache[c] = nice
+	return nice
+end
+
+-- [PIH-FIX 3] Lua state survives "exit to main menu -> New game" while time_global() starts from zero again.
+-- Everything that stores a time_global() value or a translation must be dropped between sessions.
+function reset_runtime()
+	key_cache_tg = 0
+	faction_cache = {}
+end

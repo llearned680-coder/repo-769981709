@@ -1,0 +1,272 @@
+-- ======================================================================================
+--  PRO HUD INDICATORS  (pih)  |  pih_mcm.script  |  config + MCM menu
+--  MCM title: "REALITY HUD Indicators" (see ui_mcm_menu_pih in ui_st_pih.xml)
+-- ======================================================================================
+
+local DEFAULTS = {
+	enabled       = true,
+	theme         = "terminal",
+	accent        = "theme",
+	scale         = 100,
+	opacity       = 100,
+	x_off         = 0,
+	y_off         = 0,
+	kind_tint     = true,
+	hide_vanilla  = true,
+	-- prompt
+	prompt_on     = true,
+	show_name     = true,
+	show_chip     = true,
+	show_marker   = false,
+	show_key      = true,
+	anim          = true,
+	dist_item     = 2.0,
+	dist_npc      = 2.6,
+	dist_far      = 3.2,
+	-- prompt categories: FIXED (the MCM tab was removed). Pick up / talk / container / door are on,
+	-- dead body / mutant carcass / vehicle / campfire keep the vanilla hint
+	pr_item       = true,
+	pr_talk       = true,
+	pr_box        = true,
+	pr_corpse     = false,
+	pr_mutant     = false,
+	pr_use        = false,
+	pr_door       = true,
+	pr_car        = false,
+	-- toasts (only save / autosave / pick up are on by default)
+	toast_on      = true,
+	toast_save    = true,
+	toast_autosave = true,
+	toast_pickup  = false,
+	toast_loot    = false,
+	toast_use     = false,
+	toast_msgs    = false,
+	toast_filter  = true,
+	toast_time    = 4,
+	toast_max     = 4,
+	-- engine warnings that REPLACE vanilla texts ("gun jammed", "too overloaded to move") are on by default,
+	-- periodic hero state warnings are off by default
+	ev_jam        = true,
+	ev_weight     = true,
+	ev_bleed      = false,
+	ev_rad        = false,
+	ev_power      = false,
+	ev_hunger     = false,
+	ev_psy        = false,
+}
+
+local PATHS = {
+	enabled = "pih/main/enabled", theme = "pih/main/theme", accent = "pih/main/accent",
+	scale = "pih/main/scale", opacity = "pih/main/opacity", x_off = "pih/main/x_off", y_off = "pih/main/y_off",
+	kind_tint = "pih/main/kind_tint", hide_vanilla = "pih/main/hide_vanilla",
+	prompt_on = "pih/prompt/prompt_on", show_name = "pih/prompt/show_name", show_chip = "pih/prompt/show_chip",
+	show_marker = "pih/prompt/show_marker", show_key = "pih/prompt/show_key", anim = "pih/prompt/anim",
+	dist_item = "pih/prompt/dist_item", dist_npc = "pih/prompt/dist_npc", dist_far = "pih/prompt/dist_far",
+	-- toast_* / ev_* have NO MCM paths any more: the "Notifications" MCM tab was removed, the values are fixed (DEFAULTS)
+}
+
+local cache = {}
+for k, v in pairs(DEFAULTS) do
+	cache[k] = v
+end
+local loaded = false
+
+-- [PIH-FIX 4E] values coming from MCM are validated. A fresh profile / new game can hand out nil, 0, strings or
+-- unknown ids; "opacity = 0" or "scale = 0" made every widget fully transparent or zero sized.
+local RANGES = {
+	scale = { 60, 160 }, opacity = { 20, 100 }, x_off = { -300, 300 }, y_off = { -300, 300 },
+	dist_item = { 1.0, 4.0 }, dist_npc = { 1.0, 5.0 }, dist_far = { 1.0, 6.0 },
+	toast_time = { 1, 15 }, toast_max = { 1, 5 },
+}
+local ACCENT_OK = { theme = true, amber = true, cyan = true, green = true, red = true, white = true, purple = true }
+
+local function sanitize(key, v)
+	local d = DEFAULTS[key]
+	if d == nil then return v end
+	if v == nil then return d end
+	local td = type(d)
+	if td == "boolean" then
+		if type(v) == "boolean" then return v end
+		if type(v) == "number" then return v ~= 0 end
+		return d
+	elseif td == "number" then
+		if type(v) == "string" then v = tonumber(v) end
+		if type(v) ~= "number" or v ~= v then return d end
+		if (key == "scale" or key == "opacity") and v <= 0 then return d end
+		local r = RANGES[key]
+		if r then
+			if v < r[1] then v = r[1] elseif v > r[2] then v = r[2] end
+		end
+		return v
+	elseif td == "string" then
+		if type(v) ~= "string" or v == "" then return d end
+		if key == "accent" and not ACCENT_OK[v] then return d end
+		if key == "theme" and _G.pih_themes and pih_themes.themes and not pih_themes.themes[v] then return d end
+		return v
+	end
+	return v
+end
+
+local function refresh()
+	if ui_mcm and ui_mcm.get then
+		local got = false
+		for key, path in pairs(PATHS) do
+			local ok, v = pcall(ui_mcm.get, path)
+			if not ok then v = nil end
+			if v ~= nil then got = true end
+			cache[key] = sanitize(key, v)
+		end
+		if got then loaded = true end
+	end
+end
+
+local refresh_miss = 0
+function get_config(key)
+	if not loaded then
+		refresh_miss = refresh_miss + 1
+		if refresh_miss % 120 == 1 then refresh() end
+	end
+	local v = cache[key]
+	if v == nil then
+		return DEFAULTS[key]
+	end
+	return v
+end
+
+function on_option_change()
+	refresh()
+	if _G.pih_prompt and pih_prompt.on_config_changed then pih_prompt.on_config_changed() end
+	if _G.pih_toast and pih_toast.on_config_changed then pih_toast.on_config_changed() end
+end
+
+function actor_on_first_update()
+	if not loaded then
+		refresh()
+	end
+end
+
+function on_game_start()
+	-- [PIH-FIX 3] the Lua state survives "exit to main menu -> New game": re-read the MCM values
+	loaded = false
+	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+	RegisterScriptCallback("on_option_change", on_option_change)
+end
+
+-- ----------------------------------------------------------------------------- banner
+-- The MCM "image" element does NOT apply the widescreen correction to a custom size (only "slide" does),
+-- so a fixed {563, 141} overflowed the options panel to the right (clipped by the scroll box) and was
+-- stretched. We measure the real width of MCM's own separator line (elements:line) and derive the height
+-- from the texture ratio (1024x256 = 4:1) and the real screen ratio, so the picture is exactly as wide as
+-- the panel, starts at the same x as the lines and is never distorted.
+local BANNER_TEX_RATIO = 4.0
+local banner_cache = nil
+
+local function calc_banner()
+	local w, dx = nil, 0
+	local ok, lw, ldx = pcall(function()
+		local xml = CScriptXmlInit()
+		xml:ParseFile("ui_mcm.xml")
+		local line = xml:InitStatic("elements:line", nil)
+		local img = xml:InitStatic("elements:image", nil)
+		return line:GetWidth(), line:GetWndPos().x - img:GetWndPos().x
+	end)
+	if ok and type(lw) == "number" and lw > 100 and lw <= 1024 then
+		w = lw
+		if type(ldx) == "number" and ldx > -40 and ldx < 40 then dx = ldx end
+	end
+
+	local aspect = 4 / 3
+	pcall(function()
+		local d = device()
+		if d and d.width and d.height and d.width > 0 and d.height > 0 then
+			aspect = d.width / d.height
+		end
+	end)
+	-- virtual UI is 1024x768, so one unit is (W/1024) px wide and (H/768) px high
+	local ux_over_uy = aspect * 0.75
+
+	if not w then
+		-- fallback: same factor MCM itself uses for its slides
+		local wide = false
+		pcall(function() wide = utils_xml.is_widescreen() end)
+		w = 563 * (wide and 0.8 or 1)
+	end
+	local h = w * ux_over_uy / BANNER_TEX_RATIO
+	return { math.floor(w + 0.5), math.floor(h + 0.5) }, dx
+end
+
+local function banner(id)
+	if not banner_cache then
+		local size, dx = calc_banner()
+		banner_cache = { size = size, dx = dx }
+	end
+	return { id = id or "banner", type = "image", link = "ui_pih_banner", size = banner_cache.size, pos = { banner_cache.dx, 0 }, stretch = true }
+end
+
+-- ----------------------------------------------------------------------------- MCM
+function on_mcm_load()
+	local theme_content = {}
+	if _G.pih_themes and pih_themes.order then
+		for i = 1, #pih_themes.order do
+			local id = pih_themes.order[i]
+			theme_content[#theme_content + 1] = { id, "ui_mcm_lst_pih_theme_" .. id }
+		end
+	else
+		theme_content[1] = { "tactical", "ui_mcm_lst_pih_theme_tactical" }
+	end
+
+	return {
+		id = "pih",
+		gr = {
+			{
+				id = "main",
+				sh = true,
+				text = "ui_mcm_pih_main",
+				gr = {
+					banner(),
+					{ id = "title", type = "slide", link = "ui_options_slider_player", text = "ui_mcm_pih_title", size = { 512, 50 }, spacing = 20 },
+					{ id = "enabled", type = "check", val = 1, def = DEFAULTS.enabled },
+					{ id = "hide_vanilla", type = "check", val = 1, def = DEFAULTS.hide_vanilla },
+					{ id = "theme", type = "list", val = 0, def = DEFAULTS.theme, no_str = true, content = theme_content },
+					{
+						id = "accent", type = "list", val = 0, def = "theme", no_str = true,
+						content = {
+							{ "theme",  "ui_mcm_lst_pih_acc_theme" },
+							{ "amber",  "ui_mcm_lst_pih_acc_amber" },
+							{ "cyan",   "ui_mcm_lst_pih_acc_cyan" },
+							{ "green",  "ui_mcm_lst_pih_acc_green" },
+							{ "red",    "ui_mcm_lst_pih_acc_red" },
+							{ "white",  "ui_mcm_lst_pih_acc_white" },
+							{ "purple", "ui_mcm_lst_pih_acc_purple" },
+						},
+					},
+					{ id = "kind_tint", type = "check", val = 1, def = DEFAULTS.kind_tint },
+					{ id = "line_a", type = "line" },
+					{ id = "scale", type = "track", val = 2, min = 60, max = 160, step = 5, def = DEFAULTS.scale },
+					{ id = "opacity", type = "track", val = 2, min = 20, max = 100, step = 5, def = DEFAULTS.opacity },
+					{ id = "x_off", type = "track", val = 2, min = -300, max = 300, step = 5, def = DEFAULTS.x_off },
+					{ id = "y_off", type = "track", val = 2, min = -300, max = 300, step = 5, def = DEFAULTS.y_off },
+				},
+			},
+			{
+				id = "prompt",
+				sh = true,
+				text = "ui_mcm_pih_prompt",
+				gr = {
+					banner(),
+					{ id = "title", type = "slide", link = "ui_options_slider_player", text = "ui_mcm_pih_prompt_title", size = { 512, 50 }, spacing = 20 },
+					{ id = "prompt_on", type = "check", val = 1, def = DEFAULTS.prompt_on },
+					{ id = "show_key", type = "check", val = 1, def = DEFAULTS.show_key },
+					{ id = "show_name", type = "check", val = 1, def = DEFAULTS.show_name },
+					{ id = "show_chip", type = "check", val = 1, def = DEFAULTS.show_chip },
+					{ id = "show_marker", type = "check", val = 1, def = DEFAULTS.show_marker },
+					{ id = "anim", type = "check", val = 1, def = DEFAULTS.anim },
+					{ id = "line_b", type = "line" },
+					{ id = "dist_item", type = "track", val = 2, min = 1.0, max = 4.0, step = 0.1, prec = 1, def = DEFAULTS.dist_item },
+					{ id = "dist_npc", type = "track", val = 2, min = 1.0, max = 5.0, step = 0.1, prec = 1, def = DEFAULTS.dist_npc },
+					{ id = "dist_far", type = "track", val = 2, min = 1.0, max = 6.0, step = 0.1, prec = 1, def = DEFAULTS.dist_far },
+				},
+			},
+		},
+	}
+end

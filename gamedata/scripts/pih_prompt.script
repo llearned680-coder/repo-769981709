@@ -1,0 +1,867 @@
+-- ======================================================================================
+--  PRO HUD INDICATORS  (pih)  |  pih_prompt.script  |  interaction prompt ("Pick up", "Talk", ...)
+--  Replaces the vanilla engine use-text. The vanilla strings are blanked by
+--  configs/text/<lang>/zz_pih_vanilla_override.xml, this script draws the themed replacement.
+-- ======================================================================================
+
+local floor, max, min = math.floor, math.max, math.min
+local ui = pih_ui
+
+local function cfg(k) return pih_mcm.get_config(k) end
+local function T(id) return game.translate_string(id) end
+
+local ACCENTS = {
+	amber  = { 255, 176, 32 },
+	cyan   = { 0, 214, 255 },
+	green  = { 110, 235, 130 },
+	red    = { 240, 80, 70 },
+	white  = { 240, 240, 240 },
+	purple = { 180, 120, 255 },
+}
+
+local KIND_COLORS = {
+	artefact  = { 178, 120, 255 },
+	weapon    = { 255, 150, 60 },
+	ammo      = { 232, 202, 82 },
+	outfit    = { 112, 204, 124 },
+	explosive = { 255, 96, 72 },
+	medical   = { 240, 92, 92 },
+	food      = { 196, 164, 104 },
+	device    = { 92, 202, 232 },
+	mutant    = { 198, 128, 90 },
+	quest     = { 255, 224, 96 },
+	misc      = nil,
+	npc       = { 124, 222, 132 },
+	trader    = { 255, 206, 92 },
+	corpse    = { 190, 190, 196 },
+	box       = { 255, 200, 90 },
+	car       = { 120, 190, 255 },
+	door      = { 255, 200, 90 },
+	use       = nil,
+	mutcorpse = { 210, 140, 100 },
+}
+
+local LINE_H = { s = 16, m = 19, l = 23, xl = 28 }
+
+local W, E = nil, nil
+local shown = false
+local errors = 0
+local disabled = false
+
+local function fresh_state()
+	return {
+		tid = false,
+		sig = "", geo = nil, desc = nil,
+		alpha = 0, t_last = 0, next_poll = 0, hold_until = 0,
+		p_alpha = -1, p_sig = "",
+	}
+end
+
+local S = fresh_state()
+
+-- ----------------------------------------------------------------------------- ui build
+local function build()
+	ui.refresh_metrics()
+	W = ui.new_window()
+	E = {}
+	E.glow   = ui.new_part(W, "pih_glow")
+	E.m_dot  = ui.new_part(W, "pih_circle")
+	E.m_ring = ui.new_part(W, "pih_ring")
+	E.m_dia  = ui.new_part(W, "pih_diamond_o")
+	E.bg     = ui.new_box(W)
+	E.bd     = ui.new_frame(W)
+	E.bar    = ui.new_part(W, "pih_solid")
+	E.gl     = ui.new_part(W, "pih_grad_l")
+	E.gr     = ui.new_part(W, "pih_grad_r")
+	E.br     = {
+		ui.new_part(W, "pih_br_tl"), ui.new_part(W, "pih_br_tr"),
+		ui.new_part(W, "pih_br_bl"), ui.new_part(W, "pih_br_br"),
+	}
+	E.kbox   = ui.new_box(W)
+	E.kfr    = ui.new_frame(W)
+	E.kcir   = ui.new_part(W, "pih_circle")
+	E.kring  = ui.new_part(W, "pih_ring")
+	E.sep    = ui.new_part(W, "pih_solid")
+	E.t_key  = ui.new_shadowed(W)
+	E.t_act  = ui.new_shadowed(W)
+	E.t_name = ui.new_shadowed(W)
+	E.t_chip = ui.new_shadowed(W)
+end
+
+-- [PIH-FIX 4A] the window is re-attached to the HUD at most every 500 ms: if the engine re-created the HUD or
+-- dropped our window from the render list, it is put back automatically (see pih_ui.attach_window)
+local attach_next = 0
+local function show_wnd(now)
+	if not W then build() end
+	now = now or time_global()
+	if shown and now < attach_next and (attach_next - now) <= 1000 then return end
+	if ui.attach_window(W) then
+		if not shown then
+			S.p_alpha = -1
+			S.p_sig = ""
+		end
+		shown = true
+		attach_next = now + 500
+	end
+end
+
+local function hide_wnd()
+	if shown and W then
+		ui.detach_window(W)
+	end
+	shown = false
+	attach_next = 0
+	S.p_alpha = -1
+	S.p_sig = ""
+end
+
+local function reset_all()
+	if shown and W then
+		pcall(ui.detach_window, W)
+	end
+	W, E = nil, nil
+	shown = false
+	attach_next = 0
+	-- [PIH-FIX 3] full session reset: time_global() restarts from zero in a new game, so every timestamp of the
+	-- previous session (hold_until, t_last, next_poll) is garbage and must not survive
+	S = fresh_state()
+	errors = 0
+	disabled = false
+end
+
+-- ----------------------------------------------------------------------------- categories
+-- every interaction type can be switched on/off in MCM; by default only
+-- "pick up", "talk" and "open" prompts are enabled.
+local CAT_CFG = {
+	item   = "pr_item",
+	talk   = "pr_talk",
+	box    = "pr_box",
+	corpse = "pr_corpse",
+	mutant = "pr_mutant",
+	car    = "pr_car",
+	door   = "pr_door",
+	use    = "pr_use",
+}
+
+local function cat_enabled(cat)
+	local k = CAT_CFG[cat]
+	if not k then return false end
+	return cfg(k) and true or false
+end
+
+-- ----------------------------------------------------------------------------- vanilla hint suppression
+-- The engine draws its own use hint ("Talk (F)") from the tip text of the object under the
+-- crosshair. For every object we draw a themed prompt for, the tip text is emptied, so the
+-- vanilla line never shows up next to ours. NPC tip texts are re-set by xr_meet every update,
+-- so Cmeet_manager.update is wrapped once (hook_meet).
+local sup_ids = {}
+local sup_restore = {}   -- id -> tip string id to put back (doors); others use set_tip_text_default
+local sup_n = 0
+local meet_hooked = false
+local door_hooked = false
+
+local function suppress_allowed()
+	return cfg("enabled") and cfg("prompt_on") and cfg("hide_vanilla")
+end
+
+local function suppress_tip(obj, restore)
+	if not suppress_allowed() then return end
+	local id = obj:id()
+	if not sup_ids[id] then
+		sup_n = sup_n + 1
+		if sup_n > 256 then
+			sup_ids = {}
+			sup_restore = {}
+			sup_n = 1
+		end
+		sup_ids[id] = true
+	end
+	if restore then sup_restore[id] = restore end
+	pcall(obj.set_tip_text, obj, "")
+end
+
+local function restore_tips()
+	for id in pairs(sup_ids) do
+		local o = level.object_by_id(id)
+		if o then
+			if sup_restore[id] then
+				pcall(o.set_tip_text, o, sup_restore[id])
+			else
+				pcall(o.set_tip_text_default, o)
+			end
+		end
+	end
+	sup_ids = {}
+	sup_restore = {}
+	sup_n = 0
+end
+
+local function hook_meet()
+	if meet_hooked then return end
+	meet_hooked = true
+	pcall(function()
+		local cls = _G.xr_meet and xr_meet.Cmeet_manager
+		if not (cls and cls.update) then return end
+		local orig = cls.update
+		cls.update = function(self, ...)
+			local r = orig(self, ...)
+			if suppress_allowed() and cat_enabled("talk") and self.npc then
+				pcall(self.npc.set_tip_text, self.npc, "")
+			end
+			return r
+		end
+	end)
+end
+
+-- Doors: the ph_door scheme sets the tip ("tip_door_open" / "tip_door_close" / "tip_door_locked", or a custom
+-- one from the level logic) on every state change. Re-blank it for doors we already draw a prompt for.
+local function hook_door()
+	if door_hooked then return end
+	door_hooked = true
+	pcall(function()
+		local cls = _G.ph_door and ph_door.action_door
+		if not (cls and cls.update) then return end
+		local orig = cls.update
+		cls.update = function(self, ...)
+			local r = orig(self, ...)
+			local o = self.object
+			if o and suppress_allowed() and cat_enabled("door") then
+				local ok, id = pcall(o.id, o)
+				if ok and sup_ids[id] then pcall(o.set_tip_text, o, "") end
+			end
+			return r
+		end
+	end)
+end
+
+-- [PIH-FIX 4C] ------------------------------------------------------------------------------------------------
+-- The engine (CActor::PickupInfoDraw, modded exes) draws the NAME of every pickable item at its position while the
+-- use key is pressed. That is the vanilla item title that showed up next to our own "Pick up" prompt when an
+-- item lying in the world was taken. The tip text / string table cannot reach it, only the console variable
+-- g_draw_pickup_item_names can. It is switched off only while "hide vanilla hints" + the "pick up" prompt are
+-- both enabled (existing MCM options, nothing new in the menu) and switched back on when they are turned off.
+local pn_state = nil   -- value last written by this script (0 / 1); nil = not touched in this Lua session
+local pn_next = 0
+
+local function pn_wanted()
+	return (suppress_allowed() and cat_enabled("item")) and true or false
+end
+
+local function pn_apply(force)
+	local hide = pn_wanted()
+	local v = hide and 0 or 1
+	if pn_state == v and not force then return end
+	if not hide and pn_state == nil and not force then return end
+	pn_state = v
+	pcall(exec_console_cmd, "g_draw_pickup_item_names " .. v)
+end
+
+-- re-asserted every 30 s (another script / a console command may have changed it)
+local function pn_tick(now)
+	if now >= pn_next or (pn_next - now) > 60000 then
+		pn_next = now + 30000
+		if pn_wanted() then
+			pn_state = 0
+			pcall(exec_console_cmd, "g_draw_pickup_item_names 0")
+		end
+	end
+end
+
+-- ----------------------------------------------------------------------------- target description
+local function guard_ok()
+	-- [PIH-FIX 4A] robust HUD gate (see pih_ui.hud_allowed)
+	return ui.hud_allowed()
+end
+
+local function community_label(obj)
+	local comm = ui.safe(function() return obj:character_community() end)
+	return ui.faction_label(comm)
+end
+
+local DOOR_ACTS = {
+	tip_door_open   = "pih_act_open",
+	tip_door_close  = "pih_act_close",
+	tip_door_locked = "pih_act_locked",
+}
+
+-- returns scheme storage of a ph_door door, or nil when the object is not a scripted door
+local function door_storage(obj)
+	local st = db.storage and db.storage[obj:id()]
+	if not st or st.active_scheme ~= "ph_door" then return nil end
+	return st.ph_door or {}
+end
+
+-- returns action string id, vanilla tip id (to restore later) or nil when the door shows no hint
+local function door_action(ds)
+	if ds.show_tips == false then return nil end
+	local locked = ds.locked and true or false
+	local closed = (ds.closed == nil) or (ds.closed and true or false)
+	local tip = closed and ds.tip_open or ds.tip_close
+	if tip == nil then
+		if closed then
+			tip = locked and "tip_door_locked" or "tip_door_open"
+		else
+			tip = locked and "" or "tip_door_close"
+		end
+	end
+	if tip == "" then return nil end
+	local act = DOOR_ACTS[tip]
+	if not act then
+		if ui.has_tr(tip) then
+			act = tip   -- custom level hint ("Decode", "Door is coded", ...): use the game's own localized string
+		else
+			act = closed and "pih_act_open" or "pih_act_close"
+		end
+	end
+	return act, tip
+end
+
+local function describe(obj, dist)
+	local actor = db.actor
+	if obj:id() == actor:id() then return nil end
+	local sec = obj:section()
+	if not sec then return nil end
+
+	local d_item, d_npc, d_far = cfg("dist_item"), cfg("dist_npc"), cfg("dist_far")
+
+	if IsTrader(obj) then
+		if dist > d_npc then return nil end
+		if ui.safe(function() return obj:is_talk_enabled() end) == false then return nil end
+		local nm = ui.safe(function() return obj:character_name() end) or ""
+		local tag = T("pih_kind_trader")
+		local tcomm = ui.safe(function() return obj:character_community() end)
+		if tcomm and tcomm ~= "trader" then
+			local fac = ui.faction_label(tcomm)
+			if fac then tag = tag .. " \183 " .. fac end
+		end
+		return { kind = "trader", cat = "talk", act = "pih_act_talk", name = nm, tag = tag, color = KIND_COLORS.trader }
+	end
+
+	if IsStalker(obj) then
+		if dist > d_npc then return nil end
+		local nm = ui.safe(function() return obj:character_name() end) or ""
+		if obj:alive() then
+			if ui.safe(function() return obj:is_talk_enabled() end) == false then return nil end
+			local rel = ui.safe(function() return obj:relation(actor) end)
+			if rel ~= nil and game_object and game_object.enemy and rel == game_object.enemy then
+				return nil
+			end
+			return { kind = "npc", cat = "talk", act = "pih_act_talk", name = nm, tag = community_label(obj) or T("pih_kind_stalker"), color = KIND_COLORS.npc }
+		end
+		return { kind = "corpse", cat = "corpse", act = "pih_act_search", name = nm, tag = T("pih_kind_corpse"), color = KIND_COLORS.corpse }
+	end
+
+	if IsMonster(obj) then
+		if obj:alive() or dist > d_npc then return nil end
+		return { kind = "mutcorpse", cat = "mutant", act = "pih_act_butcher", name = "", tag = T("pih_kind_mutant_corpse"), color = KIND_COLORS.mutcorpse }
+	end
+
+	if IsCar(obj) then
+		if dist > d_far then return nil end
+		return { kind = "car", cat = "car", act = "pih_act_drive", name = "", tag = T("pih_kind_vehicle"), color = KIND_COLORS.car }
+	end
+
+	if IsInvbox(obj) then
+		if dist > d_npc then return nil end
+		local tag = T("pih_kind_box")
+		if string.find(sec, "stash", 1, true) then tag = T("pih_kind_stash") end
+		return { kind = "box", cat = "box", act = "pih_act_open", name = "", tag = tag, color = KIND_COLORS.box }
+	end
+
+	local ds = door_storage(obj)
+	if ds then
+		if dist > d_npc then return nil end
+		local act, tip = door_action(ds)
+		if not act then return nil end
+		return { kind = "door", cat = "door", act = act, name = "", tag = T("pih_kind_door"), color = KIND_COLORS.door, restore = tip }
+	end
+
+	if string.find(sec, "campfire", 1, true) and not (ini_sys and ini_sys:section_exist(sec) and ini_sys:line_exist(sec, "inv_name")) then
+		if dist > d_npc then return nil end
+		return { kind = "use", cat = "use", act = "pih_act_use", name = "", tag = T("pih_kind_campfire"), color = nil }
+	end
+
+	-- loose item
+	if ini_sys and ini_sys:section_exist(sec) and ini_sys:line_exist(sec, "inv_name") then
+		if dist > d_item then return nil end
+		if ui.safe(function() return obj:parent() end) then return nil end
+		if cfg("toast_filter") and ui.is_junk_item(sec) then return nil end
+		local kind = ui.item_kind(obj, sec)
+		local name = ui.item_name(sec)
+		local chip = nil
+		local w = ui.safe(function() return obj:weight() end)
+		local wtxt = ui.fmt_weight(w)
+		if kind == "ammo" then
+			local cnt = ui.safe(function() return obj:ammo_get_count() end)
+			if cnt and cnt > 0 then
+				chip = tostring(cnt) .. " " .. T("pih_unit_pcs")
+			end
+		elseif kind == "weapon" or kind == "outfit" then
+			local cnd = ui.safe(function() return obj:condition() end)
+			if cnd then
+				chip = string.format("%d%%", floor(cnd * 100 + 0.5))
+			end
+		end
+		if wtxt then
+			chip = chip and (chip .. "  " .. wtxt) or wtxt
+		end
+		return { kind = kind, cat = "item", act = "pih_act_pickup", name = name, tag = T("pih_kind_" .. kind), chip = chip, color = KIND_COLORS[kind] }
+	end
+
+	return nil
+end
+
+-- [PIH-FIX 1C] The target is now resolved once per FRAME in step() and the description is built the moment the
+-- crosshair lands on a new object (before: every 60 ms, so a new NPC / door showed its vanilla hint for 3-4 frames).
+local function poll(obj)
+	if not obj then return nil end
+	local dist = level.get_target_dist() or 99
+	local d = describe(obj, dist)
+	if d and not cat_enabled(d.cat) then
+		d = nil
+	end
+	if d then
+		suppress_tip(obj, d.restore)
+		d.sig = table.concat({ d.kind, d.act, d.name or "", d.tag or "", d.chip or "", ui.use_key_label(), tostring(obj:id()) }, "|")
+	end
+	return d
+end
+
+-- scripts of other mods / the vanilla binders re-set the tip text on their own schedule, so the blank tip is
+-- re-applied every frame to the object under the crosshair
+local function reblank(obj)
+	if obj and suppress_allowed() then
+		pcall(obj.set_tip_text, obj, "")
+	end
+end
+
+-- ----------------------------------------------------------------------------- geometry
+local function pick_accent(T_, desc)
+	local a = cfg("accent")
+	if a and ACCENTS[a] then return ACCENTS[a] end
+	if cfg("kind_tint") and T_.kindTint and desc.color then return desc.color end
+	return T_.accent
+end
+
+local function compute(desc)
+	ui.refresh_metrics()
+	local th = pih_themes.get(cfg("theme"))
+	local s = (cfg("scale") or 100) / 100
+	local op = (cfg("opacity") or 100) / 100
+	local rx = ui.get_rx()
+	local acc = pick_accent(th, desc)
+	local g = { T = th, s = s, op = op, acc = acc, rx = rx, desc = desc }
+
+	local key_shape = th.key.shape
+	local show_key = cfg("show_key") and key_shape ~= "none"
+	local key_txt = ui.use_key_label()
+	g.show_key = show_key
+	g.key_txt = key_txt
+
+	local act_txt = T(desc.act)
+	if th.upperAction then act_txt = ui.ucase(act_txt) end
+
+	local name_txt, tag_txt = "", ""
+	if cfg("show_name") then
+		name_txt = desc.name or ""
+		tag_txt = desc.tag or ""
+	end
+	local line2 = name_txt
+	local chip_txt = ""
+	if name_txt ~= "" then
+		chip_txt = tag_txt
+	else
+		line2 = tag_txt
+	end
+	if cfg("show_chip") and th.chips and desc.chip then
+		if chip_txt ~= "" then
+			chip_txt = chip_txt .. " \183 " .. desc.chip
+		else
+			chip_txt = desc.chip
+		end
+	end
+	if th.upperName then
+		line2 = ui.ucase(line2)
+		chip_txt = ui.ucase(chip_txt)
+	end
+	line2 = ui.fit_text(th.fontName, line2, 300 * s)
+	g.act_txt, g.line2, g.chip_txt = act_txt, line2, chip_txt
+
+	local fa, fn, fc = th.fontAction, th.fontName, "s"
+	local wa = ui.text_w(fa, act_txt)
+	local wn = ui.text_w(fn, line2)
+	local wc = ui.text_w(fc, chip_txt)
+	local lha, lhn, lhc = LINE_H[fa] * s, LINE_H[fn] * s, LINE_H[fc] * s
+	g.wa, g.wn, g.wc, g.lha, g.lhn, g.lhc = wa, wn, wc, lha, lhn, lhc
+
+	local pad = th.padX * s * rx
+	local gap = th.gap * s * rx
+	local keysz = th.key.size * s
+	local keyw = 0
+	if show_key then
+		if key_shape == "plain" then
+			g.key_txt = "[" .. key_txt .. "]"
+			keyw = ui.text_w("m", g.key_txt)
+		else
+			keyw = keysz * rx
+			local tw = ui.text_w("m", key_txt) + 12 * s * rx
+			if tw > keyw then
+				keyw = tw
+				if key_shape == "circle" then g.key_shape = "round" end
+			end
+		end
+	end
+	g.key_shape = g.key_shape or key_shape
+	g.keyw, g.keysz = keyw, keysz
+
+	local two = th.twoLine and line2 ~= ""
+	g.two = two
+	local block_w, block_h
+	local sep_w = 0
+	if two then
+		block_w = max(wa, wn)
+		block_h = lha + lhn
+	else
+		if line2 ~= "" then
+			sep_w = (th.sep and (gap * 1.6) or gap)
+			block_w = wa + sep_w + wn
+		else
+			block_w = wa
+		end
+		block_h = max(lha, lhn)
+	end
+	g.sep_w = sep_w
+
+	local chip_w = 0
+	if chip_txt ~= "" then chip_w = wc + gap * 1.2 end
+
+	local total_w = pad + (show_key and (keyw + gap) or 0) + block_w + chip_w + pad
+	local h = max(th.h * s, block_h + 14 * s, (show_key and (keysz + 10 * s) or 0))
+	g.w, g.h = total_w, h
+
+	local cx = 512 + (cfg("x_off") or 0)
+	local cy = 768 * th.pos.y + (cfg("y_off") or 0)
+	g.x1 = cx - total_w / 2
+	g.y1 = cy - h / 2
+	g.x2 = g.x1 + total_w
+	g.y2 = g.y1 + h
+	if g.x1 < 4 then g.x2 = g.x2 + (4 - g.x1); g.x1 = 4 end
+	if g.x2 > 1020 then g.x1 = g.x1 - (g.x2 - 1020); g.x2 = 1020 end
+
+	-- inner positions
+	local x = g.x1 + pad
+	if show_key then
+		g.kx1 = x
+		g.kx2 = x + keyw
+		g.ky1 = g.y1 + (h - keysz) / 2
+		g.ky2 = g.ky1 + keysz
+		x = g.kx2 + gap
+	end
+	g.tx = x
+	g.chip_x2 = g.x2 - pad
+	g.cx_line = (g.x1 + g.x2) / 2
+	return g
+end
+
+-- ----------------------------------------------------------------------------- painting
+local function resolve(c, acc, alpha)
+	if c == "accent" then return { acc[1], acc[2], acc[3], alpha or 255 } end
+	return c
+end
+
+local function paint(g, am, dy)
+	local th, s, rx = g.T, g.s, g.rx
+	local a = am * g.op
+	local acc = g.acc
+	local x1, y1, x2, y2 = g.x1, g.y1 + dy, g.x2, g.y2 + dy
+	local h = g.h
+	local accc = { acc[1], acc[2], acc[3], 255 }
+
+	-- marker
+	local mcx, mcy = 512, 384 + dy
+	if cfg("show_marker") and th.marker ~= "none" then
+		if th.marker == "dot" then
+			local r = 3.2 * s
+			ui.part_set(E.m_dot, mcx - r * rx, mcy - r, mcx + r * rx, mcy + r, ui.argb(accc, a * 0.95))
+			ui.part_hide(E.m_ring) ui.part_hide(E.m_dia)
+		elseif th.marker == "ring" then
+			local r = (10 + 6 * (1 - am)) * s
+			ui.part_set(E.m_ring, mcx - r * rx, mcy - r, mcx + r * rx, mcy + r, ui.argb(accc, a * 0.9))
+			ui.part_hide(E.m_dot) ui.part_hide(E.m_dia)
+		else
+			local r = (8 + 5 * (1 - am)) * s
+			ui.part_set(E.m_dia, mcx - r * rx, mcy - r, mcx + r * rx, mcy + r, ui.argb(accc, a * 0.95))
+			ui.part_hide(E.m_dot) ui.part_hide(E.m_ring)
+		end
+	else
+		ui.part_hide(E.m_dot) ui.part_hide(E.m_ring) ui.part_hide(E.m_dia)
+	end
+
+	-- glow
+	if th.glow then
+		local gx, gy = 34 * s * rx, 26 * s
+		ui.part_set(E.glow, x1 - gx, y1 - gy, x2 + gx, y2 + gy, ui.argb(accc, a * 0.30))
+	else
+		ui.part_hide(E.glow)
+	end
+
+	-- plate
+	local pl = th.plate
+	if pl.shape ~= "none" then
+		local rad = 0
+		if pl.shape == "pill" then rad = h / 2
+		elseif pl.shape == "round" then rad = pl.radius * s end
+		ui.box_set(E.bg, x1, y1, x2, y2, rad, ui.argb(pl.bg, a))
+		if pl.border and pl.shape == "rect" then
+			ui.frame_set(E.bd, x1, y1, x2, y2, pl.borderW or 1, ui.argb(resolve(pl.border, acc, pl.borderA), a))
+		else
+			ui.frame_hide(E.bd)
+		end
+	else
+		ui.box_hide(E.bg)
+		ui.frame_hide(E.bd)
+	end
+
+	-- decoration
+	local deco = th.deco
+	ui.part_hide(E.bar) ui.part_hide(E.gl) ui.part_hide(E.gr)
+	for i = 1, 4 do ui.part_hide(E.br[i]) end
+	if deco == "bar_left" then
+		ui.part_set(E.bar, x1, y1, x1 + 3 * s * rx, y2, ui.argb(accc, a))
+	elseif deco == "bar_bottom" then
+		ui.part_set(E.bar, x1, y2 - 2.5 * s, x2, y2, ui.argb(accc, a))
+	elseif deco == "bar_top" then
+		ui.part_set(E.bar, x1, y1, x2, y1 + 2.5 * s, ui.argb(accc, a))
+	elseif deco == "glow_line" then
+		local cx = (x1 + x2) / 2
+		ui.part_set(E.gl, x1 - 10 * s * rx, y2 - 1.5 * s, cx, y2 + 1.5 * s, ui.argb(accc, a))
+		ui.part_set(E.gr, cx, y2 - 1.5 * s, x2 + 10 * s * rx, y2 + 1.5 * s, ui.argb(accc, a))
+	elseif deco == "brackets" then
+		local bw, bh = 12 * s * rx, 12 * s
+		local o = 3 * s
+		local ox = o * rx
+		ui.part_set(E.br[1], x1 - ox, y1 - o, x1 - ox + bw, y1 - o + bh, ui.argb(accc, a))
+		ui.part_set(E.br[2], x2 + ox - bw, y1 - o, x2 + ox, y1 - o + bh, ui.argb(accc, a))
+		ui.part_set(E.br[3], x1 - ox, y2 + o - bh, x1 - ox + bw, y2 + o, ui.argb(accc, a))
+		ui.part_set(E.br[4], x2 + ox - bw, y2 + o - bh, x2 + ox, y2 + o, ui.argb(accc, a))
+	end
+
+	-- key badge
+	local ky1, ky2 = (g.ky1 or 0) + dy, (g.ky2 or 0) + dy
+	ui.box_hide(E.kbox) ui.frame_hide(E.kfr) ui.part_hide(E.kcir) ui.part_hide(E.kring)
+	if g.show_key then
+		local k = th.key
+		local kbg = (k.bg == "accent") and { acc[1], acc[2], acc[3], 255 } or k.bg
+		local kfg = k.fg
+		local shape = g.key_shape
+		if shape == "circle" then
+			if kbg then ui.part_set(E.kcir, g.kx1, ky1, g.kx2, ky2, ui.argb(kbg, a)) end
+			if k.border then ui.part_set(E.kring, g.kx1, ky1, g.kx2, ky2, ui.argb(resolve(k.border, acc, k.borderA), a)) end
+		elseif shape == "square" or shape == "round" then
+			local rad = (shape == "round") and (5 * s) or 0
+			if kbg then ui.box_set(E.kbox, g.kx1, ky1, g.kx2, ky2, rad, ui.argb(kbg, a)) end
+			if k.border and shape == "square" then
+				ui.frame_set(E.kfr, g.kx1, ky1, g.kx2, ky2, 1, ui.argb(resolve(k.border, acc, k.borderA), a))
+			end
+		end
+		local kcol
+		if shape == "plain" then
+			kcol = ui.argb(accc, a)
+		else
+			local fg = (kfg == "accent") and accc or { kfg[1], kfg[2], kfg[3], 255 }
+			kcol = ui.argb(fg, a)
+		end
+		local shadow_col = (th.shadow and shape == "plain") and GetARGB(floor(170 * a), 0, 0, 0) or nil
+		ui.shadowed_set(E.t_key, g.key_txt, g.kx1 - 4, ky1, g.kx2 + 4, ky2, "m", kcol, "center", shadow_col)
+	else
+		ui.shadowed_hide(E.t_key)
+	end
+
+	-- texts
+	local shadow_col = th.shadow and GetARGB(floor(190 * a), 0, 0, 0) or nil
+	local tc = th.text
+	local sc = th.sub
+	local act_col = ui.argb({ tc[1], tc[2], tc[3], 255 }, a)
+	local sub_col = ui.argb({ sc[1], sc[2], sc[3], 255 }, a)
+	local cy = (y1 + y2) / 2
+	local tx = g.tx
+	ui.part_hide(E.sep)
+	if g.two then
+		local top = cy - (g.lha + g.lhn) / 2
+		ui.shadowed_set(E.t_act, g.act_txt, tx, top, tx + g.wa + 8, top + g.lha, th.fontAction, act_col, "left", shadow_col)
+		ui.shadowed_set(E.t_name, g.line2, tx, top + g.lha, tx + g.wn + 8, top + g.lha + g.lhn, th.fontName, sub_col, "left", shadow_col)
+	else
+		ui.shadowed_set(E.t_act, g.act_txt, tx, cy - g.lha / 2, tx + g.wa + 8, cy + g.lha / 2, th.fontAction, act_col, "left", shadow_col)
+		if g.line2 ~= "" then
+			local nx = tx + g.wa + g.sep_w
+			if th.sep then
+				local sx = tx + g.wa + g.sep_w * 0.5
+				ui.part_set(E.sep, sx, cy - 7 * s, sx + 1.2 / ui.get_sx(), cy + 7 * s, ui.argb(accc, a * 0.7))
+			end
+			ui.shadowed_set(E.t_name, g.line2, nx, cy - g.lhn / 2, nx + g.wn + 8, cy + g.lhn / 2, th.fontName, sub_col, "left", shadow_col)
+		else
+			ui.shadowed_hide(E.t_name)
+		end
+	end
+	if g.chip_txt ~= "" then
+		local ccol = ui.argb({ sc[1], sc[2], sc[3], 215 }, a)
+		ui.shadowed_set(E.t_chip, g.chip_txt, g.chip_x2 - g.wc - 6, cy - g.lhc / 2, g.chip_x2 + 2, cy + g.lhc / 2, "s", ccol, "right", shadow_col)
+	else
+		ui.shadowed_hide(E.t_chip)
+	end
+end
+
+-- ----------------------------------------------------------------------------- main step
+local function step(now)
+	-- time_global() went backwards => a new session (new game / load) started under our feet
+	if now < S.t_last then
+		reset_all()
+	end
+	local on = cfg("enabled") and cfg("prompt_on")
+	-- [PIH-FIX 5C] модальное окно (новая торговля, разговор, инвентарь): виджет гасится сразу и снимается с HUD
+	if on and ui.modal_open and ui.modal_open() then
+		S.tid, S.desc, S.hold_until, S.alpha, S.sig = false, nil, 0, 0, ""
+		S.t_last = now
+		if shown then hide_wnd() end
+		return
+	end
+	local cur = nil
+	if on and guard_ok() then
+		cur = level.get_target_obj()
+	end
+	local cid = cur and cur:id() or false
+	pn_tick(now)
+	if cid ~= S.tid then
+		S.tid = cid
+		S.next_poll = 0   -- new target: describe + blank its tip text right now, in this very frame
+	end
+
+	if now >= S.next_poll then
+		S.next_poll = now + 100
+		-- [PIH-FIX 4B] an object that cannot be described only loses its own prompt, it never breaks the module
+		S.desc = nil
+		if cur then
+			local okp, d = pcall(poll, cur)
+			if okp then
+				S.desc = d
+			elseif S.bad ~= cid then
+				S.bad = cid
+				printf("[PIH] prompt: object skipped: %s", tostring(d))
+			end
+		end
+		if S.desc then S.hold_until = now + 140 end
+	elseif S.desc and cur then
+		reblank(cur)
+	end
+
+	local desc = S.desc
+	if desc and desc.sig ~= S.sig then
+		S.sig = desc.sig
+		if not W then build() end
+		S.geo = compute(desc)
+	end
+
+	local target = (desc ~= nil or now < S.hold_until) and 1 or 0
+	local dt = now - S.t_last
+	S.t_last = now
+	if dt < 0 then dt = 0 elseif dt > 100 then dt = 100 end
+
+	if cfg("anim") then
+		if S.alpha < target then
+			S.alpha = min(target, S.alpha + dt / 150)
+		elseif S.alpha > target then
+			S.alpha = max(target, S.alpha - dt / 220)
+		end
+	else
+		S.alpha = target
+	end
+
+	if S.alpha > 0.004 and S.geo then
+		show_wnd(now) -- [PIH-FIX 4A]
+		if not E then return end
+		if S.alpha ~= S.p_alpha or S.sig ~= S.p_sig then
+			S.p_alpha, S.p_sig = S.alpha, S.sig
+			local am = S.alpha
+			local eased = 1 - (1 - am) * (1 - am)
+			local dy = (1 - eased) * 7 * S.geo.s
+			paint(S.geo, eased, dy)
+		end
+	elseif shown then
+		hide_wnd()
+		if target == 0 then S.sig = "" end
+	end
+end
+
+-- ----------------------------------------------------------------------------- callbacks
+-- [PIH-FIX 4B] The module never gives up for good any more. Before, 5 errors (even 5 harmless one-off errors while
+-- the level was still loading) set disabled = true until the game was restarted, and every widget was gone.
+-- Now: errors are counted only while they follow each other, 3 in a row rebuild the whole UI from scratch and
+-- pause the module for 1.5 s, then it starts again.
+local retry_at = 0
+local err_logged = 0
+
+function actor_on_update()
+	local now = time_global()
+	if disabled then
+		if now < retry_at and (retry_at - now) <= 6000 then return end
+		disabled = false
+		errors = 0
+	end
+	local ok, err = pcall(step, now)
+	if ok then
+		errors = 0
+		return
+	end
+	errors = errors + 1
+	err_logged = err_logged + 1
+	if err_logged <= 10 or err_logged % 100 == 0 then
+		printf("[PIH] prompt error: %s", tostring(err))
+	end
+	if errors >= 3 then
+		reset_all()
+		disabled = true
+		retry_at = now + 1500
+	end
+end
+
+function on_config_changed()
+	restore_tips()
+	pn_apply(true)
+	S.sig = ""
+	S.p_alpha = -1
+	S.p_sig = ""
+	S.geo = nil
+	errors = 0
+	disabled = false
+end
+
+local function on_reset()
+	reset_all()
+	ui.reset_runtime()
+	sup_ids = {}
+	sup_restore = {}
+	sup_n = 0
+	hook_meet()
+	hook_door()
+	pn_state = nil
+	pn_next = 0
+	pn_apply(false) -- [PIH-FIX 4C] new session
+end
+
+-- [PIH-FIX 1C] fired by the engine binder for every NPC update: whatever tip text the vanilla scripts have just
+-- set on the stalker we are talking about is blanked again immediately
+local function npc_on_update(npc)
+	if not npc or not S.tid or not S.desc or S.desc.cat ~= "talk" then return end
+	if npc:id() ~= S.tid then return end
+	reblank(npc)
+end
+
+function on_game_start()
+	-- [PIH-FIX 3] the Lua state survives "exit to main menu -> New game": start every session clean
+	reset_all()
+	RegisterScriptCallback("actor_on_update", actor_on_update)
+	RegisterScriptCallback("npc_on_update", npc_on_update)
+	RegisterScriptCallback("actor_on_first_update", on_reset)
+	RegisterScriptCallback("actor_on_net_destroy", on_reset)
+	RegisterScriptCallback("on_before_level_changing", on_reset)
+end
