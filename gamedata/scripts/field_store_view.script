@@ -1,0 +1,1455 @@
+local NAME = "fs_preview"
+local FS = field_store
+
+-- poses: side profile in the store, turned towards the player while configuring
+local POSE = { side = { h = 90, p = 0 }, angled = { h = 100, p = 3 }, item = { h = 200, p = 12 } }
+
+-- share of the view a model fills: the store shows the weapon smaller, configuring zooms in on it
+local FILL_WEAPON, FILL_CONFIG, FILL_ITEM = 0.7, 0.96, 0.72
+
+V = {
+	att = nil, model = nil, sec = nil,
+	-- current and goal state: depth, screen point of the model centre, base yaw / pitch, user turn
+	cur = nil, goal = nil,
+	pose = "side", rect = { x = 300, y = 40, w = 460, h = 330 },
+	geo = nil, fit = nil, focus_typ = nil,
+	k11 = nil, k22 = nil, light = nil, last_t = nil, spin = 0, dragging = false,
+	parts = {},
+}
+
+function available()
+	return db.actor and type(db.actor.add_attachment) == "function" and rawget(_G, "script_attachment_type") ~= nil
+end
+
+local function mesh(m)
+	if not m or m == "" then return end
+	m = m:gsub("%.ogf$", "")
+	local ok, yes = pcall(function() return getFS():exist("$game_meshes$", m .. ".ogf") end)
+	if ok and yes then return m end
+end
+
+local function model_of(sec)
+	return mesh(ini_sys:r_string_ex(sec, "visual"))
+end
+
+-- Bounding box of a model from its file: the OGF header (first chunk) holds it.
+-- The game's r_close takes the reader by reference and can't be called from Lua (0.1.5: it broke
+-- the script engine), so a reader stays open: each model is read once and its box kept in the save
+-- data (FS.S.boxes, false = unreadable). nil when unreadable (then the class sizes are used).
+function ogf_box(m)
+	local boxes = FS.S.boxes
+	local c = boxes[m]
+	if c ~= nil then return c or nil end
+	boxes[m] = false
+	local ok, box = pcall(function()
+		local fs = getFS()
+		if not fs.r_open then return end
+		local r = fs:r_open("$game_meshes$", m .. ".ogf")
+		if not r then return end
+		local id, size = r:r_u32(), r:r_u32()
+		if not (id == 1 and size >= 44) then return end
+		local ver = r:r_u8()
+		r:r_u8(); r:r_u16()
+		if ver ~= 4 then return end
+		local v = {}
+		for i = 1, 6 do v[i] = r:r_float() end
+		local b = { x0 = v[1], y0 = v[2], z0 = v[3], x1 = v[4], y1 = v[5], z1 = v[6] }
+		-- sane: a real box of a hand-held item
+		if b.x1 > b.x0 and b.y1 > b.y0 and b.z1 > b.z0 and b.z1 - b.z0 < 4 then return b end
+	end)
+	if ok and box then boxes[m] = box end
+	return boxes[m] or nil
+end
+
+-- The boxes of a model's own meshes (children, chunk 9: each with its header chunk 1 and box).
+-- Read once per session (each read keeps a reader open, see above).
+local KIDS = {}
+local function ogf_kids(m)
+	if KIDS[m] ~= nil then return KIDS[m] or nil end
+	KIDS[m] = false
+	local ok, list = pcall(function()
+		local fs = getFS()
+		if not fs.r_open then return end
+		local r = fs:r_open("$game_meshes$", m .. ".ogf")
+		if not r then return end
+		local total = r:r_elapsed()
+		local list = {}
+		local pos = 0
+		for _ = 1, 64 do
+			if pos + 8 > total then break end
+			r:r_seek(pos)
+			local id, size = r:r_u32() % 2147483648, r:r_u32()
+			if id == 9 then
+				local cp, ce = pos + 8, pos + 8 + size
+				for _ = 1, 256 do
+					if cp + 8 > ce then break end
+					r:r_seek(cp)
+					r:r_u32()
+					local csize = r:r_u32()
+					local hid, hsize = r:r_u32() % 2147483648, r:r_u32()
+					if hid == 1 and hsize >= 44 then
+						r:r_u32()
+						local v = {}
+						for i = 1, 6 do v[i] = r:r_float() end
+						list[#list + 1] = v
+					end
+					cp = cp + 8 + csize
+				end
+			end
+			pos = pos + 8 + size
+		end
+		return list
+	end)
+	if ok and list and #list > 0 then KIDS[m] = list end
+	return KIDS[m] or nil
+end
+
+-- The box of a part's own meshes: lasers (Scripted Lasers) carry their beam (13 m) and dot (54 m)
+-- as meshes of the model, the whole box (and the model's centre) lies far in front. Here only the
+-- meshes near the model's origin count.
+function ogf_core_box(m)
+	local boxes = FS.S.boxes
+	local key = "core|" .. m
+	local c = boxes[key]
+	if c ~= nil then return c or nil end
+	boxes[key] = false
+	local u
+	for _, v in ipairs(ogf_kids(m) or {}) do
+		-- meshes away from the origin (beam, dot) are left out
+		local near = true
+		for i = 1, 6 do if math.abs(v[i]) > 0.6 then near = false end end
+		if near then
+			if not u then u = { x0 = v[1], y0 = v[2], z0 = v[3], x1 = v[4], y1 = v[5], z1 = v[6] }
+			else
+				u.x0, u.y0, u.z0 = math.min(u.x0, v[1]), math.min(u.y0, v[2]), math.min(u.z0, v[3])
+				u.x1, u.y1, u.z1 = math.max(u.x1, v[4]), math.max(u.y1, v[5]), math.max(u.z1, v[6])
+			end
+		end
+	end
+	if u and u.x1 > u.x0 and u.y1 > u.y0 and u.z1 > u.z0 then boxes[key] = u end
+	return boxes[key] or nil
+end
+
+-- The projection camera attachments are drawn with: the engine builds it itself, 83 degrees high,
+-- the screen's aspect (not the HUD's fov, not the world fov)
+local function measure()
+	local d = device()
+	local asp = d.aspect_ratio
+	if not (asp and asp > 0) then asp = d.height / d.width end
+	V.k22 = 1 / math.tan(math.rad(83) / 2)
+	V.k11 = asp * V.k22
+end
+
+local function vec3(s)
+	local x, y, z = (s or ""):match("([%-%d%.]+)%s*,%s*([%-%d%.]+)%s*,%s*([%-%d%.]+)")
+	if z then return { x = tonumber(x), y = tonumber(y), z = tonumber(z) } end
+end
+
+-- Fallback without the model's box: one size per weapon class (metres)
+local CLASS_LEN = { pistol = 0.24, smg = 0.62, rifle = 0.95, shotgun = 1.0, sniper = 1.15, mg = 1.15, launcher = 1.0 }
+
+-- Shape of the model in its own space: box, centre, barrel axis (fire point), muzzle
+local function geometry(sec, msec)
+	local gw = ini_sys:r_float_ex(sec, "inv_grid_width") or 1
+	local gh = ini_sys:r_float_ex(sec, "inv_grid_height") or 1
+	local info = FS.info(sec)
+	local cls = info and info.cat
+	local box = V.model and ogf_box(V.model)
+	local c = { x = 0, y = 0, z = 0 }
+	if box then
+		c = { x = (box.x0 + box.x1) / 2, y = (box.y0 + box.y1) / 2, z = (box.z0 + box.z1) / 2 }
+	else
+		pcall(function()
+			local v = V.att:get_center()
+			c = { x = v.x, y = v.y, z = v.z }
+		end)
+	end
+	local g = { c = c, gw = gw, gh = gh, fill = FILL_ITEM, box = box }
+	if box then
+		g.len, g.hgt, g.wid = box.z1 - box.z0, box.y1 - box.y0, box.x1 - box.x0
+	elseif FS.is_weapon_sec(sec) then
+		local len = CLASS_LEN[cls] or 0.9
+		g.len, g.hgt, g.wid = len, math.max(0.1, math.min(len * 0.7, len * gh / gw * 0.8)), 0.06
+	else
+		local s = math.max(gw, gh) * 0.07 + 0.06
+		g.len, g.hgt, g.wid = s, s * gh / math.max(gw, gh), s * 0.6
+	end
+	g.x0, g.x1 = c.x - g.wid / 2, c.x + g.wid / 2
+	g.y0, g.y1 = c.y - g.hgt / 2, c.y + g.hgt / 2
+	g.z0, g.z1 = c.z - g.len / 2, c.z + g.len / 2
+	if FS.is_weapon_sec(sec) then
+		g.weapon = true
+		g.fill = FILL_WEAPON
+		-- the barrel: the section's fire point when it lies in the front part of the model
+		local fp = vec3(ini_sys:r_string_ex(msec, "fire_point") or ini_sys:r_string_ex(sec, "fire_point"))
+		local good = fp and fp.z > g.z1 - g.len * 0.45 and fp.z < g.z1 + 0.06 and fp.y > g.y0 - 0.02 and fp.y < g.y1 + 0.02
+		g.fx = (good and fp.x > g.x0 - 0.02 and fp.x < g.x1 + 0.02) and fp.x or c.x
+		g.bore = good and fp.y or (c.y + g.hgt * 0.2)
+		g.muzzle = { x = g.fx, y = g.bore, z = good and fp.z or g.z1 }
+		-- top of the receiver: a little above the barrel
+		g.rail = math.min(g.y1, g.bore + math.max(0.015, math.min(0.045, g.hgt * 0.12)))
+	end
+	g.ex = { x0 = g.x0, x1 = g.x1, y0 = g.y0, y1 = g.y1, z0 = g.z0, z1 = g.z1 }
+	return g
+end
+
+-- camera-space point of a model point for a state (engine: -origin, setHPB, +position)
+local function to_cam(st, v)
+	local g = V.geo
+	local dx, dy, dz = v.x - g.c.x, v.y - g.c.y, v.z - g.c.z
+	local h, p = math.rad(st.h + st.yaw + (g.weapon and 0 or V.spin)), math.rad(st.p + st.pitch)
+	local sh, ch, sp, cp = math.sin(h), math.cos(h), math.sin(p), math.cos(p)
+	local px = (st.sx / 512 - 1) * st.z / V.k11
+	local py = (1 - st.sy / 384) * st.z / V.k22
+	return dx * ch + dy * sp * sh + dz * -cp * sh + px,
+		dy * cp + dz * sp + py,
+		dx * sh + dy * -sp * ch + dz * cp * ch + st.z
+end
+
+local function to_ui(st, v)
+	local x, y, z = to_cam(st, v)
+	if z < 0.02 then z = 0.02 end
+	return 512 * (1 + V.k11 * x / z), 384 * (1 - V.k22 * y / z)
+end
+
+-- screen box of the model (with its parts)
+local function screen_box(st)
+	local e = V.geo.ex
+	local x1, y1, x2, y2 = 1e9, 1e9, -1e9, -1e9
+	for _, ax in ipairs({ e.x0, e.x1 }) do
+		for _, ay in ipairs({ e.y0, e.y1 }) do
+			for _, az in ipairs({ e.z0, e.z1 }) do
+				local x, y = to_ui(st, { x = ax, y = ay, z = az })
+				x1, x2, y1, y2 = math.min(x1, x), math.max(x2, x), math.min(y1, y), math.max(y2, y)
+			end
+		end
+	end
+	return { x1 = x1, y1 = y1, x2 = x2, y2 = y2 }
+end
+
+-- state that fills the rect in a pose (no user turn)
+local function fit_state(pose)
+	local r = V.rect
+	local P = POSE[pose] or POSE.side
+	local st = { z = 1, sx = r.x + r.w / 2, sy = r.y + r.h / 2, h = P.h, p = P.p, yaw = 0, pitch = 0 }
+	local fill = V.geo.fill or FILL_ITEM
+	if V.geo.weapon and pose == "angled" then fill = FILL_CONFIG end
+	for _ = 1, 4 do
+		local b = screen_box(st)
+		local f = math.max((b.x2 - b.x1) / (r.w * fill), (b.y2 - b.y1) / (r.h * fill))
+		if f > 0.01 and f < 100 then st.z = math.max(0.12, math.min(8, st.z * f)) end
+		b = screen_box(st)
+		st.sx = st.sx + (r.x + r.w / 2) - (b.x1 + b.x2) / 2
+		st.sy = st.sy + (r.y + r.h / 2) - (b.y1 + b.y2) / 2
+	end
+	return st
+end
+
+local function copy(st)
+	return { z = st.z, sx = st.sx, sy = st.sy, h = st.h, p = st.p, yaw = st.yaw, pitch = st.pitch }
+end
+
+local BD, bd_place -- backdrop (below)
+
+-- the camera-space position of the model centre for a state
+local function cam_pos(st)
+	return (st.sx / 512 - 1) * st.z / V.k11, (1 - st.sy / 384) * st.z / V.k22, st.z
+end
+
+local function apply()
+	local a, st = V.att, V.cur
+	if not (a and st) then return end
+	local x, y, z = cam_pos(st)
+	local hh = st.h + st.yaw + (V.geo.weapon and 0 or V.spin)
+	a:set_position(x, y, z)
+	a:set_rotation(hh, st.p + st.pitch, 0)
+	-- parts: the same place and turn, their origin moved so their point sits at the weapon's point
+	local o = V.geo.c
+	for _, pt in pairs(V.parts) do
+		if pt.att then
+			pt.att:set_position(x, y, z)
+			pt.att:set_rotation(hh, st.p + st.pitch, 0)
+			-- with its own scale k the model is scaled around its origin: origin = oc - (q - o) / k
+			local k = pt.s or 1
+			if k ~= 1 then pt.att:set_scale(k) end
+			pt.att:set_origin(vector():set(pt.oc.x - (pt.q.x - o.x) / k + 1e-5, pt.oc.y - (pt.q.y - o.y) / k, pt.oc.z - (pt.q.z - o.z) / k))
+		end
+	end
+	if BD and BD.att then bd_place() end
+end
+
+local function bone_id(name)
+	local a = V.att
+	local ok, id = pcall(a.bone_id, a, name)
+	if ok and id and id < 65535 then return id end
+end
+
+local function set_bone(name, on)
+	local id = bone_id(name)
+	if id then pcall(V.att.set_bone_visible, V.att, id, on, true) end
+end
+
+-- addon bones like the engine shows them (status 0 off, 1 always, 2 when fitted)
+local function show_addons(sec, c)
+	local o = FS.options(c and c.sec or sec)
+	local function rule(bone, status, fitted)
+		if status == 0 then set_bone(bone, false)
+		elseif status == 1 then set_bone(bone, true)
+		elseif status == 2 then set_bone(bone, fitted and true or false) end
+	end
+	local base = c and c.sec or sec
+	if o.scope_mode == "modular" then
+		set_bone("wpn_scope", false)
+		set_bone("wpn_scoped_hide", not (c and c.scope))
+		set_bone("wpn_scoped_unhide", c and c.scope and true or false)
+	elseif o.scope_mode == "engine" then
+		rule("wpn_scope", 2, c and c.scope)
+	else
+		rule("wpn_scope", ini_sys:r_float_ex(sec, "scope_status") or 0, true)
+	end
+	rule("wpn_silencer", ini_sys:r_float_ex(base, "silencer_status") or 0, c and c.sil)
+	rule("wpn_launcher", ini_sys:r_float_ex(base, "grenade_launcher_status") or 0, c and c.gl)
+end
+
+-- Parts ------------------------------------------------------------------
+
+-- A part model only when it shows the part: many sights and kits use a stand-in as world model
+-- (an upgrade box, a device case). Those are left out; the point and the box still show the part.
+local STAND_IN = { "dev_", "equipment", "box", "case", "toolkit", "repair", "item_" }
+local function real_part(m)
+	if not m then return end
+	local l = m:lower()
+	for _, k in ipairs(STAND_IN) do if l:find(k, 1, true) then return end end
+	-- box-like (all sides alike) and larger than a small sight: a crate, not a part
+	local b = ogf_box(m)
+	if b then
+		local dx, dy, dz = b.x1 - b.x0, b.y1 - b.y0, b.z1 - b.z0
+		local mx, mn = math.max(dx, dy, dz), math.min(dx, dy, dz)
+		if mn > 0 and mx / mn < 1.7 and mx > 0.13 then return end
+	end
+	return m
+end
+API_real_part = real_part
+
+-- MAS sights: the world model is often a shared stand-in (the ACOG for many), the real look is the
+-- sight's own model in attachments\scopes (its hud section's item_visual): that one first
+local function scope_model(sc)
+	local hs = ini_sys:r_string_ex(sc, "hud")
+	if not (hs and ini_sys:section_exist(hs)) then hs = sc .. "_hud" end
+	local hm = ini_sys:section_exist(hs) and mesh(ini_sys:r_string_ex(hs, "item_visual")) or nil
+	if hm and hm:lower():find("attachments\\", 1, true) then
+		local r = real_part(hm)
+		if r then return r end
+	end
+	return real_part(model_of(sc)) or (hm and real_part(hm)) or nil
+end
+
+-- Where a sight preset has its sight (BaS: the world model has none, the preset's hud model has
+-- it built in, its meshes at the same place as the world model's). The meshes of the preset's hud
+-- model that the base hud model doesn't have = the sight with its mount. Kept in the save data.
+local function hud_mesh(sec)
+	local hs = ini_sys:r_string_ex(sec, "hud")
+	return hs and ini_sys:section_exist(hs) and mesh(ini_sys:r_string_ex(hs, "item_visual")) or nil
+end
+
+local function same_box(a, b)
+	for i = 1, 6 do if math.abs(a[i] - b[i]) > 0.002 then return false end end
+	return true
+end
+local function has_box(list, k)
+	for _, o in ipairs(list) do if same_box(o, k) then return true end end
+	return false
+end
+
+-- How a weapon's hud model lies against its world model: world = s * hud + t. BaS: the same
+-- meshes at the same place (s 1); vanilla: the world model bigger (s 0.96 .. 1.16) and moved. Found
+-- from mesh boxes of both models that match in shape (all three sides in the same ratio) and agree
+-- on s and t. Kept in the save data; nil when the models don't fit together.
+local function hud_xform(sec)
+	local boxes = FS.S.boxes
+	local key = "xf|" .. sec
+	if boxes[key] ~= nil then return boxes[key] or nil end
+	boxes[key] = false
+	local hb, wm = hud_mesh(sec), model_of(sec)
+	local kb, kw = hb and ogf_kids(hb), wm and ogf_kids(wm)
+	if not (kb and kw) then return end
+	local cands = {}
+	for _, w in ipairs(kw) do
+		for _, h in ipairs(kb) do
+			local r, ok = {}, true
+			for i = 1, 3 do
+				local hs, ws = h[i + 3] - h[i], w[i + 3] - w[i]
+				if hs < 0.005 or ws < 0.005 then ok = false break end
+				r[i] = ws / hs
+			end
+			if ok then
+				local hi, lo = math.max(r[1], r[2], r[3]), math.min(r[1], r[2], r[3])
+				if hi - lo <= 0.04 * hi then
+					local f = (r[1] + r[2] + r[3]) / 3
+					local t = {}
+					for i = 1, 3 do t[i] = (w[i] + w[i + 3]) / 2 - f * (h[i] + h[i + 3]) / 2 end
+					cands[#cands + 1] = { s = f, t = t }
+				end
+			end
+		end
+	end
+	local best, bn = nil, 0
+	for _, a in ipairs(cands) do
+		local n = 0
+		for _, b in ipairs(cands) do
+			if math.abs(a.s - b.s) < 0.02 and math.abs(a.t[1] - b.t[1]) < 0.004 and math.abs(a.t[2] - b.t[2]) < 0.004
+				and math.abs(a.t[3] - b.t[3]) < 0.004 then n = n + 1 end
+		end
+		if n > bn then best, bn = a, n end
+	end
+	-- at least two meshes and a good part of the world model agree
+	if best and bn >= 2 and bn * 5 >= #kw * 2 and best.s > 0.7 and best.s < 1.4 then
+		boxes[key] = { s = best.s, x = best.t[1], y = best.t[2], z = best.t[3] }
+	end
+	return boxes[key] or nil
+end
+API_hud_xform = function(sec) return hud_xform(sec) end
+
+local function to_world(xf, v)
+	return { x = xf.s * v.x + xf.x, y = xf.s * v.y + xf.y, z = xf.s * v.z + xf.z }
+end
+
+function preset_sight(c)
+	local ps = c and c.scope and FS.spawn_section(c)
+	if not ps or ps == c.sec then return end
+	local boxes = FS.S.boxes
+	local key = "sight|" .. ps
+	if boxes[key] ~= nil then return boxes[key] or nil end
+	boxes[key] = false
+	local hb, hp = hud_mesh(c.sec), hud_mesh(ps)
+	if not (hb and hp and hb ~= hp) then return end
+	local kb, kp = ogf_kids(hb), ogf_kids(hp)
+	local xf = hud_xform(c.sec)
+	if not (kb and kp and xf) then return end
+	local u
+	for _, v in ipairs(kp) do
+		if not has_box(kb, v) then
+			if not u then u = { x0 = v[1], y0 = v[2], z0 = v[3], x1 = v[4], y1 = v[5], z1 = v[6] }
+			else
+				u.x0, u.y0, u.z0 = math.min(u.x0, v[1]), math.min(u.y0, v[2]), math.min(u.z0, v[3])
+				u.x1, u.y1, u.z1 = math.max(u.x1, v[4]), math.max(u.y1, v[5]), math.max(u.z1, v[6])
+			end
+		end
+	end
+	if not u then return end
+	-- into the world model's space
+	local a, b = to_world(xf, { x = u.x0, y = u.y0, z = u.z0 }), to_world(xf, { x = u.x1, y = u.y1, z = u.z1 })
+	u = { x0 = a.x, y0 = a.y, z0 = a.z, x1 = b.x, y1 = b.y, z1 = b.z }
+	local sx, sy, sz = u.x1 - u.x0, u.y1 - u.y0, u.z1 - u.z0
+	if sx > 0.005 and sy > 0.005 and sz > 0.005 and sx < 0.5 and sy < 0.5 and sz < 0.8 then boxes[key] = u end
+	return boxes[key] or nil
+end
+
+-- MAS weapons: the point their sight models (attachments\scopes, origin = mount) go to, from the
+-- weapon's hud section (the engine puts them there on the hud model), moved into the world model's
+-- space; the model gets the world model's scale (s) too.
+local function mas_mount(c)
+	local hs = c and ini_sys:r_string_ex(c.sec, "hud")
+	local v = hs and ini_sys:section_exist(hs) and vec3(ini_sys:r_string_ex(hs, "attach_mount_hud_offset_pos"))
+	local xf = v and hud_xform(c.sec)
+	local g = V.geo
+	if not (xf and g and g.box) then return end
+	local w = to_world(xf, v)
+	-- sanity: on the model, in its upper half
+	if w.x < g.x0 - 0.03 or w.x > g.x1 + 0.03 or w.z < g.z0 or w.z > g.z1 then return end
+	if w.y < (g.y0 + g.y1) / 2 or w.y > g.y1 + 0.05 then return end
+	w.s = xf.s
+	return w
+end
+API_mas_mount = function(c) return mas_mount(c) end
+
+-- the laser's world model first (0.1.7 took Scripted Lasers' own model, often missing: no laser)
+local function laser_model(ls)
+	return real_part(model_of(ls)) or real_part(mesh(ini_sys:r_string_ex(ls, "scripted_model")))
+		or mesh([[anomaly_weapons\ver_laser\wpn_laser]])
+end
+
+local function part_box(pt)
+	local b = ogf_box(pt.model) or ogf_core_box(pt.model)
+	if b then return b end
+	local cc = { x = 0, y = 0, z = 0 }
+	pcall(function() local v = pt.att:get_center(); cc = { x = v.x, y = v.y, z = v.z } end)
+	return { x0 = cc.x - 0.02, x1 = cc.x + 0.02, y0 = cc.y - 0.02, y1 = cc.y + 0.02, z0 = cc.z - 0.05, z1 = cc.z + 0.05 }
+end
+
+local function part_remove(typ)
+	local pt = V.parts[typ]
+	if pt and pt.att then pcall(function() db.actor:remove_attachment(pt.name) end) end
+	V.parts[typ] = nil
+end
+
+local function parts_clear()
+	for typ in pairs(V.parts) do part_remove(typ) end
+	V.parts = {}
+end
+
+-- where a part goes: q = point of the weapon, oc = point of the part that sits there, anchor = its middle
+local function part_place(typ, pt)
+	local g = V.geo
+	local b = part_box(pt)
+	local bx, bz = (b.x0 + b.x1) / 2, (b.z0 + b.z1) / 2
+	local an = anchor_points() or {}
+	pt.s = 1
+	if typ == "scope" and V.sight then
+		-- where the preset has it (hud model): middle on middle, sized to it (BaS item models are
+		-- often ~15 % bigger than the sight on the weapon) when all sides agree
+		local s = V.sight
+		local q = { x = (s.x0 + s.x1) / 2, y = (s.y0 + s.y1) / 2, z = (s.z0 + s.z1) / 2 }
+		pt.q, pt.oc = q, { x = bx, y = (b.y0 + b.y1) / 2, z = bz }
+		pt.anchor = q
+		local r = {}
+		for i, k in ipairs({ "x", "y", "z" }) do
+			local d = b[k .. "1"] - b[k .. "0"]
+			r[i] = d > 0.003 and (s[k .. "1"] - s[k .. "0"]) / d or 0
+		end
+		local hi, lo = math.max(r[1], r[2], r[3]), math.min(r[1], r[2], r[3])
+		if lo > 0.6 and hi < 1.6 and hi - lo <= 0.08 * hi then pt.s = (r[1] + r[2] + r[3]) / 3 end
+	elseif typ == "scope" and V.mount and pt.model and pt.model:find("^attachments\\") then
+		-- MAS sight model: its origin is its mount, it goes on the weapon's mount point
+		local q = V.mount
+		pt.s = q.s or 1
+		pt.q, pt.oc = { x = q.x, y = q.y, z = q.z }, { x = 0, y = 0, z = 0 }
+		pt.anchor = { x = q.x + bx * pt.s, y = q.y + (b.y0 + b.y1) / 2 * pt.s, z = q.z + bz * pt.s }
+	elseif typ == "scope" then
+		local q = an.scope_rail
+		pt.q, pt.oc = q, { x = bx, y = b.y0, z = bz }
+		pt.anchor = { x = q.x, y = q.y + (b.y1 - b.y0) / 2, z = q.z }
+	elseif typ == "sil" then
+		local q = g.muzzle
+		pt.q, pt.oc = q, { x = bx, y = (b.y0 + b.y1) / 2, z = b.z0 }
+		pt.anchor = { x = q.x, y = q.y, z = q.z + (b.z1 - b.z0) / 2 }
+	else -- laser, gl: under the barrel
+		local q = an[typ .. "_mount"]
+		pt.q, pt.oc = q, { x = bx, y = b.y1, z = bz }
+		pt.anchor = { x = q.x, y = q.y - (b.y1 - b.y0) / 2, z = q.z }
+	end
+	-- the part's box in the weapon's space, for the fit
+	-- its box on the weapon: around its point, with its scale
+	local k = pt.s or 1
+	local function w(v, c, q) return q + (v - c) * k end
+	pt.wbox = { x0 = w(b.x0, pt.oc.x, pt.q.x), x1 = w(b.x1, pt.oc.x, pt.q.x), y0 = w(b.y0, pt.oc.y, pt.q.y),
+		y1 = w(b.y1, pt.oc.y, pt.q.y), z0 = w(b.z0, pt.oc.z, pt.q.z), z1 = w(b.z1, pt.oc.z, pt.q.z) }
+end
+
+local function part_set(typ, sec, m)
+	local pt = V.parts[typ]
+	if pt and pt.sec == sec and pt.model == m then return false end
+	part_remove(typ)
+	if not (sec and m) then return pt ~= nil end
+	local name = "fs_part_" .. typ
+	local ok = pcall(function()
+		local a = db.actor:add_attachment(name, m)
+		a:set_type(script_attachment_type.CamAttached)
+		pt = { att = a, name = name, sec = sec, model = m }
+		part_place(typ, pt)
+		V.parts[typ] = pt
+	end)
+	if not ok then part_remove(typ) end
+	return true
+end
+
+-- the extended box (weapon and parts) for the fit
+local function update_ex()
+	local g = V.geo
+	local e = { x0 = g.x0, x1 = g.x1, y0 = g.y0, y1 = g.y1, z0 = g.z0, z1 = g.z1 }
+	for _, pt in pairs(V.parts) do
+		local w = pt.wbox
+		if w then
+			e.x0, e.x1 = math.min(e.x0, w.x0), math.max(e.x1, w.x1)
+			e.y0, e.y1 = math.min(e.y0, w.y0), math.max(e.y1, w.y1)
+			e.z0, e.z1 = math.min(e.z0, w.z0), math.max(e.z1, w.z1)
+		end
+	end
+	g.ex = e
+end
+
+-- which parts the model needs: a sight / silencer / launcher it has no bone for, MAS sights, lasers
+local function show_parts(c, msec)
+	local changed = false
+	local o = c and FS.options(c.sec)
+	local scope, sil, gl, laser
+	if o and c.scope then
+		if o.scope_mode == "preset" then
+			-- a preset with a world model of its own shows its sight; many (BaS) keep the base model,
+			-- whose sight bone is empty: then the sight is our part
+			if V.model == model_of(c.sec) then scope = c.scope end
+		elseif o.scope_mode == "modular" or not bone_id("wpn_scope") then
+			scope = c.scope
+		end
+	end
+	if o and c.sil and not bone_id("wpn_silencer") then sil = c.sil end
+	if o and c.gl and not bone_id("wpn_launcher") then gl = c.gl end
+	if o and c.laser then laser = c.laser end
+	-- a preset's sight goes where its hud model has it, else onto the estimated rail
+	local sight = scope and o.scope_mode == "preset" and preset_sight(c) or nil
+	local mount = scope and not sight and mas_mount(c) or nil
+	local function key(v) return v and string.format("%.4f,%.4f,%.4f", v.x or v.x0, v.y or v.y0, v.z or v.z0) or "-" end
+	if (key(sight) ~= key(V.sight) or key(mount) ~= key(V.mount)) and V.parts.scope then part_remove("scope") end
+	V.sight, V.mount = sight, mount
+	if part_set("scope", scope, scope and scope_model(scope)) then changed = true end
+	-- our sight on the rail: the model's own (empty or stand-in) sight bone stays hidden
+	if V.parts.scope then set_bone("wpn_scope", false) end
+	if part_set("sil", sil, sil and real_part(model_of(sil))) then changed = true end
+	if part_set("gl", gl, gl and real_part(model_of(gl))) then changed = true end
+	if part_set("laser", laser, laser and laser_model(laser)) then changed = true end
+	if changed then update_ex() end
+	return changed
+end
+
+-- Light -------------------------------------------------------------------
+
+local function light_on()
+	if V.light then return end
+	pcall(function()
+		local l = script_light()
+		l.type = 1
+		l.range = 4
+		l.color = fcolor():set(1, 0.95, 0.86, 1)
+		l.shadow = false
+		l.hud_mode = true
+		l.enabled = true
+		V.light = l
+	end)
+end
+
+local function light_update()
+	local l = V.light
+	if not l then return end
+	local d = device()
+	local p, r, t, dir = d.cam_pos, d.cam_right, d.cam_top, d.cam_dir
+	l:set_position(vector():set(p.x - r.x * 0.6 + t.x * 0.7 + dir.x * 0.2, p.y - r.y * 0.6 + t.y * 0.7 + dir.y * 0.2,
+		p.z - r.z * 0.6 + t.z * 0.7 + dir.z * 0.2))
+	l:update()
+end
+
+-- Studio: while the backdrop is up the world is hidden, but the engine still lights and wets the model
+-- like the world around it (camera attachments are drawn on top of the world, they neither cast nor
+-- get its shadows, so no box around them can shield them). What can be switched off is: the sun, the
+-- light shafts, rain drops on the model (SSS hud drops), rain wetness (SSS's underground flag) and
+-- the rain streaks. Commands with a range refuse values outside it (0.2.0 set wet surfaces to 0 below
+-- their 0.01 minimum: nothing changed). Values are held while open and put back on close.
+local STUDIO = nil
+-- { command, kind, value } - kind "bool": on/off; "vec": index -> value; "int": value
+local STUDIO_SET = {
+	{ "r2_sun", "bool", false },
+	{ "r2_volumetric_lights", "bool", false },
+	{ "ssfx_is_underground", "int", 1 },
+	{ "ssfx_hud_drops_1", "vec", { [2] = 0 } },
+	{ "ssfx_wetsurfaces_1", "vec", { [4] = 0.01 } },
+	{ "ssfx_wetsurfaces_2", "vec", { [4] = 0.01 } },
+}
+
+local function vec_of(v)
+	local n = {}
+	for x in (v or ""):gmatch("[%-%d%.e%+]+") do n[#n + 1] = tonumber(x) end
+	return #n == 4 and n or nil
+end
+
+-- the studio value of one command, from its value now (nil: not this command)
+local function studio_value(con, e)
+	local k, kind, want = e[1], e[2], e[3]
+	if kind == "bool" then
+		local ok, v = pcall(con.get_bool, con, k)
+		if not ok then return end
+		return v, want and "on" or "off", (v == want)
+	elseif kind == "int" then
+		local ok, v = pcall(con.get_string, con, k)
+		if not (ok and v) then return end
+		return v, tostring(want), tonumber(v) == want
+	else
+		local ok, v = pcall(con.get_string, con, k)
+		local n = ok and vec_of(v)
+		if not n then return end
+		local same = true
+		for i, x in pairs(want) do
+			if math.abs(n[i] - x) > 1e-4 then same = false end
+			n[i] = x
+		end
+		return v, string.format("(%.6f,%.6f,%.6f,%.6f)", n[1], n[2], n[3], n[4]), same
+	end
+end
+
+local function studio_apply(con, keep)
+	for _, e in ipairs(STUDIO_SET) do
+		local cur, set, same = studio_value(con, e)
+		if cur ~= nil then
+			if keep and STUDIO.old[e[1]] == nil then STUDIO.old[e[1]] = cur end
+			if not same then pcall(con.execute, con, e[1] .. " " .. set) end
+		end
+	end
+end
+
+function studio(on)
+	local okc, con = pcall(get_console)
+	if not (okc and con) then return end
+	if on and not STUDIO then
+		STUDIO = { old = {}, t = time_global() }
+		studio_apply(con, true)
+	elseif not on and STUDIO then
+		for _, e in ipairs(STUDIO_SET) do
+			local v = STUDIO.old[e[1]]
+			if v ~= nil then
+				if e[2] == "bool" then v = v and "on" or "off" end
+				pcall(con.execute, con, e[1] .. " " .. v)
+			end
+		end
+		STUDIO = nil
+	end
+end
+
+-- other mods (SSS's rain scripts) set some of these again: put the studio values back now and then
+local function studio_hold()
+	if not STUDIO or time_global() - STUDIO.t < 500 then return end
+	STUDIO.t = time_global()
+	local okc, con = pcall(get_console)
+	if okc and con then studio_apply(con, false) end
+end
+function studio_on() return STUDIO ~= nil end
+
+-- Placement -----------------------------------------------------------------
+
+local function pose_name(pose)
+	if V.geo and not V.geo.weapon then return "item" end
+	return pose
+end
+
+-- the place the model glides to: the pose's fit, or a mount point in the middle and closer
+local function target()
+	local fit = fit_state(pose_name(V.pose))
+	V.fit = fit
+	local typ = V.focus_typ
+	if not typ then
+		local g = copy(fit)
+		if V.cur then g.yaw, g.pitch = V.cur.yaw, V.cur.pitch end
+		return g
+	end
+	local a = (V.parts[typ] and V.parts[typ].anchor) or (anchor_points() or {})[typ]
+	if not a then return copy(fit) end
+	local r = V.rect
+	local g = copy(fit)
+	g.z = fit.z * 0.72
+	-- the point's camera offset from the centre stays the same at any depth
+	local st0 = copy(g)
+	st0.sx, st0.sy = 512, 384
+	local ax, ay, az = to_cam(st0, a)
+	local tx = ((r.x + r.w / 2) / 512 - 1) * az / V.k11
+	local ty = (1 - (r.y + r.h / 2) / 384) * az / V.k22
+	g.sx = 512 * (1 + V.k11 * (tx - ax) / g.z)
+	g.sy = 384 * (1 - V.k22 * (ty - ay) / g.z)
+	-- only part of the way: the point comes closer to the middle, the weapon stays in view
+	local cx, cy = r.x + r.w / 2, r.y + r.h / 2
+	g.sx = cx + (g.sx - cx) * 0.6
+	g.sy = cy + (g.sy - cy) * 0.6
+	return g
+end
+
+local function retarget(now)
+	if not (V.att and V.geo) then return end
+	V.goal = target()
+	if now or not V.cur then V.cur = copy(V.goal); V.goal = nil end
+	apply()
+end
+
+-- show a section (and a weapon config); a new section starts a new view
+-- Other mods' camera attachments (3D gas mask overlays, Sludge's Intrusive 3D Masks: "liz_mask_overaly")
+-- are drawn closer to the camera than our model and cover it: made tiny while the view is up and
+-- given their size back when it goes
+local HIDDEN = nil
+local function others_hide()
+	if HIDDEN or not db.actor then return end
+	HIDDEN = {}
+	pcall(db.actor.iterate_attachments, db.actor, function(name, att)
+		if type(name) == "string" and not name:find("^fs_") then
+			pcall(function()
+				if att:get_type() == 2 then
+					local sc = att:get_scale()
+					HIDDEN[name] = { x = sc.x, y = sc.y, z = sc.z }
+					att:set_scale(0.0001)
+				end
+			end)
+		end
+	end)
+end
+
+local function others_show()
+	if not HIDDEN then return end
+	for name, sc in pairs(HIDDEN) do
+		pcall(function()
+			local att = db.actor and db.actor:get_attachment(name)
+			if att then att:set_scale(vector():set(sc.x, sc.y, sc.z)) end
+		end)
+	end
+	HIDDEN = nil
+end
+API_others = { hide = others_hide, show = others_show }
+
+function show(sec, c)
+	others_hide()
+	if not available() then return false end
+	local msec = c and FS.spawn_section(c) or sec
+	local m = model_of(msec) or model_of(sec)
+	if not m then hide(); return false end
+	local ok, err = pcall(function()
+		local new_model = false
+		if not V.k11 then measure() end
+		if not V.att then
+			V.att = db.actor:add_attachment(NAME, m)
+			V.att:set_type(script_attachment_type.CamAttached)
+			V.model, new_model = m, true
+		elseif V.model ~= m then
+			V.att:set_model(m, false)
+			V.model, new_model = m, true
+		end
+		local new_sec = V.sec ~= sec
+		if new_model or new_sec then
+			parts_clear()
+			V.att:set_origin(V.att:get_center())
+			V.sec = sec
+			V.geo = geometry(sec, msec)
+			local gc = V.geo.c
+			V.att:set_origin(vector():set(gc.x, gc.y, gc.z))
+		end
+		local parts_changed = false
+		if FS.is_weapon_sec(sec) then
+			show_addons(msec, c)
+			parts_changed = show_parts(c, msec)
+		end
+		if new_sec then
+			V.spin, V.focus_typ = 0, nil
+			retarget(true)
+		elseif new_model or parts_changed then
+			retarget(false)
+		end
+		apply()
+		light_on()
+	end)
+	if not ok then
+		FS.log_error(err)
+		hide()
+		return false
+	end
+	return true
+end
+
+function hide()
+	others_show()
+	parts_clear()
+	if V.att then pcall(function() db.actor:remove_attachment(NAME) end) end
+	V.att, V.model, V.sec, V.cur, V.goal, V.geo = nil, nil, nil, nil, nil, nil
+	if V.light then pcall(function() V.light.enabled = false end) end
+	V.light = nil
+end
+
+function is_shown() return V.att ~= nil end
+-- NPC stage (cart screen) ---------------------------------------------------
+-- Courier / trader models as camera attachments (same technique as the item preview).
+-- face: heading at which the model looks into the camera (180 for stalker models; use 0 if shown from behind).
+-- motion: name of a motion cycle that exists in the NPC model's animation set. nil = static pose + live idle
+--         (a wrong name can crash the engine, so it is opt-in). Test names in the -dbg console first.
+NPC_CFG = {
+	-- [FS2:v01_fill]
+	fill = 0.94,        -- share of the stage rect height the model fills
+	face = 180,
+	idle_yaw = 9,       -- degrees of the idle "look around" sway
+	look_yaw = 38,      -- max degrees the model turns towards the cursor while its card is hovered
+	breath = 0.006,     -- breathing amplitude (vertical scale)
+	range = 7,          -- range of the studio light
+	-- [FS2:v02_cfg_knobs]
+	motion = nil, motion_loop = true, motion_speed = 1.0,
+	auto_pose = true,   -- orient the skeleton from its bones (head-pelvis, arm-arm)
+	pitch = nil,        -- force the pitch about the model's x axis (nil = automatic; try 90 / -90 / 180 by hand)
+	calib_ms = 6000,    -- how long the calibration may take
+	-- used when no loner is online to borrow a model from
+	fallback = {
+		"actors\\stalker_neutral\\stalker_neutral_1",
+		"actors\\stalker_neutral\\stalker_neutral_2",
+		"actors\\stalker_neutral\\stalker_neutral_3",
+		"actors\\stalker_neutral\\stalker_neutral_4",
+	},
+}
+local NPC = { slots = {}, courier = nil, last = nil }
+local function npc_remove(slot)
+	local s = NPC.slots[slot]
+	if s and s.name then pcall(function() db.actor:remove_attachment(s.name) end) end
+	NPC.slots[slot] = nil
+end
+local function npc_idle_cleanup()
+	if next(NPC.slots) == nil and not V.att then
+		others_show()
+		if V.light then pcall(function() V.light.enabled = false end); V.light = nil end
+	end
+end
+-- depth and camera-space position that put the model into the stage rect (same math as fit_state)
+-- [FS2:v03_pose]
+-- ---- pose calibration ------------------------------------------------------------------
+-- A skinned NPC model comes out of the OGF in its bind pose, whose root bone is often rotated (Max export): drawn as
+-- is, the body lies along the depth axis and the camera sees only a clump (backpack + torso). The real orientation
+-- is read from the skeleton and cancelled with a pitch (about the model's x axis, applied FIRST) and a heading
+-- (applied second) - the engine's order, the same as in to_cam(). Then the result is checked in camera space.
+local NPC_HEAD = { "bip01_head", "bip01_neck" }
+local NPC_BASE = { "bip01_pelvis", "bip01_spine" }
+local NPC_ARM_L = { "bip01_l_upperarm", "bip01_l_clavicle" }
+local NPC_ARM_R = { "bip01_r_upperarm", "bip01_r_clavicle" }
+local function npc_det3(a, b, c)
+	return a.x * (b.y * c.z - b.z * c.y) - a.y * (b.x * c.z - b.z * c.x) + a.z * (b.x * c.y - b.y * c.x)
+end
+local function npc_to_model(m, w)
+	local d = { x = w.x - m.c.x, y = w.y - m.c.y, z = w.z - m.c.z }
+	local D = npc_det3(m.i, m.j, m.k)
+	if math.abs(D) < 1e-9 then return end
+	return { x = npc_det3(d, m.j, m.k) / D, y = npc_det3(m.i, d, m.k) / D, z = npc_det3(m.i, m.j, d) / D }
+end
+-- a bone: model-space point and the raw (world) point; first name that exists wins
+local function npc_bone(s, m, names)
+	for _, name in ipairs(names) do
+		local okb, id = pcall(s.att.bone_id, s.att, name)
+		if okb and id and id < 65535 then
+			local okp, bp = pcall(s.att.bone_position, s.att, id)
+			if okp and bp then
+				local p = npc_to_model(m, bp)
+				if p then return p, bp end
+			end
+		end
+	end
+end
+local function npc_len(v) return math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z) end
+-- heading that turns the face to the camera, for the pitch already chosen (r = right arm - left arm, model space)
+local function npc_heading(c)
+	local r = c.r
+	if not r then return NPC_CFG.face end
+	local p = math.rad(c.pitch)
+	local rz = -r.y * math.sin(p) + r.z * math.cos(p)
+	if r.x * r.x + rz * rz < 1e-4 then return NPC_CFG.face end
+	return math.deg(math.atan2(-rz, r.x)) + 180
+end
+local function npc_pose(s)
+	s.frames = (s.frames or 0) + 1
+	local c = s.cal
+	if not c then
+		c = { stage = 0, t0 = time_global() }
+		s.cal = c
+	end
+	if time_global() - c.t0 > (NPC_CFG.calib_ms or 6000) then
+		c.done = true
+		if c.stage == 0 then pcall(FS.log_error, "npc pose: skeleton bones are not readable, default pose is used") end
+		return
+	end
+	if s.frames < 4 then return end
+	local okm, m = pcall(s.att.get_transform, s.att)
+	if not (okm and m and m.i and m.j and m.k and m.c) then return end
+	if c.stage == 0 then
+		local hm = npc_bone(s, m, NPC_HEAD)
+		local bm = npc_bone(s, m, NPC_BASE)
+		if not (hm and bm) then return end
+		local a = { x = hm.x - bm.x, y = hm.y - bm.y, z = hm.z - bm.z }
+		local len = npc_len(a)
+		if len < 0.25 then return end
+		local pitch = math.deg(math.atan2(a.z / len, a.y / len))
+		if math.abs(pitch) < 6 then pitch = 0 end
+		if NPC_CFG.pitch ~= nil then pitch = NPC_CFG.pitch end
+		local lm = npc_bone(s, m, NPC_ARM_L)
+		local rm = npc_bone(s, m, NPC_ARM_R)
+		c.r = (lm and rm) and { x = rm.x - lm.x, y = rm.y - lm.y, z = rm.z - lm.z } or nil
+		c.pitch = pitch
+		c.head = npc_heading(c)
+		c.stage, c.wait = 1, s.frames + 4
+		pcall(FS.dbg, "npc pose: axis %.2f %.2f %.2f -> pitch %.0f heading %.0f", a.x / len, a.y / len, a.z / len, c.pitch, c.head)
+		return
+	end
+	-- stage 1: look at the result in camera space (after the model has been drawn with the new pose)
+	if s.frames < (c.wait or 0) or math.abs(s.yaw) > 25 then return end
+	local _, hw = npc_bone(s, m, NPC_HEAD)
+	local _, bw = npc_bone(s, m, NPC_BASE)
+	if not (hw and bw) then c.done = true return end
+	local d = device()
+	-- sanity: if the bone is not where the model is drawn (depth = s.z), the raw points are not world points: skip
+	local dep = (hw.x - d.cam_pos.x) * d.cam_dir.x + (hw.y - d.cam_pos.y) * d.cam_dir.y + (hw.z - d.cam_pos.z) * d.cam_dir.z
+	if math.abs(dep - s.z) > 1.2 then c.done = true return end
+	local v = { x = hw.x - bw.x, y = hw.y - bw.y, z = hw.z - bw.z }
+	local l = npc_len(v)
+	if l > 0.25 then
+		local up = (v.x * d.cam_top.x + v.y * d.cam_top.y + v.z * d.cam_top.z) / l
+		if up < -0.4 and not c.flipped and NPC_CFG.pitch == nil then
+			c.flipped = true
+			c.pitch = c.pitch + 180
+			c.head = npc_heading(c)
+			c.wait = s.frames + 4
+			return
+		end
+	end
+	local _, lw = npc_bone(s, m, NPC_ARM_L)
+	local _, rw = npc_bone(s, m, NPC_ARM_R)
+	if lw and rw and not c.turned then
+		local q = { x = rw.x - lw.x, y = rw.y - lw.y, z = rw.z - lw.z }
+		local ql = npc_len(q)
+		if ql > 0.1 then
+			-- facing the camera: his right arm is on the viewer's left (negative cam_right)
+			local side = (q.x * d.cam_right.x + q.y * d.cam_right.y + q.z * d.cam_right.z) / ql
+			if side > 0.35 then
+				c.turned = true
+				c.head = c.head + 180
+				c.wait = s.frames + 4
+				return
+			end
+		end
+	end
+	c.done = true
+end
+-- depth and camera-space position that put the model into the stage rect (same math as fit_state)
+local function npc_fit(s)
+	local r = s.rect
+	s.z = math.max(0.5, math.min(8, 384 * V.k22 * s.h / (NPC_CFG.fill * r.h)))
+	s.px = ((r.x + r.w / 2) / 512 - 1) * s.z / V.k11
+	s.py = (1 - (r.y + r.h / 2) / 384) * s.z / V.k22
+end
+local function npc_apply(s, t)
+	local k = 1 + 0.03 * (s.hk or 0)
+	local br = 1 + NPC_CFG.breath * math.sin(t * 1.9 + s.phase)
+	local c = s.cal
+	local base_h, pitch = NPC_CFG.face, NPC_CFG.pitch or 0
+	if c and c.pitch then base_h, pitch = c.head or base_h, c.pitch end
+	s.att:set_position(s.px, s.py, s.z)
+	s.att:set_rotation(base_h + s.yaw, pitch, 0)
+	-- breathing along the body axis (in model space it is y when upright, z when the bind pose lies)
+	local ap = math.abs(pitch) % 180
+	local sx3, sy3, sz3 = k, k, k
+	if ap > 45 and ap < 135 then sz3 = k * br else sy3 = k * br end
+	s.att:set_scale(sx3, sy3, sz3)
+end
+local function npc_update()
+	if next(NPC.slots) == nil then return end
+	local now = time_global()
+	local dt = math.min(0.1, (now - (NPC.last or now)) / 1000)
+	NPC.last = now
+	local t = now / 1000
+	for _, s in pairs(NPC.slots) do
+		pcall(function()
+			local want = s.hot and (s.nx * NPC_CFG.look_yaw) or (math.sin(t * 0.7 + s.phase) * NPC_CFG.idle_yaw)
+			s.yaw = s.yaw + (want - s.yaw) * (1 - math.exp(-dt * 5))
+			s.hk = s.hk + ((s.hot and 1 or 0) - s.hk) * (1 - math.exp(-dt * 8))
+			-- [FS2:v04_update_call]
+			if NPC_CFG.auto_pose ~= false and not (s.cal and s.cal.done) then npc_pose(s) end
+			npc_apply(s, t)
+		end)
+	end
+	light_update()
+end
+-- models of loners that are online right now (+ the fallback list), without the extension
+local function npc_loner_visuals()
+	local list, seen = {}, {}
+	pcall(function()
+		local n = 0
+		for id in pairs(db.storage) do
+			n = n + 1
+			if n > 600 then break end
+			local o = level.object_by_id(id)
+			if o and type(o.id) == "function" and o:id() ~= AC_ID and IsStalker(o) and o:alive() then
+				local okc, comm = pcall(o.character_community, o)
+				if okc and comm == "stalker" then
+					local okv, vis = pcall(o.get_visual_name, o)
+					local m = okv and mesh(vis)
+					if m and not seen[m] then seen[m] = true; list[#list + 1] = m end
+				end
+			end
+		end
+	end)
+	for _, v in ipairs(NPC_CFG.fallback) do
+		local m = mesh(v)
+		if m and not seen[m] then seen[m] = true; list[#list + 1] = m end
+	end
+	return list
+end
+function npc_reset() NPC.courier = nil end
+-- the courier: a random loner, kept for as long as the cart is open; "avoid" = the trader's model
+function npc_courier_visual(avoid)
+	if NPC.courier and mesh(NPC.courier) then return NPC.courier end
+	local av = avoid and mesh(avoid)
+	local list = npc_loner_visuals()
+	local pool = {}
+	for _, v in ipairs(list) do if v ~= av then pool[#pool + 1] = v end end
+	if #pool == 0 then pool = list end
+	if #pool == 0 then return nil end
+	NPC.courier = pool[math.random(#pool)]
+	return NPC.courier
+end
+function npc_shown(slot) return NPC.slots[slot] ~= nil end
+function npc_look(slot, hot, nx)
+	local s = NPC.slots[slot]
+	if s then s.hot, s.nx = hot and true or false, nx or 0 end
+end
+-- shows a model in a stage rect (UI units). false when the model can't be shown (the UI then uses its flat art)
+function npc_show(slot, visual, r)
+	if not (available() and visual and r) then return false end
+	local m = mesh(visual)
+	if not m then return false end
+	others_hide()
+	local s = NPC.slots[slot]
+	if s and s.model ~= m then npc_remove(slot); s = nil end
+	if not s then
+		local ok, err = pcall(function()
+			if not V.k11 then measure() end
+			local name = "fs_npc_" .. slot
+			local a = db.actor:add_attachment(name, m)
+			a:set_type(script_attachment_type.CamAttached)
+			local b = ogf_box(m)
+			local c, h
+			if b then
+				c = { x = (b.x0 + b.x1) / 2, y = (b.y0 + b.y1) / 2, z = (b.z0 + b.z1) / 2 }
+				-- [FS2:v05_height]
+				h = math.max(b.x1 - b.x0, b.y1 - b.y0, b.z1 - b.z0)
+				if h < 1.2 or h > 3.2 then h = 1.8 end
+			else
+				local v = a:get_center()
+				c, h = { x = v.x, y = v.y, z = v.z }, 1.8
+			end
+			a:set_origin(vector():set(c.x, c.y, c.z))
+			s = { att = a, name = name, model = m, h = (h > 0.5 and h < 4) and h or 1.8, hk = 0, hot = false, nx = 0,
+				yaw = (slot == "courier") and -70 or 70, phase = math.random() * 6.28 }
+			NPC.slots[slot] = s
+			if NPC_CFG.motion then
+				local okm, errm = pcall(a.play_motion, a, NPC_CFG.motion, NPC_CFG.motion_loop and true or false, NPC_CFG.motion_speed or 1.0)
+				if not okm then FS.log_error(errm) end
+			end
+		end)
+		if not ok then
+			FS.log_error(err)
+			npc_remove(slot)
+			return false
+		end
+	end
+	s.rect = r
+	npc_fit(s)
+	npc_apply(s, time_global() / 1000)
+	light_on()
+	if V.light then pcall(function() V.light.range = NPC_CFG.range end) end
+	if BD and BD.att and bd_place then pcall(bd_place) end
+	return true
+end
+function npc_hide_slot(slot)
+	npc_remove(slot)
+	npc_idle_cleanup()
+end
+function npc_hide()
+	for slot in pairs(NPC.slots) do npc_remove(slot) end
+	NPC.slots = {}
+	npc_idle_cleanup()
+end
+
+-- Backdrop ------------------------------------------------------------
+-- A crate model of the game, stretched to a thin wall behind everything, with our own dark texture
+-- (one per accent color). It is a camera attachment like the weapon (drawn over the world), not a
+-- level object. Used when there is no blur (no Screen Space Shaders) or by option.
+local BD_NAME = "fs_backdrop"
+local BD_MODELS = { [[dynamics\box\box_wood_01]], [[dynamics\box\box_metall_01]] }
+-- [FS6:bd_cfg] backdrop wall tuning.
+--   overscan = wall size relative to its window (the bleed lies under the opaque UI pieces around the window)
+--   thick    = depth scale of the crate: a thick sheet shows its side faces when it is off the screen centre
+--   surfaces = number of surfaces of the wall model that get our texture (1 = only surface 0, raise to 2 if a foreign strip remains)
+-- [PATCH:bd_overscan] overscan_y = vertical bleed of the wall (hidden under the opaque UI pieces around the window)
+BD_CFG = { overscan = 1.035, thick = 0.002, surfaces = 1, overscan_y = 1.14 }
+BD = { att = nil, tex = nil, failed = false }
+
+bd_place = function()
+	local a = BD.att
+	if not a then return end
+	if not V.k11 then measure() end
+	-- always behind the weapon, also when it is zoomed out
+	local d = math.max(4, ((V.cur and V.cur.z) or 1) + 2.5)
+	a:set_position(0, 0, d)
+	-- scaled from the crate's real size so it covers the whole screen with room to spare
+	local bx, by = BD.w or 0.3, BD.h or 0.3
+	-- [FS5:bd_place] fit mode: the wall is sized and positioned so the WHOLE texture lies exactly in BD.rect (UI units)
+	local r = BD.rect
+	if r then
+		local ov = BD_CFG.overscan -- [FS6:bd_ov]
+		local px = ((r.x + r.w / 2) / 512 - 1) * d / V.k11
+		local py = (1 - (r.y + r.h / 2) / 384) * d / V.k22
+		a:set_position(px, py, d)
+		a:set_scale((r.w / 512 * d / V.k11 * ov) / bx, (r.h / 384 * d / V.k22 * (BD_CFG.overscan_y or ov)) / by, BD_CFG.thick) -- [FS6:bd_thick_fit]
+		a:set_rotation(0, 0, 0)
+		return
+	end
+	local hw, hh = d / V.k11 * 1.8, d / V.k22 * 1.8
+	a:set_scale(hw * 2 / bx, hh * 2 / by, BD_CFG.thick) -- [FS6:bd_thick_full]
+	a:set_rotation(0, 0, 0)
+end
+
+-- on = true / false; tex = our texture for the accent color. Returns false when it can't be shown.
+function backdrop(on, tex)
+	if not on then
+		if BD.att then pcall(function() db.actor:remove_attachment(BD_NAME) end) end
+		BD.att, BD.tex, BD.w, BD.h = nil, nil, nil, nil
+		BD.rect = nil -- [FS5:bd_reset]
+		return true
+	end
+	if BD.failed or not available() then return false end
+	local ok, err = pcall(function()
+		if not BD.att then
+			local m
+			for _, name in ipairs(BD_MODELS) do
+				if mesh(name) then m = name; break end
+			end
+			if not m then error("no backdrop model") end
+			BD.att = db.actor:add_attachment(BD_NAME, m)
+			BD.att:set_type(script_attachment_type.CamAttached)
+			local b = ogf_box(m)
+			if b then
+				BD.w, BD.h = b.x1 - b.x0, b.y1 - b.y0
+				BD.att:set_origin(vector():set((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2, (b.z0 + b.z1) / 2))
+			else
+				-- the box is unknown: assume a small crate, so it is surely larger than the screen
+				BD.w, BD.h = 0.2, 0.2
+				BD.att:set_origin(BD.att:get_center())
+			end
+			BD.tex = nil
+		end
+		if BD.tex ~= tex then
+			-- every part of the model, the game's standard model shader
+			BD.att:set_shader(0, "models\\model", tex) -- [FS6:bd_surf]
+			for i = 1, (BD_CFG.surfaces or 1) - 1 do
+				pcall(BD.att.set_shader, BD.att, i, "models\\model", tex)
+			end
+			BD.tex = tex
+		end
+		bd_place()
+	end)
+	if not ok then
+		FS.log_error(err)
+		BD.failed = true
+		backdrop(false)
+		return false
+	end
+	return true
+end
+
+-- [FS5:bd_fit_fn] r = rect in UI units (1024x768) or nil (back to the full-screen wall)
+function backdrop_fit(r)
+	BD.rect = r and { x = r.x, y = r.y, w = r.w, h = r.h } or nil
+	if BD.att then pcall(bd_place) end
+end
+function backdrop_shown() return BD.att ~= nil end
+
+-- rect and pose of the screen; the model glides there. frame = where it may be moved and zoomed to
+-- (the slot boxes' frame), the rect by default
+function set_rect(r, pose, frame)
+	pose = pose or V.pose
+	V.frame = frame
+	if r.x == V.rect.x and r.y == V.rect.y and r.w == V.rect.w and r.h == V.rect.h and pose == V.pose then return end
+	V.rect = { x = r.x, y = r.y, w = r.w, h = r.h }
+	V.pose = pose
+	if V.att then retarget(false) end
+end
+
+function update()
+	studio_hold()
+	npc_update()
+	if not V.att then return end
+	local now = time_global()
+	local dt = math.min(0.1, (now - (V.last_t or now)) / 1000)
+	V.last_t = now
+	local ok, err = pcall(function()
+		local g = V.goal
+		if g then
+			local k = 1 - math.exp(-dt * 7)
+			local c = V.cur
+			local done = true
+			for _, f in ipairs({ "z", "sx", "sy", "h", "p", "yaw", "pitch" }) do
+				c[f] = c[f] + (g[f] - c[f]) * k
+				local tol = f == "z" and 0.001 or 0.05
+				if math.abs(g[f] - c[f]) > tol then done = false end
+			end
+			if done then V.cur, V.goal = copy(g), nil end
+			apply()
+		elseif V.geo and not V.geo.weapon and not V.dragging then
+			V.spin = (V.spin + dt * 18) % 360
+			apply()
+		end
+		light_update()
+	end)
+	if not ok then FS.log_error(err) end
+end
+
+function busy() return V.goal ~= nil end
+
+-- mouse ----------------------------------------------------------------
+
+-- the model stays in its frame: the screen box may grow to the frame, its centre stays inside
+local function inside(st)
+	local r = V.frame or V.rect
+	local b = screen_box(st)
+	local cx, cy = (b.x1 + b.x2) / 2, (b.y1 + b.y2) / 2
+	if cx < r.x or cx > r.x + r.w or cy < r.y or cy > r.y + r.h then return false end
+	return (b.x2 - b.x1) <= r.w * 1.02 and (b.y2 - b.y1) <= r.h * 1.02
+end
+
+function rotate(dx, dy)
+	if not V.cur then return end
+	V.goal = nil
+	V.cur.yaw = (V.cur.yaw - dx * 0.45) % 360
+	if V.cur.yaw > 180 then V.cur.yaw = V.cur.yaw - 360 end
+	V.cur.pitch = math.max(-70, math.min(70, V.cur.pitch + dy * 0.35))
+	apply()
+end
+
+function pan(dx, dy)
+	if not V.cur then return end
+	V.goal = nil
+	local st = copy(V.cur)
+	st.sx, st.sy = st.sx + dx, st.sy + dy
+	local b = screen_box(st)
+	local r = V.frame or V.rect
+	local cx, cy = (b.x1 + b.x2) / 2, (b.y1 + b.y2) / 2
+	if cx >= r.x and cx <= r.x + r.w and cy >= r.y and cy <= r.y + r.h then
+		V.cur.sx, V.cur.sy = st.sx, st.sy
+		apply()
+	end
+end
+
+function zoom(dir)
+	if not V.cur then return end
+	V.goal = nil
+	local st = copy(V.cur)
+	st.z = math.max(0.12, math.min(8, st.z * (dir > 0 and 0.9 or 1.11)))
+	local fz = V.fit and V.fit.z or st.z
+	-- not further than a third of the fit size, not closer than the frame allows
+	if st.z > fz * 3 then return end
+	if dir > 0 and not inside(st) then return end
+	V.cur.z = st.z
+	apply()
+end
+
+function reset()
+	if not (V.att and V.geo) then return end
+	V.focus_typ = nil
+	V.goal = target()
+	V.goal.yaw, V.goal.pitch = 0, 0
+end
+
+function set_dragging(on) V.dragging = on and true or false end
+
+-- Mount points -------------------------------------------------------
+
+-- point at a place of the inventory icon (pixels; stock left, muzzle right) in model space
+local function icon_point(ix, iy)
+	local g = V.geo
+	local W, H = g.gw * 50, g.gh * 50
+	local mpp = g.len / W
+	return { x = g.fx or g.c.x, y = g.c.y + (H / 2 - iy) * mpp, z = g.z0 + (ix / W) * (g.z1 - g.z0) }
+end
+
+local function addon_center(wsec, key, asec)
+	local x, y = ini_sys:r_float_ex(wsec, key .. "_x"), ini_sys:r_float_ex(wsec, key .. "_y")
+	if not (x and y) then return end
+	local aw = asec and (ini_sys:r_float_ex(asec, "inv_grid_width") or 1) or 1
+	local ah = asec and (ini_sys:r_float_ex(asec, "inv_grid_height") or 1) or 1
+	return icon_point(x + aw * 25, y + ah * 25)
+end
+
+-- model-space mount points of the shown weapon (rail, muzzle, under the barrel, magazine well)
+function anchor_points()
+	local g = V.geo
+	if not (g and g.weapon and V.sec) then return end
+	local sec = V.sec
+	local o = FS.options(sec)
+	local t = {}
+	local fx = g.fx or g.c.x
+	local function along(f) return g.z0 + f * g.len end
+	local sc = addon_center(sec, "scope", o.scope[1])
+	local sz = sc and math.max(along(0.2), math.min(along(0.8), sc.z)) or along(0.45)
+	t.scope_rail = { x = fx, y = g.rail, z = sz }
+	t.scope = { x = fx, y = g.rail + 0.015, z = sz }
+	t.sil = g.muzzle
+	local drop = math.max(0.015, math.min(0.035, g.hgt * 0.1))
+	t.laser_mount = { x = fx, y = g.bore - drop, z = along(0.74) }
+	t.laser = { x = fx, y = g.bore - drop - 0.012, z = along(0.74) }
+	local gc = addon_center(sec, "grenade_launcher", o.gl[1])
+	local gz = gc and math.max(along(0.45), math.min(along(0.95), gc.z)) or along(0.7)
+	t.gl_mount = { x = fx, y = g.bore - drop, z = gz }
+	t.gl = { x = fx, y = g.bore - drop * 2, z = gz }
+	t.mag = { x = fx, y = g.y0 + g.hgt * 0.25, z = along(0.5) }
+	return t
+end
+
+-- addon bones of world models: used when they sit away from the model origin (many models keep
+-- them at the origin, then the estimates above are used)
+local ANCHOR_BONES = { scope = { "wpn_scope" }, sil = { "wpn_silencer" }, gl = { "wpn_launcher" },
+	mag = { "wpn_magazine", "magazine", "wpn_mag", "mag" } }
+
+-- the model-space point of a world point, through the matrix the engine drew the model with
+local function det3(a, b, c)
+	return a.x * (b.y * c.z - b.z * c.y) - a.y * (b.x * c.z - b.z * c.x) + a.z * (b.x * c.y - b.y * c.x)
+end
+local function to_model(m, w)
+	local d = { x = w.x - m.c.x, y = w.y - m.c.y, z = w.z - m.c.z }
+	local D = det3(m.i, m.j, m.k)
+	if math.abs(D) < 1e-9 then return end
+	return { x = det3(d, m.j, m.k) / D, y = det3(m.i, d, m.k) / D, z = det3(m.i, m.j, d) / D }
+end
+
+local function bone_point(typ, m)
+	local g = V.geo
+	for _, name in ipairs(ANCHOR_BONES[typ] or {}) do
+		local id = bone_id(name)
+		if id then
+			local ok, bp = pcall(V.att.bone_position, V.att, id)
+			local p = ok and bp and to_model(m, bp)
+			-- a real place: away from the origin, inside the model's box (with a margin)
+			if p and (math.abs(p.x) + math.abs(p.y) + math.abs(p.z)) > 0.02
+			and p.y > g.y0 - 0.05 and p.y < g.y1 + 0.05 and p.z > g.z0 - 0.05 and p.z < g.z1 + 0.05 then
+				return p
+			end
+		end
+	end
+end
+
+-- model-space points the lines go to: a part's middle, an addon bone, else the estimates
+function anchor_model()
+	if not (V.att and V.geo and V.geo.weapon) then return end
+	local pts = anchor_points()
+	if not pts then return end
+	local okm, m = pcall(V.att.get_transform, V.att)
+	if not (okm and m and m.i) then m = nil end
+	local t = {}
+	for _, typ in ipairs({ "scope", "sil", "gl", "mag", "laser" }) do
+		local pt = V.parts[typ]
+		t[typ] = (pt and pt.anchor) or (m and bone_point(typ, m)) or pts[typ]
+	end
+	return t
+end
+
+-- UI positions of the mount points for the current state (the same math the model is placed with)
+function anchors()
+	if not (V.att and V.cur and V.geo and V.geo.weapon) then return end
+	local ok, res = pcall(function()
+		local pts = anchor_model()
+		local t = {}
+		for k, p in pairs(pts or {}) do
+			local x, y = to_ui(V.cur, p)
+			t[k] = { x = x, y = y }
+		end
+		return t
+	end)
+	return ok and res or nil
+end
+
+-- glide so that a mount point sits in the middle of the rect, closer; nil = back to the whole weapon
+function focus(typ)
+	if not (V.att and V.geo) then return end
+	V.focus_typ = typ
+	V.goal = target()
+end
+
+-- screen box of the shown model (UI units), nil without one
+function model_box()
+	if not (V.att and V.cur and V.geo) then return end
+	local ok, b = pcall(screen_box, V.cur)
+	return ok and b or nil
+end
+
+-- for the tests
+API = { to_ui = to_ui, screen_box = screen_box, fit_state = fit_state, to_model = to_model }
