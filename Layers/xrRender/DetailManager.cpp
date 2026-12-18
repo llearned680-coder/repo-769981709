@@ -1,0 +1,828 @@
+// DetailManager.cpp: implementation of the CDetailManager class.
+//
+//////////////////////////////////////////////////////////////////////
+
+#include "stdafx.h"
+#pragma hdrstop
+
+#include "DetailManager.h"
+#include "cl_intersect.h"
+
+#include "../../xrCore/profiler.h"
+
+#ifdef _EDITOR
+#	include "ESceneClassList.h"
+#	include "Scene.h"
+#	include "SceneObject.h"
+#	include "igame_persistent.h"
+#	include "environment.h"
+#else
+#	include "../../xrEngine/igame_persistent.h"
+#	include "../../xrEngine/environment.h"
+#   include <xmmintrin.h>
+#endif
+
+
+const float dbgOffset = 0.f;
+const int dbgItems = 128;
+
+//--------------------------------------------------- Decompression
+static int magic4x4[4][4] =
+{
+	{0, 14, 3, 13},
+	{11, 5, 8, 6},
+	{12, 2, 15, 1},
+	{7, 9, 4, 10}
+};
+
+void bwdithermap(int levels, int magic[16][16])
+{
+	/* Get size of each step */
+	float N = 255.0f / (levels - 1);
+
+	/*
+	* Expand 4x4 dither pattern to 16x16.  4x4 leaves obvious patterning,
+	* and doesn't give us full intensity range (only 17 sublevels).
+	*
+	* magicfact is (N - 1)/16 so that we get numbers in the matrix from 0 to
+	* N - 1: mod N gives numbers in 0 to N - 1, don't ever want all
+	* pixels incremented to the next level (this is reserved for the
+	* pixel value with mod N == 0 at the next level).
+	*/
+
+	float magicfact = (N - 1) / 16;
+	for (int i = 0; i < 4; i++)
+		for (int j = 0; j < 4; j++)
+			for (int k = 0; k < 4; k++)
+				for (int l = 0; l < 4; l++)
+					magic[4 * k + i][4 * l + j] =
+						(int)(0.5 + magic4x4[i][j] * magicfact +
+							(magic4x4[k][l] / 16.) * magicfact);
+}
+
+//--------------------------------------------------- Decompression
+
+void CDetailManager::SSwingValue::lerp(const SSwingValue& A, const SSwingValue& B, float f)
+{
+	float fi = 1.f - f;
+	amp1 = fi * A.amp1 + f * B.amp1;
+	amp2 = fi * A.amp2 + f * B.amp2;
+	rot1 = fi * A.rot1 + f * B.rot1;
+	rot2 = fi * A.rot2 + f * B.rot2;
+	speed = fi * A.speed + f * B.speed;
+}
+
+//---------------------------------------------------
+
+//////////////////////////////////////////////////////////////////////
+// Construction/Destruction
+//////////////////////////////////////////////////////////////////////
+
+CDetailManager::CDetailManager()
+{
+	dtFS = 0;
+	dtSlots = 0;
+	soft_Geom = 0;
+	hw_Geom = 0;
+	hw_BatchSize = 0;
+	hw_VB = 0;
+	hw_IB = 0;
+	m_time_rot_1 = 0;
+	m_time_rot_2 = 0;
+	m_time_pos = 0;
+	m_global_time_old = 0;
+
+    m_frame_calc = 0;
+    m_visible_bounds.invalidate();
+    m_frame_rendered.store(0, std::memory_order_relaxed);
+
+#ifdef DETAIL_RADIUS
+	// KD: variable detail radius
+	dm_size = dm_current_size;
+	dm_cache_line = dm_current_cache_line;
+	dm_cache1_line = dm_current_cache1_line;
+	dm_cache_size = dm_current_cache_size;
+	dm_fade = dm_current_fade;
+	ps_r__Detail_density = ps_current_detail_density;
+	ps_r__Detail_height = ps_current_detail_height;
+	cache_level1 = (CacheSlot1**)Memory.mem_alloc(dm_cache1_line * sizeof(CacheSlot1*)
+#ifdef USE_MEMORY_MONITOR
+        , "CDetailManager::cache_level1"
+#endif
+	);
+	for (u32 i = 0; i < dm_cache1_line; ++i)
+	{
+		cache_level1[i] = (CacheSlot1*)Memory.mem_alloc(dm_cache1_line * sizeof(CacheSlot1)
+#ifdef USE_MEMORY_MONITOR
+            , "CDetailManager::cache_level1 " + i
+#endif
+		);
+		for (u32 j = 0; j < dm_cache1_line; ++j)
+			new(&(cache_level1[i][j])) CacheSlot1();
+	}
+
+	cache = (Slot***)Memory.mem_alloc(dm_cache_line * sizeof(Slot**)
+#ifdef USE_MEMORY_MONITOR
+        , "CDetailManager::cache"
+#endif
+	);
+	for (u32 i = 0; i < dm_cache_line; ++i)
+		cache[i] = (Slot**)Memory.mem_alloc(dm_cache_line * sizeof(Slot*)
+#ifdef USE_MEMORY_MONITOR
+        , "CDetailManager::cache " + i
+#endif
+		);
+
+	cache_pool = (Slot *)Memory.mem_alloc(dm_cache_size * sizeof(Slot)
+#ifdef USE_MEMORY_MONITOR
+        , "CDetailManager::cache_pool"
+#endif
+	);
+	for (u32 i = 0; i < dm_cache_size; ++i)
+		new(&(cache_pool[i])) Slot();
+	/*
+	CacheSlot1 						cache_level1[dm_cache1_line][dm_cache1_line];
+	Slot*							cache		[dm_cache_line][dm_cache_line];	// grid-cache itself
+	Slot							cache_pool	[dm_cache_size];				// just memory for slots */
+#endif
+}
+
+CDetailManager::~CDetailManager()
+{
+	if (dtFS)
+	{
+		FS.r_close(dtFS);
+		dtFS = 0;
+	}
+#ifdef DETAIL_RADIUS
+	for (u32 i = 0; i < dm_cache_size; ++i)
+		cache_pool[i].~Slot();
+	Memory.mem_free(cache_pool);
+
+	for (u32 i = 0; i < dm_cache_line; ++i)
+		Memory.mem_free(cache[i]);
+	Memory.mem_free(cache);
+
+	for (u32 i = 0; i < dm_cache1_line; ++i)
+	{
+		for (u32 j = 0; j < dm_cache1_line; ++j)
+			cache_level1[i][j].~CacheSlot1();
+		Memory.mem_free(cache_level1[i]);
+	}
+	Memory.mem_free(cache_level1);
+#endif
+}
+
+/*
+*/
+#ifndef _EDITOR
+
+/*
+void dump	(CDetailManager::vis_list& lst)
+{
+	for (int i=0; i<lst.size(); i++)
+	{
+		Msg("%8x / %8x / %8x",	lst[i]._M_start, lst[i]._M_finish, lst[i]._M_end_of_storage._M_data);
+	}
+}
+*/
+void CDetailManager::Load()
+{
+	// Open file stream
+	if (!FS.exist("$level$", "level.details"))
+	{
+		dtFS = NULL;
+		return;
+	}
+
+	string_path fn;
+	FS.update_path(fn, "$level$", "level.details");
+	dtFS = FS.r_open(fn);
+
+	// Header
+	dtFS->r_chunk_safe(0, &dtH, sizeof(dtH));
+	R_ASSERT(dtH.version == DETAIL_VERSION_3 || dtH.version == DETAIL_VERSION_4);
+	u32 m_count = dtH.object_count;
+	R_ASSERT(m_count <= (u32)dm_max_objects);
+
+	// Models
+	IReader* m_fs = dtFS->open_chunk(1);
+	for (u32 m_id = 0; m_id < m_count; m_id++)
+	{
+		CDetail* dt = xr_new<CDetail>();
+		IReader* S = m_fs->open_chunk(m_id);
+		dt->Load(S);
+		objects.push_back(dt);
+		S->close();
+	}
+	m_fs->close();
+
+	// Slots: copy into a heap-owned wide (v4) array, expanding v3 slots on the fly.
+	u32 slot_count = dtH.size_x * dtH.size_z;
+	dtSlots = xr_alloc<DetailSlot>(slot_count);
+	IReader* m_slots = dtFS->open_chunk(2);
+	if (dtH.version == DETAIL_VERSION_4)
+	{
+		R_ASSERT(m_slots->length() >= slot_count * sizeof(DetailSlot));
+		memcpy(dtSlots, m_slots->pointer(), slot_count * sizeof(DetailSlot));
+	}
+	else // DETAIL_VERSION_3: 16-byte slots -> expand into 20-byte working slots
+	{
+		R_ASSERT(m_slots->length() >= slot_count * sizeof(DetailSlot_v3));
+		const DetailSlot_v3* src = (const DetailSlot_v3*)m_slots->pointer();
+		for (u32 i = 0; i < slot_count; ++i) expand_v3(dtSlots[i], src[i]);
+	}
+	m_slots->close();
+
+	// Initialize 'vis' and 'cache'
+	for (u32 i = 0; i < 3; ++i) m_visibles[i].resize(objects.size());
+	cache_Initialize();
+
+	// Make dither matrix
+	bwdithermap(2, dither);
+
+	// Hardware specific optimizations
+	if (UseVS()) hw_Load();
+	else soft_Load();
+
+	// swing desc
+	// normal
+	swing_desc[0].amp1 = pSettings->r_float("details", "swing_normal_amp1");
+	swing_desc[0].amp2 = pSettings->r_float("details", "swing_normal_amp2");
+	swing_desc[0].rot1 = pSettings->r_float("details", "swing_normal_rot1");
+	swing_desc[0].rot2 = pSettings->r_float("details", "swing_normal_rot2");
+	swing_desc[0].speed = pSettings->r_float("details", "swing_normal_speed");
+	// fast
+	swing_desc[1].amp1 = pSettings->r_float("details", "swing_fast_amp1");
+	swing_desc[1].amp2 = pSettings->r_float("details", "swing_fast_amp2");
+	swing_desc[1].rot1 = pSettings->r_float("details", "swing_fast_rot1");
+	swing_desc[1].rot2 = pSettings->r_float("details", "swing_fast_rot2");
+	swing_desc[1].speed = pSettings->r_float("details", "swing_fast_speed");
+
+	if (ps_r2_ls_flags.test(R2FLAG_EXP_MT_CALC))
+	{
+		// MT-details (@front)
+		Device.seqParallelRender.push_back(xr_make_delegate(this, &CDetailManager::MT_CALC));
+	}
+}
+#endif
+void CDetailManager::Unload()
+{
+#if RENDER == R_R4
+    for (u32 i = 0; i < dm_cache_size; ++i) ReleaseRenderCache(cache_pool[i]);
+#endif
+	auto I = std::find(Device.seqParallelRender.begin(), Device.seqParallelRender.end(), xr_make_delegate(this, &CDetailManager::MT_CALC));
+
+	if (I != Device.seqParallelRender.end())
+		Device.seqParallelRender.erase(I);
+
+	if (UseVS()) hw_Unload();
+	else soft_Unload();
+
+	for (DetailIt it = objects.begin(); it != objects.end(); it++)
+	{
+		(*it)->Unload();
+		xr_delete(*it);
+	}
+	objects.clear();
+	m_visibles[0].clear();
+	m_visibles[1].clear();
+	m_visibles[2].clear();
+	FS.r_close(dtFS);
+	dtFS = 0;
+	xr_free(dtSlots); // heap-owned wide slot array (was a VFS alias pre-v4)
+}
+
+extern ECORE_API float r_ssaDISCARD;
+extern float ps_r__ssaDISCARD_exp;
+extern float ps_r__ssaDISCARD_fade_k;
+
+// [MT-GRASS v2] console variables (defined in xrRender_console.cpp)
+extern int ps_r__detail_budget_k;
+extern int ps_r__detail_auto;
+extern int ps_r__detail_cold_k; // [PERF-FIX #1]
+extern float ps_r__detail_target_ms;
+extern float ps_r__detail_lod_curve;
+extern float ps_r__detail_lod_scale;
+extern int ps_r__detail_mt;
+extern int ps_r__detail_stats;
+
+#include <thread>
+// [MT-GRASS v2] how many slots may be generated per frame
+static int grass_decompress_limit()
+{
+	if (!ps_r__detail_mt) return 7; // original behaviour
+	static const int hw = int(std::thread::hardware_concurrency());
+	int n = hw * 2;
+	if (n < 8) n = 8;
+	if (n > dm_max_decompress) n = dm_max_decompress;
+	return n;
+}
+#if RENDER == R_R4
+void CDetailManager::ReleaseRenderCache(Slot& slot)
+{
+    for (auto& part : slot.G)
+        for (auto& items : part.r_items)
+        {
+            m_render_cache_bytes -= u32(items.cached_constants.capacity() * sizeof(Fvector4));
+            items.cached_constants.clear_and_free();
+            items.cache_state = SlotRenderItems::Invalid;
+        }
+}
+
+bool CDetailManager::BuildRenderCache(SlotRenderItems& items)
+{
+    R_ASSERT(Device.IsMainThread());
+    if (items.cache_state != SlotRenderItems::Settled || items.empty()) return false;
+    // Memory bound, not a frame-work quota. Other lists keep the original draw path.
+    constexpr u32 cache_limit = 64u * 1024u * 1024u;
+    if (items.size() > cache_limit / (5 * sizeof(Fvector4))) return false;
+    const u32 count = u32(items.size());
+    const u32 bytes = count * 5 * sizeof(Fvector4);
+    const u32 previous_bytes = u32(items.cached_constants.capacity() * sizeof(Fvector4));
+    if (bytes > previous_bytes && bytes - previous_bytes > cache_limit - m_render_cache_bytes) return false;
+    PROF_EVENT("Details.Cache.Build");
+    items.cached_constants.reserve(count * 5);
+    m_render_cache_bytes += u32(items.cached_constants.capacity() * sizeof(Fvector4)) - previous_bytes;
+    if (m_render_cache_bytes > cache_limit)
+    {
+        m_render_cache_bytes -= u32(items.cached_constants.capacity() * sizeof(Fvector4));
+        items.cached_constants.clear_and_free();
+        return false;
+    }
+    items.cached_constants.resize(count * 5);
+    items.cached_max_distance = 0.f;
+    for (u32 i = 0; i < count; ++i)
+    {
+        const SlotItem& instance = *items[i];
+        if (!(instance.alpha > 0.f) || instance.alpha != instance.alpha_target || !_valid(instance.alpha) ||
+            !_valid(instance.distance) || instance.distance < 0.f)
+        {
+            items.cache_state = SlotRenderItems::Invalid;
+            return false;
+        }
+        const Fmatrix& M = instance.mRotY_calculated;
+        if (!_valid(M))
+        {
+            items.cache_state = SlotRenderItems::Invalid;
+            return false;
+        }
+        Fvector4* data = items.cached_constants.data() + i * 4;
+        data[0].set(M._11, M._21, M._31, M._41);
+        data[1].set(M._12, M._22, M._32, M._42);
+        data[2].set(M._13, M._23, M._33, M._43);
+        data[3].set(instance.c_sun, instance.c_sun, instance.c_sun, instance.c_hemi);
+        items.cached_constants[count * 4 + i].set(instance.normal.x, instance.normal.y, instance.normal.z, instance.alpha);
+        items.cached_max_distance = _max(items.cached_max_distance, instance.distance);
+    }
+    items.cache_state = SlotRenderItems::Ready; // Publish only the complete owner-built block.
+    return true;
+}
+#endif
+
+void CDetailManager::UpdateVisibleM()
+{
+    m_visible_bounds.invalidate();
+	Fvector EYE = RDEVICE.vCameraPosition_saved;
+
+	CFrustum View;
+    View.CreateFromCamera(RDEVICE.mFullTransform_saved);
+
+	CFrustum View_old;
+	Fmatrix Viewm_old = RDEVICE.mFullTransform;
+	View_old.CreateFromMatrix(Viewm_old, FRUSTUM_P_LRTB + FRUSTUM_P_FAR);
+
+	float fade_limit = dm_fade;
+	fade_limit = fade_limit * fade_limit;
+	float fade_start = 1.f;
+	fade_start = fade_start * fade_start;
+	float fade_range = fade_limit - fade_start;
+	float r_ssaCHEAP = 16 * r_ssaDISCARD;
+    float fade_start_ssa = r_ssaDISCARD * ps_r__ssaDISCARD_fade_k;
+
+	// [MT-GRASS v2] instance budget: the thinning curve comes from last frame's distance histogram
+	m_budget.begin_frame(dm_fade,
+		ps_r__detail_budget_k > 0 ? float(ps_r__detail_budget_k) * 1000.f : 0.f,
+		ps_r__detail_auto != 0, ps_r__detail_lod_curve, 0.03f, ps_r__detail_lod_scale);
+	const grass_budget::Thinning thinning = m_budget.th;
+	u32 stat_slots = 0, stat_instances = 0;
+
+	// [PERF-FIX #1] per-frame budget for 'cold' slots (not refreshed for longer than the max normal refresh interval).
+	// After a camera turn all slots behind the player are cold at once; recomputing them in one frame causes a hitch.
+	const u32 cold_budget = ps_r__detail_cold_k > 0 ? u32(ps_r__detail_cold_k) * 1000u : 0u;
+	u32 cold_spent = 0, cold_processed = 0;
+	constexpr u32 cold_age_frames = 32; // > max random refresh interval (30)
+
+	// Initialize 'vis' and 'cache'
+	// Collect objects for rendering
+	RDEVICE.Statistic->RenderDUMP_DT_VIS.Begin();
+	for (u32 _mz = 0; _mz < dm_cache1_line; _mz++)
+	{
+		for (u32 _mx = 0; _mx < dm_cache1_line; _mx++)
+		{
+			CacheSlot1& MS = cache_level1[_mz][_mx];
+			if (MS.empty)
+			{
+				continue;
+			}
+            u32 mask = View.getMask();
+            u32 res = View.testSAABB(MS.vis.sphere.P, MS.vis.sphere.R, MS.vis.box.data(), mask);
+			if (fcvNone == res)
+			{
+				continue; // invisible-view frustum
+			}
+			// test slots
+
+			u32 dwCC = dm_cache1_count * dm_cache1_count;
+
+			for (u32 _i = 0; _i < dwCC; _i++)
+			{
+				Slot* PS = *MS.slots[_i];
+				Slot& S = *PS;
+
+				//				if ( ( _i + 1 ) < dwCC );
+				//					_mm_prefetch( (char *) *MS.slots[ _i + 1 ]  , _MM_HINT_T1 );
+
+				// if slot empty - continue
+				if (S.empty)
+				{
+					continue;
+				}
+
+				// if upper test = fcvPartial - test inner slots
+				if (fcvPartial == res)
+				{
+					u32 _mask = mask;
+                    u32 _res = View.testSAABB(S.vis.sphere.P, S.vis.sphere.R, S.vis.box.data(), _mask);
+					if (fcvNone == _res)
+					{
+						continue; // invisible-view frustum
+					}
+				}
+#ifndef _EDITOR
+				if (!RImplementation.HOM.visible(S.vis))
+				{
+					continue; // invisible-occlusion
+				}
+#endif
+				// [MT-GRASS v2] every visible slot feeds the distance histogram each frame (cheap)
+				const float dist_sq_now = EYE.distance_to_sqr(S.vis.sphere.P);
+				float slot_keep = 1.f;
+				bool keep_changed = false;
+				if (dist_sq_now <= fade_limit)
+				{
+					const float dist_now = _sqrt(dist_sq_now);
+					u32 slot_candidates = 0;
+					for (int gi = 0; gi < dm_obj_in_slot; gi++)
+						if (S.G[gi].id != DetailSlot::ID_Empty) slot_candidates += u32(S.G[gi].items.size());
+					m_budget.add(dist_now, float(slot_candidates));
+					++stat_slots;
+					slot_keep = thinning.keep(dist_now);
+					keep_changed = _abs(slot_keep - S.keep_used) > 0.08f;
+				}
+
+				// Add to visibility structures
+				if (RDEVICE.dwFrame > S.frame || keep_changed)
+				{
+					// Calc fade factor (per slot)
+					float dist_sq = dist_sq_now;
+					if (dist_sq > fade_limit)
+					{
+						S.hidden = true;
+						continue;
+					}
+					// [PERF-FIX #1] cold slot over budget -> postpone to next frame (S.frame untouched => retried automatically).
+					// At least one cold slot per frame is always processed, so progress is guaranteed.
+					if (cold_budget && RDEVICE.dwFrame > S.frame + cold_age_frames)
+					{
+						u32 slot_items = 0;
+						for (int gi = 0; gi < dm_obj_in_slot; gi++)
+							if (S.G[gi].id != DetailSlot::ID_Empty) slot_items += u32(S.G[gi].items.size());
+						if (cold_processed > 0 && cold_spent + slot_items > cold_budget)
+							continue;
+						cold_spent += slot_items;
+						++cold_processed;
+					}
+					S.keep_used = slot_keep;
+					const float slot_comp = thinning.comp(slot_keep);
+					if (dist_sq > fade_limit) continue;
+					float alpha = (dist_sq < fade_start) ? 0.f : (dist_sq - fade_start) / fade_range;
+					float alpha_i = 1.f - alpha;
+					float dist_sq_rcp = 1.f / dist_sq;
+
+					if(ps_r2_ls_flags.test(R2FLAG_FAST_DETAILS_UPDATE))
+						S.frame			= RDEVICE.dwFrame+1;
+					else
+						S.frame			= RDEVICE.dwFrame+Random.randI(15,30);
+
+                    u32 slot_hash = GetFvectorHash(S.vis.sphere.P);
+					for (int sp_id = 0; sp_id < dm_obj_in_slot; sp_id++)
+					{
+						SlotPart& sp = S.G[sp_id];
+						if (sp.id == DetailSlot::ID_Empty) continue;
+
+						#if RENDER == R_R4
+                        u32 written[3]{};
+                        bool identical[3];
+                        for (u32 wave = 0; wave < 3; ++wave)
+                            identical[wave] = !S.hidden && sp.r_items[wave].cache_state == SlotRenderItems::Ready &&
+                                sp.r_items[wave].cached_constants.size() == sp.r_items[wave].size() * 5;
+#else
+                        for (auto& items : sp.r_items) items.clear_not_free();
+#endif
+
+						float R = objects[sp.id]->bv_sphere.R;
+						float Rq_drcp = R * R * dist_sq_rcp; // reordered expression for 'ssa' calc
+
+						SlotItem **siIT = &(*sp.items.begin()), **siEND = &(*sp.items.end());
+						for (; siIT != siEND; siIT++)
+						{
+							SlotItem& Item = *(*siIT);
+							float scale = psDeviceFlags2.test(rsNoScale)
+								              ? (Item.scale)
+								              : (Item.scale * alpha_i);
+							float ssa = psDeviceFlags2.test(rsNoScale) ? scale : scale * scale * Rq_drcp;
+							if (ssa < r_ssaDISCARD)
+							{
+								Item.alpha_target = 0;
+								continue;
+							}
+
+                            // demonized: same logic as in r_dsgraph_insert_static
+                            if (ssa < fade_start_ssa)
+                            {
+                                // Base probability of survival
+                                float survival_chance = (ssa - r_ssaDISCARD) / (fade_start_ssa - r_ssaDISCARD);
+
+                                // Get the index of this specific grass blade inside the slot
+                                u32 item_index = (u32)(siIT - &(*sp.items.begin()));
+
+                                // Mix the Slot's world position with the Item's index using a prime multiplier
+                                // This ensures every blade of grass in the level has a unique, stable seed
+                                u32 blade_hash = slot_hash ^ (item_index * 0x9E3779B9u);
+
+                                // Convert to [0.0, 1.0) float
+                                constexpr float hash_to_float = 1.0f / 4294967296.0f;
+                                float val = blade_hash * hash_to_float;
+
+                                // If the object's hash value is higher than its survival chance, cull it
+                                if (val > _powf(survival_chance, ps_r__ssaDISCARD_exp))
+                                {
+                                    Item.alpha_target = 0;
+                                    continue;
+                                }
+                            }
+
+							// [MT-GRASS v2] far-field thinning by stable hash (no flicker) + slightly bigger blades to keep coverage
+							if (slot_keep < 0.999f)
+							{
+								if (grass_budget::item_rand(slot_hash, u32(siIT - &(*sp.items.begin()))) >= slot_keep)
+								{
+									Item.alpha_target = 0;
+									continue;
+								}
+								scale *= slot_comp;
+							}
+
+							u32 vis_id = 0;
+							if (ssa > r_ssaCHEAP) vis_id = Item.vis_ID;
+
+							Fmatrix M;
+							M = Item.mRotY;
+							M._11*=scale; M._21*=scale; M._31*=scale;
+							M._12*=scale; M._22*=scale; M._32*=scale;
+							M._13*=scale; M._23*=scale; M._33*=scale;
+
+							#if RENDER == R_R4
+                            auto& items = sp.r_items[vis_id];
+                            const u32 index = written[vis_id]++;
+                            identical[vis_id] = identical[vis_id] && index < items.size() && items[index] == &Item &&
+                                !memcmp(&Item.mRotY_calculated, &M, sizeof(Fmatrix)) &&
+                                Item.alpha == Item.alpha_target && Item.alpha == 1.f && Item.distance == dist_sq;
+                            if (index < items.size()) items[index] = &Item;
+                            else items.push_back(&Item);
+#else
+                            sp.r_items[vis_id].push_back(*siIT);
+#endif
+                            Item.mRotY_calculated = M;
+							
+							if (S.hidden)
+							{
+								Item.alpha = 0;
+								S.hidden = false;
+							}
+							Item.alpha_target = 1;
+							Item.distance = dist_sq;
+							Item.position = S.vis.sphere.P;
+							//2							visible[vis_id][sp.id].push_back(&Item);
+						}
+#if RENDER == R_R4
+                        for (u32 wave = 0; wave < 3; ++wave)
+                        {
+                            auto& items = sp.r_items[wave];
+                            identical[wave] = identical[wave] && written[wave] == items.size();
+                            items.resize(written[wave]);
+                            if (!identical[wave]) items.cache_state = SlotRenderItems::Invalid;
+                        }
+#endif
+					}
+				}
+                bool slot_visible = false;
+				for (int sp_id = 0; sp_id < dm_obj_in_slot; sp_id++)
+				{
+					SlotPart& sp = S.G[sp_id];
+					if (sp.id == DetailSlot::ID_Empty) continue;
+					if (!sp.r_items[0].empty())
+					{
+						m_visibles[0][sp.id].push_back(&sp.r_items[0]);
+                        slot_visible = true;
+					}
+					if (!sp.r_items[1].empty())
+					{
+						m_visibles[1][sp.id].push_back(&sp.r_items[1]);
+                        slot_visible = true;
+					}
+					if (!sp.r_items[2].empty())
+					{
+						m_visibles[2][sp.id].push_back(&sp.r_items[2]);
+                        slot_visible = true;
+					}
+				}
+                if (slot_visible)
+                {
+                    m_visible_bounds.merge(S.vis.box);
+                    for (int sp_id = 0; sp_id < dm_obj_in_slot; sp_id++) // [MT-GRASS v2] stats
+                        for (u32 w = 0; w < 3; ++w) stat_instances += u32(S.G[sp_id].r_items[w].size());
+                }
+			}
+		}
+	}
+	RDEVICE.Statistic->RenderDUMP_DT_VIS.End();
+
+	// [MT-GRASS v2] roll the histogram and publish statistics
+	m_budget.end_frame();
+	m_stat_slots = stat_slots;
+	m_stat_candidates = u32(m_budget.total_prev);
+	m_stat_instances = stat_instances;
+}
+
+void CDetailManager::Render()
+{
+	PROF_EVENT("Render details");
+
+#ifndef _EDITOR
+	if (0 == dtFS) return;
+	if (!psDeviceFlags.is(rsDetails)) return;
+#endif
+
+	// Always ensure per-frame detail visibility/cache are prepared before drawing.
+	// In MT mode this acts as a synchronization point with the worker task.
+	MT_CALC();
+
+	RDEVICE.Statistic->RenderDUMP_DT_Render.Begin();
+	g_pGamePersistent->m_pGShaderConstants->m_blender_mode.w = 1.0f; //--#SM+#-- Флaa нaчaлa ?aндa?a o?aвu [begin of grass render]
+
+#ifndef _EDITOR
+	float factor = g_pGamePersistent->Environment().wind_strength_factor;
+#else
+	float factor			= 0.3f;
+#endif
+	swing_current.lerp(swing_desc[0], swing_desc[1], factor);
+
+	RCache.set_CullMode(CULL_NONE);
+	RCache.set_xform_world(Fidentity);
+	const u64 grass_t0 = CPU::QPC(); // [MT-GRASS v2]
+	if (UseVS()) hw_Render();
+	else soft_Render();
+	{
+		// [MT-GRASS v2] CPU-time governor: keeps grass submission near r__detail_target_ms
+		const float grass_ms = float(double(CPU::QPC() - grass_t0) * 1000.0 / double(CPU::qpc_freq));
+		m_stat_ms = grass_ms;
+		if (ps_r__detail_auto)
+			m_budget.feed_time(grass_ms, ps_r__detail_target_ms,
+				ps_r__detail_budget_k > 0 ? float(ps_r__detail_budget_k) * 1000.f : 0.f);
+		if (ps_r__detail_stats && (RDEVICE.dwFrame % 120u) == 0)
+			Msg("* [GRASS] visible slots=%u candidates=%u rendered=%u (~%u draws/pass) | CPU %.2f ms (target %.1f) | budget=%.0f full-density radius=%.1f m %s",
+				m_stat_slots, m_stat_candidates, m_stat_instances, (m_stat_instances + hw_BatchSize - 1) / (hw_BatchSize ? hw_BatchSize : 1),
+				grass_ms, ps_r__detail_target_ms, m_budget.budget_eff,
+				m_budget.th.active ? m_budget.th.near_r : dm_fade, m_budget.th.active ? "[thinning]" : "[full]");
+	}
+	RCache.set_CullMode(CULL_CCW);
+
+	g_pGamePersistent->m_pGShaderConstants->m_blender_mode.w = 0.0f; //--#SM+#-- Флaa eонцa ?aндa?a o?aвu [end of grass render]	
+	
+	RDEVICE.Statistic->RenderDUMP_DT_Render.End();
+	m_frame_rendered.store(RDEVICE.dwFrame, std::memory_order_release);
+}
+
+#if RENDER == R_R4
+void CDetailManager::RenderShadow(float fade, light* source)
+{
+    if (!dtFS || !psDeviceFlags.is(rsDetails)) return;
+    // Visibility/cache calculation already completed in the main grass pass.
+    // Only graphics work enters a recording context. Alpha advancement retains
+    // the original cascade order, enforced by SunShadows before this call.
+    xrCriticalSectionGuard guard(m_shadow_render_guard);
+    struct Restore
+    {
+        CDetailManager& details;
+        float fade;
+        Fvector position;
+        bool mode;
+        float shader_mode;
+        ~Restore()
+        {
+            details.fade_distance = fade;
+            details.light_position = position;
+            RCache.recording_grass = mode;
+            if (!RenderContextId()) g_pGamePersistent->m_pGShaderConstants->m_blender_mode.w = shader_mode;
+        }
+    } restore{*this, fade_distance, light_position, RCache.recording_grass,
+        RenderContextId() ? 0.f : g_pGamePersistent->m_pGShaderConstants->m_blender_mode.w};
+    fade_distance = fade;
+    if (source) light_position.set(source->position);
+    RCache.recording_grass = !source;
+    if (!source)
+    {
+        swing_current.lerp(swing_desc[0], swing_desc[1], g_pGamePersistent->Environment().wind_strength_factor);
+        if (!RenderContextId())
+            g_pGamePersistent->m_pGShaderConstants->m_blender_mode.w = 1.f;
+    }
+    hw_Render(source);
+    if (!source && !RenderContextId())
+        g_pGamePersistent->m_pGShaderConstants->m_blender_mode.w = 0.f;
+}
+#endif
+
+bool CDetailManager::GetVisibleBounds(Fbox& bounds)
+{
+    xrCriticalSectionGuard guard(m_mt_calc_guard);
+    if (m_frame_calc != RDEVICE.dwFrame || !m_visible_bounds.is_valid()) return false;
+    bounds = m_visible_bounds;
+    return true;
+}
+
+bool CDetailManager::TryGetVisibleBounds(Fbox& bounds)
+{
+    xrCriticalSectionTryGuard guard(m_mt_calc_guard);
+    if (!guard.owns_lock() || m_frame_calc != RDEVICE.dwFrame || !m_visible_bounds.is_valid()) return false;
+    bounds = m_visible_bounds;
+    return true;
+}
+
+void __stdcall CDetailManager::MT_CALC()
+{
+	PROF_EVENT("MT_CALC details");
+
+#ifndef _EDITOR
+	if (0 == RImplementation.Details) return; // possibly deleted
+	if (0 == dtFS) return;
+	if (!psDeviceFlags.is(rsDetails)) return;
+#endif
+
+	xrCriticalSectionGuard guard(m_mt_calc_guard);
+	const u32 current_frame = RDEVICE.dwFrame;
+    const u32 frame_calc = m_frame_calc;
+	const u32 frame_rendered = m_frame_rendered.load(std::memory_order_acquire);
+
+	if (frame_calc != current_frame && (frame_rendered + 1) == current_frame)
+	{
+		Fvector EYE = RDEVICE.vCameraPosition_saved;
+
+		int s_x = iFloor(EYE.x / dm_slot_size + .5f);
+		int s_z = iFloor(EYE.z / dm_slot_size + .5f);
+
+		RDEVICE.Statistic->RenderDUMP_DT_Cache.Begin();
+		cache_Update(s_x, s_z, EYE, grass_decompress_limit()); // [MT-GRASS v2]
+		RDEVICE.Statistic->RenderDUMP_DT_Cache.End();
+
+		UpdateVisibleM();
+		m_frame_calc = current_frame;
+	}
+}
+
+void CDetailManager::details_clear()
+{
+    PROF_EVENT("details_clear");
+
+	// Disable fade, next render will be scene
+	fade_distance = 99999;
+
+	if (ps_ssfx_grass_shadows.x <= 0)
+		return;
+
+	for (u32 x = 0; x < 3; x++)
+	{
+		vis_list& list = m_visibles[x];
+
+		for (u32 O = 0; O < objects.size(); O++)
+		{
+			CDetail& Object = *objects[O];
+			xr_vector<SlotItemVec*>& vis = list[O];
+			if (!vis.empty())
+			{
+				vis.clear_not_free();
+			}
+		}
+	}
+}
