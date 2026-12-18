@@ -1,0 +1,370 @@
+--[[
+	ZL Corpse Extra  |  S.T.A.L.K.E.R. Anomaly 1.5.x (X-Ray 1.6, LuaJIT)
+	-------------------------------------------------------------------
+	[ZLP10] Новые механики окна обыска (чужие скрипты не правятся, всё в pcall):
+	  1. ОЦЕНКА ДОБЫЧИ  - assess(info): предмет считается «ценным» не потому что он дороже соседей по трупу,
+	     а по сравнению со ВСЕМИ предметами игры его класса (оружие / броня / артефакты / прочее).
+	     База цен - поле cost секции (то, от чего считают цену торговцы). Индекс строится один раз из ini_sys.
+	     Если на трупе нет ничего по-настоящему дорогого - метка «ценнейшая добыча» не появляется.
+	  2. СОВМЕСТИМОСТЬ  - compat(info): патроны / магазины / прицелы / глушители / подствольники, подходящие
+	     к оружию из инвентаря игрока (с названиями стволов).
+	  3. СРАВНЕНИЕ      - equipped_for(info): что надето / экипировано у игрока для сравнения.
+]]
+
+local L = zl_corpse_loot
+local U = L.u8
+
+local function s_of(sec, key)
+	if not (sec and ini_sys:section_exist(sec) and ini_sys:line_exist(sec, key)) then return nil end
+	local ok, v = pcall(function() return ini_sys:r_string(sec, key) end)
+	if ok and v and v ~= "" then return v end
+	return nil
+end
+
+local function num_of(sec, key)
+	local s = s_of(sec, key)
+	return s and tonumber(s:match("%-?%d+%.?%d*")) or nil
+end
+
+local function with_parent(sec, key)
+	local v = s_of(sec, key)
+	if v then return v end
+	local p = s_of(sec, "parent_section")
+	if p then return s_of(p, key) end
+	return nil
+end
+
+local function csv(s)
+	local t = {}
+	if not s then return t end
+	for a in s:gmatch("[^,%s]+") do t[#t + 1] = a end
+	return t
+end
+
+local function has(list, v)
+	for _, x in ipairs(list) do if x == v then return true end end
+	return false
+end
+
+-- ------------------------------------------------------------------------------------------
+-- 1. ОЦЕНКА ДОБЫЧИ
+-- ------------------------------------------------------------------------------------------
+-- Порог «ценного» - перцентиль цены среди всех предметов игры этого класса + минимальная абсолютная цена.
+local TH = {
+	weapon = { pct = 0.80, min = 9000 },
+	gear   = { pct = 0.80, min = 9000 },
+	art    = { pct = 0.78, min = 6000 },
+	other  = { pct = 0.975, min = 7000 },
+}
+
+local INDEX = nil
+
+local function group_of_sec(sec)
+	local cls = s_of(sec, "class") or ""
+	local kind = s_of(sec, "kind") or ""
+	if kind:find("^i_arty") or cls:find("^ARTEFACT") or cls:find("^SCRPTART") or cls:find("^ARTE") then return "art" end
+	if kind == "i_mag" or kind == "w_mag" or kind == "i_magazine" or sec:find("^mag_") then return nil end
+	if kind:find("^i_attach") or cls:find("^W_SCOPE") or cls:find("^W_SILENCER") or cls:find("^W_GLAUNCH") or cls:find("^WP_SCOPE") then return nil end
+	if cls:find("^WP_") or cls:find("^W_") then
+		if kind:find("^w_") or kind == "" or kind:find("^i_wpn") or kind:find("^wpn") then return "weapon" end
+		return "weapon"
+	end
+	if cls:find("^E_STLK") or cls:find("^E_HLMET") or cls:find("^EQU_") or cls:find("^E_") then return "gear" end
+	if cls:find("^AMMO") or cls:find("^A_") or cls:find("^G_") or cls:find("^II_BOLT") or cls:find("^II_BTTR") then return nil end
+	if kind:find("^i_attach") or cls:find("^W_SCOPE") or cls:find("^W_SILENCER") or cls:find("^W_GLAUNCH") or cls:find("^WP_SCOPE") then return nil end
+	if sec:find("^ammo_") or sec:find("^grenade_") or sec:find("^wpn_addon") or sec:find("^mutant_") then return nil end
+	return "other"
+end
+
+local function build_index()
+	local idx = { weapon = {}, gear = {}, art = {}, other = {} }
+	pcall(function()
+		ini_sys:section_for_each(function(sec)
+			local ok = pcall(function()
+				local cost = num_of(sec, "cost")
+				if cost and cost > 0 and s_of(sec, "inv_name") and s_of(sec, "inv_weight") and not sec:find("^%[") then
+					local g = group_of_sec(sec)
+					if g and idx[g] then idx[g][#idx[g] + 1] = cost end
+				end
+			end)
+			return false
+		end)
+	end)
+	for _, t in pairs(idx) do table.sort(t) end
+	return idx
+end
+
+local function percentile(t, v)
+	local n = #t
+	if n == 0 then return 0 end
+	local lo, hi = 1, n
+	while lo <= hi do
+		local mid = math.floor((lo + hi) / 2)
+		if t[mid] <= v then lo = mid + 1 else hi = mid - 1 end
+	end
+	return (lo - 1) / n
+end
+
+function base_cost(sec)
+	return num_of(sec, "cost") or (function()
+		local p = s_of(sec, "parent_section")
+		return p and num_of(p, "cost")
+	end)() or 0
+end
+
+-- оценивает предмет; результат кэшируется в info (valuable, val_score, eff, val_group)
+function assess(info)
+	if info.assessed then return info.valuable end
+	info.assessed = true
+	info.valuable, info.val_score, info.eff = false, 0, 0
+	local ok = pcall(function()
+		if not INDEX then INDEX = build_index() end
+		local sec = info.sec
+		local g = group_of_sec(sec)
+		if (not g) or L.is_money and L.is_money(info) then return end
+		if IsItem and IsItem("money", sec) then return end
+		local base = base_cost(sec)
+		if base <= 0 then base = info.cost or 0 end
+		local eff = base
+		if info.worn and info.cond and info.cond < 1 then eff = base * (0.35 + 0.65 * info.cond) end
+		info.eff, info.val_group = eff, g
+		local t = INDEX[g]
+		local th = TH[g]
+		if not (t and th) then return end
+		info.val_score = percentile(t, eff)
+		-- порог: перцентиль в классе + абсолютный минимум (чтобы в «редком» классе не светился хлам)
+		if info.val_score >= th.pct and eff >= th.min then info.valuable = true end
+	end)
+	return info.valuable
+end
+
+-- ------------------------------------------------------------------------------------------
+-- 2. СОВМЕСТИМОСТЬ С ОРУЖИЕМ ИГРОКА
+-- ------------------------------------------------------------------------------------------
+local W_CACHE, W_T = nil, -10
+local function actor_weapons()
+	local now = time_global() / 1000
+	if W_CACHE and now - W_T < 2.0 then return W_CACHE end
+	local list, seen = {}, {}
+	pcall(function()
+		db.actor:iterate_inventory(function(owner, obj)
+			if obj then
+				local okc, is_w = pcall(function() return IsWeapon(nil, obj:clsid()) end)
+				if okc and is_w then
+					local sec = obj:section()
+					if not seen[obj:id()] and not (sec:find("^mag_") or sec:find("^knife") or sec:find("^wpn_knife")) then
+						seen[obj:id()] = true
+						list[#list + 1] = { obj = obj, sec = sec, base = s_of(sec, "parent_section") or sec }
+					end
+				end
+			end
+			return false
+		end, db.actor)
+	end)
+	W_CACHE, W_T = list, now
+	return list
+end
+
+local function wname(w)
+	local nm = s_of(w.sec, "inv_name") or s_of(w.base, "inv_name")
+	return nm and game.translate_string(nm) or w.sec
+end
+
+local function wpn_has_ammo(w, sec)
+	if has(csv(with_parent(w.sec, "ammo_class")), sec) then return true end
+	if has(csv(with_parent(w.sec, "grenade_class")), sec) then return true end
+	return false
+end
+
+local function wpn_takes_mag(w, sec)
+	local mb = rawget(_G, "magazine_binder")
+	if not mb then return false end
+	local ok, res = pcall(function()
+		local bt = mb.get_weapon_base_type(w.sec)
+		local list = mb.get_mags_for_basetype(bt)
+		return type(list) == "table" and has(list, sec)
+	end)
+	return ok and res or false
+end
+
+local function wpn_takes_addon(w, info)
+	local sec, kind = info.sec, nil
+	if IsItem("scope", sec) then kind = "scope" elseif IsItem("sil", sec) then kind = "sil" elseif IsItem("gl", sec) then kind = "gl" end
+	if not kind then return false end
+	local ui = rawget(_G, "utils_item")
+	if ui and info.obj then
+		local fn = ({ scope = "can_attach_scope", sil = "can_attach_silencer", gl = "can_attach_gl" })[kind]
+		local ok, res = pcall(function() return ui[fn](w.obj, info.obj, true) end)
+		if ok and res then return true end
+	end
+	local key = ({ scope = "scopes", sil = "silencer_name", gl = "grenade_launcher_name" })[kind]
+	if has(csv(with_parent(w.sec, key)), sec) then return true end
+	if kind == "scope" then
+		local grp = s_of(w.sec, "modular_scope_group")
+		if grp and has(csv(s_of(grp, "scopes")), sec) then return true end
+	end
+	return false
+end
+
+-- возвращает nil или { text = "AK-74, ПМ ...", names = {...}, n = число стволов }
+function compat(info)
+	if info.compat_done then return info.compat end
+	info.compat_done = true
+	local ok = pcall(function()
+		local cat = info.cat
+		local test
+		if cat == "ammo" and info.is_mag then
+			test = function(w) return wpn_takes_mag(w, info.sec) end
+		elseif cat == "ammo" then
+			test = function(w) return wpn_has_ammo(w, info.sec) end
+		elseif cat == "weapon" and not IsWeapon(nil, info.obj:clsid()) then
+			test = function(w) return wpn_takes_addon(w, info) end
+		else
+			return
+		end
+		local names, seen = {}, {}
+		for _, w in ipairs(actor_weapons()) do
+			if test(w) then
+				local n = wname(w)
+				if not seen[n] then seen[n] = true; names[#names + 1] = n end
+			end
+		end
+		if #names > 0 then
+			local shown = {}
+			for i = 1, math.min(3, #names) do shown[i] = names[i] end
+			local text = table.concat(shown, ", ")
+			if #names > 3 then text = text .. string.format(" (+%d)", #names - 3) end
+			info.compat = { text = text, names = names, n = #names }
+		end
+	end)
+	return info.compat
+end
+
+function reset_cache()
+	W_CACHE = nil
+end
+
+-- [ZLP16:warmup] строим индекс цен заранее (вызывается из actor_on_first_update)
+function warmup()
+	if INDEX then return end
+	pcall(function() INDEX = build_index() end)
+end
+
+-- ------------------------------------------------------------------------------------------
+-- 3. СРАВНЕНИЕ С ЭКИПИРОВКОЙ ИГРОКА
+-- ------------------------------------------------------------------------------------------
+local function mk_info(obj, cat)
+	local sec = obj:section()
+	local nm = s_of(sec, "inv_name")
+	local cond = 1
+	pcall(function() cond = obj:condition() end)
+	return { obj = obj, id = obj:id(), sec = sec, cat = cat, name = nm and game.translate_string(nm) or sec, cond = cond, worn = true }
+end
+
+-- можно ли вообще сравнивать этот предмет: "gear" | "weapon" | nil
+function compare_kind(info)
+	if not (info and info.obj) then return nil end
+	local ok, kind = pcall(function()
+		local cls = info.obj:clsid()
+		if info.cat == "gear" and (IsOutfit(nil, cls) or IsHeadgear(nil, cls)) then return "gear" end
+		if info.cat == "weapon" and IsWeapon(nil, cls) and not info.is_mag then
+			local sec = info.sec
+			if sec:find("knife") or (num_of(sec, "ammo_mag_size") or num_of(s_of(sec, "parent_section") or "", "ammo_mag_size") or 0) <= 0 then return nil end
+			return "weapon"
+		end
+		return nil
+	end)
+	return ok and kind or nil
+end
+
+-- экипированный предмет игрока, с которым сравнивают (info-подобная таблица) или nil
+function equipped_for(info)
+	local kind = compare_kind(info)
+	if not kind then return nil end
+	local a = db.actor
+	if not a then return nil end
+	local res
+	pcall(function()
+		local cls = info.obj:clsid()
+		if kind == "gear" then
+			local o
+			if IsHeadgear(nil, cls) then o = a:item_in_slot(12) else o = a:get_current_outfit() end
+			if o then res = mk_info(o, "gear") end
+		else
+			local want = with_parent(info.sec, "animation_slot") or "0"
+			local best
+			for slot = 1, 3 do
+				local o = a:item_in_slot(slot)
+				if o and o:id() ~= info.id then
+					local sl = with_parent(o:section(), "animation_slot") or "0"
+					if sl == want then best = o; break end
+				end
+			end
+			if not best then
+				for _, w in ipairs(actor_weapons()) do
+					local sl = with_parent(w.sec, "animation_slot") or "0"
+					if sl == want and w.obj:id() ~= info.id then best = w.obj; break end
+				end
+			end
+			if best then res = mk_info(best, "weapon") end
+		end
+	end)
+	return res
+end
+
+-- ------------------------------------------------------------------------------------------
+-- [ZLP11] Список ВСЕГО, с чем можно сравнить предмет: всё подходящее из инвентаря игрока (оружие / броня / шлемы).
+-- Возвращает массив mk_info-подобных таблиц { obj, id, sec, cat, name, cond, worn, equipped = bool, where = "inv" }.
+-- Экипированные идут первыми.
+-- ------------------------------------------------------------------------------------------
+function candidates(info)
+	local out = {}
+	local kind = compare_kind(info)
+	local a = db.actor
+	if not (kind and a) then return out end
+	local worn = {}
+	pcall(function()
+		local o = a:get_current_outfit()
+		if o then worn[o:id()] = true end
+		for slot = 1, 3 do
+			local w = a:item_in_slot(slot)
+			if w then worn[w:id()] = true end
+		end
+		local h = a:item_in_slot(12)
+		if h then worn[h:id()] = true end
+	end)
+	local my_head = false
+	pcall(function() my_head = IsHeadgear(nil, info.obj:clsid()) and true or false end)
+	local seen = {}
+	pcall(function()
+		a:iterate_inventory(function(owner, obj)
+			if obj and obj:id() ~= info.id and not seen[obj:id()] then
+				local ok, good = pcall(function()
+					local cls, sec = obj:clsid(), obj:section()
+					if kind == "gear" then
+						local hd = IsHeadgear(nil, cls) and true or false
+						return (IsOutfit(nil, cls) or hd) and hd == my_head
+					end
+					if not IsWeapon(nil, cls) then return false end
+					if sec:find("^mag_") or sec:find("knife") then return false end
+					local ms = num_of(sec, "ammo_mag_size") or num_of(s_of(sec, "parent_section") or "", "ammo_mag_size") or 0
+					return ms > 0
+				end)
+				if ok and good then
+					seen[obj:id()] = true
+					local it = mk_info(obj, kind == "gear" and "gear" or "weapon")
+					it.equipped = worn[obj:id()] and true or false
+					it.where = "inv"
+					out[#out + 1] = it
+				end
+			end
+			return false
+		end, a)
+	end)
+	table.sort(out, function(p, q)
+		if p.equipped ~= q.equipped then return p.equipped end
+		if p.name ~= q.name then return p.name < q.name end
+		return p.id < q.id
+	end)
+	return out
+end
