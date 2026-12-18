@@ -1,0 +1,757 @@
+-- ======================================================================================
+--  PRO HUD INDICATORS  (pih)  |  pih_toast.script  |  notification stack
+--  "Game saved", item picked up / used, actor_menu.set_msg texts, engine warnings.
+--
+--  Public API for other mods:
+--      pih_toast.push(kind, title, text, duration_ms, merge_key, amount)
+--      kind = "info" | "success" | "warn" | "error" | "save" | "item" | "use"
+-- ======================================================================================
+
+local floor, max, min = math.floor, math.max, math.min
+local ui = pih_ui
+
+local function cfg(k) return pih_mcm.get_config(k) end
+local function T(id) return game.translate_string(id) end
+
+local KINDS = {
+	info    = { col = { 104, 188, 255 }, icon = "pih_ic_info",   title = "pih_t_info" },
+	success = { col = { 108, 218, 120 }, icon = "pih_ic_check",  title = "pih_t_ok" },
+	warn    = { col = { 255, 188, 58 },  icon = "pih_ic_warn",   title = "pih_t_warn" },
+	error   = { col = { 240, 84, 72 },   icon = "pih_ic_error",  title = "pih_t_error" },
+	save    = { col = nil,               icon = "pih_ic_save",   title = "pih_t_saved" },
+	item    = { col = nil,               icon = "pih_ic_pickup", title = "pih_t_item_taken" },
+	use     = { col = { 236, 104, 104 }, icon = "pih_ic_use",    title = "pih_t_item_used" },
+}
+
+local ACCENTS = {
+	amber  = { 255, 176, 32 }, cyan = { 0, 214, 255 }, green = { 110, 235, 130 },
+	red    = { 240, 80, 70 },  white = { 240, 240, 240 }, purple = { 180, 120, 255 },
+}
+
+local MAXS = 5
+local W, SL = nil, nil
+local shown = false
+local list = {}
+local errors, disabled = 0, false
+local t_last = 0
+local ready_tg = 0
+local ev_cd = {}
+local look = { id = nil, tg = 0, nxt = 0 }   -- what the crosshair was on lately (pickup detection)
+local use_tg = 0                               -- last time the "use" key was pressed
+local save_kill_until = 0                      -- while > now: vanilla "Game saved: <file>" static is removed
+local vit_next = 0
+
+-- ----------------------------------------------------------------------------- ui build
+local function build()
+	ui.refresh_metrics()
+	W = ui.new_window()
+	SL = {}
+	for i = 1, MAXS do
+		SL[i] = {
+			glow  = ui.new_part(W, "pih_glow"),
+			bg    = ui.new_box(W),
+			bd    = ui.new_frame(W),
+			bar   = ui.new_part(W, "pih_solid"),
+			tmr   = ui.new_part(W, "pih_solid"),
+			ibox  = ui.new_box(W),
+			icir  = ui.new_part(W, "pih_circle"),
+			ic    = ui.new_part(W, "pih_ic_info"),
+			title = ui.new_shadowed(W),
+			l1    = ui.new_shadowed(W),
+			l2    = ui.new_shadowed(W),
+			cnt   = ui.new_shadowed(W),
+		}
+	end
+end
+
+local function slot_hide(sl)
+	ui.part_hide(sl.glow) ui.box_hide(sl.bg) ui.frame_hide(sl.bd)
+	ui.part_hide(sl.bar) ui.part_hide(sl.tmr)
+	ui.box_hide(sl.ibox) ui.part_hide(sl.icir) ui.part_hide(sl.ic)
+	ui.shadowed_hide(sl.title) ui.shadowed_hide(sl.l1) ui.shadowed_hide(sl.l2) ui.shadowed_hide(sl.cnt)
+end
+
+-- [PIH-FIX 4A] the window is re-attached to the HUD at most every 500 ms: if the engine re-created the HUD or
+-- dropped our window from the render list, it is put back automatically (see pih_ui.attach_window)
+local attach_next = 0
+local function show_wnd(now)
+	if not W then build() end
+	now = now or time_global()
+	if shown and now < attach_next and (attach_next - now) <= 1000 then return end
+	if ui.attach_window(W) then
+		shown = true
+		attach_next = now + 500
+	end
+end
+
+local function hide_wnd()
+	if shown and W then
+		ui.detach_window(W)
+	end
+	shown = false
+	attach_next = 0
+	if SL then
+		for i = 1, MAXS do slot_hide(SL[i]) end
+	end
+end
+
+local function reset_all()
+	if shown and W then
+		pcall(ui.detach_window, W)
+	end
+	W, SL = nil, nil
+	shown = false
+	attach_next = 0
+	list = {}
+	-- [PIH-FIX 3] time_global() restarts from zero in a new session: drop every stored timestamp
+	errors, disabled = 0, false
+	t_last = 0
+	ev_cd = {}
+	look.id, look.tg, look.nxt = nil, 0, 0
+	use_tg, save_kill_until, vit_next = 0, 0, 0
+end
+
+-- ----------------------------------------------------------------------------- text wrap
+local function wrap(text, font, maxw, maxlines)
+	local lines = {}
+	local cur = ""
+	for word in string.gmatch(text, "%S+") do
+		local try = (cur == "") and word or (cur .. " " .. word)
+		if ui.text_w(font, try) <= maxw or cur == "" then
+			cur = try
+		else
+			lines[#lines + 1] = cur
+			cur = word
+			if #lines >= maxlines then break end
+		end
+	end
+	if #lines < maxlines and cur ~= "" then
+		lines[#lines + 1] = cur
+	end
+	if #lines == 0 then lines[1] = "" end
+	-- ellipsis for the last line if there is leftover
+	for i = 1, #lines do
+		lines[i] = ui.fit_text(font, lines[i], maxw)
+	end
+	return lines
+end
+
+-- ----------------------------------------------------------------------------- push
+local function kind_color(kind, th)
+	local k = KINDS[kind] or KINDS.info
+	if k.col then return k.col end
+	local a = cfg("accent")
+	if a and ACCENTS[a] then return ACCENTS[a] end
+	return th.accent
+end
+
+function push(kind, title, text, dur, key, amount)
+	if disabled then return nil end
+	if not (cfg("enabled") and cfg("toast_on")) then return nil end
+	if not KINDS[kind] then kind = "info" end
+	local now = time_global()
+	dur = dur or (cfg("toast_time") * 1000)
+
+	if key then
+		for i = 1, #list do
+			local t = list[i]
+			if t.key == key and (now - t.born) < (t.dur - 250) then
+				t.amt = (t.amt or 1) + (amount or 1)
+				t.born = now - 160
+				t.dur = dur
+				t.sig = nil
+				return t
+			end
+		end
+	end
+
+	local t = {
+		kind = kind, title = title, text = text or "", born = now, dur = dur,
+		key = key, amt = amount or 1, y = nil, sig = nil, L = nil,
+	}
+	table.insert(list, 1, t)
+	local mx = min(MAXS, cfg("toast_max") or 4)
+	while #list > mx do
+		table.remove(list)
+	end
+	return t
+end
+
+-- ----------------------------------------------------------------------------- layout / paint
+local function layout(t, th, s, rx)
+	local sig = th.id .. "|" .. s .. "|" .. tostring(t.amt) .. "|" .. t.text
+	if t.L and t.sig == sig then return t.L end
+	t.sig = sig
+	local tc = th.toast
+	local L = {}
+	L.iw = tc.w * s * rx
+	local pad = 9 * s * rx
+	local isz = 26 * s
+	L.pad, L.isz = pad, isz
+	local tfont = (th.fontAction == "xl") and "l" or th.fontAction
+	if tfont == "l" then tfont = "m" end
+	local xfont = (th.fontName == "l" or th.fontName == "xl") and "m" or th.fontName
+	L.tfont, L.xfont = tfont, xfont
+	local title = t.title or ""
+	if th.upperAction then title = ui.ucase(title) end
+	L.title = title
+	local tx_off = pad + (isz * rx) + 10 * s * rx
+	L.tx_off = tx_off
+	local cnt = ""
+	if (t.amt or 1) > 1 then cnt = "x" .. tostring(t.amt) end
+	L.cnt = cnt
+	local cw = (cnt ~= "") and (ui.text_w("m", cnt) + 6) or 0
+	L.cw = cw
+	local avail = L.iw - tx_off - pad - cw
+	L.lines = wrap(t.text, xfont, avail, 2)
+	local lht = ({ s = 16, m = 19, l = 23, xl = 28 })[tfont] * s
+	local lhx = ({ s = 16, m = 19, l = 23, xl = 28 })[xfont] * s
+	L.lht, L.lhx = lht, lhx
+	local nl = (t.text ~= "") and #L.lines or 0
+	L.h = max(tc.h * s, lht + lhx * nl + 14 * s)
+	t.L = L
+	return L
+end
+
+local function paint_slot(sl, t, th, s, rx, now, tx2, ty)
+	local L = layout(t, th, s, rx)
+	local age = now - t.born
+	local remain = t.dur - age
+	local am = 1
+	if age < 200 then am = age / 200 elseif remain < 280 then am = max(0, remain / 280) end
+	local ease = 1 - (1 - am) * (1 - am)
+	local op = (cfg("opacity") or 100) / 100
+	local a = ease * op
+
+	local col = kind_color(t.kind, th)
+	local colc = { col[1], col[2], col[3], 255 }
+	local slide = (1 - ease) * 34 * s * rx
+	local x2, x1
+	if th.toast.anchor == "left" then
+		x1 = tx2 - slide
+		x2 = x1 + L.iw
+	else
+		x2 = tx2 + slide
+		x1 = x2 - L.iw
+	end
+	local y1, y2 = ty, ty + L.h
+
+	local pl = th.toast.plate
+	local rad = 0
+	if pl.shape == "pill" then rad = min(L.h / 2, 18 * s) elseif pl.shape == "round" then rad = pl.radius * s end
+
+	if th.glow then
+		ui.part_set(sl.glow, x1 - 26 * s * rx, y1 - 20 * s, x2 + 26 * s * rx, y2 + 20 * s, ui.argb(colc, a * 0.22))
+	else
+		ui.part_hide(sl.glow)
+	end
+	ui.box_set(sl.bg, x1, y1, x2, y2, rad, ui.argb(pl.bg, a))
+	if pl.border and pl.shape == "rect" then
+		local bc = pl.border
+		if bc == "accent" then bc = { colc[1], colc[2], colc[3], pl.borderA or 255 } end
+		ui.frame_set(sl.bd, x1, y1, x2, y2, pl.borderW or 1, ui.argb(bc, a))
+	else
+		ui.frame_hide(sl.bd)
+	end
+
+	-- accent bar + timer
+	if rad < 1 then
+		ui.part_set(sl.bar, x1, y1, x1 + 3 * s * rx, y2, ui.argb(colc, a))
+	else
+		ui.part_hide(sl.bar)
+	end
+	local frac = max(0, min(1, remain / t.dur))
+	local tmr_x1 = x1 + max(rad, 2) * rx
+	local tmr_x2 = x2 - max(rad, 2) * rx
+	ui.part_set(sl.tmr, tmr_x1, y2 - 2.2 * s, tmr_x1 + (tmr_x2 - tmr_x1) * frac, y2 - 0.2 * s, ui.argb(colc, a * 0.85))
+
+	-- icon
+	local ix1 = x1 + L.pad + (rad > 0 and 2 * s * rx or 3 * s * rx)
+	local iy1 = y1 + (L.h - L.isz) / 2
+	local ix2, iy2 = ix1 + L.isz * rx, iy1 + L.isz
+	local style = th.toast.iconStyle
+	ui.box_hide(sl.ibox) ui.part_hide(sl.icir)
+	local glyph_col
+	if style == "plain" then
+		glyph_col = ui.argb(colc, a)
+	else
+		if style == "circle" then
+			ui.part_set(sl.icir, ix1, iy1, ix2, iy2, ui.argb(colc, a))
+		else
+			ui.box_set(sl.ibox, ix1, iy1, ix2, iy2, (style == "round") and (5 * s) or 0, ui.argb(colc, a))
+		end
+		glyph_col = ui.argb({ 12, 14, 16, 255 }, a)
+	end
+	local g = 4 * s
+	ui.part_tex(sl.ic, KINDS[t.kind].icon)
+	ui.part_set(sl.ic, ix1 + g * rx, iy1 + g, ix2 - g * rx, iy2 - g, glyph_col)
+
+	-- texts
+	local shadow = th.shadow and GetARGB(floor(190 * a), 0, 0, 0) or nil
+	local tx = x1 + L.tx_off
+	local has_text = (t.text ~= "")
+	local block = L.lht + (has_text and (L.lhx * #L.lines) or 0)
+	local top = y1 + (L.h - block) / 2 - 1 * s
+	local tcol = ui.argb({ colc[1], colc[2], colc[3], 255 }, a)
+	local xc = th.text
+	local xcol = ui.argb({ xc[1], xc[2], xc[3], 255 }, a)
+	ui.shadowed_set(sl.title, L.title, tx, top, x2 - L.pad - L.cw, top + L.lht, L.tfont, tcol, "left", shadow)
+	if has_text then
+		ui.shadowed_set(sl.l1, L.lines[1], tx, top + L.lht, x2 - L.pad, top + L.lht + L.lhx, L.xfont, xcol, "left", shadow)
+		if L.lines[2] then
+			ui.shadowed_set(sl.l2, L.lines[2], tx, top + L.lht + L.lhx, x2 - L.pad, top + L.lht + L.lhx * 2, L.xfont, xcol, "left", shadow)
+		else
+			ui.shadowed_hide(sl.l2)
+		end
+	else
+		ui.shadowed_hide(sl.l1) ui.shadowed_hide(sl.l2)
+	end
+	if L.cnt ~= "" then
+		ui.shadowed_set(sl.cnt, L.cnt, x2 - L.pad - L.cw - 2, top, x2 - L.pad + 2, top + L.lht, "m", tcol, "right", shadow)
+	else
+		ui.shadowed_hide(sl.cnt)
+	end
+end
+
+-- ----------------------------------------------------------------------------- helpers: vanilla save text, crosshair, vitals
+-- engine console command "save" adds the custom static "game_saved" ("Game saved: <file name>")
+local function kill_vanilla_save()
+	local hud = get_hud()
+	if hud and hud:GetCustomStatic("game_saved") then
+		hud:RemoveCustomStatic("game_saved")
+	end
+end
+
+local function track_look(now)
+	if now < look.nxt then return end
+	look.nxt = now + 80
+	local o = ui.safe(function() return level.get_target_obj() end)
+	if o then
+		local d = ui.safe(function() return level.get_target_dist() end) or 99
+		if d < 4 then
+			look.id = o:id()
+			look.tg = now
+		end
+	end
+end
+
+-- hero state warnings, polled once a second and only for the enabled ones
+local VITALS = {
+	{ id = "bleeding",         opt = "ev_bleed",  test = function(a) return (a.bleeding or 0) > 0.05 end },
+	{ id = "radiation",        opt = "ev_rad",    test = function(a) return (a.radiation or 0) > 0.5 end },
+	{ id = "critical_power",   opt = "ev_power",  test = function(a) return (a.power or 1) < 0.08 end },
+	{ id = "satiety",          opt = "ev_hunger", test = function(a) return (a.satiety or 1) < 0.15 end },
+	{ id = "psy",              opt = "ev_psy",    test = function(a) return (a.psy_health or 1) < 0.35 end },
+}
+
+local function poll_vitals(now)
+	if now < vit_next then return end
+	vit_next = now + 1000
+	if now < ready_tg then return end
+	if not (cfg("enabled") and cfg("toast_on")) then return end
+	local actor = db.actor
+	if not actor or not actor:alive() then return end
+	for i = 1, #VITALS do
+		local v = VITALS[i]
+		if cfg(v.opt) then
+			local ok, hit = pcall(v.test, actor)
+			if ok and hit then engine_event(v.id) end
+		end
+	end
+end
+
+-- Vanilla engine HUD messages that this mod replaces with a toast. When the engine adds one of these custom
+-- statics ("Too overloaded to move", "Weapon jammed") we raise the matching toast and, if "hide vanilla" is on,
+-- remove the static so the old yellow text is not drawn next to ours.
+local STATICS = {
+	{ id = "cant_walk_weight", opt = "ev_weight", ev = "cant_walk_weight" },
+	{ id = "cant_walk",        opt = "ev_weight", ev = "cant_walk" },
+	{ id = "gun_jammed",       opt = "ev_jam",    ev = "jam" },
+}
+local st_seen = {}   -- static id -> m_endTime of the instance that was already handled
+
+local function actor_overweight()
+	local a = db.actor
+	if not a then return false end
+	local ok, r = pcall(function() return a:get_total_weight() > a:get_actor_max_walk_weight() end)
+	return ok and r or false
+end
+
+-- [PIH-FIX 1A] Vanilla engine statics. While the move key is held the engine re-creates a REMOVED static
+-- on the very next frame, so the old code (RemoveCustomStatic) produced a one frame flash on every frame.
+-- Now the static stays alive (the engine never re-adds an existing one) and only its text is swapped:
+-- empty when the toast replaces it, the localized vanilla copy (pih_vanilla_<id>) when it must stay.
+-- The string-table side (zz_pih_vanilla_override.xml) blanks the text before the first frame is drawn.
+local function static_key(cs)
+	local ok, v = pcall(function() return cs.m_endTime end)
+	if ok and v ~= nil then return tostring(v) end
+	return "-"
+end
+
+local function set_static_text(cs, d, keep_vanilla)
+	return pcall(function()
+		local w = cs:wnd()
+		local txt = ""
+		if keep_vanilla then
+			local k = "pih_vanilla_" .. d.id
+			if ui.has_tr(k) then
+				txt = T(k)
+			else
+				return
+			end
+		end
+		w:SetText(txt)
+	end)
+end
+
+local function scan_statics(now)
+	local hud = get_hud()
+	if not hud then return end
+	local mod_on = cfg("enabled") and cfg("toast_on") and true or false
+	local hide = cfg("hide_vanilla") and true or false
+	for i = 1, #STATICS do
+		local d = STATICS[i]
+		local ok, cs = pcall(hud.GetCustomStatic, hud, d.id)
+		if ok and cs then
+			local key = static_key(cs)
+			if st_seen[d.id] ~= key then
+				st_seen[d.id] = key
+				local replaced = mod_on and cfg(d.opt) and true or false
+				if replaced then
+					local ev = d.ev
+					if ev == "cant_walk" and actor_overweight() then ev = "cant_walk_weight" end
+					engine_event(ev)
+				end
+				local keep = not (replaced and hide)
+				local done = set_static_text(cs, d, keep)
+				if not done and not keep then
+					-- very old engine build without CUIStatic access: fall back to removing it
+					pcall(hud.RemoveCustomStatic, hud, d.id)
+					st_seen[d.id] = nil
+				end
+			end
+		else
+			st_seen[d.id] = nil
+		end
+	end
+end
+
+local function step(now)
+	-- time_global() went backwards => a new session started: forget the old one
+	if now < t_last then
+		reset_all()
+		ready_tg = now + 2500
+	end
+	-- [PIH-FIX 4B] helper tasks are isolated: a failure in one of them must never stop the toasts from being drawn
+	if now < save_kill_until then pcall(kill_vanilla_save) end
+	pcall(scan_statics, now)
+	pcall(track_look, now)
+	pcall(poll_vitals, now)
+
+	local dt = now - t_last
+	t_last = now
+	if dt < 0 then dt = 0 elseif dt > 100 then dt = 100 end
+
+	-- expire
+	for i = #list, 1, -1 do
+		local t = list[i]
+		if now - t.born >= t.dur then
+			table.remove(list, i)
+		end
+	end
+
+	if #list == 0 then
+		if shown then hide_wnd() end
+		return
+	end
+
+	if not (cfg("enabled") and cfg("toast_on")) then
+		list = {}
+		if shown then hide_wnd() end
+		return
+	end
+
+	show_wnd(now) -- [PIH-FIX 4A]
+	if not SL then return end
+	ui.refresh_metrics()
+	local rx = ui.get_rx()
+	local th = pih_themes.get(cfg("theme"))
+	local s = (cfg("scale") or 100) / 100
+	local tc = th.toast
+	local tx2
+	if tc.anchor == "left" then
+		tx2 = 1024 * tc.x
+	else
+		tx2 = 1024 * tc.x
+	end
+	local cursor = 768 * tc.y
+	local gap = 6 * s
+	for i = 1, MAXS do
+		local t = list[i]
+		if t then
+			local L = layout(t, th, s, rx)
+			if not t.y then t.y = cursor end
+			t.y = t.y + (cursor - t.y) * min(1, dt / 90)
+			paint_slot(SL[i], t, th, s, rx, now, tx2, t.y)
+			cursor = cursor + L.h + gap
+		else
+			slot_hide(SL[i])
+		end
+	end
+end
+
+-- ----------------------------------------------------------------------------- callbacks
+-- [PIH-FIX 4B] The module never gives up for good any more. Before, 5 errors (even 5 harmless one-off errors while
+-- the level was still loading) set disabled = true until the game was restarted, and every widget was gone.
+-- Now: errors are counted only while they follow each other, 3 in a row rebuild the whole UI from scratch and
+-- pause the module for 1.5 s, then it starts again.
+local retry_at = 0
+local err_logged = 0
+
+function actor_on_update()
+	local now = time_global()
+	if disabled then
+		if now < retry_at and (retry_at - now) <= 6000 then return end
+		disabled = false
+		errors = 0
+	end
+	local ok, err = pcall(step, now)
+	if ok then
+		errors = 0
+		return
+	end
+	errors = errors + 1
+	err_logged = err_logged + 1
+	if err_logged <= 10 or err_logged % 100 == 0 then
+		printf("[PIH] toast error: %s", tostring(err))
+	end
+	if errors >= 3 then
+		reset_all()
+		disabled = true
+		retry_at = now + 1500
+	end
+end
+
+local function is_ready()
+	return time_global() >= ready_tg
+end
+
+local function world_mode()
+	local ok, m = pcall(function() return actor_menu.get_last_mode() end)
+	return (not ok) or m == 0
+end
+
+local function is_use_key(dik)
+	local ok, r = pcall(function() return bind_to_dik(key_bindings.kUSE) == dik end)
+	return ok and r or false
+end
+
+local function on_key_press(dik)
+	if is_use_key(dik) then use_tg = time_global() end
+end
+
+-- an item counts as "picked up" only when the player really took it from the world:
+-- the crosshair was on it a moment ago, or the use key was just pressed in the world view.
+-- Items that scripts silently put into the inventory (quest rewards, dummies, loadouts) stay quiet.
+local function picked_from_world(obj, now)
+	if look.id and look.id == obj:id() and (now - look.tg) < 1500 then return true end
+	if (now - use_tg) < 800 and world_mode() then return true end
+	return false
+end
+
+local function junk(sec)
+	return cfg("toast_filter") and ui.is_junk_item(sec)
+end
+
+local function actor_on_item_take(obj)
+	-- [PIH-FIX 5A] подбор предмета из мира больше не показывает тост (левый верхний угол)
+	if true then return end
+	if not (cfg("toast_pickup") and is_ready() and world_mode()) then return end
+	local sec = ui.safe(function() return obj:section() end)
+	if not sec or junk(sec) then return end
+	if not picked_from_world(obj, time_global()) then return end
+	local name = ui.item_name(sec)
+	local amt = 1
+	if IsAmmo(obj) then
+		amt = ui.safe(function() return obj:ammo_get_count() end) or 1
+	end
+	push("item", T("pih_t_item_taken"), name, nil, "take|" .. sec, amt)
+end
+
+local function actor_on_item_take_from_box(box, obj)
+	if not (cfg("toast_loot") and is_ready()) then return end
+	local sec = ui.safe(function() return obj:section() end)
+	if not sec or junk(sec) then return end
+	local amt = 1
+	if IsAmmo(obj) then
+		amt = ui.safe(function() return obj:ammo_get_count() end) or 1
+	end
+	push("item", T("pih_t_item_taken"), ui.item_name(sec), nil, "take|" .. sec, amt)
+end
+
+local function actor_on_item_use(obj, sec)
+	if not (cfg("toast_use") and is_ready()) then return end
+	sec = sec or ui.safe(function() return obj:section() end)
+	if not sec or junk(sec) then return end
+	push("use", T("pih_t_item_used"), ui.item_name(sec), nil, "use|" .. sec, 1)
+end
+
+-- "save" -> "quick" (quicksave_N) | "auto" (tempsave / autosave) | "manual" (anything else)
+local function classify_save(name)
+	local low = string.lower(name)
+	local q = string.match(low, "quicksave[_%s]*(%d+)")
+	if q then return "quick", q end
+	-- the sleep dialog saves as "<user> - sleep" (Immersive Sleep: "sleep_autosaveN")
+	if string.find(low, "sleep", 1, true) then return "sleep", nil end
+	if string.find(low, "tempsave", 1, true) or string.find(low, "autosave", 1, true) then
+		return "auto", nil
+	end
+	return "manual", nil
+end
+
+local function on_console_execute(cmd, ...)
+	if cmd ~= "save" then return end
+	if not (cfg("enabled") and cfg("toast_on")) then return end
+	local name = table.concat({ ... }, " ")
+	local kind, num = classify_save(name)
+	local want
+	if kind == "auto" or kind == "sleep" then want = cfg("toast_autosave") else want = cfg("toast_save") end
+	if not want then return end
+
+	-- our toast replaces the engine message "Game saved: <player> - quicksave_N"
+	pcall(kill_vanilla_save)
+	save_kill_until = time_global() + 2500
+
+	local title, text
+	if kind == "quick" then
+		title = T("pih_t_saved_quick")
+		text = string.format(T("pih_x_slot"), num)
+	elseif kind == "auto" then
+		title = T("pih_t_saved_auto")
+		text = T("pih_x_autosave")
+	elseif kind == "sleep" then
+		title = T("pih_t_saved_auto")
+		text = T("pih_x_save_sleep")
+	else
+		local nm = name
+		local u = user_name and user_name() or ""
+		if u ~= "" then
+			local p = u .. " - "
+			if nm:sub(1, #p) == p then nm = nm:sub(#p + 1) end
+		end
+		-- other scripts save under internal names ("<user> - <tag>"): show a localized label when the
+		-- string "pih_save_<tag>" exists (add your own to ui_st_pih.xml), otherwise the plain name
+		local tag = string.lower(nm):gsub("[^%w_]", "_")
+		local key = "pih_save_" .. tag
+		if ui.has_tr(key) then
+			nm = T(key)
+		end
+		title = T("pih_t_saved")
+		text = nm
+	end
+	push("save", title, text, (cfg("toast_time") + 1) * 1000, "save", 1)
+end
+
+-- ----------------------------------------------------------------------------- engine / set_msg bridges
+local function kind_from_rgb(r, g, b)
+	if r > 200 and g < 130 and b < 130 then return "error" end
+	if r > 200 and g > 150 and b < 110 then return "warn" end
+	if g > 180 and r < 160 then return "success" end
+	return "info"
+end
+
+local function decode_argb(c)
+	if type(c) == "table" then
+		return c.R or c.r or c[1] or 240, c.G or c.g or c[2] or 217, c.B or c.b or c[3] or 182
+	end
+	if type(c) == "number" then
+		local b = c % 256
+		local g = floor(c / 256) % 256
+		local r = floor(c / 65536) % 256
+		return r, g, b
+	end
+	return 240, 217, 182
+end
+
+-- called from patched actor_menu.set_msg / set_fade_msg, returns true when the message was consumed
+function on_set_msg(typ, msg, tm, clr)
+	if not (cfg("enabled") and cfg("toast_on") and cfg("toast_msgs")) then return false end
+	if disabled then return false end
+	local text = game.translate_string(tostring(msg))
+	if text == nil or text == "" then return true end
+	local r, g, b = decode_argb(clr)
+	local kind = kind_from_rgb(r, g, b)
+	local dur = (tm or 4) * 1000
+	if dur < 2500 then dur = 2500 end
+	push(kind, T(KINDS[kind].title), text, dur, "msg|" .. text, 1)
+	return true
+end
+
+local EVENTS = {
+	jam              = { opt = "ev_jam",    kind = "warn",  title = "pih_t_jam",        text = "pih_x_jam",        cd = 5000 },
+	cant_walk_weight = { opt = "ev_weight", kind = "warn",  title = "pih_t_overweight", text = "pih_x_overweight", cd = 8000 },
+	cant_walk        = { opt = "ev_weight", kind = "warn",  title = "pih_t_tired",      text = "pih_x_tired",      cd = 6000 },
+	bleeding         = { opt = "ev_bleed",  kind = "error", title = "pih_t_bleeding",   text = "pih_x_bleeding",   cd = 30000 },
+	radiation        = { opt = "ev_rad",    kind = "warn",  title = "pih_t_radiation",  text = "pih_x_radiation",  cd = 30000 },
+	critical_power   = { opt = "ev_power",  kind = "warn",  title = "pih_t_exhausted",  text = "pih_x_exhausted",  cd = 20000 },
+	satiety          = { opt = "ev_hunger", kind = "warn",  title = "pih_t_hungry",     text = "pih_x_hungry",     cd = 60000 },
+	psy              = { opt = "ev_psy",    kind = "warn",  title = "pih_t_psy",        text = "pih_x_psy",        cd = 30000 },
+}
+
+-- called from patched _g.script engine hooks (on_actor_weapon_jammed etc.)
+function engine_event(id)
+	local ev = EVENTS[id]
+	if not ev then return end
+	if not (cfg("enabled") and cfg("toast_on") and cfg(ev.opt)) then return end
+	local now = time_global()
+	if ev_cd[id] and now < ev_cd[id] then return end
+	ev_cd[id] = now + ev.cd
+	push(ev.kind, T(ev.title), T(ev.text), nil, "ev|" .. id, 1)
+end
+
+-- [PIH-FIX 4D] fired by the engine the moment the use key picks an item up (modded exes). The item is remembered as
+-- "looked at", so the pick up toast is detected even when the crosshair has already left the item.
+local function actor_on_item_before_pickup(obj, flags)
+	pcall(function()
+		if obj then
+			look.id = obj:id()
+			look.tg = time_global()
+		end
+	end)
+end
+
+local function actor_on_weapon_jammed()
+	engine_event("jam")
+end
+
+function on_config_changed()
+	for i = 1, #list do list[i].sig = nil end
+	errors = 0
+	disabled = false
+end
+
+local function on_reset()
+	reset_all()
+	ready_tg = time_global() + 2500
+	look.id, look.tg, look.nxt = nil, 0, 0
+	use_tg, save_kill_until, vit_next = 0, 0, 0
+	st_seen = {}
+end
+
+function on_game_start()
+	-- [PIH-FIX 3] the Lua state survives "exit to main menu -> New game": start every session clean
+	reset_all()
+	ready_tg = 0
+	st_seen = {}
+	RegisterScriptCallback("actor_on_update", actor_on_update)
+	RegisterScriptCallback("actor_on_first_update", on_reset)
+	RegisterScriptCallback("actor_on_net_destroy", reset_all)
+	RegisterScriptCallback("on_before_level_changing", reset_all)
+	RegisterScriptCallback("actor_on_item_take", actor_on_item_take)
+	RegisterScriptCallback("actor_on_item_before_pickup", actor_on_item_before_pickup)
+	RegisterScriptCallback("actor_on_item_take_from_box", actor_on_item_take_from_box)
+	RegisterScriptCallback("actor_on_item_use", actor_on_item_use)
+	RegisterScriptCallback("actor_on_weapon_jammed", actor_on_weapon_jammed)
+	RegisterScriptCallback("on_console_execute", on_console_execute)
+	RegisterScriptCallback("on_key_press", on_key_press)
+end
