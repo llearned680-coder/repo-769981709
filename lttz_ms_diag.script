@@ -1,0 +1,1826 @@
+--[[
+	lttz_ms_diag.script  v1.2   [MSDIAG-PATCH-6]
+	CHANGELOG v1.2: crash-guard (нативный вылет CStepManager::reload в net_Spawn сталкера), режим ожидания диалога (talk),
+	                NUM0 = скан визуалов NPC, 3 «бесхозных» задания lttz_ms_* добавлены в CHAIN (по умолчанию skip).
+	CHANGELOG v1.1: фикс вылета level.main_input_receiver (nil), xpcall-защита колбэков, pcall в on_game_start.
+	=====================================================================================
+	S.T.A.L.K.E.R. Anomaly 1.5.x / LuaJIT 2.x
+	Диагностика сюжетной линии «Смертный грех» (Mortal Sin, Lost to the Zone, задания lttz_ms_*)
+
+	Что делает:
+	  * по очереди выдаёт ВСЕ задания линии (с 1-го до финала), телепортирует игрока к цели
+	    задания (в т.ч. со сменой уровня), «проходит» задание и переходит к следующему;
+	  * "проходит" - значит: читает condlist_N самого задания из task_manager.ltx,
+	    выдаёт нужные инфопоршни / предметы / телепортирует к нужным объектам и ждёт,
+	    пока ЕСТЕСТВЕННО сработает завершение. Если не сработало - помечает шаг как
+	    FORCED и завершает принудительно (set_task_completed), чтобы линия шла дальше;
+	  * ловит Lua-ошибки (xpcall) во всех местах, где движок мог бы вылететь:
+	    CGeneralTask:check_task (target/status функторы, condlist'ы), task_manager.task_callback
+	    (on_complete / on_fail эффекты), создание задания, действия шагов;
+	  * перехватывает printe()/printf() с "!ERROR", "Wrong ..." и т.п. и привязывает к шагу;
+	  * статический аудит: секции заданий, функторы, переводы, функции xr_conditions/xr_effects
+	    из condlist'ов, секции отрядов и смарттеррейнов, звуки/эффекты, спавн-точки квестовых предметов;
+	  * пишет отчёт в xray.log (префикс [MS_DIAG]) и в файл  $logs$\lttz_ms_diag_report.txt
+
+	Установка:  gamedata\scripts\lttz_ms_diag.script   (больше ничего не нужно)
+
+	Управление (NUMPAD, в игре без открытого меню):
+	  NUM1  - запуск всей линии с шага 1 (или продолжить с текущего)
+	  NUM2  - пауза / стоп
+	  NUM3  - следующий шаг (одиночный режим: выдать, пройти, остановиться)
+	  NUM4  - предыдущий шаг (одиночный режим)
+	  NUM5  - повторить текущий шаг (одиночный режим)
+	  NUM6  - принудительно завершить текущее задание
+	  NUM7  - статический аудит
+	  NUM8  - телепорт к цели текущего задания
+	  NUM9  - вывести отчёт (HUD + лог)
+	  NUM0  - [v1.2] проверить визуалы ВСЕХ сталкеров текущего уровня (поиск виновника вылета net_Spawn)
+	Те же команды есть в отладчике Anomaly (ui_debug_launcher, вкладка "action", пункты "MS: ...")
+	плюс "MS: run from #N" для старта с любого шага.
+
+	Настройка - таблица cfg ниже (можно менять и "на лету": lttz_ms_diag.cfg.xxx = ...).
+	=====================================================================================
+--]]
+
+local TAG         = "[MS_DIAG] "
+local STATE_VAR   = "lttz_ms_diag_state"
+local REPORT_NAME = "lttz_ms_diag_report.txt"
+
+----------------------------------------------------------------------------------------
+-- CONFIG
+----------------------------------------------------------------------------------------
+cfg = {
+	default_faction   = "stalker",  -- если фракция игрока не из 6 "фракций линии" (dolg/killer/stalker/csky/freedom/ecolog)
+	faction_override  = nil,        -- принудительно прогнать вариант {f} для этой фракции ("dolg", "csky", ...)
+	god_mode          = true,       -- включить g_god на время теста
+	hotkeys           = true,       -- NUMPAD-управление
+	hud               = true,       -- сообщения в ленту новостей
+	write_report      = true,       -- писать файл отчёта
+	report_alias      = "$logs$",   -- куда писать отчёт ($logs$ есть во всех сборках)
+	audit_on_start    = true,       -- статический аудит перед полным прогоном
+	teleport          = true,       -- телепортировать игрока к цели задания
+	max_tp_per_step   = 6,          -- ограничитель телепортов на шаг (защита от пинг-понга)
+	auto_force        = true,       -- принудительно завершать, если естественно не завершилось
+	stop_on_fail      = false,      -- остановить прогон на первом FAIL
+	fast_forward      = true,       -- при старте с шага N>1 выдать инфопоршни предыдущих шагов
+	auto_resume       = true,       -- продолжать прогон после смены уровня / загрузки сейва
+	branch_hospital   = "end",      -- "end" | "conversion" | "death"   (ветка штурма госпиталя)
+	branch_choice     = "deny",     -- "deny" | "wish"                  (финальный выбор)
+	time_scale        = 1.0,        -- множитель всех пауз (0.5 = быстрее, 2 = медленнее)
+	settle_ms         = 3500,       -- пауза после выдачи задания (даём отработать функторам)
+	stage_gap_ms      = 2500,       -- пауза между действиями шага
+	step_timeout_ms   = 30000,      -- сколько ждать естественного завершения
+	force_wait_ms     = 9000,       -- сколько ждать после принудительного завершения
+	between_steps_ms  = 3000,       -- пауза между шагами
+	await_timeout_ms  = 12000,      -- сколько ждать реакции функтора на выданный инфопоршень
+	crash_guard       = "quarantine", -- "off" | "log" | "quarantine": защита от нативного вылета в net_Spawn сталкера
+	guard_radius      = 350,        -- радиус (м) предполётной проверки NPC вокруг точки телепорта
+	online_guard      = true,       -- не пускать NPC с битым визуалом в онлайн (патч se_stalker:can_switch_online)
+	manual_talk       = true,       -- шаги-диалоги (start/report): ждать, пока игрок сам поговорит с NPC
+	talk_assist       = true,       -- у целевых NPC: enable_talk() и враждебность -> нейтралитет (только на время теста)
+	talk_timeout_ms   = 240000,     -- сколько ждать диалога, потом satisfy (NUM6 = пропустить ожидание)
+	skip              = { red_forester = true, to_war = true, war_prisoner = true },         -- пример: skip = { hospital = true, endgame = true }  (ключи шагов - см. CHAIN)
+}
+
+local FACTIONS      = { dolg = true, killer = true, stalker = true, csky = true, freedom = true, ecolog = true }
+local FACTION_ORDER = { "stalker", "dolg", "freedom", "csky", "ecolog", "killer" }
+
+----------------------------------------------------------------------------------------
+-- ЦЕПОЧКА ЗАДАНИЙ  (порядок прохождения; {f} подставляется фракцией игрока)
+-- Поля шага:
+--   key, id, label
+--   prep   = { action... }   выполняется ДО выдачи задания
+--   stages = { action... } | function() return {action...} end   - «ход квеста», запускается после выдачи
+--   post   = { action... }   выполняется ПОСЛЕ завершения (сдача предметов и т.п.)
+--   doom   = true            задание на таймере impending_doom_timer (держим таймер свежим)
+-- action: { give={infos}, drop={infos}, items={секции}, remove_items={секции},
+--           call={"модуль.функция", {параметры}}, await="инфо", wait=мс, note="..." }
+----------------------------------------------------------------------------------------
+local function hospital_stages()
+	local b = cfg.branch_hospital
+	local t = {
+		{ give = { "kat_greh_garrison_squad_dead" }, await = "kat_greh_sabaoth_call",
+		  note = "garrison squad dead -> sabaoth call (monolith_call_1)" },
+		{ give = { "kat_greh_sabaoth_psi" }, await = "kat_greh_sabaoth_psi_attack", wait = 4000,
+		  note = "sabaoth psi -> psi attack (psi.ppe + fatigue.anm + sabaoth_psi)" },
+	}
+	if b == "conversion" then
+		t[#t + 1] = { give = { "kat_greh_sabaoth_psi_conversion" }, wait = 4500,
+		              note = "BRANCH conversion: actor -> zombied, gimlet_teleport, remove greh_sabaoth" }
+	elseif b == "death" then
+		t[#t + 1] = { give = { "kat_greh_sabaoth_psi_death" }, wait = 4500,
+		              note = "BRANCH death: kill_actor + kill_squad(stalker_rogue)" }
+	else
+		t[#t + 1] = { give = { "kat_greh_sabaoth_psi_end" }, wait = 2500, note = "BRANCH end: actor resisted psi" }
+	end
+	t[#t + 1] = { give = { "kat_greh_sabaoth_mortal_sin" }, wait = 2500, note = "mortal sin info" }
+	t[#t + 1] = { give = { "lttz_ms_hospital_assault_task_done" }, wait = 2500, note = "hospital assault done" }
+	return t
+end
+
+local function choice_stages()
+	if cfg.branch_choice == "wish" then
+		return {
+			{ give = { "stalker_stitch_mortal_sin_wishful_thinking" }, await = "wishful_thinking", wait = 2500,
+			  note = "BRANCH wish: wishful_thinking" },
+			{ give = { "actor_made_wish" }, wait = 3500, note = "actor made a wish" },
+		}
+	end
+	return {
+		{ give = { "stalker_stitch_mortal_sin_deny_the_wish" }, await = "lttz_ms_choice_complete", wait = 3500,
+		  note = "BRANCH deny: remove squads stalker_stitch / stalker_rogue" },
+	}
+end
+
+CHAIN = {
+	{ key = "start", id = "lttz_ms_start_{f}", label = "Start: faction leader briefing", talk = true,
+	  prep = { { give = { "living_legend_done", "mortal_sin_{f}" }, call = { "xr_effects.unlock_note_mortal_sin" },
+	             note = "prereq infos + unlock encyclopedia note" } } },
+
+	{ key = "decoder", id = "lttz_ms_needle_haystack", label = "Needle in a haystack (Stitch decoder)",
+	  prep   = { { call = { "xr_effects.spawn_stitch_decoder" }, note = "spawn quest item at random point" } },
+	  stages = { { items = { "stitch_decoder" }, wait = 3500, note = "actor picks up decoder -> status stage 1" },
+	             { give = { "stalker_stitch_mortal_sin_decoder" }, wait = 2500, note = "decoder handed to Stitch" } },
+	  post   = { { call = { "xr_effects.lttz_ms_take_stitch_decoder" }, note = "take decoder" } } },
+
+	{ key = "report", id = "lttz_ms_report_{f}", label = "Report to faction leader", talk = true },
+
+	{ key = "attackers", id = "lttz_ms_red_forest_attackers", label = "Red Forest attackers",
+	  stages = { { items = { "attackers_pda" }, wait = 2500, note = "actor loots attackers_pda" } },
+	  post   = { { call = { "xr_effects.lttz_ms_take_attackers_pda" }, note = "hand over attackers_pda" } } },
+
+	{ key = "ambush", id = "lttz_ms_ambush_{f}", label = "Ambush (faction variant)" },
+
+	{ key = "runaway", id = "lttz_ms_runaway", label = "Runaway" },
+
+	{ key = "contact", id = "lttz_ms_contact_lost", label = "Contact lost (Limansk)",
+	  prep   = { { call = { "xr_effects.spawn_contact_lost_pda" }, note = "spawn contact_lost_pda" } },
+	  stages = { { give = { "lim_stalker_scout_dead" }, await = "lim_bloodsucker_ambush_squad_spawn", wait = 3000,
+	               note = "scout dead -> bloodsucker ambush squad spawns" },
+	             { give = { "lim_bloodsucker_ambush_squad_dead" }, await = "lim_greh_patrol_squad_spawn", wait = 3000,
+	               note = "ambush dead -> greh patrol squad spawns" },
+	             { items = { "contact_lost_pda" }, wait = 2000, note = "actor loots contact_lost_pda" } },
+	  post   = { { call = { "xr_effects.lttz_ms_take_contact_lost_pda" }, note = "hand over contact_lost_pda" } } },
+
+	{ key = "crusade", id = "lttz_ms_dark_crusade", label = "Dark crusade" },
+
+	{ key = "hospital", id = "lttz_ms_hospital_assault", label = "Hospital assault (Sabaoth)",
+	  stages = hospital_stages },
+
+	{ key = "machine", id = "lttz_ms_protect_miracle_machine", label = "Protect the miracle machine (timer)",
+	  doom = true,
+	  prep = { { call = { "dialogs_lostzone.set_impending_doom_timer" }, drop = { "too_late" }, note = "arm impending_doom_timer" } } },
+
+	{ key = "scorcher", id = "lttz_ms_protect_brain_scorcher", label = "Protect the brain scorcher (timer)",
+	  doom = true,
+	  prep = { { call = { "dialogs_lostzone.set_impending_doom_timer" }, drop = { "too_late" }, note = "arm impending_doom_timer" } } },
+
+	{ key = "urban", id = "lttz_ms_urban_warfare_{f}", label = "Urban warfare (faction variant)" },
+
+	{ key = "destruction", id = "lttz_ms_destruction_site", label = "Destruction site" },
+
+	{ key = "heart", id = "lttz_ms_heart_zone", label = "Heart of the Zone",
+	  stages = { { give = { "stalker_stitch_mortal_sin_emission_buildup" }, await = "stalker_stitch_mortal_sin_move", wait = 3000,
+	               note = "emission buildup -> organic_moan1 + earthshake -> move" } } },
+
+	{ key = "blow", id = "lttz_ms_decisive_blow", label = "Decisive blow (timer)",
+	  doom = true,
+	  prep = { { call = { "dialogs_lostzone.set_impending_doom_timer" }, drop = { "too_late" }, note = "arm impending_doom_timer" } } },
+
+	{ key = "confrontation", id = "lttz_ms_confrontation", label = "Confrontation (premature emission)",
+	  stages = { { give = { "premature_emission" }, await = "premature_emission_started", wait = 4000,
+	               note = "premature emission starts (weather fx + earthshake)" },
+	             { give = { "gen_greh_sabaoth_mortal_sin_generators" }, wait = 2500, note = "generators done" } } },
+
+	{ key = "endgame", id = "lttz_ms_endgame", label = "Endgame (timer)",
+	  doom = true,
+	  prep = { { call = { "dialogs_lostzone.set_impending_doom_timer" }, drop = { "too_late" }, note = "arm impending_doom_timer" } } },
+
+	{ key = "choice", id = "lttz_ms_choice", label = "The choice (wish / deny)",
+	  stages = choice_stages },
+
+	{ key = "hero", id = "lttz_ms_zone_hero_{f}", label = "Zone hero (faction variant)",
+	  stages = { { give = { "lazarus_join" }, await = "lazarus_spawn", wait = 3500, note = "lazarus joins -> squad spawns" },
+	             { give = { "mortal_sin_zone_hero" }, wait = 2500, note = "zone hero achieved" } } },
+
+	-- секции найдены аудитом, но их место в сюжете неизвестно: по умолчанию пропускаются (cfg.skip)
+	{ key = "red_forester", id = "lttz_ms_red_forester", label = "Red forester (unplaced)" },
+	{ key = "to_war",       id = "lttz_ms_to_war",       label = "To war (unplaced)" },
+	{ key = "war_prisoner", id = "lttz_ms_war_prisoner", label = "War prisoner (unplaced)" },
+}
+
+-- Что статически используется в task_status_functor / task_functor / xr_effects (проверяется в аудите)
+local STATIC_SQUADS = {
+	{ "lim_bloodsucker_ambush_squad", "lim_smart_terrain_8" },
+	{ "lim_greh_patrol_squad",        "lim_smart_terrain_7" },
+	{ "lazarus_dolg_squad",           "bar_dolg_general" },
+	{ "lazarus_killer_squad",         "cit_killers" },
+	{ "lazarus_stalker_squad",        "esc_smart_terrain_2_12" },
+	{ "lazarus_csky_squad",           "mar_smart_terrain_base" },
+	{ "lazarus_freedom_squad",        "mil_smart_terrain_7_7" },
+	{ "lazarus_ecolog_squad",         "yan_smart_terrain_6_4" },
+}
+local STATIC_SMARTS  = { "red_smart_terrain_6_3", "red_smart_terrain_3_2", "trc_sim_14" }
+local STATIC_ITEMS   = { "stitch_decoder", "attackers_pda", "contact_lost_pda" }
+local STATIC_SOUNDS  = { "bloodsucker_script_attack_0", "monolith_call_1", "sabaoth_psi", "gimlet_teleport",
+                         "blowout_impact_02", "organic_moan1" }
+local STATIC_ANIMS   = { "camera_effects\\fatigue.anm", "camera_effects\\earthquake.anm" }
+local STATIC_EFFECTS = { "play_sound_on_actor", "create_squad", "remove_special_task_squad", "kill_actor", "kill_squad",
+                         "premature_emission", "aes_earthshake", "drx_sl_change_factions", "give_task", "set_task_completed",
+                         "spawn_stitch_decoder", "spawn_contact_lost_pda", "lttz_ms_take_stitch_decoder",
+                         "lttz_ms_take_attackers_pda", "lttz_ms_take_contact_lost_pda", "create_special_task_squad",
+                         "unlock_note_mortal_sin", "gen_stitch_message" }
+local STATIC_SPAWNS  = {
+	stitch_decoder   = { 5248, 5155, 5144 },
+	contact_lost_pda = { 2458, 2477, 2458 },
+}
+local STATIC_DOOM_TASKS = { "lttz_ms_protect_miracle_machine", "lttz_ms_protect_brain_scorcher",
+                            "lttz_ms_decisive_blow", "lttz_ms_endgame" }
+
+----------------------------------------------------------------------------------------
+-- STATE
+----------------------------------------------------------------------------------------
+local STEPS    = {}
+local outcomes = {}      -- [task_id] = "complete" | "fail"   (из task_manager.task_callback)
+local hooks    = { on = false }
+local in_diag_print = false
+
+local S = {
+	running = false, single = false, idx = 1, phase = "idle", wait_until = 0, stage_i = 1,
+	faction = "stalker", forced = false, tp_n = 0, last_tp = nil,
+	await = nil, await_until = 0, step_t0 = 0, wait_t0 = 0, last_sat = 0,
+	res = {}, res_msg = {}, res_ms = {},
+	cur = { lua = 0, warn = 0, repeats = 0, msgs = {} },
+	next_tick = 0, loaded_ver = 0,
+}
+
+----------------------------------------------------------------------------------------
+-- UTILS
+----------------------------------------------------------------------------------------
+local function now() return time_global() end
+local function scaled(ms) return math.floor((ms or 0) * (cfg.time_scale or 1)) end
+
+local function subst(s, f)
+	if type(s) ~= "string" then return s end
+	return (string.gsub(s, "{f}", f or S.faction or "stalker"))
+end
+
+local function fmt_msg(fmt, ...)
+	local n = select('#', ...)
+	if n == 0 then return tostring(fmt) end
+	local args = { ... }
+	for i = 1, n do
+		if type(args[i]) ~= "number" then args[i] = tostring(args[i]) end
+	end
+	local ok, s = pcall(string.format, tostring(fmt), unpack(args, 1, n))
+	if ok then return s end
+	local parts = { tostring(fmt) }
+	for i = 1, n do parts[#parts + 1] = tostring(args[i]) end
+	return table.concat(parts, " ")
+end
+
+local report_path
+local function get_report_path()
+	if report_path ~= nil then return report_path end
+	report_path = false
+	local ok, p = pcall(function() return getFS():update_path(cfg.report_alias or "$logs$", "") end)
+	if ok and p and p ~= "" then report_path = p .. REPORT_NAME end
+	return report_path
+end
+
+local function file_write(line)
+	if not cfg.write_report then return end
+	local p = get_report_path()
+	if not p then return end
+	local ok, f = pcall(io.open, p, "a+")
+	if ok and f then
+		f:write(line, "\n")
+		f:close()
+	end
+end
+
+local function log(fmt, ...)
+	local msg = fmt_msg(fmt, ...)
+	in_diag_print = true
+	pcall(printf, TAG .. msg)
+	in_diag_print = false
+	file_write(string.format("[%8.1f] %s", now() / 1000, msg))
+end
+
+local function notify(txt)
+	if not cfg.hud then return end
+	pcall(function()
+		db.actor:give_game_news("MS DIAG", txt, "ui_inGame2_Radiopomehi", 0, 7000)
+	end)
+end
+
+local function traceback_handler(e)
+	if debug and type(debug.traceback) == "function" then
+		return debug.traceback(tostring(e), 2)
+	end
+	return tostring(e)
+end
+
+local function record_error(label, err)
+	local first = tostring(err):match("^[^\n]*") or tostring(err)
+	local key = label .. "|" .. first
+	S.cur.seen = S.cur.seen or {}
+	if S.cur.seen[key] then
+		S.cur.repeats = (S.cur.repeats or 0) + 1       -- та же ошибка повторяется (каждый тик движка)
+		S.cur.seen[key] = S.cur.seen[key] + 1
+		return
+	end
+	S.cur.seen[key] = 1
+	S.cur.lua = S.cur.lua + 1
+	if #S.cur.msgs < 15 then S.cur.msgs[#S.cur.msgs + 1] = "LUA: " .. label .. ": " .. first end
+	log("!!! LUA ERROR in %s", label)
+	for line in tostring(err):gmatch("[^\n]+") do log("      %s", line) end
+end
+
+-- безопасный вызов: возвращает ok, результат
+local function safe(label, f, ...)
+	local n = select('#', ...)
+	local args = { ... }
+	local ok, res = xpcall(function() return f(unpack(args, 1, n)) end, traceback_handler)
+	if not ok then record_error(label, res) end
+	return ok, res
+end
+
+local function resolve(path)
+	local mod, fn = tostring(path):match("^([%w_]+)%.([%w_]+)$")
+	if not mod then return nil end
+	local m = _G[mod]
+	return m and m[fn]
+end
+
+local function has_info(i) return i and has_alife_info(i) end
+
+----------------------------------------------------------------------------------------
+-- HOOKS (перехват ошибок)
+----------------------------------------------------------------------------------------
+local WARN_PATTERNS = { "^%s*!", "ERROR", "FATAL", "Wrong ", "doesnt exist", "doesn't exist", "not set up properly",
+                        "can't find", "Can't find", "Couldn't", "no patrol path", "is nil" }
+
+local function warn_capture(kind, msg)
+	if in_diag_print or not S.running then return end
+	S.cur.wseen = S.cur.wseen or {}
+	if S.cur.wseen[msg] then return end          -- одинаковые сообщения считаем один раз
+	S.cur.wseen[msg] = true
+	S.cur.warn = S.cur.warn + 1
+	if #S.cur.msgs < 15 then S.cur.msgs[#S.cur.msgs + 1] = kind .. ": " .. msg end
+	file_write(string.format("[%8.1f]   (%s) %s", now() / 1000, kind, msg))
+end
+
+local function install_hooks()
+	if hooks.on then return end
+	hooks.on = true
+
+	-- printe / printf
+	hooks.printe = _G.printe
+	hooks.printf = _G.printf
+	local in_e = false
+	_G.printe = function(fmt, ...)
+		if not in_diag_print then
+			local ok, m = pcall(fmt_msg, fmt, ...)
+			if ok then warn_capture("printe", m) end
+		end
+		in_e = true
+		local ok, e = pcall(hooks.printe, fmt, ...)
+		in_e = false
+		if not ok then error(e, 0) end
+	end
+	_G.printf = function(fmt, ...)
+		if (not in_e) and (not in_diag_print) and S.running and type(fmt) == "string" then
+			local m
+			for i = 1, #WARN_PATTERNS do
+				if string.find(fmt, WARN_PATTERNS[i]) then
+					local ok, mm = pcall(fmt_msg, fmt, ...)
+					m = ok and mm or fmt
+					break
+				end
+			end
+			if m then warn_capture("printf", m) end
+		end
+		return hooks.printf(fmt, ...)
+	end
+
+	-- CGeneralTask:check_task  (target/status/title/descr функторы + condlist'ы)
+	local ok, err = pcall(function()
+		local cls  = task_objects.CGeneralTask
+		local orig = cls.check_task
+		if type(orig) == "function" then
+			hooks.orig_check = orig
+			cls.check_task = function(self, ...)
+				local n = select('#', ...)
+				local args = { ... }
+				local ok2, e = xpcall(function() return orig(self, unpack(args, 1, n)) end, traceback_handler)
+				if not ok2 then record_error("CGeneralTask:check_task(" .. tostring(self.id) .. ")", e) end
+			end
+		else
+			log("hook check_task unavailable (type=%s) - ошибки функторов не будут перехватываться", type(orig))
+		end
+	end)
+	if not ok then log("hook check_task failed: %s", tostring(err)) end
+
+	-- task_manager.task_callback (on_complete / on_fail / on_cancel эффекты)
+	ok, err = pcall(function()
+		local orig = task_manager.task_callback
+		if type(orig) == "function" then
+			hooks.orig_cb = orig
+			task_manager.task_callback = function(tsk, state)
+				local id
+				pcall(function() id = tsk:get_id() end)
+				local ok2, e = xpcall(function() return orig(tsk, state) end, traceback_handler)
+				if not ok2 then record_error("task_callback(" .. tostring(id) .. "," .. tostring(state) .. ")", e) end
+				if id then
+					if state == task.completed then outcomes[id] = "complete"
+					elseif state == task.fail then outcomes[id] = "fail" end
+				end
+			end
+		end
+	end)
+	if not ok then log("hook task_callback failed: %s", tostring(err)) end
+end
+
+local function remove_hooks()
+	if not hooks.on then return end
+	hooks.on = false
+	pcall(function() if hooks.printe then _G.printe = hooks.printe end end)
+	pcall(function() if hooks.printf then _G.printf = hooks.printf end end)
+	pcall(function() if hooks.orig_check then task_objects.CGeneralTask.check_task = hooks.orig_check end end)
+	pcall(function() if hooks.orig_cb then task_manager.task_callback = hooks.orig_cb end end)
+	hooks.orig_check, hooks.orig_cb = nil, nil
+end
+
+----------------------------------------------------------------------------------------
+-- PERSIST (между уровнями / сейвами)
+----------------------------------------------------------------------------------------
+local function ser_state()
+	local r = {}
+	for i = 1, #STEPS do r[#r + 1] = S.res[i] or "-" end
+	return table.concat({
+		S.running and 1 or 0, S.idx, S.phase, S.stage_i, S.faction, S.forced and 1 or 0,
+		S.tp_n, S.single and 1 or 0, table.concat(r),
+	}, ";")
+end
+
+local function persist()
+	if not db.actor then return end
+	pcall(save_var, db.actor, STATE_VAR, ser_state())
+end
+
+local function deser_state(s)
+	local p = {}
+	for part in (s .. ";"):gmatch("([^;]*);") do p[#p + 1] = part end
+	if #p < 8 then return false end
+	S.running  = p[1] == "1"
+	S.idx      = tonumber(p[2]) or 1
+	S.phase    = p[3] ~= "" and p[3] or "idle"
+	S.stage_i  = tonumber(p[4]) or 1
+	S.faction  = p[5] ~= "" and p[5] or cfg.default_faction
+	S.forced   = p[6] == "1"
+	S.tp_n     = tonumber(p[7]) or 0
+	S.single   = p[8] == "1"
+	local letters = p[9] or ""
+	for i = 1, #letters do
+		local ch = letters:sub(i, i)
+		if ch ~= "-" then S.res[i] = ch end
+	end
+	return true
+end
+
+local function go(phase, delay_ms)
+	S.phase = phase
+	S.wait_until = now() + scaled(delay_ms or 0)
+	persist()
+end
+
+----------------------------------------------------------------------------------------
+-- STEPS
+----------------------------------------------------------------------------------------
+local function resolve_faction()
+	if cfg.faction_override and FACTIONS[cfg.faction_override] then return cfg.faction_override end
+	local ok, f = pcall(get_actor_true_community)
+	if ok and f and FACTIONS[f] then return f end
+	return cfg.default_faction
+end
+
+local function build_steps(f)
+	STEPS = {}
+	for i = 1, #CHAIN do
+		local c = CHAIN[i]
+		local st = {
+			key = c.key, id = subst(c.id, f), label = c.label, doom = c.doom, talk = c.talk,
+			prep = c.prep, post = c.post, stages_src = c.stages,
+		}
+		STEPS[#STEPS + 1] = st
+	end
+end
+
+local function step_stages(st)
+	local s = st.stages_src
+	if type(s) == "function" then
+		local ok, r = pcall(s)
+		return ok and r or {}
+	end
+	return s or {}
+end
+
+----------------------------------------------------------------------------------------
+-- РАБОТА С ЗАДАНИЯМИ
+----------------------------------------------------------------------------------------
+local function tm() return task_manager.get_task_manager() end
+
+local function task_obj(id) return tm().task_info[id] end
+
+local function target_info(t)
+	local tid = t and t.current_target
+	tid = tid and tonumber(tid)
+	if not tid or tid >= 65535 then return nil end
+	local se = alife():object(tid)
+	if not se then return nil, "target id " .. tid .. " not in alife" end
+	return { id = tid, se = se, name = se:name(), pos = se.position, lvid = se.m_level_vertex_id,
+	         gvid = se.m_game_vertex_id,
+	         level = alife():level_name(game_graph():vertex(se.m_game_vertex_id):level_id()) }
+end
+
+----------------------------------------------------------------------------------------
+-- [MSDIAG-PATCH-5] CRASH GUARD
+-- Нативный вылет, найденный в логе (шаг 5, Ambush, esc_greh_ambush_squad):
+--   Access violation, address=0x0  в  CStepManager::reload (step_manager.cpp:82)
+--   <- CAI_Stalker::reload <- CGameObject::net_Spawn <- CAI_Stalker::net_Spawn <- CLevel::g_sv_Spawn
+-- Это НЕ Lua-ошибка (xpcall её не поймает): сталкер выходит в онлайн с визуалом, у которого нет
+-- анимированного скелета (файл .ogf не найден / не тот тип модели) и движок разыменовывает nil.
+-- Защита (cfg.crash_guard = "off" | "log" | "quarantine"):
+--   1) preflight: ПЕРЕД телепортом проверяем состав целевого отряда и всех сталкеров в радиусе
+--      cfg.guard_radius метров от точки назначения (на уровне назначения, даже при смене уровня);
+--   2) online-guard: se_stalker.can_switch_online не пускает такого NPC в онлайн (если класс патчится);
+--   3) "quarantine" - дополнительно alife():release() виновника, чтобы игра не упала;
+--   4) всё пишется в $logs$\lttz_ms_diag_report.txt ДО телепорта (файл дописывается построчно -
+--      после нативного вылета видно последний отряд/NPC, который готовился к спавну).
+----------------------------------------------------------------------------------------
+local guard = { cache = {}, installed = false, blocked = 0, fs_ok = nil, noted = {} }
+
+local function guard_norm_visual(v)
+	v = tostring(v or "")
+	v = v:gsub("/", "\\")
+	if not v:lower():find("%.ogf$") then v = v .. ".ogf" end
+	return v
+end
+
+local function guard_visual_exists(vis)
+	local ok, r = pcall(function() return getFS():exist("$game_meshes$", guard_norm_visual(vis)) end)
+	if not ok then return nil end
+	return (r ~= nil and r ~= false)
+end
+
+-- проверка, что сама проверка файлов работает (иначе при кривом алиасе $game_meshes$ мы бы "обвинили" всех)
+local function guard_fs_reliable()
+	if guard.fs_ok ~= nil then return guard.fs_ok end
+	if not db.actor then return false end
+	local ok, v = pcall(function() return db.actor:get_visual_name() end)
+	if not (ok and v and v ~= "") then return false end
+	guard.fs_ok = (guard_visual_exists(v) == true)
+	log("crash-guard: file check self-test with actor visual '%s' -> %s", tostring(v),
+		guard.fs_ok and "OK (checks are reliable)" or "FAILED (missing-file verdicts are DISABLED, only warnings)")
+	return guard.fs_ok
+end
+
+-- возвращает: severity ("bad" | "warn" | nil), reason, visual, profile
+local function guard_npc_problem(se)
+	local ok, data = pcall(utils_stpk.get_stalker_data, se)
+	local prof
+	pcall(function() prof = se:profile_name() end)
+	if not ok or type(data) ~= "table" then return nil, nil, nil, prof end
+	local vis = data.visual_name
+	if not vis or vis == "" then return "warn", "empty visual_name in server entity", vis, prof end
+	if guard_fs_reliable() and guard_visual_exists(vis) == false then
+		return "bad", "visual file missing: meshes\\" .. guard_norm_visual(vis), vis, prof
+	end
+	if not tostring(vis):lower():find("^actors[\\/]") then
+		return "warn", "visual is outside actors\\ (static / non-animated model?)", vis, prof
+	end
+	return nil, nil, vis, prof
+end
+
+local function guard_note(msg)
+	S.cur.warn = S.cur.warn + 1
+	if #S.cur.msgs < 15 then S.cur.msgs[#S.cur.msgs + 1] = msg end
+end
+
+local function guard_examine(se, tag, st)
+	if st.seen[se.id] then return end
+	st.seen[se.id] = true
+	st.scanned = st.scanned + 1
+	local sev, reason, vis, prof = guard_npc_problem(se)
+	local name, sec, id = se:name(), se:section_name(), se.id
+	if tag == "target squad" then
+		log("  squad member #%d %s [%s] profile=%s visual=%s%s", id, name, sec, tostring(prof), tostring(vis),
+			sev and ("   <-- " .. string.upper(sev) .. ": " .. reason) or "")
+	end
+	if sev == "bad" then
+		st.bad = st.bad + 1
+		guard.cache[id] = reason
+		log("!!! CRASH CULPRIT (%s): #%d %s [%s] profile=%s visual=%s -> %s", tag, id, name, sec, tostring(prof), tostring(vis), reason)
+		guard_note("CRASH CULPRIT " .. name .. " [" .. sec .. "]: " .. reason)
+		if cfg.crash_guard == "quarantine" then
+			local okr = pcall(function() alife():release(se, true) end)
+			log("    quarantine: alife():release(%s) -> %s", name, okr and "released (NPC removed, game will not crash)" or "FAILED")
+		end
+	elseif sev == "warn" and tag ~= "target squad" then
+		st.warn = st.warn + 1
+		log("  ? suspicious NPC (%s): #%d %s [%s] profile=%s visual=%s -> %s", tag, id, name, sec, tostring(prof), tostring(vis), reason)
+	end
+end
+
+local function guard_is_stalker(se)
+	local ok, c = pcall(function() return se:clsid() end)
+	return ok and (c == clsid.script_stalker or c == clsid.stalker)
+end
+
+-- lid: id уровня; center: позиция на этом уровне; R2: квадрат радиуса (math.huge = весь уровень)
+local function guard_scan_area(lid, center, R2, tag, st)
+	local gg = game_graph()
+	for i = 1, 65534 do
+		local se = alife_object(i)
+		if se and not st.seen[i] and guard_is_stalker(se) then
+			local okp, near = pcall(function()
+				return gg:vertex(se.m_game_vertex_id):level_id() == lid
+					and (R2 == math.huge or se.position:distance_to_sqr(center) <= R2)
+			end)
+			if okp and near then guard_examine(se, tag, st) end
+		end
+	end
+end
+
+local function guard_preflight(ti, p)
+	if cfg.crash_guard == "off" or not ti then return end
+	local t0 = os.clock()
+	local st = { seen = {}, scanned = 0, bad = 0, warn = 0 }
+	local R = cfg.guard_radius or 350
+	log("crash-guard preflight: target %s (id %s) on %s, mode=%s, radius=%dm", tostring(ti.name), tostring(ti.id), tostring(ti.level),
+		tostring(cfg.crash_guard), R)
+	local ok, err = xpcall(function()
+		-- 1) состав целевого отряда / целевого NPC
+		local members = 0
+		pcall(function()
+			for k in ti.se:squad_members() do
+				local m = alife_object(k.id)
+				if m then members = members + 1; guard_examine(m, "target squad", st) end
+			end
+		end)
+		if members == 0 and guard_is_stalker(ti.se) then guard_examine(ti.se, "target squad", st) end
+		-- 2) все сталкеры вокруг точки назначения на уровне назначения
+		local lid = game_graph():vertex(ti.gvid):level_id()
+		guard_scan_area(lid, p, R * R, "area", st)
+	end, traceback_handler)
+	if not ok then record_error("crash-guard preflight", err) end
+	log("crash-guard preflight done: scanned %d stalker(s), %d bad, %d suspicious, %.0f ms", st.scanned, st.bad, st.warn,
+		(os.clock() - t0) * 1000)
+end
+
+-- NUM0: проверить визуалы ВСЕХ сталкеров текущего уровня
+function cmd_scan()
+	if not db.actor then return end
+	local st = { seen = {}, scanned = 0, bad = 0, warn = 0 }
+	local lid = game_graph():vertex(db.actor:game_vertex_id()):level_id()
+	log("crash-guard: full level scan (%s), mode=%s", level.name(), tostring(cfg.crash_guard))
+	local ok, err = xpcall(function() guard_scan_area(lid, db.actor:position(), math.huge, "level scan", st) end, traceback_handler)
+	if not ok then record_error("crash-guard level scan", err) end
+	log("crash-guard level scan: %d stalker(s), %d bad, %d suspicious", st.scanned, st.bad, st.warn)
+	notify(string.format("MS DIAG scan: %d NPC, %d BAD, %d suspicious", st.scanned, st.bad, st.warn))
+end
+
+-- online-guard: не даём виновнику выйти в онлайн (иначе нативный вылет в net_Spawn)
+local function install_online_guard()
+	if guard.installed or cfg.crash_guard == "off" or cfg.online_guard == false then return end
+	local ok, err = pcall(function()
+		local cls = se_stalker and se_stalker.se_stalker
+		if cls == nil then error("class se_stalker.se_stalker not reachable") end
+		local orig = cls.can_switch_online
+		if type(orig) ~= "function" then error("se_stalker:can_switch_online is " .. type(orig)) end
+		local R = (cfg.guard_radius or 350) + 150
+		local R2 = R * R
+		cls.can_switch_online = function(self, ...)
+			local id = self.id
+			local c = guard.cache[id]
+			if c == nil then
+				local ap = db.actor and db.actor:position()
+				if ap and self.position:distance_to_sqr(ap) > R2 then return orig(self, ...) end   -- далеко: пока не проверяем
+				c = false
+				local okp, sev, reason, vis, prof = pcall(guard_npc_problem, self)
+				if okp and sev == "bad" then
+					c = reason
+					guard.blocked = guard.blocked + 1
+					log("!!! ONLINE-GUARD blocked #%d %s [%s] profile=%s visual=%s -> %s", id, tostring(self:name()),
+						tostring(self:section_name()), tostring(prof), tostring(vis), reason)
+				end
+				guard.cache[id] = c
+			end
+			if c then return false end
+			return orig(self, ...)
+		end
+	end)
+	if ok then
+		guard.installed = true
+		pcall(printf, TAG .. "crash-guard: online-guard installed")
+	else
+		pcall(printf, TAG .. "crash-guard: online-guard NOT installed (" .. tostring(err) .. ") - only preflight is active")
+	end
+end
+
+local function teleport_info(ti, next_phase, label)
+	if not (ti and db.actor) then return false end
+	local p = vector():set(ti.pos.x, ti.pos.y, ti.pos.z)
+	pcall(guard_preflight, ti, p)   -- [MSDIAG-PATCH-5] проверка NPC в точке назначения ДО прыжка
+	if ti.level == level.name() then
+		log("teleport (same level %s) -> %s %s", ti.level, tostring(label or ti.name), vec_to_str and vec_to_str(p) or "")
+		db.actor:set_actor_position(p, ti.lvid, ti.gvid)
+		return true
+	end
+	log("teleport (CHANGE LEVEL %s -> %s) -> %s", level.name(), ti.level, tostring(label or ti.name))
+	if next_phase then S.phase = next_phase; S.wait_until = now() + scaled(3000) end
+	persist()
+	ChangeLevel(p, ti.lvid, ti.gvid, vector())
+	return true
+end
+
+local function teleport_se(se, next_phase, label)
+	if not se then return false end
+	local ok, ti = pcall(function()
+		return { id = se.id, se = se, name = se:name(), pos = se.position, lvid = se.m_level_vertex_id,
+		         gvid = se.m_game_vertex_id,
+		         level = alife():level_name(game_graph():vertex(se.m_game_vertex_id):level_id()) }
+	end)
+	if not ok then return false end
+	return teleport_info(ti, next_phase, label)
+end
+
+local function describe_task(id)
+	local t = task_obj(id)
+	if not t then return "no task_info" end
+	local title = "?"
+	pcall(function() title = game.translate_string(t.current_title or t.title or "?") end)
+	local ti, why = target_info(t)
+	local tgt = ti and string.format("%s (id %s, level %s)", ti.name, ti.id, ti.level) or (why or "none")
+	return string.format("stage=%s status=%s title='%s' target=%s", tostring(t.stage), tostring(t.status), title, tgt)
+end
+
+local function give_task_safe(id)
+	local m = tm()
+	if m.task_info[id] then return "exists" end
+	local ok = safe("give_task(" .. id .. ")", function() m:give_task(id) end)
+	if not ok then return nil, "give_task raised Lua error" end
+	if m.task_info[id] then return "given" end
+	return nil, "task_info empty after give_task (section missing / ini not included?)"
+end
+
+local function task_done(id)
+	local o = outcomes[id]
+	if o == "complete" then return true end
+	if o == "fail" then return false, "fail" end
+	local t = task_obj(id)
+	if t and t.status == "completed" then return true end
+	if t and t.status == "fail" then return false, "fail" end
+	if not t then return nil, "task_info removed, no callback seen" end
+	return nil
+end
+
+----------------------------------------------------------------------------------------
+----------------------------------------------------------------------------------------
+-- [MSDIAG-PATCH-6] TALK ASSIST  (шаги-диалоги: start / report)
+-- В v1.1 диагностика через ~3 с после телепорта сама выдавала инфопоршень завершения
+-- (шаг 1: +info mortal_sin_red_forest) -> задание закрывалось ДО того, как игрок успевал
+-- заговорить с NPC. Поэтому "диалога с Греховцем нет" - его просто не давали провести.
+-- Теперь для шагов с talk = true диагностика ждёт естественного завершения (диалог игрока).
+--   NUM6  - пропустить ожидание (дальше сработает обычный "satisfy"), либо по таймауту cfg.talk_timeout_ms
+--   cfg.talk_assist = true  - у целевых NPC включаем enable_talk() и снимаем враждебность (только на время теста)
+----------------------------------------------------------------------------------------
+local function talk_target_npcs(ti)
+	local res = {}
+	if not ti then return res end
+	pcall(function()
+		for k in ti.se:squad_members() do
+			local o = level.object_by_id(k.id)
+			if o then res[#res + 1] = o end
+		end
+	end)
+	if #res == 0 then
+		local o = level.object_by_id(ti.id)
+		if o then res[1] = o end
+	end
+	return res
+end
+
+local function talk_probe(st, assist)
+	local t = task_obj(st.id)
+	local ti = target_info(t)
+	if not ti then log("  talk-probe: task has no map target at this stage") return end
+	if ti.level ~= level.name() then
+		log("  talk-probe: target '%s' is on level %s (we are on %s)", tostring(ti.name), tostring(ti.level), level.name())
+		return
+	end
+	local list = talk_target_npcs(ti)
+	if #list == 0 then
+		log("  talk-probe: target '%s' is not ONLINE yet (no client object) - walk closer; NPCs go online ~150 m from the actor", tostring(ti.name))
+		return
+	end
+	local ap = db.actor:position()
+	for _, o in ipairs(list) do
+		local info = {}
+		local function q(k, f)
+			local ok, v = pcall(f)
+			info[#info + 1] = k .. "=" .. (ok and tostring(v) or "?")
+		end
+		q("name", function() return o:name() end)
+		q("section", function() return o:section() end)
+		q("community", function() return o:character_community() end)
+		q("alive", function() return o:alive() end)
+		q("dist", function() return string.format("%.1f", o:position():distance_to(ap)) end)
+		q("talk_enabled", function() return o:is_talk_enabled() end)
+		q("relation(0=friend,1=neutral,2=enemy)", function() return o:relation(db.actor) end)
+		log("  talk-probe: %s", table.concat(info, " "))
+		if assist then
+			pcall(function()
+				if o:alive() and not o:is_talk_enabled() then
+					o:enable_talk()
+					log("    assist: enable_talk() on %s", tostring(o:name()))
+				end
+			end)
+			pcall(function()
+				if o:alive() and o:relation(db.actor) == game_object.enemy then
+					o:set_relation(game_object.neutral, db.actor)
+					log("    assist: relation enemy -> neutral on %s (diag only)", tostring(o:name()))
+				end
+			end)
+		end
+	end
+end
+
+----------------------------------------------------------------------------------------
+-- condlist: разбор «условий завершения»
+----------------------------------------------------------------------------------------
+local function read_condlists(id)
+	local ini, res, i = task_manager.task_ini, {}, 0
+	while ini:line_exist(id, "condlist_" .. i) do
+		local ok, cl = pcall(function() return ini:r_string_to_condlist(id, "condlist_" .. i) end)
+		res[#res + 1] = { idx = i, ok = ok, cl = ok and cl or nil, err = (not ok) and tostring(cl) or nil }
+		i = i + 1
+	end
+	return res
+end
+
+local function pick_complete_candidate(id)
+	local best, best_score
+	for _, c in ipairs(read_condlists(id)) do
+		if c.ok and c.cl then
+			for _, e in ipairs(c.cl) do
+				if e[1] == "complete" then
+					local conds = e[2] or {}
+					local score = 0
+					for _, cnd in ipairs(conds) do
+						score = score + ((cnd[2] == 3 or cnd[2] == 4) and 10 or 1)
+					end
+					if (not best) or score < best_score then best, best_score = { conds = conds, list = c.idx }, score end
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function give_item_actor(sec)
+	return safe("give item " .. sec, function() alife_create_item(sec, db.actor) end)
+end
+
+local function kill_story(sid)
+	local obj = get_story_object(sid)
+	if obj then
+		return safe("kill " .. sid, function() obj:kill(obj) end)
+	end
+	local se = get_story_se_object(sid)
+	if se then
+		return safe("kill_squad " .. sid, function() xr_effects.kill_squad(nil, nil, { sid }) end)
+	end
+	return false
+end
+
+-- Помощники для функций-условий, которые можно «выполнить» вручную
+local ASSIST = {}
+ASSIST.actor_has_item = function(kind, p)
+	if kind == 3 then return give_item_actor(p[1]) end
+	return safe("remove_item", function() xr_effects.remove_item(db.actor, nil, { p[1] }) end)
+end
+ASSIST.actor_has_item_amount = function(kind, p)
+	if kind ~= 3 then return false end
+	for _ = 1, (tonumber(p[2]) or 1) do give_item_actor(p[1]) end
+	return true
+end
+ASSIST.actor_has_item_count = ASSIST.actor_has_item_amount
+ASSIST.dist_to_story_obj_le = function(kind, p)
+	if kind ~= 3 then return false end
+	local se = get_story_se_object(p[1])
+	return teleport_se(se, nil, "story:" .. tostring(p[1]))
+end
+ASSIST.actor_in_zone = function(kind, p)
+	if kind ~= 3 then return false end
+	local z = db.zone_by_name and db.zone_by_name[p[1]]
+	if not z then return false end
+	return safe("teleport to zone", function()
+		db.actor:set_actor_position(z:position(), z:level_vertex_id(), z:game_vertex_id())
+	end)
+end
+ASSIST.squad_exist = function(kind, p)
+	if kind ~= 4 then return false end
+	return safe("remove_squad", function() xr_effects.remove_squad(nil, nil, { p[1] }) end)
+end
+local function assist_alive(kind, p)
+	if kind ~= 4 then return false end
+	for i = 1, #p do kill_story(p[i]) end
+	return true
+end
+ASSIST.is_alive = assist_alive
+ASSIST.is_alive_all = assist_alive
+ASSIST.is_alive_one = assist_alive
+
+local function apply_candidate(c, quiet)
+	local unresolved = {}
+	for _, cnd in ipairs(c.conds) do
+		local name, kind, extra = cnd[1], cnd[2], cnd[3]
+		if kind == 1 then
+			if not has_alife_info(name) then
+				safe("give_info " .. name, function() give_info(name) end)
+				if not quiet then log("  satisfy: +info %s", name) end
+			end
+		elseif kind == 2 then
+			if has_alife_info(name) then
+				safe("disable_info " .. name, function() disable_info(name) end)
+				if not quiet then log("  satisfy: -info %s", name) end
+			end
+		elseif kind == 3 or kind == 4 then
+			local f = xr_conditions and xr_conditions[name]
+			if not f then
+				unresolved[#unresolved + 1] = "MISSING xr_conditions." .. name
+			else
+				local ok, val = safe("condition " .. name, function() return f(db.actor, db.actor, extra) end)
+				local met = ok and ((kind == 3 and val) or (kind == 4 and not val))
+				if not met then
+					local a = ASSIST[name]
+					if a and a(kind, extra or {}) then
+						if not quiet then log("  satisfy: assisted %s%s(%s)", kind == 4 and "!" or "=", name, extra and table.concat(extra, ":") or "") end
+					else
+						unresolved[#unresolved + 1] = string.format("%s%s(%s)", kind == 4 and "!" or "=", name,
+							extra and table.concat(extra, ":") or "")
+					end
+				end
+			end
+		end
+	end
+	return unresolved
+end
+
+----------------------------------------------------------------------------------------
+-- ДЕЙСТВИЯ ШАГА
+----------------------------------------------------------------------------------------
+local function exec_action(a)
+	if a.note then log("  >> %s", a.note) end
+	local f = S.faction
+	for _, inf in ipairs(a.give or {}) do
+		local n = subst(inf, f)
+		safe("give_info " .. n, function() give_info(n) end)
+		log("  +info %s", n)
+	end
+	for _, inf in ipairs(a.drop or {}) do
+		local n = subst(inf, f)
+		safe("disable_info " .. n, function() disable_info(n) end)
+		log("  -info %s", n)
+	end
+	for _, sec in ipairs(a.items or {}) do
+		give_item_actor(sec)
+		log("  +item %s", sec)
+	end
+	for _, sec in ipairs(a.remove_items or {}) do
+		safe("remove_item " .. sec, function() xr_effects.remove_item(db.actor, nil, { sec }) end)
+		log("  -item %s", sec)
+	end
+	if a.call then
+		local fn = resolve(a.call[1])
+		if not fn then
+			record_error("exec_action", "function " .. tostring(a.call[1]) .. " does not exist")
+		else
+			safe(a.call[1], function() fn(db.actor, nil, a.call[2]) end)
+			log("  call %s", a.call[1])
+		end
+	end
+end
+
+local function fast_forward(upto)
+	local n = 0
+	for i = 1, upto - 1 do
+		local st = STEPS[i]
+		if st and not st.doom then
+			for _, a in ipairs(step_stages(st)) do
+				for _, inf in ipairs(a.give or {}) do
+					local nm = subst(inf)
+					if not has_alife_info(nm) then pcall(give_info, nm); n = n + 1 end
+				end
+			end
+			for _, a in ipairs(st.prep or {}) do
+				for _, inf in ipairs(a.give or {}) do
+					local nm = subst(inf)
+					if not has_alife_info(nm) then pcall(give_info, nm); n = n + 1 end
+				end
+			end
+		end
+	end
+	log("fast-forward: %d info portion(s) of steps 1..%d applied", n, upto - 1)
+end
+
+----------------------------------------------------------------------------------------
+-- RESULTS
+----------------------------------------------------------------------------------------
+local STATUS_NAME = { P = "PASS", W = "PASS (warnings)", F = "FORCED", X = "FAIL", S = "SKIP" }
+
+local function record(idx, letter, msg)
+	S.res[idx] = letter
+	S.res_msg[idx] = msg
+	S.res_ms[idx] = now() - (S.step_t0 or now())
+	local st = STEPS[idx]
+	log("--- RESULT step %d [%s]: %s %s", idx, st and st.id or "?", STATUS_NAME[letter] or letter, msg or "")
+	if #S.cur.msgs > 0 then
+		for _, m in ipairs(S.cur.msgs) do log("      * %s", m) end
+	end
+	notify(string.format("#%d %s: %s", idx, st and st.key or "?", STATUS_NAME[letter] or letter))
+end
+
+local function counts()
+	local c = { P = 0, W = 0, F = 0, X = 0, S = 0 }
+	for i = 1, #STEPS do
+		local r = S.res[i]
+		if r and c[r] then c[r] = c[r] + 1 end
+	end
+	return c
+end
+
+function report()
+	log("")
+	log("################ MORTAL SIN DIAG REPORT (faction=%s) ################", S.faction)
+	for i = 1, #STEPS do
+		local st = STEPS[i]
+		local r = S.res[i]
+		log("%2d. %-42s %-16s %s", i, st.id, r and STATUS_NAME[r] or "not run", S.res_msg[i] or "")
+	end
+	local c = counts()
+	log("TOTAL: pass=%d warn=%d forced=%d fail=%d skip=%d of %d", c.P, c.W, c.F, c.X, c.S, #STEPS)
+	log("crash-guard: mode=%s online_guard=%s blocked_by_online_guard=%d", tostring(cfg.crash_guard), guard.installed and "ON" or "off", guard.blocked)
+	log("report file: %s", tostring(get_report_path()))
+	notify(string.format("MS DIAG: pass %d / warn %d / forced %d / FAIL %d (of %d)", c.P, c.W, c.F, c.X, #STEPS))
+end
+
+----------------------------------------------------------------------------------------
+-- СТАТИЧЕСКИЙ АУДИТ
+----------------------------------------------------------------------------------------
+local function tr_ok(key)
+	if not key or key == "" then return false end
+	local s = game.translate_string(key)
+	return s ~= nil and s ~= key
+end
+
+local function audit_effects_list(id, field, cl, bad)
+	if not cl then return end
+	for _, e in ipairs(cl) do
+		for _, cnd in ipairs(e[2] or {}) do
+			if (cnd[2] == 3 or cnd[2] == 4) and not (xr_conditions and xr_conditions[cnd[1]]) then
+				bad("[%s].%s: condition function xr_conditions.%s does not exist", id, field, cnd[1])
+			end
+		end
+		for _, eff in ipairs(e[3] or {}) do
+			if (eff[2] == 3 or eff[2] == 4) and not (xr_effects and xr_effects[eff[1]]) then
+				bad("[%s].%s: effect function xr_effects.%s does not exist", id, field, eff[1])
+			end
+		end
+	end
+end
+
+local function audit_section(id, bad, info)
+	local ini = task_manager.task_ini
+	if not ini:section_exist(id) then
+		bad("task section [%s] MISSING in task_manager.ltx (give_task will fail)", id)
+		return
+	end
+	local function fld(k) return ini:r_string_ex(id, k) end
+	local title, descr = fld("title"), fld("descr")
+	local tfn, dfn = fld("title_functor") or "condlist", fld("descr_functor") or "condlist"
+	local gfn, sfn = fld("target_functor") or "target_condlist", fld("status_functor")
+
+	if not task_functor[tfn] then bad("[%s] title_functor '%s' not found in task_functor", id, tfn) end
+	if not task_functor[dfn] then bad("[%s] descr_functor '%s' not found in task_functor", id, dfn) end
+	if not task_functor[gfn] then bad("[%s] target_functor '%s' not found in task_functor", id, gfn) end
+	if sfn and not task_status_functor[sfn] then bad("[%s] status_functor '%s' not found in task_status_functor", id, sfn) end
+
+	local function check_texts(field, val, fn)
+		if not val then bad("[%s] %s is not set", id, field) return end
+		if fn == "condlist" then
+			local ok, cl = pcall(xr_logic.parse_condlist, nil, id, field, val)
+			if not ok or not cl then bad("[%s] %s condlist failed to parse: %s", id, field, tostring(cl)) return end
+			for _, e in ipairs(cl) do
+				if not tr_ok(e[1]) then bad("[%s] %s: no translation for string id '%s'", id, field, tostring(e[1])) end
+			end
+		end
+	end
+	check_texts("title", title, tfn)
+	check_texts("descr", descr, dfn)
+
+	local lists = read_condlists(id)
+	if #lists == 0 and not sfn then bad("[%s] no condlist_N and no status_functor: task can never finish", id) end
+	local has_complete = false
+	for _, c in ipairs(lists) do
+		if not c.ok then
+			bad("[%s] condlist_%d failed to parse: %s", id, c.idx, tostring(c.err))
+		else
+			audit_effects_list(id, "condlist_" .. c.idx, c.cl, bad)
+			for _, e in ipairs(c.cl) do if e[1] == "complete" then has_complete = true end end
+		end
+	end
+	if #lists > 0 and not has_complete then bad("[%s] none of condlist_N can return 'complete'", id) end
+
+	for _, f in ipairs({ "on_init", "on_complete", "on_fail", "on_reversed", "on_cancel" }) do
+		if ini:line_exist(id, f) then
+			local ok, cl = pcall(function() return ini:r_string_to_condlist(id, f) end)
+			if not ok then bad("[%s].%s failed to parse: %s", id, f, tostring(cl))
+			else audit_effects_list(id, f, cl, bad) end
+		end
+	end
+
+	local pp = ini:r_string_ex(id, "status_functor_params")
+	info("[%s] ok: title_f=%s target_f=%s status_f=%s condlists=%d%s", id, tfn, gfn, tostring(sfn), #lists,
+		pp and (" params=" .. pp) or "")
+end
+
+function audit()
+	log("")
+	log("################ STATIC AUDIT ################")
+	local issues = 0
+	local function bad(fmt, ...) issues = issues + 1; log("  [!] " .. fmt, ...) end
+	local function info(fmt, ...) log("  [i] " .. fmt, ...) end
+
+	local ok, err = xpcall(function()
+		local seen = {}
+		for _, c in ipairs(CHAIN) do
+			if c.id:find("{f}", 1, true) then
+				for _, f in ipairs(FACTION_ORDER) do
+					local id = subst(c.id, f)
+					seen[id] = true
+					audit_section(id, bad, info)
+				end
+			else
+				seen[c.id] = true
+				audit_section(c.id, bad, info)
+			end
+		end
+
+		-- секции lttz_ms_*, которых нет в CHAIN
+		pcall(function()
+			task_manager.task_ini:section_for_each(function(sec)
+				if sec:find("^lttz_ms_") and not seen[sec] then
+					bad("section [%s] exists in task ini but is NOT in diag CHAIN (add it to CHAIN)", sec)
+				end
+			end)
+		end)
+
+		-- функции в CHAIN (call = ...)
+		for _, c in ipairs(CHAIN) do
+			local lists = { c.prep or {}, c.post or {} }
+			local st = c.stages
+			if type(st) == "function" then local o, r = pcall(st); st = o and r or {} end
+			lists[#lists + 1] = st or {}
+			for _, l in ipairs(lists) do
+				for _, a in ipairs(l) do
+					if a.call and not resolve(a.call[1]) then bad("CHAIN[%s]: function %s does not exist", c.key, a.call[1]) end
+				end
+			end
+		end
+
+		-- эффекты, которые используют task_status_functor / xr_effects
+		for _, n in ipairs(STATIC_EFFECTS) do
+			if not (xr_effects and xr_effects[n]) then bad("xr_effects.%s does not exist", n) end
+		end
+		if not dialogs_lostzone.set_impending_doom_timer then bad("dialogs_lostzone.set_impending_doom_timer does not exist") end
+
+		-- отряды / смарты
+		for _, p in ipairs(STATIC_SQUADS) do
+			if not ini_sys:section_exist(p[1]) then bad("squad section [%s] missing in system ini (create_squad would crash)", p[1]) end
+			if not SIMBOARD.smarts_by_names[p[2]] then bad("smart terrain '%s' (for squad %s) not found in SIMBOARD", p[2], p[1]) end
+		end
+		for _, s in ipairs(STATIC_SMARTS) do
+			if not SIMBOARD.smarts_by_names[s] then bad("smart terrain '%s' (task_functor target) not found in SIMBOARD", s) end
+		end
+
+		-- предметы и точки спавна
+		for _, s in ipairs(STATIC_ITEMS) do
+			if not ini_sys:section_exist(s) then bad("item section [%s] missing in system ini", s) end
+		end
+		for sec, gvids in pairs(STATIC_SPAWNS) do
+			for _, gv in ipairs(gvids) do
+				local okv, lvl = pcall(function() return alife():level_name(game_graph():vertex(gv):level_id()) end)
+				if okv and lvl then info("%s spawn gvid %d -> level %s", sec, gv, tostring(lvl))
+				else bad("%s spawn game_vertex_id %d is invalid", sec, gv) end
+			end
+		end
+
+		-- звуки / анимации
+		local fs = getFS()
+		for _, s in ipairs(STATIC_SOUNDS) do
+			if fs:exist("$game_sounds$", s .. ".ogg") == nil then bad("sound '%s.ogg' not found (play_sound_on_actor)", s) end
+		end
+		for _, a in ipairs(STATIC_ANIMS) do
+			if fs:exist("$game_anims$", a) == nil then bad("anim '%s' not found", a) end
+		end
+		for _, p in ipairs({ "psi.ppe", "black.ppe" }) do
+			if fs:exist("$game_anims$", p) == nil then bad("postprocess '%s' not found in anims", p) end
+		end
+
+		-- таймерные задания
+		local ini = task_manager.task_ini
+		for _, id in ipairs(STATIC_DOOM_TASKS) do
+			if ini:section_exist(id) then
+				local pp = ini:r_string_ex(id, "status_functor_params")
+				if not pp or tonumber((parse_names(pp) or {})[1] or "") == nil then
+					bad("[%s] status_functor_params must contain game-seconds limit (found: %s)", id, tostring(pp))
+				end
+			end
+		end
+		info("4 doom tasks share ONE timer 'impending_doom_timer' and ONE flag 'too_late' - each must (re)arm timer on start")
+
+		-- известные логические проблемы в task_status_functor
+		info("task_status_functor: lttz_ms_choice - 'wishful_thinking' branch shadows the 'actor_made_wish' branch (stage never reaches 2/3) - see PATCH 1")
+		info("task_status_functor: lttz_ms_hospital_assault conversion branch re-runs drx_sl_change_factions/sound/remove_squad every poll - see PATCH 3")
+	end, traceback_handler)
+	if not ok then
+		issues = issues + 1
+		log("  [!] AUDIT CRASHED: %s", tostring(err))
+	end
+	log("audit done: %d issue(s)", issues)
+	notify("MS DIAG audit: " .. issues .. " issue(s), see log")
+	return issues
+end
+
+----------------------------------------------------------------------------------------
+-- ФАЗЫ ПРОГОНА
+----------------------------------------------------------------------------------------
+local PH = {}
+
+local function cur_step() return STEPS[S.idx] end
+
+local function stop_run(reason)
+	if S.running then log("RUN STOPPED: %s", tostring(reason)) end
+	S.running = false
+	S.phase = "idle"
+	persist()
+	remove_hooks()
+end
+
+local function finish_run()
+	report()
+	stop_run("finished")
+end
+
+local function next_step()
+	if S.single then
+		stop_run("single step done (NUM3 next / NUM4 prev / NUM5 repeat)")
+		report()
+		return
+	end
+	if cfg.stop_on_fail and S.res[S.idx] == "X" then
+		stop_run("stop_on_fail")
+		report()
+		return
+	end
+	S.idx = S.idx + 1
+	if S.idx > #STEPS then return finish_run() end
+	go("begin", cfg.between_steps_ms)
+end
+
+PH.begin = function()
+	local st = cur_step()
+	if not st then return finish_run() end
+	S.cur = { lua = 0, warn = 0, repeats = 0, msgs = {} }
+	S.forced, S.tp_n, S.stage_i, S.await, S.last_tp = false, 0, 1, nil, nil
+	S.talk_t0, S.talk_skip, S.talk_probe_t = nil, nil, 0
+	S.step_t0 = now()
+	outcomes[st.id] = nil
+	log("")
+	log("=== STEP %d/%d : %s  (%s) ===", S.idx, #STEPS, st.id, st.label)
+	notify(string.format("Step %d/%d: %s", S.idx, #STEPS, st.id))
+	if cfg.skip and cfg.skip[st.key] then
+		record(S.idx, "S", "skipped by cfg.skip")
+		return next_step()
+	end
+	if not task_manager.task_ini:section_exist(st.id) then
+		record(S.idx, "X", "task section missing in task_manager.ltx")
+		return next_step()
+	end
+	go("prep", 0)
+end
+
+PH.prep = function()
+	local st = cur_step()
+	for _, a in ipairs(st.prep or {}) do exec_action(a) end
+	if st.doom then
+		local gt = load_ctime(db.actor, "impending_doom_timer")
+		log("  doom task: timer=%s too_late=%s", gt and "set" or "NIL", tostring(has_alife_info("too_late")))
+	end
+	go("give", 500)
+end
+
+PH.give = function()
+	local st = cur_step()
+	local state, err = give_task_safe(st.id)
+	if state == "exists" then
+		log("task already present (given by previous step on_complete -> chain link OK)")
+	elseif state == "given" then
+		log("task given")
+	else
+		record(S.idx, "X", "task was not created: " .. tostring(err))
+		return next_step()
+	end
+	if not db.actor:get_task(st.id, true) then
+		log("!!! engine task object '%s' not found on actor after give_task", st.id)
+		S.cur.warn = S.cur.warn + 1
+		S.cur.msgs[#S.cur.msgs + 1] = "engine task object missing after give_task"
+	end
+	go("settle", cfg.settle_ms)
+end
+
+PH.settle = function()
+	local st = cur_step()
+	log("  state: %s", describe_task(st.id))
+	go("teleport", 0)
+end
+
+PH.teleport = function()
+	local st = cur_step()
+	local t = task_obj(st.id)
+	local ti, why = target_info(t)
+	if why then log("  target: %s", why) end
+	if cfg.teleport and ti and S.tp_n < cfg.max_tp_per_step and S.last_tp ~= ti.id then
+		S.tp_n = S.tp_n + 1
+		S.last_tp = ti.id
+		teleport_info(ti, "stages")      -- при смене уровня код ниже не выполнится
+		return go("stages", 2500)
+	end
+	if not ti then log("  target: none (task has no map target at this stage)") end
+	go("stages", 0)
+end
+
+PH.stages = function()
+	local st = cur_step()
+
+	if task_done(st.id) == true then
+		log("  task already completed before/while running stages")
+		return go("post", 500)
+	end
+
+	if S.await then
+		if has_alife_info(S.await) then
+			log("  .. functor reacted: info '%s' is set", S.await)
+			S.await = nil
+		elseif now() > S.await_until then
+			log("!!! status functor did NOT set info '%s' within %d ms", S.await, cfg.await_timeout_ms)
+			S.cur.warn = S.cur.warn + 1
+			S.cur.msgs[#S.cur.msgs + 1] = "info '" .. S.await .. "' not produced by status functor"
+			S.await = nil
+		else
+			return go("stages", 300)
+		end
+	end
+
+	local list = step_stages(st)
+	local a = list[S.stage_i]
+	if not a then return go((st.talk and cfg.manual_talk) and "talk" or "satisfy", 0) end   -- [MSDIAG-PATCH-6]
+	S.stage_i = S.stage_i + 1
+	exec_action(a)
+	if a.await then
+		S.await = a.await
+		S.await_until = now() + scaled(cfg.await_timeout_ms)
+	end
+	log("  state: %s", describe_task(st.id))
+	go("stages", a.wait or cfg.stage_gap_ms)
+end
+
+PH.satisfy = function()
+	local st = cur_step()
+	local cand = pick_complete_candidate(st.id)
+	if cand then
+		log("  satisfying condlist_%d 'complete' conditions (%d)", cand.list, #cand.conds)
+		local unresolved = apply_candidate(cand)
+		for _, u in ipairs(unresolved) do log("  UNRESOLVED condition (needs manual play): %s", u) end
+		S.unresolved = unresolved
+	else
+		log("  no 'complete' condlist found - task finishes via status functor / forced")
+		S.unresolved = {}
+	end
+	S.wait_t0 = now()
+	S.last_sat = now()
+	go("wait", 1000)
+end
+
+PH.wait = function()
+	local st = cur_step()
+	local done, why = task_done(st.id)
+	if done == true then
+		log("  task completed naturally in %.1fs", (now() - S.step_t0) / 1000)
+		return go("post", 800)
+	elseif done == false then
+		record(S.idx, "X", "task FAILED (" .. tostring(why) .. ")")
+		return next_step()
+	elseif why then
+		log("  %s - assuming completed", why)
+		return go("post", 500)
+	end
+
+	if st.doom and not S.forced then
+		pcall(function() dialogs_lostzone.set_impending_doom_timer() end)
+		pcall(disable_info, "too_late")
+	end
+
+	-- периодически повторяем satisfy и следим за сменой цели
+	if now() - S.last_sat > 4000 then
+		S.last_sat = now()
+		local cand = pick_complete_candidate(st.id)
+		if cand then S.unresolved = apply_candidate(cand, true) end
+		local t = task_obj(st.id)
+		local ti = target_info(t)
+		if cfg.teleport and ti and ti.id ~= S.last_tp and S.tp_n < cfg.max_tp_per_step then
+			S.tp_n = S.tp_n + 1
+			S.last_tp = ti.id
+			log("  target changed -> %s", describe_task(st.id))
+			teleport_info(ti, "wait")
+		end
+	end
+
+	if now() - S.wait_t0 > scaled(cfg.step_timeout_ms) then
+		log("  TIMEOUT: task did not finish by itself in %d ms", cfg.step_timeout_ms)
+		log("  state: %s", describe_task(st.id))
+		for _, u in ipairs(S.unresolved or {}) do log("  still unresolved: %s", u) end
+		if cfg.auto_force then
+			return go("force", 0)
+		end
+		record(S.idx, "X", "timeout waiting for completion")
+		return next_step()
+	end
+	go("wait", 700)
+end
+
+PH.force = function()
+	local st = cur_step()
+	S.forced = true
+	log("  FORCE: set_task_completed(%s)", st.id)
+	safe("set_task_completed", function() tm():set_task_completed(st.id) end)
+	S.wait_t0 = now()
+	go("wait_forced", 800)
+end
+
+PH.wait_forced = function()
+	local st = cur_step()
+	if st.doom then
+		pcall(function() dialogs_lostzone.set_impending_doom_timer() end)
+		pcall(disable_info, "too_late")
+	end
+	local done, why = task_done(st.id)
+	if done == true or (done == nil and why) then return go("post", 500) end
+	if done == false then
+		record(S.idx, "X", "task failed after forced completion")
+		return next_step()
+	end
+	if now() - S.wait_t0 > scaled(cfg.force_wait_ms) then
+		record(S.idx, "X", "even forced completion did not finish the task (engine callback missing?)")
+		return next_step()
+	end
+	go("wait_forced", 600)
+end
+
+PH.post = function()
+	local st = cur_step()
+	for _, a in ipairs(st.post or {}) do exec_action(a) end
+	if st.doom then pcall(disable_info, "too_late") end
+
+	local msg = string.format("%.1fs", (now() - S.step_t0) / 1000)
+	if S.cur.lua > 0 then
+		record(S.idx, "X", string.format("%d Lua error(s); %s", S.cur.lua, msg))
+	elseif outcomes[st.id] == "fail" then
+		record(S.idx, "X", "task failed; " .. msg)
+	elseif S.forced then
+		local u = S.unresolved and #S.unresolved or 0
+		record(S.idx, "F", string.format("completed only by force (%d unresolved condition(s)); %s", u, msg))
+	elseif S.cur.warn > 0 then
+		record(S.idx, "W", string.format("%d warning(s); %s", S.cur.warn, msg))
+	else
+		record(S.idx, "P", msg)
+	end
+	next_step()
+end
+
+----------------------------------------------------------------------------------------
+-- [MSDIAG-PATCH-6] фаза ожидания диалога
+PH.talk = function()
+	local st = cur_step()
+	if not S.talk_t0 then
+		S.talk_t0, S.talk_probe_t = now(), 0
+		log("  >> TALK STEP: поговорите с целевым NPC сами (диалог должен завершить задание). NUM6 = пропустить, таймаут %d s",
+			math.floor((cfg.talk_timeout_ms or 240000) / 1000))
+		notify("MS DIAG: поговорите с NPC (NUM6 - пропустить)")
+	end
+
+	local done = task_done(st.id)
+	if done == true then
+		log("  task completed by the REAL dialog/logic in %.1fs - dialog chain OK", (now() - S.talk_t0) / 1000)
+		S.talk_t0, S.talk_skip = nil, nil
+		return go("post", 800)
+	elseif done == false then
+		S.talk_t0, S.talk_skip = nil, nil
+		record(S.idx, "X", "task FAILED while waiting for the dialog")
+		return next_step()
+	end
+
+	if now() - (S.talk_probe_t or 0) > 5000 then
+		S.talk_probe_t = now()
+		safe("talk_probe", function() talk_probe(st, cfg.talk_assist) end)
+	end
+
+	if S.talk_skip or now() - S.talk_t0 > (cfg.talk_timeout_ms or 240000) then
+		log("  %s - falling back to satisfy (condlist conditions are given by the diag)", S.talk_skip and "talk skipped (NUM6)" or "talk TIMEOUT")
+		S.cur.warn = S.cur.warn + 1
+		if #S.cur.msgs < 15 then S.cur.msgs[#S.cur.msgs + 1] = "dialog did not complete the task (no dialog available / not played) - completed by diag" end
+		S.talk_t0, S.talk_skip = nil, nil
+		return go("satisfy", 0)
+	end
+	go("talk", 500)
+end
+
+----------------------------------------------------------------------------------------
+-- ГЛАВНЫЙ ЦИКЛ
+----------------------------------------------------------------------------------------
+local function tick()
+	if not S.running then return end
+	if not db.actor or not db.actor:alive() then return end
+	if now() < S.wait_until then return end
+
+	-- задание бросает Lua-ошибку на каждом тике менеджера (функтор сломан) - дальше ждать бессмысленно
+	if S.cur.repeats >= 4 and S.phase ~= "begin" and STEPS[S.idx] then
+		local st = STEPS[S.idx]
+		record(S.idx, "X", string.format("Lua error repeats on every task-manager tick (%d unique) - game would crash/spam", S.cur.lua))
+		pcall(function() tm().task_info[st.id] = nil end)
+		return next_step()
+	end
+
+	local f = PH[S.phase]
+	if not f then
+		stop_run("unknown phase " .. tostring(S.phase))
+		return
+	end
+	local ok, err = xpcall(f, traceback_handler)
+	if not ok then
+		record_error("runner phase '" .. tostring(S.phase) .. "'", err)
+		if STEPS[S.idx] then record(S.idx, "X", "diag runner internal error (see log)") end
+		next_step()
+	end
+end
+
+local function on_update_impl(binder, delta)
+	if not S.running then return end
+	local t = now()
+	if t < S.next_tick then return end
+	S.next_tick = t + 200
+	tick()
+end
+
+local function on_first_update_impl()
+	if not db.actor then return end
+	local ok, s = pcall(load_var, db.actor, STATE_VAR, "")
+	if ok and s and s ~= "" then
+		local was_running = S.running
+		deser_state(s)
+		if S.running then
+			if not cfg.auto_resume then
+				S.running = false
+				return
+			end
+			S.faction = S.faction or resolve_faction()
+			build_steps(S.faction)
+			install_hooks()
+			S.wait_until = now() + scaled(3000)
+			log("RESUME after level change / load: step %d phase=%s", S.idx, S.phase)
+			notify("MS DIAG: resume step " .. S.idx)
+		elseif not was_running and #STEPS == 0 then
+			build_steps(S.faction)
+		end
+	end
+end
+
+----------------------------------------------------------------------------------------
+-- КОМАНДЫ
+----------------------------------------------------------------------------------------
+local function apply_god()
+	if cfg.god_mode then pcall(exec_console_cmd, "g_god on") end
+end
+
+function run_from(i, single)
+	if not db.actor then return end
+	S.faction = resolve_faction()
+	build_steps(S.faction)
+	i = tonumber(i) or 1
+	if i < 1 then i = 1 end
+	if i > #STEPS then i = #STEPS end
+	if i == 1 and not single then
+		S.res, S.res_msg, S.res_ms = {}, {}, {}
+		outcomes = {}
+		log("")
+		log("########################################################################")
+		log("# MORTAL SIN DIAG START  faction=%s  steps=%d  level=%s", S.faction, #STEPS, level.name())
+		log("########################################################################")
+		if cfg.audit_on_start then audit() end
+	elseif cfg.fast_forward and not single then
+		fast_forward(i)
+	end
+	S.idx = i
+	S.single = single and true or false
+	S.running = true
+	install_hooks()
+	apply_god()
+	go("begin", 300)
+	notify(string.format("MS DIAG %s from step %d (%s)", single and "single" or "run", i, STEPS[i].id))
+end
+
+function cmd_start()
+	if S.running then notify("MS DIAG already running (NUM2 = stop)") return end
+	run_from(1, false)
+end
+
+function cmd_resume()
+	if S.running then return end
+	run_from(math.max(S.idx, 1), false)
+end
+
+function cmd_stop()
+	stop_run("manual stop")
+	report()
+end
+
+local function jump(i)
+	if #STEPS == 0 then build_steps(resolve_faction()) end
+	if i < 1 then i = 1 end
+	if i > #STEPS then i = #STEPS end
+	S.running = false
+	run_from(i, true)
+end
+
+function cmd_next() jump(S.idx + 1) end
+function cmd_prev() jump(S.idx - 1) end
+function cmd_redo()
+	local st = STEPS[S.idx]
+	if st then
+		pcall(function() tm().task_info[st.id] = nil end)
+		pcall(function()
+			local t = db.actor:get_task(st.id, true)
+			if t then db.actor:set_task_state(t, task.fail) end
+		end)
+	end
+	jump(S.idx)
+end
+
+function cmd_force()
+	local st = STEPS[S.idx]
+	if not st then return end
+	if S.phase == "talk" then
+		S.talk_skip = true
+		log("talk wait skipped by NUM6")
+		return
+	end
+	log("manual force-complete %s", st.id)
+	safe("set_task_completed", function() tm():set_task_completed(st.id) end)
+end
+
+function cmd_tp()
+	local st = STEPS[S.idx]
+	if not st then return end
+	local ti, why = target_info(task_obj(st.id))
+	if ti then teleport_info(ti, nil) else log("no target for %s (%s)", st.id, tostring(why)) end
+end
+
+function cmd_report() report() end
+function cmd_audit() audit() end
+
+function cmd_faction()
+	local cur = cfg.faction_override or S.faction
+	local nxt = FACTION_ORDER[1]
+	for i = 1, #FACTION_ORDER do
+		if FACTION_ORDER[i] == cur then nxt = FACTION_ORDER[(i % #FACTION_ORDER) + 1] break end
+	end
+	cfg.faction_override = nxt
+	notify("MS DIAG faction variant: " .. nxt)
+	log("faction variant forced to %s", nxt)
+end
+
+function cmd_god()
+	cfg.god_mode = not cfg.god_mode
+	pcall(exec_console_cmd, cfg.god_mode and "g_god on" or "g_god off")
+	notify("MS DIAG god mode: " .. tostring(cfg.god_mode))
+end
+
+-- [MSDIAG-PATCH-1] level.main_input_receiver() есть НЕ во всех сборках Anomaly/GAMMA.
+-- В вашей сборке это поле = nil -> "attempt to call field 'main_input_receiver' (a nil value)" -> вылет.
+-- Безопасная обёртка: если функции нет - считаем, что открытого окна нет.
+local function ui_blocked()
+	local f = level and level.main_input_receiver
+	if type(f) ~= "function" then return false end
+	local ok, r = pcall(f)
+	return ok and r ~= nil and r ~= false
+end
+
+local function on_key_press_impl(dik)
+	if not cfg.hotkeys or not db.actor then return end
+	if ui_blocked() then return end
+	local K = DIK_keys
+	if     dik == K.DIK_NUMPAD1 then cmd_resume_or_start()
+	elseif dik == K.DIK_NUMPAD2 then cmd_stop()
+	elseif dik == K.DIK_NUMPAD3 then cmd_next()
+	elseif dik == K.DIK_NUMPAD4 then cmd_prev()
+	elseif dik == K.DIK_NUMPAD5 then cmd_redo()
+	elseif dik == K.DIK_NUMPAD6 then cmd_force()
+	elseif dik == K.DIK_NUMPAD7 then cmd_audit()
+	elseif dik == K.DIK_NUMPAD8 then cmd_tp()
+	elseif dik == K.DIK_NUMPAD9 then cmd_report()
+	elseif dik == K.DIK_NUMPAD0 then cmd_scan()
+	end
+end
+
+function cmd_resume_or_start()
+	if S.running then notify("MS DIAG already running (NUM2 = stop)") return end
+	if S.idx > 1 and S.idx <= #STEPS and not S.single then cmd_resume() else cmd_start() end
+end
+
+----------------------------------------------------------------------------------------
+-- ИНТЕГРАЦИЯ С ui_debug_launcher
+----------------------------------------------------------------------------------------
+local function inject_launcher()
+	if not (ui_debug_launcher and ui_debug_launcher.inject) then return end
+	local inj = ui_debug_launcher.inject
+	inj("action", { name = "MS: RUN WHOLE LINE (step 1 -> end)", functor = { cmd_start },  hide_ui = 2 })
+	inj("action", { name = "MS: stop / pause",                   functor = { cmd_stop },   hide_ui = 2 })
+	inj("action", { name = "MS: next step (single)",             functor = { cmd_next },   hide_ui = 2 })
+	inj("action", { name = "MS: previous step (single)",         functor = { cmd_prev },   hide_ui = 2 })
+	inj("action", { name = "MS: repeat current step",            functor = { cmd_redo },   hide_ui = 2 })
+	inj("action", { name = "MS: force-complete current task",    functor = { cmd_force },  hide_ui = 2 })
+	inj("action", { name = "MS: teleport to task target",        functor = { cmd_tp },     hide_ui = 2 })
+	inj("action", { name = "MS: static audit",                   functor = { cmd_audit },  hide_ui = 0 })
+	inj("action", { name = "MS: print report",                   functor = { cmd_report }, hide_ui = 0 })
+	inj("action", { name = "MS: cycle faction variant",          functor = { cmd_faction }, hide_ui = 0 })
+	inj("action", { name = "MS: scan NPC visuals (crash guard)", functor = { cmd_scan },   hide_ui = 0 })
+	inj("action", { name = "MS: toggle god mode",                functor = { cmd_god },    hide_ui = 0 })
+	for i = 1, #CHAIN do
+		local c = CHAIN[i]
+		inj("action", { name = string.format("MS: run from #%d %s", i, c.key), functor = { run_from, i, false }, hide_ui = 2 })
+	end
+end
+
+----------------------------------------------------------------------------------------
+-- [MSDIAG-PATCH-2] ЗАЩИТА КОЛБЭКОВ: ошибка внутри диагностики не должна ронять игру
+----------------------------------------------------------------------------------------
+local guard_seen = {}
+local function guard_report(label, e)
+	local first = tostring(e):match("^[^\n]*") or tostring(e)
+	local key = label .. "|" .. first
+	if guard_seen[key] then return end          -- одну и ту же ошибку пишем один раз
+	guard_seen[key] = true
+	pcall(log, "!!! DIAG INTERNAL ERROR in %s (игра НЕ упала, вызов пропущен)", label)
+	for line in tostring(e):gmatch("[^\n]+") do pcall(log, "      %s", line) end
+end
+
+function on_update(binder, delta)
+	if not S.running then return end
+	local ok, e = xpcall(on_update_impl, traceback_handler)
+	if not ok then guard_report("on_update", e) end
+end
+
+function on_first_update()
+	local ok, e = xpcall(on_first_update_impl, traceback_handler)
+	if not ok then guard_report("on_first_update", e) end
+end
+
+function on_key_press(dik)
+	if not cfg.hotkeys then return end
+	local ok, e = xpcall(function() on_key_press_impl(dik) end, traceback_handler)
+	if not ok then guard_report("on_key_press", e) end
+end
+
+function on_game_start()
+	-- [MSDIAG-PATCH-3]
+	pcall(build_steps, cfg.default_faction)
+	pcall(printf, TAG .. "lttz_ms_diag v1.2 loaded (NUM1 = run whole line, NUM2 = stop, NUM9 = report, NUM0 = NPC visual scan)")
+	RegisterScriptCallback("actor_on_update", on_update)
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+	RegisterScriptCallback("on_key_press", on_key_press)
+	pcall(install_online_guard)   -- [MSDIAG-PATCH-5]
+	pcall(inject_launcher)
+end
