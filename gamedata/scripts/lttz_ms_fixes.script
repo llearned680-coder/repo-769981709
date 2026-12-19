@@ -1,0 +1,977 @@
+--[[
+	lttz_ms_fixes.script   v1.2
+	-----------------------------------------------------------------------------------------------
+	ИСПРАВЛЕНИЯ сюжетной линии «Смертный грех» (задания lttz_ms_*).
+	Это НЕ диагностика: скрипт ничего не спавнит, не телепортирует и не пишет отчётов.
+	Положить в  gamedata/scripts/  (файлы игры/мода НЕ перезаписываются, всё ставится через on_game_start).
+
+	Что исправляется (найдено по отчёту lttz_ms_diag_report.txt):
+
+	[FIX 1] ВЫЛЕТ (native) CStepManager::reload  - Красный лес / Лиманск и везде, где спавнится профиль sim_default_greh_1
+	        Причина: модель actors\stalker_greh\stalker_greh_1a_face_05.ogf имеет корневой тип 10 (SKELETON_RIGID),
+	        а для сталкера нужен 3 (SKELETON_ANIM) -> движок получает NULL IKinematicsAnimated -> вылет без лога.
+	        Лечение: перед выходом NPC в онлайн (se_stalker:can_switch_online) и при создании NPC в скваде
+	        визуал подменяется на рабочий. Дополнительно (generic_ogf) читается заголовок .ogf любого визуала
+	        и любая модель с корневым типом != 3 подменяется так же.
+	        НАСТОЯЩЕЕ лечение - заменить сам .ogf (см. README), этот скрипт - страховка.
+
+	[FIX 2] lttz_ms_choice: ветка 'wishful_thinking' перекрывала 'actor_made_wish' -> стадия 2 никогда не наступала
+	[FIX 3] lttz_ms_hospital_assault: ветки conversion/death выполняли эффекты на КАЖДЫЙ опрос задания
+	        (смена фракции + новость + звук + remove_squad / kill_actor каждую секунду) -> теперь один раз
+	[FIX 4] 4 doom-задания (machine / scorcher / decisive_blow / endgame) делят ОДИН таймер и ОДИН флаг too_late.
+	        Если первое «сгорело», следующее (в т.ч. убивающее игрока) стартовало уже в стадии 2.
+	        Теперь у каждого задания свой таймер, а таймер/флаг сбрасываются в момент выдачи задания.
+	[FIX 5] xr_effects.create_squad: при отсутствии smart-terrain не вылетаем в nil-индексацию (lim_smart_terrain_7/8)
+	[FIX 6] xr_effects.premature_emission: если погодного эффекта fx_surge_day_3_stancia нет - используется fx_surge_day_3
+	        (level.set_weather_fx с неизвестным именем = R_ASSERT = вылет)
+	v1.1  (v1.1-patch:changelog) - устранён массовый спам в лог и рост стека Lua:
+	[v1.1-A] fs:r_close(reader*&) падал на каждом новом визуале -> чтение .ogf выключено (CFG.ogf_read=false),
+	         добавлен автомат защиты (первая ошибка движка = чтение отключено навсегда, лимит 32 файла)
+	[v1.1-B] get_stalker_data вызывался для МУТАНТОВ из squad_on_npc_creation -> r_u16 за границей пакета;
+	         теперь только IsStalker (CFG.only_stalkers)
+	[v1.1-C] автомат защиты get_stalker_data (3 ошибки -> гвард отключается)
+	[v1.1-D] say(): одно и то же сообщение не более 8 раз за сессию
+	v1.2  (v1.2-patch:changelog) - сюжетка «Смертный грех», задание «Призраки Рыжего леса» (Лесник):
+	[v1.2-FIX 7] отряд red_forest_greh_squad больше не пропадает: пересоздание, возврат на точку, «расклинивание» офлайна, (v1.2-patch:changelog)
+	             восстановление КПК командира (attackers_pda); лимит попыток + аварийный выход, чтобы сюжет не блокировался (v1.2-patch:changelog)
+
+	-----------------------------------------------------------------------------------------------
+]]
+
+local TAG = "[lttz_ms_fixes] "
+
+-- ВКЛ/ВЫКЛ отдельных исправлений
+local CFG = {
+	visual_guard  = true,   -- FIX 1
+	generic_ogf   = true,   -- FIX 1: проверять тип корня .ogf у ЛЮБОГО визуала NPC (не только известного списка)
+	logic_fixes   = true,   -- FIX 2, 3, 4
+	safe_squads   = true,   -- FIX 5
+	safe_emission = true,   -- FIX 6
+	verbose       = true,   -- короткие строки в лог (одна строка на применённый фикс)
+	only_stalkers = true,   -- v1.1-patch:cfg_flags  get_stalker_data/гвард только для сталкеров (не для мутантов)
+	ogf_read      = false,  -- v1.1: читать .ogf через getFS():r_open/r_close (ВЫЗЫВАЕТ СПАМ В ЛОГЕ - держать false)
+	rf_guard           = true,  -- v1.2-patch:cfg  FIX 7: хранитель задания «Призраки Рыжего леса» (lttz_ms_red_forest_attackers)
+	rf_leash           = true,  -- v1.2-patch:cfg  вернуть ушедший офлайн-отряд на точку
+	rf_unblock         = true,  -- v1.2-patch:cfg  убрать из отряда членов, запертых визуал-гвардом (иначе весь отряд навсегда офлайн)
+	rf_respawn_foreign = true,  -- v1.2-patch:cfg  пересоздать отряд, если его перебил НЕ игрок, пока игрока не было рядом
+	rf_pda_rescue      = true,  -- v1.2-patch:cfg  пересоздать КПК командира, если он пропал вместе с трупом
+	rf_final_fallback  = true,  -- v1.2-patch:cfg  лимит пересозданий исчерпан -> не блокировать сюжет (метка «погиб» + КПК)
+	rf_max_respawns    = 5,     -- v1.2-patch:cfg  максимум пересозданий отряда за прохождение
+	rf_leash_dist      = 120,   -- v1.2-patch:cfg  дальше этого расстояния (м) от smart-terrain отряд считается «ушедшим»
+	rf_tick_ms         = 3000,  -- v1.2-patch:cfg  период проверки хранителя, мс
+}
+
+-- v1.1-patch:say_ratelimit
+-- Лимит повторов: одно и то же сообщение пишется в лог не более SAY_LIMIT раз за сессию.
+local say_count = {}
+local SAY_LIMIT = 8
+local function say(fmt, ...)
+	if not CFG.verbose then return end
+	local c = (say_count[fmt] or 0) + 1
+	say_count[fmt] = c
+	if c > SAY_LIMIT then
+		if c == SAY_LIMIT + 1 then
+			pcall(printf, TAG .. "message '%s' repeated more than %s times - further copies suppressed", string.sub(fmt, 1, 48), SAY_LIMIT)
+		end
+		return
+	end
+	local n = select("#", ...)
+	local args = { ... }
+	pcall(function() printf(TAG .. fmt, unpack(args, 1, n)) end)
+end
+
+----------------------------------------------------------------------------------------------------
+-- FIX 1. ЗАЩИТА ОТ СЛОМАННОЙ МОДЕЛИ NPC
+----------------------------------------------------------------------------------------------------
+-- заведомо сломанные визуалы; замены берутся из FALLBACKS (первый рабочий)
+-- (все замены уже спавнились онлайн в вашей сборке без вылета - см. lttz_ms_diag_crumbs.txt)
+local FALLBACKS = {
+	"actors\\stalker_greh\\stalker_greh_1a_face_02",
+	"actors\\stalker_greh\\stalker_greh_2c",
+	"actors\\stalker_greh\\stalker_greh_3b",
+	"actors\\stalker_neutral\\stalker_neutral2gmask1",
+}
+
+local KNOWN_BAD = {
+	["actors\\stalker_greh\\stalker_greh_1a_face_05"] = true,
+}
+
+-- эталонные модели для самопроверки чтения .ogf
+local REF_VISUALS = {
+	"actors\\stalker_hero_coc\\sviter_3",
+	"actors\\stalker_neutral\\stalker_neutral_1",
+	"actors\\stalker_bandit\\stalker_bandit_1",
+	"actors\\stalker_dolg\\stalker_dolg_1",
+}
+
+local function norm(v)
+	v = tostring(v or "")
+	v = v:gsub("/", "\\")
+	v = v:lower()
+	v = v:gsub("%.ogf$", "")
+	return v
+end
+
+local function fs_path(v)
+	v = tostring(v or "")
+	v = v:gsub("/", "\\")
+	if not v:lower():find("%.ogf$") then v = v .. ".ogf" end
+	return v
+end
+
+local ogf_cache = {}    -- [norm] = number (тип корня) | false (не удалось прочитать)
+
+-- тип корня .ogf: 3 = SKELETON_ANIM (нужен NPC), 10 = SKELETON_RIGID (вылет), nil = не удалось прочитать
+-- v1.1-patch:ogf_guard
+-- Чтение .ogf через getFS():r_open/r_close ВЫКЛЮЧЕНО по умолчанию (CFG.ogf_read = false):
+--  * в этой сборке fs:r_close(reader*&) бросает ошибку движка, а внешний хук [BusyHandsDebug] печатает
+--    полный стек на КАЖДУЮ такую ошибку (даже внутри pcall) -> массовый спам в логе;
+--  * не закрытый reader = утечка памяти (весь .ogf остаётся в ОЗУ).
+-- Если включить вручную - работает "автомат защиты": первая же ошибка движка отключает чтение навсегда,
+-- а общее число открытых файлов ограничено FS_OPEN_LIMIT.
+local fs_dead   = false
+local fs_opened = 0
+local FS_OPEN_LIMIT = 32
+
+local function ogf_root_type(vis)
+	local key = norm(vis)
+	local c = ogf_cache[key]
+	if c ~= nil then return c or nil end
+	if CFG.ogf_read ~= true or fs_dead or fs_opened >= FS_OPEN_LIMIT then return nil end
+	fs_opened = fs_opened + 1
+
+	local res = false
+	local okfs, fs = pcall(getFS)
+	if okfs and fs then
+		local okr, r = pcall(function() return fs:r_open("$game_meshes$", fs_path(vis)) end)
+		if okr and r then
+			local okh = pcall(function()
+				if r:r_elapsed() >= 16 then
+					local cid = r:r_u32()
+					local csz = r:r_u32()
+					if cid == 1 then
+						local ver = r:r_u8()
+						local mt  = r:r_u8()
+						res = mt
+					end
+				end
+			end)
+			if not okh then fs_dead = true end
+			local okc = pcall(function() fs:r_close(r) end)
+			if not okc then
+				fs_dead = true
+				say("fs:r_close failed in this build - OGF header reading disabled for the session")
+			end
+		elseif not okr then
+			fs_dead = true
+		end
+	end
+	ogf_cache[key] = res
+	return res or nil
+end
+
+local ogf_ok = nil
+-- чтение заголовков считаем достоверным, только если эталонная модель прочиталась как тип 3
+local function ogf_reliable()
+	-- v1.1-patch:ogf_guard: без чтения .ogf "эталонная проверка" не имеет смысла (в т.ч. после срабатывания автомата защиты)
+	if CFG.ogf_read ~= true or fs_dead then return false end
+	if ogf_ok ~= nil then return ogf_ok end
+	for i = 1, #REF_VISUALS do
+		local t = ogf_root_type(REF_VISUALS[i])
+		if t == 3 then ogf_ok = true return true end
+	end
+	ogf_ok = false
+	return false
+end
+
+local vis_verdict = {}   -- [norm] = false (ок) | строка (причина)
+
+local function visual_problem(vis)
+	local key = norm(vis)
+	local v = vis_verdict[key]
+	if v ~= nil then return v end
+	v = false
+	if KNOWN_BAD[key] then
+		v = "known broken model (OGF root type is not SKELETON_ANIM)"
+	elseif CFG.generic_ogf and ogf_reliable() then
+		local t = ogf_root_type(vis)
+		if t ~= nil and t ~= 3 then
+			v = "OGF root type=" .. tostring(t) .. " (need 3 = SKELETON_ANIM)"
+		end
+	end
+	vis_verdict[key] = v
+	return v
+end
+
+local function pick_replacement(bad_vis)
+	local bad = norm(bad_vis)
+	for i = 1, #FALLBACKS do
+		local f = FALLBACKS[i]
+		if norm(f) ~= bad then
+			if ogf_reliable() then
+				if ogf_root_type(f) == 3 then return f end
+			else
+				-- проверить не можем - берём первый из списка
+				return f
+			end
+		end
+	end
+	return nil
+end
+
+local checked = {}   -- [id] = { name, ok }
+
+-- true  = NPC безопасен (или визуал заменён)
+-- false = визуал сломан и заменить не удалось -> NPC нельзя выпускать в онлайн
+-- v1.1-patch:stalker_only
+-- se_stalker-логика (get_stalker_data) применима ТОЛЬКО к сталкерам. squad_on_npc_creation приходит и для
+-- мутантов (скваты lim_bloodsucker_ambush_squad и т.п.): раскладка пакета у них другая -> r_u16 за границей
+-- пакета -> ошибка движка. Тот же фильтр IsStalker/IsMonster стоит в ванильном xr_patch.script.
+local function is_stalker_se(se)
+	if type(IsStalker) ~= "function" then return true end
+	local ok, r = pcall(IsStalker, se)
+	if not ok then return false end
+	return r and true or false
+end
+
+-- v1.1-patch:data_breaker
+-- Автомат защиты: если get_stalker_data падает DATA_FAIL_LIMIT раз - дальше не трогаем движок.
+local data_fail = 0
+local data_disabled = false
+local DATA_FAIL_LIMIT = 3
+
+local function ensure_visual(se)
+	local id = se.id
+	local nm = se:name()
+	local st = checked[id]
+	if st and st[1] == nm then return st[2] end
+
+	-- v1.1-patch:stalker_only
+	if CFG.only_stalkers ~= false and not is_stalker_se(se) then
+		checked[id] = { nm, true }
+		return true
+	end
+
+	if data_disabled then return true end   -- v1.1-patch:data_breaker
+	local okd, data = pcall(utils_stpk.get_stalker_data, se)
+	if not okd then
+		data_fail = data_fail + 1
+		if data_fail >= DATA_FAIL_LIMIT then
+			data_disabled = true
+			say("utils_stpk.get_stalker_data failed %s times - visual guard disabled for this session", data_fail)
+		end
+	end
+	if not okd or type(data) ~= "table" then
+		checked[id] = { nm, true }
+		return true
+	end
+	local vis = data.visual_name
+	if not vis or vis == "" then
+		checked[id] = { nm, true }
+		return true
+	end
+
+	local why = visual_problem(vis)
+	if not why then
+		checked[id] = { nm, true }
+		return true
+	end
+
+	if se.online then return true end   -- онлайн-объект здесь не трогаем
+
+	local repl = pick_replacement(vis)
+	if not repl then
+		checked[id] = { nm, false }
+		say("NPC %s: broken visual %s (%s) and no replacement -> kept OFFLINE", nm, tostring(vis), why)
+		return false
+	end
+
+	data.visual_name = repl
+	local oks = pcall(utils_stpk.set_stalker_data, data, se)
+	local ok2, d2 = pcall(utils_stpk.get_stalker_data, se)
+	if oks and ok2 and type(d2) == "table" and d2.visual_name == repl then
+		checked[id] = { nm, true }
+		say("NPC %s: visual %s -> %s (%s)", nm, tostring(vis), repl, why)
+		return true
+	end
+	checked[id] = { nm, false }
+	say("NPC %s: could not replace broken visual %s -> kept OFFLINE", nm, tostring(vis))
+	return false
+end
+
+local visual_installed = false
+local function install_visual_guard()
+	if visual_installed or not CFG.visual_guard then return end
+	local cls = se_stalker and se_stalker.se_stalker
+	if not cls then return end
+	local orig = cls.can_switch_online
+	if type(orig) ~= "function" then return end
+	cls.can_switch_online = function(self, ...)
+		local ok, pass = pcall(ensure_visual, self)
+		if ok and pass == false then return false end
+		return orig(self, ...)
+	end
+	visual_installed = true
+	say("visual guard installed")
+end
+
+-- второй рубеж: NPC только что создан в скваде (ещё оффлайн) -> чиним сразу
+local function on_npc_creation(squad, se_obj, spawn_smart)
+	if not CFG.visual_guard or not se_obj then return end
+	-- v1.1-patch:stalker_only
+	if CFG.only_stalkers ~= false and not is_stalker_se(se_obj) then return end
+	pcall(ensure_visual, se_obj)
+end
+
+----------------------------------------------------------------------------------------------------
+-- общие помощники для FIX 2-4
+----------------------------------------------------------------------------------------------------
+local function has(i) return has_alife_info(i) end
+
+local function fx(name, ...)
+	local f = xr_effects and xr_effects[name]
+	if type(f) ~= "function" then return end
+	local ok, err = pcall(f, ...)
+	if not ok then say("xr_effects.%s failed: %s", name, tostring(err)) end
+end
+
+local function snd(name)  fx("play_sound_on_actor", nil, nil, { name }) end
+local function kill_squad(story_id)  fx("kill_squad", nil, nil, { story_id }) end
+local function remove_squad(story_id)  fx("remove_special_task_squad", nil, nil, { story_id }) end
+
+-- «один раз за прохождение» через pstor игрока (сохраняется вместе с сейвом)
+local function once(key)
+	if not db.actor then return false end
+	if load_var(db.actor, key, false) then return false end
+	save_var(db.actor, key, true)
+	return true
+end
+
+----------------------------------------------------------------------------------------------------
+-- FIX 4. DOOM-задания: свой таймер у каждого задания + сброс too_late при выдаче
+----------------------------------------------------------------------------------------------------
+local DOOM = {
+	lttz_ms_protect_miracle_machine = { emission = false, kill = false },
+	lttz_ms_protect_brain_scorcher  = { emission = false, kill = false },
+	lttz_ms_decisive_blow           = { emission = true,  kill = true  },
+	lttz_ms_endgame                 = { emission = true,  kill = true  },
+}
+
+local function doom_key(task_id) return "lttz_ms_fix_doom_" .. task_id end
+
+local function arm_doom(task_id, force)
+	if not db.actor then return end
+	local k = doom_key(task_id)
+	if not force and load_ctime(db.actor, k) then return end
+	local now = game.get_game_time()
+	save_ctime(db.actor, k, now)
+	save_ctime(db.actor, "impending_doom_timer", now)   -- для совместимости с ltx/диалогами
+	if has_alife_info("too_late") then disable_info("too_late") end
+	say("doom timer armed for %s", task_id)
+end
+
+local function h_doom(tsk, task_id)
+	local cfg = DOOM[task_id]
+	local task_ini = task_manager and task_manager.task_ini
+	local p = task_ini and parse_list(task_ini, task_id, "status_functor_params")
+	if not (p and p[1]) then
+		say("status_functor_params missing for %s", task_id)
+		return
+	end
+	local limit = tonumber(p[1])
+	if not limit then return end
+
+	arm_doom(task_id, false)
+	local t0 = load_ctime(db.actor, doom_key(task_id))
+
+	if not has_alife_info("too_late") then
+		local elapsed = t0 and game.get_game_time():diffSec(t0) or 0
+		if elapsed <= limit then
+			tsk.stage = 0
+		else
+			tsk.stage = 1
+			if cfg.emission then
+				snd("blowout_impact_02")
+				fx("premature_emission")
+			end
+			give_info("too_late")
+		end
+	else
+		tsk.stage = 2
+		if cfg.kill then
+			fx("kill_actor")
+			kill_squad("stalker_stitch")
+			kill_squad("stalker_rogue")
+		end
+	end
+end
+
+----------------------------------------------------------------------------------------------------
+-- FIX 2. lttz_ms_choice
+----------------------------------------------------------------------------------------------------
+local function h_choice(tsk, task_id)
+	local deny  = has("stalker_stitch_mortal_sin_deny_the_wish")
+	local wish  = has("stalker_stitch_mortal_sin_wishful_thinking")
+	local made  = has("actor_made_wish")
+	local done  = has("lttz_ms_choice_complete")
+
+	if done then
+		tsk.stage = 3
+	elseif deny then
+		tsk.stage = 2
+		remove_squad("stalker_stitch")
+		remove_squad("stalker_rogue")
+		give_info("deny_the_wish")
+		give_info("lttz_ms_choice_complete")
+	elseif wish and made then
+		tsk.stage = 2
+		remove_squad("stalker_stitch")
+		remove_squad("stalker_rogue")
+		give_info("lttz_ms_choice_complete")
+	elseif wish then
+		tsk.stage = 1
+		if not has("wishful_thinking") then give_info("wishful_thinking") end
+	else
+		tsk.stage = 0
+	end
+end
+
+----------------------------------------------------------------------------------------------------
+-- FIX 3. lttz_ms_hospital_assault
+----------------------------------------------------------------------------------------------------
+local psi_next = 0
+
+local function h_hospital(tsk, task_id)
+	local g = has
+	if not g("kat_greh_garrison_squad_dead") then
+		tsk.stage = 0
+	elseif not g("kat_greh_sabaoth_call") then
+		tsk.stage = 1
+		snd("monolith_call_1")
+		give_info("kat_greh_sabaoth_call")
+	elseif not g("kat_greh_sabaoth_psi") then
+		tsk.stage = 2
+	elseif not g("kat_greh_sabaoth_psi_attack") then
+		tsk.stage = 3
+		snd("sabaoth_psi")
+		level.add_pp_effector("psi.ppe", 15000, false)
+		level.add_cam_effector("camera_effects\\fatigue.anm", 15000, false, "")
+		give_info("kat_greh_sabaoth_psi_attack")
+	elseif g("kat_greh_sabaoth_psi_end") and not g("kat_greh_sabaoth_mortal_sin") then
+		tsk.stage = 5
+	elseif g("kat_greh_sabaoth_psi_conversion") and not g("kat_greh_sabaoth_mortal_sin") then
+		tsk.stage = 7
+		if once("lttz_ms_fix_hospital_conv") then
+			fx("drx_sl_change_factions", nil, nil, { "zombied" })
+			snd("gimlet_teleport")
+			remove_squad("greh_sabaoth")
+		end
+	elseif g("kat_greh_sabaoth_psi_death") and not g("kat_greh_sabaoth_mortal_sin") then
+		tsk.stage = 7
+		if once("lttz_ms_fix_hospital_death") then
+			fx("kill_actor")
+			kill_squad("stalker_rogue")
+		end
+	elseif g("kat_greh_sabaoth_mortal_sin") and not g("lttz_ms_hospital_assault_task_done") then
+		tsk.stage = 6
+	elseif g("lttz_ms_hospital_assault_task_done") then
+		tsk.stage = 7
+	elseif not g("kat_greh_sabaoth_psi_end") then
+		-- psi_attack идёт, исход ещё не выбран: поддерживаем эффект, но не чаще раза в 14 с
+		-- (раньше add_pp_effector перезапускался на каждый опрос)
+		tsk.stage = 4
+		local tg = time_global()
+		if tg >= psi_next then
+			psi_next = tg + 14000
+			level.add_pp_effector("psi.ppe", 15000, false)
+		end
+	end
+end
+
+----------------------------------------------------------------------------------------------------
+-- lttz_ms_contact_lost  (спавн сквадов через защищённый create_squad - см. FIX 5)
+----------------------------------------------------------------------------------------------------
+local function h_contact_lost(tsk, task_id)
+	if not has("lim_stalker_scout_dead") then
+		tsk.stage = 0
+	elseif not has("lim_bloodsucker_ambush_squad_spawn") then
+		tsk.stage = 1
+		snd("bloodsucker_script_attack_0")
+		fx("create_squad", nil, nil, { "lim_bloodsucker_ambush_squad", "lim_smart_terrain_8" })
+		give_info("lim_bloodsucker_ambush_squad_spawn")
+	elseif has("lim_bloodsucker_ambush_squad_dead") and not has("lim_greh_patrol_squad_spawn") then
+		tsk.stage = 2
+		fx("create_squad", nil, nil, { "lim_greh_patrol_squad", "lim_smart_terrain_7" })
+		give_info("lim_greh_patrol_squad_spawn")
+	elseif has("lim_greh_patrol_squad_spawn") then
+		tsk.stage = 3
+	end
+end
+
+----------------------------------------------------------------------------------------------------
+-- установка обёртки над task_status_functor.special_steps_for_lostzone_tasks
+----------------------------------------------------------------------------------------------------
+local HANDLERS = {
+	lttz_ms_choice                  = h_choice,
+	lttz_ms_hospital_assault        = h_hospital,
+	lttz_ms_contact_lost            = h_contact_lost,
+	lttz_ms_protect_miracle_machine = h_doom,
+	lttz_ms_protect_brain_scorcher  = h_doom,
+	lttz_ms_decisive_blow           = h_doom,
+	lttz_ms_endgame                 = h_doom,
+}
+
+local orig_functor = nil
+local functor_wrapper = nil
+local warned = {}
+
+local function install_functor()
+	if not CFG.logic_fixes then return end
+	if not task_status_functor then return end
+	if task_status_functor.lttz_ms_inplace_patched then return end   -- логика уже вшита в сам файл
+	if functor_wrapper then return end   -- один раз (повторная обёртка поверх чужой могла бы зациклиться)
+	local cur = task_status_functor.special_steps_for_lostzone_tasks
+	if type(cur) ~= "function" then return end
+	orig_functor = cur
+	functor_wrapper = function(tsk, task_id)
+		if not db.actor then return end
+		local h = HANDLERS[task_id]
+		if h then
+			local ok, err = pcall(h, tsk, task_id)
+			if not ok and not warned[task_id] then
+				warned[task_id] = true
+				say("handler for %s failed: %s", task_id, tostring(err))
+			end
+			return
+		end
+		return orig_functor(tsk, task_id)
+	end
+	task_status_functor.special_steps_for_lostzone_tasks = functor_wrapper
+	say("task status functor wrapped (choice / hospital / contact_lost / 4 doom tasks)")
+end
+
+local give_installed = false
+local function install_give_task_hook()
+	if give_installed or not CFG.logic_fixes then return end
+	local cls = task_manager and task_manager.CRandomTask
+	if not cls then return end
+	local orig = cls.give_task
+	if type(orig) ~= "function" then return end
+	cls.give_task = function(self, task_id, ...)
+		if DOOM[task_id] and not (self.task_info and self.task_info[task_id]) then
+			pcall(arm_doom, task_id, true)
+		end
+		return orig(self, task_id, ...)
+	end
+	give_installed = true
+	say("give_task hook installed (doom timers reset on task start)")
+end
+
+----------------------------------------------------------------------------------------------------
+-- FIX 5 + FIX 6: xr_effects
+----------------------------------------------------------------------------------------------------
+local effects_installed = false
+
+local function weather_fx_exists(name)
+	local ok, r = pcall(function() return getFS():exist("$game_weather_effects$", name .. ".ltx") end)
+	return ok and r ~= nil and r ~= false
+end
+
+local function install_effects()
+	if effects_installed or not xr_effects then return end
+
+	if CFG.safe_squads then
+		local orig_cs = xr_effects.create_squad
+		if type(orig_cs) == "function" then
+			xr_effects.create_squad = function(actor, obj, p)
+				local sid, sname = p and p[1], p and p[2]
+				if sid and sname then
+					local board = SIMBOARD
+					local smart = board and board.smarts_by_names and board.smarts_by_names[sname]
+					if not smart then
+						say("create_squad(%s): smart '%s' not found - squad NOT created (would crash)", tostring(sid), tostring(sname))
+						return
+					end
+					if ini_sys and not ini_sys:section_exist(sid) then
+						say("create_squad: squad section '%s' not found - skipped", tostring(sid))
+						return
+					end
+				end
+				return orig_cs(actor, obj, p)
+			end
+		end
+	end
+
+	if CFG.safe_emission then
+		xr_effects.premature_emission = function(actor, npc)
+			local fxn = "fx_surge_day_3_stancia"
+			-- проверяем, что проверка файлов вообще работает: эталонный эффект из surge_manager обязан существовать
+			if weather_fx_exists("fx_blowout_day") and not weather_fx_exists(fxn) then
+				fxn = weather_fx_exists("fx_surge_day_3") and "fx_surge_day_3" or nil
+				say("weather fx fx_surge_day_3_stancia not found -> using %s", tostring(fxn))
+			end
+			if fxn then pcall(level.set_weather_fx, fxn) end
+			pcall(xr_effects.aes_earthshake, npc)
+		end
+	end
+
+	effects_installed = true
+end
+
+----------------------------------------------------------------------------------------------------
+-- FIX 7. «Призраки Рыжего леса» (задание lttz_ms_red_forest_attackers, выдаёт Лесник)
+-- v1.2-patch:rf_guard BEGIN
+--
+-- Симптом: отряд red_forest_greh_squad (спавнится в red_smart_terrain_6_3 через on_init задания)
+--          «то есть, то нет»: уходит от аномального поля, гибнет от мутантов / аномалий / чужих NPC
+--          ещё до прихода игрока, либо вообще не выходит в онлайн -> КПК командира не достать,
+--          условие complete  {+red_forest_greh_squad_dead =actor_has_item(attackers_pda)}  невыполнимо.
+--
+-- Что делает хранитель (раз в CFG.rf_tick_ms, только пока задание активно и КПК ещё не у игрока):
+--   [A] отряда нет и он не помечен погибшим        -> создаётся заново (xr_effects.create_squad)
+--   [B] отряд офлайн и ушёл дальше CFG.rf_leash_dist от точки / на другую локацию
+--                                                  -> телепортируется обратно на smart-terrain
+--   [C] отряд офлайн и его член «заперт» визуал-гвардом (FIX 1: kept OFFLINE) -> член убирается из
+--       отряда, иначе весь отряд навсегда остаётся офлайн («его нет, когда я играю»)
+--   [D] отряд целиком перебит НЕ игроком (мутанты, аномалии, другие сталкеры, оффлайн-бой)
+--                                                  -> метка «погиб» снимается, старый КПК удаляется,
+--                                                     отряд создаётся заново (не более CFG.rf_max_respawns раз)
+--   [E] отряд погиб, а КПК пропал вместе с трупом  -> КПК создаётся заново (в трупе командира,
+--                                                     иначе на его последней позиции, иначе в smart-terrain)
+--   [F] лимит пересозданий исчерпан                -> задание не блокируем: ставим метку «погиб» + выдаём КПК (E)
+--
+-- Всё хранится в pstor игрока (переживает сохранения), ничего в конфигах менять не нужно.
+----------------------------------------------------------------------------------------------------
+local rf_register
+
+do
+	local RF = {
+		task        = "lttz_ms_red_forest_attackers",
+		squad_sect  = "red_forest_greh_squad",
+		squad_story = "red_forest_greh_squad",
+		smart       = "red_smart_terrain_6_3",
+		dead_info   = "red_forest_greh_squad_dead",
+		done_info   = "forest_haunters_done",
+		pda         = "attackers_pda",
+		leader_sect = "greh_squad_leader",
+	}
+
+	local K_RESPAWNS   = "lttz_ms_rf_respawns"     -- сколько раз отряд пересоздавался
+	local K_ACTORKILL  = "lttz_ms_rf_actor_kill"   -- хотя бы одного члена убил игрок (или рядом с игроком)
+	local K_LEADER     = "lttz_ms_rf_leader"       -- id сервер-объекта командира
+	local K_LASTPOS    = "lttz_ms_rf_lastpos"      -- "x:y:z:lvid:gvid" последней позиции командира
+	local K_PDA_SPAWNS = "lttz_ms_rf_pda_spawns"   -- сколько раз выдавался КПК повторно
+
+	local function pv(key, def)
+		if not db.actor then return def end
+		local ok, v = pcall(load_var, db.actor, key, def)
+		if ok and v ~= nil then return v end
+		return def
+	end
+
+	local function ps(key, val)
+		if db.actor then pcall(save_var, db.actor, key, val) end
+	end
+
+	local function rcfg(name, def)
+		local v = CFG[name]
+		if v == nil then return def end
+		return v
+	end
+
+	local function task_active()
+		local okm, tm = pcall(task_manager.get_task_manager)
+		if not okm or not tm or not tm.task_info then return false end
+		return tm.task_info[RF.task] ~= nil
+	end
+
+	local function get_smart()
+		local b = SIMBOARD
+		return b and b.smarts_by_names and b.smarts_by_names[RF.smart] or nil
+	end
+
+	local function same_level(a, b)
+		local ok, r = pcall(function()
+			local gg = game_graph()
+			return gg:vertex(a.m_game_vertex_id):level_id() == gg:vertex(b.m_game_vertex_id):level_id()
+		end)
+		return ok and r == true
+	end
+
+	-- расстояние игрок <-> серверный объект (math.huge, если на другой локации)
+	local function actor_dist(se)
+		if not se then return math.huge end
+		local ok, d = pcall(function()
+			local sim = alife()
+			local sa = sim and sim:actor()
+			if not sa or not same_level(sa, se) then return math.huge end
+			return sa.position:distance_to(se.position)
+		end)
+		if ok and d then return d end
+		return math.huge
+	end
+
+	local function parse_lastpos()
+		local s = pv(K_LASTPOS, nil)
+		if type(s) ~= "string" then return nil end
+		local x, y, z, lv, gv = s:match("^(-?[%d%.]+):(-?[%d%.]+):(-?[%d%.]+):(%d+):(%d+)$")
+		if not x then return nil end
+		return vector():set(tonumber(x), tonumber(y), tonumber(z)), tonumber(lv), tonumber(gv)
+	end
+
+	-- запоминаем командира и его позицию, пока отряд жив
+	local function remember_leader(squad)
+		local ok = pcall(function()
+			for k in squad:squad_members() do
+				local se = alife_object(k.id)
+				if se and se:section_name() == RF.leader_sect then
+					if pv(K_LEADER, -1) ~= se.id then ps(K_LEADER, se.id) end
+					ps(K_LASTPOS, string.format("%.2f:%.2f:%.2f:%d:%d",
+						se.position.x, se.position.y, se.position.z, se.m_level_vertex_id, se.m_game_vertex_id))
+					return
+				end
+			end
+		end)
+		return ok
+	end
+
+	local function pda_se()
+		local ok, se = pcall(get_story_se_object, RF.pda)
+		if ok and se then return se end
+		return nil
+	end
+
+	-- защита от «размножения» отрядов: пауза между попытками + аварийный стоп, если story_id не регистрируется
+	local next_spawn   = 0
+	local spawn_broken = false
+
+	local function can_spawn()
+		return (not spawn_broken) and time_global() >= next_spawn
+	end
+
+	local function spawn_squad(smart, why)
+		if not smart or not can_spawn() then return false end
+		local fn = xr_effects and xr_effects.create_squad
+		if type(fn) ~= "function" then return false end
+		next_spawn = time_global() + 20000
+		local ok, err = pcall(fn, db.actor, nil, { RF.squad_sect, RF.smart })
+		if not ok then
+			say("RF guard: create_squad failed: %s", tostring(err))
+			return false
+		end
+		local sq = get_story_squad(RF.squad_story)
+		if sq then
+			say("RF guard: squad %s (re)created at %s (%s)", RF.squad_sect, RF.smart, why or "?")
+			return true
+		end
+		-- отряд создан, но по story_id не находится: дальше не спавним, иначе получим дубликаты
+		spawn_broken = true
+		say("RF guard: create_squad done but squad is not registered by story_id - further respawns DISABLED for this session (%s)", why or "?")
+		return false
+	end
+
+	-- КПК потерян вместе с трупом -> создаём заново
+	local function rescue_pda(smart)
+		if not rcfg("rf_pda_rescue", true) then return false end
+		if db.actor:object(RF.pda) then return true end
+		if pda_se() then return true end
+		local n = pv(K_PDA_SPAWNS, 0)
+		if n >= 3 then return false end
+
+		local owner
+		local lid = pv(K_LEADER, -1)
+		local se_l = (type(lid) == "number" and lid >= 0) and alife_object(lid) or nil
+		if se_l and se_l.id then
+			owner = se_l
+		else
+			local pos, lv, gv = parse_lastpos()
+			if pos then
+				owner = { pos, lv, gv }
+			elseif smart then
+				owner = { smart.position, smart.m_level_vertex_id, smart.m_game_vertex_id }
+			end
+		end
+		if not owner then return false end
+
+		local ok, se = pcall(alife_create_item, RF.pda, owner)
+		if not ok then
+			say("RF guard: alife_create_item(%s) failed: %s", RF.pda, tostring(se))
+			return false
+		end
+		ps(K_PDA_SPAWNS, n + 1)
+		say("RF guard: %s was lost with the corpse -> recreated (%s)", RF.pda, se_l and "on leader corpse" or "on ground")
+		return true
+	end
+
+	-- убрать «запертых» гвардом визуала членов отряда (иначе весь отряд не выйдет в онлайн)
+	local function unblock_members(squad)
+		local ids = {}
+		pcall(function()
+			for k in squad:squad_members() do
+				local st = checked[k.id]
+				if st and st[2] == false then ids[#ids + 1] = k.id end
+			end
+		end)
+		for i = 1, #ids do
+			local se = alife_object(ids[i])
+			if se and se:section_name() ~= RF.leader_sect then
+				local ok = pcall(function() squad:remove_npc(ids[i], true) end)
+				say("RF guard: member %s was kept OFFLINE by visual guard -> removed from squad (%s)", tostring(ids[i]), ok and "ok" or "failed")
+			else
+				say("RF guard: squad LEADER is kept OFFLINE by visual guard - squad cannot go online (check FALLBACKS)")
+			end
+		end
+	end
+
+	-- вернуть ушедший офлайн-отряд на точку
+	local function leash(squad, smart)
+		if squad.online then return end
+		local far = false
+		if not same_level(squad, smart) then
+			far = true
+		else
+			local ok, d = pcall(function() return squad.position:distance_to(smart.position) end)
+			far = ok and d and d > rcfg("rf_leash_dist", 120)
+		end
+		if not far then return end
+		-- не телепортируем на глазах у игрока
+		if actor_dist(smart) < 60 then return end
+		local ok = pcall(TeleportSquad, squad, smart.position, smart.m_level_vertex_id, smart.m_game_vertex_id)
+		say("RF guard: squad left %s -> teleported back (%s)", RF.smart, ok and "ok" or "failed")
+	end
+
+	-- кто убил члена отряда
+	local function on_squad_npc_death(squad, se_npc, se_killer)
+		if not CFG.rf_guard or not squad or not db.actor then return end
+		local ok, sect = pcall(function() return squad:section_name() end)
+		if not ok or sect ~= RF.squad_sect then return end
+		local legit = false
+		local aid = AC_ID or 0
+		if se_killer and se_killer.id == aid then
+			legit = true
+		elseif se_killer and se_killer.group_id and axr_companions and axr_companions.companion_squads
+			and axr_companions.companion_squads[se_killer.group_id] then
+			legit = true
+		elseif se_npc and actor_dist(se_npc) <= 100 then
+			legit = true       -- смерть на глазах у игрока считаем «честной»: он может осмотреть труп
+		end
+		if legit then ps(K_ACTORKILL, true) end
+	end
+
+	local next_tick = 0
+
+	local function rf_tick()
+		local tg = time_global()
+		if tg < next_tick then return end
+		next_tick = tg + rcfg("rf_tick_ms", 3000)
+
+		if not CFG.rf_guard or not db.actor then return end
+		if has(RF.done_info) then return end
+		if not task_active() then return end
+		if db.actor:object(RF.pda) then return end      -- всё хорошо, задание завершится само
+
+		local smart = get_smart()
+		if not smart then
+			say("RF guard: smart terrain %s not found on SIMBOARD", RF.smart)
+			return
+		end
+
+		local squad = get_story_squad(RF.squad_story)
+		local dead  = has(RF.dead_info)
+		local max_r = rcfg("rf_max_respawns", 5)
+		local resp  = pv(K_RESPAWNS, 0)
+
+		----------------------------------------------------------------- отряд существует
+		if squad then
+			if dead then
+				disable_info(RF.dead_info)
+				say("RF guard: squad is alive but '%s' was set - flag cleared", RF.dead_info)
+			end
+			remember_leader(squad)
+			if rcfg("rf_leash", true) then pcall(leash, squad, smart) end
+			if rcfg("rf_unblock", true) and (not squad.online) and actor_dist(smart) < 150 then
+				pcall(unblock_members, squad)
+			end
+			return
+		end
+
+		----------------------------------------------------------------- отряда нет
+		if not dead then
+			if resp >= max_r then
+				-- [F] лимит исчерпан: не блокируем сюжет
+				if rcfg("rf_final_fallback", true) then
+					give_info(RF.dead_info)
+					say("RF guard: respawn limit (%s) reached -> squad marked as dead, PDA will be provided", max_r)
+				end
+				return
+			end
+			-- [A] отряд пропал / ещё не создавался
+			if not can_spawn() then return end
+			if spawn_squad(smart, "squad missing, try " .. tostring(resp + 1)) then
+				ps(K_RESPAWNS, resp + 1)
+				ps(K_ACTORKILL, false)
+			end
+			return
+		end
+
+		-- отряд помечен погибшим
+		local by_actor = pv(K_ACTORKILL, false) == true
+		local near     = actor_dist(smart) < 40
+
+		-- [D] перебит не игроком и игрока рядом нет -> даём шанс сыграть квест нормально
+		if (not by_actor) and (not near) and rcfg("rf_respawn_foreign", true) and resp < max_r and not spawn_broken then
+			if not can_spawn() then return end
+			local se_p = pda_se()
+			if se_p and se_p.parent_id ~= (AC_ID or 0) then
+				pcall(alife_release, se_p)
+			end
+			disable_info(RF.dead_info)
+			if spawn_squad(smart, "squad was killed by somebody else, try " .. tostring(resp + 1)) then
+				ps(K_RESPAWNS, resp + 1)
+				ps(K_ACTORKILL, false)
+				ps(K_PDA_SPAWNS, 0)
+			else
+				give_info(RF.dead_info)   -- не вышло: возвращаем метку, дальше сработает спасение КПК
+			end
+			return
+		end
+
+		-- [E] отряд мёртв (честно, либо лимит исчерпан) -> КПК обязан существовать
+		pcall(rescue_pda, smart)
+	end
+
+	-- после загрузки/старта ждём 8 с, пока заполнится реестр story-объектов
+	local function rf_on_first_update()
+		next_tick = time_global() + 8000
+	end
+
+	function rf_register()
+		RegisterScriptCallback("actor_on_first_update", rf_on_first_update)
+		RegisterScriptCallback("actor_on_update", rf_tick)
+		RegisterScriptCallback("squad_on_npc_death", on_squad_npc_death)
+		say("RF guard installed (lttz_ms_red_forest_attackers)")
+	end
+end
+-- v1.2-patch:rf_guard END
+----------------------------------------------------------------------------------------------------
+
+----------------------------------------------------------------------------------------------------
+local function install_all()
+	pcall(install_visual_guard)
+	pcall(install_functor)
+	pcall(install_give_task_hook)
+	pcall(install_effects)
+end
+
+local function on_first_update()
+	-- другие моды могли переопределить функции позже нас - проверяем ещё раз
+	install_all()
+end
+
+function on_game_start()
+	install_all()
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+	RegisterScriptCallback("squad_on_npc_creation", on_npc_creation)
+	if CFG.rf_guard then pcall(rf_register) end   -- v1.2-patch:register
+	pcall(printf, TAG .. "v1.2 loaded")
+end
