@@ -1,0 +1,536 @@
+--[[
+	lttz_ms_testkit.script   v1.0                                      (lttz_ms_testkit v1.0 / X-Ray Modding Dashboard)
+	-----------------------------------------------------------------------------------------------
+	ТЕСТ-НАБОР для сюжетной линии «Смертный грех» (Lost to the Zone: Mortal Sin), задания lttz_ms_*.
+	Положить в  gamedata/scripts/  (+ тексты в gamedata/configs/text/<язык>/st_lttz_ms_testkit.xml).
+	Ничего из файлов игры/мода не перезаписывается: всё подключается через on_game_start.
+	Совместим с lttz_ms_fixes.script (ничего не оборачивает и не подменяет).
+
+	Что делает:
+	[1] АВТОСТАРТ     При старте НОВОЙ игры сразу запускается линия «Смертный грех»:
+	                  выдаются инфопоршни mortal_sin / mortal_sin_<фракция> и стартовое задание
+	                  lttz_ms_start_<фракция> (как после диалога с лидером), без «Живой легенды».
+	[2] КЛАВИШИ       K - убить всех ЦЕЛЕВЫХ врагов рядом (только те отряды, которых игрок должен убить
+	                      по АКТИВНЫМ заданиям линии; союзников/пленных/Саваофа-«нейтрала» не трогает)
+	                  J - убить целевых врагов везде (в т.ч. оффлайн-отряды, на любом расстоянии)
+	                  H - показать прогресс линии
+	[3] ПРОГРЕСС      Сообщения в левом верхнем углу (новости КПК): «Пройдено: 30% (11/37)», шкала,
+	                  выполненный шаг и следующий шаг. Считается по инфопоршням сюжета (не ломает сейвы).
+
+	Клавиши, радиус, задержка и т.д. - в блоке CFG ниже.
+	-----------------------------------------------------------------------------------------------
+]]
+
+local lttz_ms_testkit_start
+do
+
+local TAG = "[lttz_ms_testkit] "
+
+local CFG = {
+	autostart         = true,  -- запускать линию при старте новой игры
+	only_new_game     = true,  -- только в НОВОЙ игре (false = запустить и в старом сейве, если линия ещё не начата)
+	start_delay_sec   = 6,  -- задержка автостарта после появления игрока, сек
+	force_faction     = "",  -- "" = по фракции игрока; dolg / killer / stalker / csky / freedom / ecolog
+	kill_radius       = 200,  -- радиус клавиши «убить рядом», м
+	kill_support      = false,  -- добивать и «поддержку» (штурмовые отряды Лиманска, оборона АЭС-2)
+	ignore_task_gate  = false,  -- true = убивать цели даже если соответствующее задание не активно
+	show_messages     = true,  -- сообщения в левом верхнем углу (новости КПК)
+	progress_popups   = true,  -- само показывать прогресс при выполнении шага
+	message_time_ms   = 7000,  -- время показа сообщения, мс
+	message_sound     = true,  -- звук КПК при сообщении
+	progress_poll_sec = 2,  -- как часто проверять прогресс, сек
+	key_kill_near     = "DIK_K",  -- клавиша: убить целевых врагов РЯДОМ
+	key_kill_all      = "DIK_NUMPAD9",  -- клавиша: убить целевых врагов ВЕЗДЕ
+	key_progress      = "DIK_H",  -- клавиша: показать прогресс
+	verbose           = true,  -- писать строки в лог (xray_*.log)
+}
+
+-- шаги прогресса (процент = выполненные / все). Текст шага: lttz_ms_tk_step_<номер> в st_lttz_ms_testkit.xml
+local STEPS = {
+	{ any = { { "mortal_sin_envoy_complete" } } },   -- 1: Meet the Sin envoy
+	{ any = { { "mortal_sin_red_forest" } } },   -- 2: Report to the leader: go to the Red Forest
+	{ any = { { "red_forester_mortal_sin" } } },   -- 3: Talk to the forester
+	{ any = { { "red_forest_greh_squad_dead" } } },   -- 4: Kill the Sin squad in the Red Forest
+	{ any = { { "forest_haunters_done" } } },   -- 5: Take the attackers' PDA
+	{ any = { { "stalker_stitch_mortal_sin" } } },   -- 6: Find Stitch
+	{ any = { { "stalker_stitch_mortal_sin_decoder" } } },   -- 7: Needle in a haystack: the decoder
+	{ any = { { "mortal_sin_report" } } },   -- 8: Report the decoder to the leader
+	{ any = { { "greh_ambush_squad_dead" } } },   -- 9: Destroy the Sin ambush
+	{ any = { { "mortal_sin_ambush" } } },   -- 10: Report the ambush
+	{ any = { { "psy_installation_defended" } } },   -- 11: Defend the psy installation (Yantar / Radar)
+	{ any = { { "stalker_rogue_mortal_sin" } } },   -- 12: Talk to Rogue: off to war
+	{ any = { { "greh_castigator_1_dead" } } },   -- 13: Urban warfare: kill Castigator 1
+	{ any = { { "greh_castigator_2_dead" } } },   -- 14: Urban warfare: kill Castigator 2
+	{ any = { { "greh_castigator_3_dead" } } },   -- 15: Urban warfare: kill Castigator 3
+	{ any = { { "stalker_rogue_mortal_sin_warfare" } } },   -- 16: Report the urban warfare to Rogue
+	{ any = { { "stalker_rogue_mortal_sin_interrogation" } } },   -- 17: Interrogate the Sin prisoner
+	{ any = { { "lim_bloodsucker_ambush_squad_dead" } } },   -- 18: Contact lost: bloodsucker ambush
+	{ any = { { "lim_greh_patrol_squad_dead" } } },   -- 19: Contact lost: Sin patrol
+	{ any = { { "stalker_rogue_mortal_sin_contact_lost" } } },   -- 20: Contact lost: report to Rogue
+	{ any = { { "lim_greh_outpost_squad_dead" } } },   -- 21: Destroy the Sin outpost
+	{ any = { { "stalker_rogue_mortal_sin_destruction" } } },   -- 22: Report the outpost to Rogue
+	{ any = { { "lim_greh_remnant_squad_dead" } } },   -- 23: Hospital assault: Sin remnants
+	{ any = { { "kat_greh_garrison_squad_dead" } } },   -- 24: Hospital assault: catacomb garrison
+	{ any = { { "kat_greh_sabaoth_mortal_sin" } } },   -- 25: Hospital assault: meet Sabaoth
+	{ any = { { "stalker_rogue_mortal_sin_assault" } } },   -- 26: Report the assault to Rogue
+	{ any = { { "aes2_greh_squad1_dead" } } },   -- 27: Heart of the Zone: first AES-2 squad
+	{ any = { { "aes2_greh_squad2_dead" } } },   -- 28: Heart of the Zone: second AES-2 squad
+	{ any = { { "stalker_stitch_mortal_sin_generators" } } },   -- 29: Heart of the Zone: talk to Stitch
+	{ any = { { "gen_greh_ultimate_squad_dead" } } },   -- 30: Decisive blow: kill the Sin elite
+	{ any = { { "gen_greh_sabaoth_mortal_sin_generators" } } },   -- 31: Confrontation: speak with Sabaoth
+	{ any = { { "greh_castigator_5_dead" } } },   -- 32: Endgame: kill Castigator 5
+	{ any = { { "greh_castigator_6_dead" } } },   -- 33: Endgame: kill Castigator 6
+	{ any = { { "mortal_sin_endgame" } } },   -- 34: Endgame: kill Sabaoth
+	{ any = { { "mortal_sin_choice" } } },   -- 35: Make the choice at the Monolith
+	{ any = { { "mortal_sin_zone_hero" } } },   -- 36: Hero of the Zone: return to the leader
+}
+
+-- ЦЕЛЕВЫЕ враги: story_id отрядов, которых игрок ДОЛЖЕН убить по активным заданиям линии
+local KILL_GROUPS = {
+	{ -- Рыжий лес: нападавшие
+		tasks  = { "lttz_ms_red_forest_attackers" },
+		squads = { "red_forest_greh_squad" },
+	},
+	{ -- Засада Греха (6 фракций)
+		tasks  = { "lttz_ms_ambush_dolg", "lttz_ms_ambush_killer", "lttz_ms_ambush_stalker", "lttz_ms_ambush_csky", "lttz_ms_ambush_freedom", "lttz_ms_ambush_ecolog" },
+		squads = { "greh_ambush_squad" },
+	},
+	{ -- Янтарь: чудо-машина
+		tasks  = { "lttz_ms_protect_miracle_machine" },
+		squads = { "yan_greh_miracle_squad_1", "yan_greh_miracle_squad_2", "yan_greh_miracle_squad_3" },
+	},
+	{ -- Радар: мозговыжигатель
+		tasks  = { "lttz_ms_protect_brain_scorcher" },
+		squads = { "rad_greh_scorcher_squad" },
+	},
+	{ -- Городские бои (6 фракций)
+		tasks  = { "lttz_ms_urban_warfare_dolg", "lttz_ms_urban_warfare_killer", "lttz_ms_urban_warfare_stalker", "lttz_ms_urban_warfare_csky", "lttz_ms_urban_warfare_freedom", "lttz_ms_urban_warfare_ecolog" },
+		squads = { "greh_castigator_1", "greh_castigator_2", "greh_castigator_3" }, support = { "lim_greh_assault_squad_1", "lim_greh_assault_squad_2", "lim_greh_assault_squad_3" },
+	},
+	{ -- Потеря связи
+		tasks  = { "lttz_ms_contact_lost" },
+		squads = { "lim_bloodsucker_ambush_squad", "lim_greh_patrol_squad" },
+	},
+	{ -- Место разрушения
+		tasks  = { "lttz_ms_destruction_site" },
+		squads = { "lim_greh_outpost_squad" },
+	},
+	{ -- Штурм госпиталя
+		tasks  = { "lttz_ms_hospital_assault" },
+		squads = { "lim_greh_remnant_squad", "kat_greh_garrison_squad" },
+	},
+	{ -- Сердце Зоны (ЧАЭС-2)
+		tasks  = { "lttz_ms_heart_zone" },
+		squads = { "aes2_greh_squad1", "aes2_greh_squad2" },
+	},
+	{ -- Решающий удар
+		tasks  = { "lttz_ms_decisive_blow" },
+		squads = { "gen_greh_ultimate_squad" },
+	},
+	{ -- Финал (Саракофаг)
+		tasks  = { "lttz_ms_endgame" },
+		squads = { "greh_castigator_5", "greh_castigator_6", "sar_greh_sabaoth" }, support = { "aes2_greh_defence_squad" },
+	},
+}
+
+local START_TASKS = {
+	dolg    = "lttz_ms_start_dolg",
+	killer  = "lttz_ms_start_killer",
+	stalker = "lttz_ms_start_stalker",
+	csky    = "lttz_ms_start_csky",
+	freedom = "lttz_ms_start_freedom",
+	ecolog  = "lttz_ms_start_ecolog",
+}
+
+-- что делать с «нестандартными» фракциями старта игрока
+local FACTION_ALIAS = {
+	merc     = "killer",
+	bandit   = "stalker",
+	renegade = "stalker",
+	military = "stalker",
+	army     = "stalker",
+	monolith = "stalker",
+	zombied  = "stalker",
+	clear_sky = "csky",
+	duty     = "dolg",
+	loner    = "stalker",
+}
+
+local INFO_STARTED  = "mortal_sin"                -- линия запущена (его же ставит диалог с лидером)
+local INFO_DONE     = "lttz_ms_testkit_started"   -- автостарт уже выполнялся в этом прохождении
+local INFO_FINAL    = "mortal_sin_zone_hero"      -- финал линии
+local INFO_CHOICE   = "mortal_sin_choice"
+local FAIL_INFOS    = { "stalker_rogue_dead", "stalker_stitch_dead", "too_late" }
+
+----------------------------------------------------------------------------------------------------
+-- утилиты
+----------------------------------------------------------------------------------------------------
+local function say(fmt, ...)
+	if not CFG.verbose then return end
+	local n = select("#", ...)
+	local args = { ... }
+	pcall(function() printf(TAG .. fmt, unpack(args, 1, n)) end)
+end
+
+local function L(id)
+	local ok, s = pcall(game.translate_string, id)
+	if ok and s then return s end
+	return id
+end
+
+local function has(info)
+	return has_alife_info(info)
+end
+
+local state = {}
+
+local function reset_state()
+	state = {
+		pending     = false,
+		t_start     = 0,
+		next_poll   = 0,
+		last_done   = nil,
+		done_map    = {},
+		fail_warned = false,
+	}
+end
+reset_state()
+
+local function news(text)
+	if not (db.actor and CFG.show_messages) then return end
+	local caption = L("lttz_ms_tk_caption")
+	local ok, err = pcall(function()
+		db.actor:give_game_news(caption, text, "ui_iconsTotal_grouping", 0, CFG.message_time_ms, 0)
+	end)
+	if not ok then say("give_game_news failed: %s", tostring(err)) end
+	if CFG.message_sound then
+		pcall(function() xr_sound.set_sound_play(AC_ID, "pda_tips") end)
+	end
+end
+
+----------------------------------------------------------------------------------------------------
+-- ПРОГРЕСС
+----------------------------------------------------------------------------------------------------
+local function step_done(step)
+	local groups = step.any
+	for g = 1, #groups do
+		local grp = groups[g]
+		local ok = true
+		for i = 1, #grp do
+			if not has(grp[i]) then ok = false break end
+		end
+		if ok then return true end
+	end
+	return false
+end
+
+-- возвращает: выполнено, всего, процент, номер первого невыполненного шага
+local function calc_progress()
+	local total = #STEPS
+	local done, nxt = 0, nil
+	for i = 1, total do
+		if step_done(STEPS[i]) then
+			done = done + 1
+		elseif not nxt then
+			nxt = i
+		end
+	end
+	local pct = 0
+	if total > 0 then pct = math.floor(done * 100 / total) end
+	if has(INFO_FINAL) then done, pct, nxt = total, 100, nil end
+	return done, total, pct, nxt
+end
+
+local function make_bar(pct)
+	local n = math.floor(pct / 10)
+	if n < 0 then n = 0 elseif n > 10 then n = 10 end
+	return "[" .. string.rep("#", n) .. string.rep("-", 10 - n) .. "]"
+end
+
+local function step_label(i)
+	return L("lttz_ms_tk_step_" .. tostring(i))
+end
+
+local function show_progress(prefix)
+	local done, total, pct, nxt = calc_progress()
+	local lines = {}
+	if prefix and prefix ~= "" then lines[#lines + 1] = prefix end
+	lines[#lines + 1] = L("lttz_ms_tk_done") .. " " .. tostring(pct) .. "% (" .. tostring(done) .. "/" .. tostring(total) .. ")"
+	lines[#lines + 1] = make_bar(pct)
+	if nxt then
+		lines[#lines + 1] = L("lttz_ms_tk_next") .. " " .. step_label(nxt)
+	else
+		lines[#lines + 1] = L("lttz_ms_tk_finished")
+	end
+	news(table.concat(lines, "\n"))
+	say("progress %d%% (%d/%d)", pct, done, total)
+end
+
+local function remember_done()
+	local done = calc_progress()
+	state.last_done = done
+	for i = 1, #STEPS do state.done_map[i] = step_done(STEPS[i]) end
+end
+
+local function check_fail()
+	if state.fail_warned or has(INFO_CHOICE) then return end
+	for i = 1, #FAIL_INFOS do
+		if has(FAIL_INFOS[i]) then
+			state.fail_warned = true
+			news(L("lttz_ms_tk_warn_fail") .. " [" .. FAIL_INFOS[i] .. "]")
+			say("possible storyline failure: info %s", FAIL_INFOS[i])
+			return
+		end
+	end
+end
+
+local function poll_progress()
+	if not has(INFO_STARTED) then return end
+	if not CFG.progress_popups then return end
+	local done = calc_progress()
+	if state.last_done == nil then
+		remember_done()   -- после загрузки сейва - молча запоминаем текущее состояние
+		return
+	end
+	if done ~= state.last_done then
+		local names = {}
+		for i = 1, #STEPS do
+			local d = step_done(STEPS[i])
+			if d and not state.done_map[i] and #names < 2 then
+				names[#names + 1] = step_label(i)
+			end
+		end
+		local prefix
+		if done > state.last_done and #names > 0 then
+			prefix = L("lttz_ms_tk_step_done") .. " " .. table.concat(names, "; ")
+		end
+		remember_done()
+		show_progress(prefix)
+	end
+	check_fail()
+end
+
+----------------------------------------------------------------------------------------------------
+-- АВТОСТАРТ
+----------------------------------------------------------------------------------------------------
+local function faction_key()
+	if CFG.force_faction and CFG.force_faction ~= "" and START_TASKS[CFG.force_faction] then
+		return CFG.force_faction
+	end
+	local ok, comm = pcall(get_actor_true_community)
+	if not ok or not comm then comm = "stalker" end
+	comm = tostring(comm)
+	if comm:sub(1, 6) == "actor_" then comm = comm:sub(7) end
+	if START_TASKS[comm] then return comm end
+	if FACTION_ALIAS[comm] then return FACTION_ALIAS[comm] end
+	return "stalker"
+end
+
+local function do_autostart()
+	if has(INFO_DONE) then return end
+	if not db.actor then return end
+
+	local fac = faction_key()
+	local task_id = START_TASKS[fac]
+
+	give_info(INFO_STARTED)
+	give_info(INFO_STARTED .. "_" .. fac)
+	give_info(INFO_DONE)
+
+	local tm = task_manager.get_task_manager()
+	if tm.task_info[task_id] == nil then
+		local ok, err = pcall(function() tm:give_task(task_id) end)
+		if not ok then say("give_task(%s) failed: %s", task_id, tostring(err)) end
+	end
+
+	say("autostart: faction=%s task=%s", fac, task_id)
+	remember_done()
+	show_progress(L("lttz_ms_tk_started"))
+end
+
+----------------------------------------------------------------------------------------------------
+-- УБИЙСТВО ЦЕЛЕВЫХ ВРАГОВ
+----------------------------------------------------------------------------------------------------
+local function group_active(tasks)
+	if CFG.ignore_task_gate then return true end
+	local tm = task_manager.get_task_manager()
+	for i = 1, #tasks do
+		if tm.task_info[tasks[i]] ~= nil then return true end
+	end
+	return false
+end
+
+local function collect_targets()
+	local list, seen = {}, {}
+	local function add(sid)
+		if not seen[sid] then
+			seen[sid] = true
+			list[#list + 1] = sid
+		end
+	end
+	for g = 1, #KILL_GROUPS do
+		local grp = KILL_GROUPS[g]
+		if group_active(grp.tasks) then
+			for i = 1, #grp.squads do add(grp.squads[i]) end
+			if CFG.kill_support and grp.support then
+				for i = 1, #grp.support do add(grp.support[i]) end
+			end
+		end
+	end
+	return list
+end
+
+local function same_level(se)
+	local ok, r = pcall(function()
+		local gg = game_graph()
+		local a = alife():actor()
+		return gg:vertex(se.m_game_vertex_id):level_id() == gg:vertex(a.m_game_vertex_id):level_id()
+	end)
+	return ok and r
+end
+
+-- radius == nil -> без ограничения по расстоянию
+local function kill_squad_members(squad, radius)
+	local killed, far, far_d = 0, 0, 0
+	local apos = db.actor:position()
+	for m in squad:squad_members() do
+		local id = m.id
+		local st = db.storage[id]
+		local obj = st and st.object
+		if obj then
+			if obj:alive() then
+				if radius == nil or obj:position():distance_to(apos) <= radius then
+					local ok = pcall(function() obj:kill(db.actor) end)
+					if ok then killed = killed + 1 end
+				else
+					far = far + 1
+					local d = obj:position():distance_to(apos)
+					if d > far_d then far_d = d end
+				end
+			end
+		else
+			local se = alife_object(id)
+			if se and se:alive() then
+				if radius == nil or (same_level(se) and se.position:distance_to(apos) <= radius) then
+					local ok = pcall(function() se:kill() end)
+					if ok then killed = killed + 1 end
+				else
+					far = far + 1
+					local ok, d = pcall(function() return se.position:distance_to(apos) end)
+					if ok and d > far_d then far_d = d end
+				end
+			end
+		end
+	end
+	return killed, far, far_d
+end
+
+local function kill_targets(radius)
+	if not db.actor or not db.actor:alive() then return end
+	local targets = collect_targets()
+	if #targets == 0 then
+		news(L("lttz_ms_tk_no_tasks"))
+		return
+	end
+
+	local total_killed, total_far, found = 0, 0, 0
+	local far_names = {}
+	for i = 1, #targets do
+		local sid = targets[i]
+		local squad = get_story_squad(sid)
+		if squad then
+			found = found + 1
+			local k, f, fd = kill_squad_members(squad, radius)
+			total_killed = total_killed + k
+			total_far = total_far + f
+			if f > 0 and #far_names < 3 then
+				far_names[#far_names + 1] = sid .. " ~" .. tostring(math.floor(fd)) .. "m"
+			end
+		end
+	end
+
+	local lines = {}
+	if total_killed > 0 then
+		lines[#lines + 1] = L("lttz_ms_tk_killed") .. " " .. tostring(total_killed)
+	else
+		lines[#lines + 1] = L("lttz_ms_tk_nobody")
+	end
+	if total_far > 0 and radius then
+		lines[#lines + 1] = L("lttz_ms_tk_far") .. " " .. tostring(total_far) .. " (" .. table.concat(far_names, ", ") .. ")"
+		lines[#lines + 1] = L("lttz_ms_tk_hint_all")
+	end
+	if found == 0 then
+		lines[#lines + 1] = L("lttz_ms_tk_not_spawned")
+	end
+	news(table.concat(lines, "\n"))
+	say("kill: radius=%s killed=%d far=%d squads_found=%d/%d", tostring(radius), total_killed, total_far, found, #targets)
+end
+
+----------------------------------------------------------------------------------------------------
+-- КОЛБЭКИ
+----------------------------------------------------------------------------------------------------
+local K_NEAR, K_ALL, K_PROG
+
+local function on_first_update()
+	reset_state()
+	if not CFG.autostart then return end
+	if level.name() == "fake_start" then return end
+	if has(INFO_DONE) then return end
+	-- «новая игра»: стартовое снаряжение ещё не выдавалось (itms_manager ставит start_equippment_handled через ~4 c)
+	local is_new = not has("start_equippment_handled")
+	if is_new or not CFG.only_new_game then
+		state.pending = true
+		state.t_start = time_global() + CFG.start_delay_sec * 1000
+		say("autostart scheduled in %d s (new_game=%s)", CFG.start_delay_sec, tostring(is_new))
+	end
+end
+
+local function on_update()
+	if not db.actor then return end
+	local tg = time_global()
+	if state.pending and tg >= state.t_start then
+		state.pending = false
+		local ok, err = pcall(do_autostart)
+		if not ok then say("autostart failed: %s", tostring(err)) end
+	end
+	if tg >= state.next_poll then
+		state.next_poll = tg + CFG.progress_poll_sec * 1000
+		local ok, err = pcall(poll_progress)
+		if not ok then say("poll_progress failed: %s", tostring(err)) end
+	end
+end
+
+local function on_key_press(key)
+	if not db.actor then return end
+	if key == K_NEAR then
+		local ok, err = pcall(kill_targets, CFG.kill_radius)
+		if not ok then say("kill_targets failed: %s", tostring(err)) end
+	elseif key == K_ALL then
+		local ok, err = pcall(kill_targets, nil)
+		if not ok then say("kill_targets(all) failed: %s", tostring(err)) end
+	elseif key == K_PROG then
+		local ok, err = pcall(show_progress, nil)
+		if not ok then say("show_progress failed: %s", tostring(err)) end
+	end
+end
+
+local function on_net_destroy()
+	reset_state()
+end
+
+lttz_ms_testkit_start = function()
+	K_NEAR = DIK_keys[CFG.key_kill_near]
+	K_ALL  = DIK_keys[CFG.key_kill_all]
+	K_PROG = DIK_keys[CFG.key_progress]
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+	RegisterScriptCallback("actor_on_update", on_update)
+	RegisterScriptCallback("actor_on_net_destroy", on_net_destroy)
+	RegisterScriptCallback("on_key_press", on_key_press)
+	say("v1.0 loaded (kill=%s all=%s progress=%s)", tostring(CFG.key_kill_near), tostring(CFG.key_kill_all), tostring(CFG.key_progress))
+end
+
+end
+
+function on_game_start()
+	lttz_ms_testkit_start()
+end
