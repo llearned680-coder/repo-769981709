@@ -1,0 +1,549 @@
+--[[
+	lttz_ms_fixes.script   v1.0
+	-----------------------------------------------------------------------------------------------
+	ИСПРАВЛЕНИЯ сюжетной линии «Смертный грех» (задания lttz_ms_*).
+	Это НЕ диагностика: скрипт ничего не спавнит, не телепортирует и не пишет отчётов.
+	Положить в  gamedata/scripts/  (файлы игры/мода НЕ перезаписываются, всё ставится через on_game_start).
+
+	Что исправляется (найдено по отчёту lttz_ms_diag_report.txt):
+
+	[FIX 1] ВЫЛЕТ (native) CStepManager::reload  - Красный лес / Лиманск и везде, где спавнится профиль sim_default_greh_1
+	        Причина: модель actors\stalker_greh\stalker_greh_1a_face_05.ogf имеет корневой тип 10 (SKELETON_RIGID),
+	        а для сталкера нужен 3 (SKELETON_ANIM) -> движок получает NULL IKinematicsAnimated -> вылет без лога.
+	        Лечение: перед выходом NPC в онлайн (se_stalker:can_switch_online) и при создании NPC в скваде
+	        визуал подменяется на рабочий. Дополнительно (generic_ogf) читается заголовок .ogf любого визуала
+	        и любая модель с корневым типом != 3 подменяется так же.
+	        НАСТОЯЩЕЕ лечение - заменить сам .ogf (см. README), этот скрипт - страховка.
+
+	[FIX 2] lttz_ms_choice: ветка 'wishful_thinking' перекрывала 'actor_made_wish' -> стадия 2 никогда не наступала
+	[FIX 3] lttz_ms_hospital_assault: ветки conversion/death выполняли эффекты на КАЖДЫЙ опрос задания
+	        (смена фракции + новость + звук + remove_squad / kill_actor каждую секунду) -> теперь один раз
+	[FIX 4] 4 doom-задания (machine / scorcher / decisive_blow / endgame) делят ОДИН таймер и ОДИН флаг too_late.
+	        Если первое «сгорело», следующее (в т.ч. убивающее игрока) стартовало уже в стадии 2.
+	        Теперь у каждого задания свой таймер, а таймер/флаг сбрасываются в момент выдачи задания.
+	[FIX 5] xr_effects.create_squad: при отсутствии smart-terrain не вылетаем в nil-индексацию (lim_smart_terrain_7/8)
+	[FIX 6] xr_effects.premature_emission: если погодного эффекта fx_surge_day_3_stancia нет - используется fx_surge_day_3
+	        (level.set_weather_fx с неизвестным именем = R_ASSERT = вылет)
+	-----------------------------------------------------------------------------------------------
+]]
+
+local TAG = "[lttz_ms_fixes] "
+
+-- ВКЛ/ВЫКЛ отдельных исправлений
+local CFG = {
+	visual_guard  = true,   -- FIX 1
+	generic_ogf   = true,   -- FIX 1: проверять тип корня .ogf у ЛЮБОГО визуала NPC (не только известного списка)
+	logic_fixes   = true,   -- FIX 2, 3, 4
+	safe_squads   = true,   -- FIX 5
+	safe_emission = true,   -- FIX 6
+	verbose       = true,   -- короткие строки в лог (одна строка на применённый фикс)
+}
+
+local function say(fmt, ...)
+	if not CFG.verbose then return end
+	local n = select("#", ...)
+	local args = { ... }
+	pcall(function() printf(TAG .. fmt, unpack(args, 1, n)) end)
+end
+
+----------------------------------------------------------------------------------------------------
+-- FIX 1. ЗАЩИТА ОТ СЛОМАННОЙ МОДЕЛИ NPC
+----------------------------------------------------------------------------------------------------
+-- заведомо сломанные визуалы; замены берутся из FALLBACKS (первый рабочий)
+-- (все замены уже спавнились онлайн в вашей сборке без вылета - см. lttz_ms_diag_crumbs.txt)
+local FALLBACKS = {
+	"actors\\stalker_greh\\stalker_greh_1a_face_02",
+	"actors\\stalker_greh\\stalker_greh_2c",
+	"actors\\stalker_greh\\stalker_greh_3b",
+	"actors\\stalker_neutral\\stalker_neutral2gmask1",
+}
+
+local KNOWN_BAD = {
+	["actors\\stalker_greh\\stalker_greh_1a_face_05"] = true,
+}
+
+-- эталонные модели для самопроверки чтения .ogf
+local REF_VISUALS = {
+	"actors\\stalker_hero_coc\\sviter_3",
+	"actors\\stalker_neutral\\stalker_neutral_1",
+	"actors\\stalker_bandit\\stalker_bandit_1",
+	"actors\\stalker_dolg\\stalker_dolg_1",
+}
+
+local function norm(v)
+	v = tostring(v or "")
+	v = v:gsub("/", "\\")
+	v = v:lower()
+	v = v:gsub("%.ogf$", "")
+	return v
+end
+
+local function fs_path(v)
+	v = tostring(v or "")
+	v = v:gsub("/", "\\")
+	if not v:lower():find("%.ogf$") then v = v .. ".ogf" end
+	return v
+end
+
+local ogf_cache = {}    -- [norm] = number (тип корня) | false (не удалось прочитать)
+
+-- тип корня .ogf: 3 = SKELETON_ANIM (нужен NPC), 10 = SKELETON_RIGID (вылет), nil = не удалось прочитать
+local function ogf_root_type(vis)
+	local key = norm(vis)
+	local c = ogf_cache[key]
+	if c ~= nil then return c or nil end
+	local res = false
+	local okfs, fs = pcall(getFS)
+	if okfs and fs then
+		local okr, r = pcall(function() return fs:r_open("$game_meshes$", fs_path(vis)) end)
+		if okr and r then
+			pcall(function()
+				if r:r_elapsed() >= 16 then
+					local cid = r:r_u32()
+					local csz = r:r_u32()
+					if cid == 1 then
+						local ver = r:r_u8()
+						local mt  = r:r_u8()
+						res = mt
+					end
+				end
+			end)
+			pcall(function() fs:r_close(r) end)
+		end
+	end
+	ogf_cache[key] = res
+	return res or nil
+end
+
+local ogf_ok = nil
+-- чтение заголовков считаем достоверным, только если эталонная модель прочиталась как тип 3
+local function ogf_reliable()
+	if ogf_ok ~= nil then return ogf_ok end
+	for i = 1, #REF_VISUALS do
+		local t = ogf_root_type(REF_VISUALS[i])
+		if t == 3 then ogf_ok = true return true end
+	end
+	ogf_ok = false
+	return false
+end
+
+local vis_verdict = {}   -- [norm] = false (ок) | строка (причина)
+
+local function visual_problem(vis)
+	local key = norm(vis)
+	local v = vis_verdict[key]
+	if v ~= nil then return v end
+	v = false
+	if KNOWN_BAD[key] then
+		v = "known broken model (OGF root type is not SKELETON_ANIM)"
+	elseif CFG.generic_ogf and ogf_reliable() then
+		local t = ogf_root_type(vis)
+		if t ~= nil and t ~= 3 then
+			v = "OGF root type=" .. tostring(t) .. " (need 3 = SKELETON_ANIM)"
+		end
+	end
+	vis_verdict[key] = v
+	return v
+end
+
+local function pick_replacement(bad_vis)
+	local bad = norm(bad_vis)
+	for i = 1, #FALLBACKS do
+		local f = FALLBACKS[i]
+		if norm(f) ~= bad then
+			if ogf_reliable() then
+				if ogf_root_type(f) == 3 then return f end
+			else
+				-- проверить не можем - берём первый из списка
+				return f
+			end
+		end
+	end
+	return nil
+end
+
+local checked = {}   -- [id] = { name, ok }
+
+-- true  = NPC безопасен (или визуал заменён)
+-- false = визуал сломан и заменить не удалось -> NPC нельзя выпускать в онлайн
+local function ensure_visual(se)
+	local id = se.id
+	local nm = se:name()
+	local st = checked[id]
+	if st and st[1] == nm then return st[2] end
+
+	local okd, data = pcall(utils_stpk.get_stalker_data, se)
+	if not okd or type(data) ~= "table" then
+		checked[id] = { nm, true }
+		return true
+	end
+	local vis = data.visual_name
+	if not vis or vis == "" then
+		checked[id] = { nm, true }
+		return true
+	end
+
+	local why = visual_problem(vis)
+	if not why then
+		checked[id] = { nm, true }
+		return true
+	end
+
+	if se.online then return true end   -- онлайн-объект здесь не трогаем
+
+	local repl = pick_replacement(vis)
+	if not repl then
+		checked[id] = { nm, false }
+		say("NPC %s: broken visual %s (%s) and no replacement -> kept OFFLINE", nm, tostring(vis), why)
+		return false
+	end
+
+	data.visual_name = repl
+	local oks = pcall(utils_stpk.set_stalker_data, data, se)
+	local ok2, d2 = pcall(utils_stpk.get_stalker_data, se)
+	if oks and ok2 and type(d2) == "table" and d2.visual_name == repl then
+		checked[id] = { nm, true }
+		say("NPC %s: visual %s -> %s (%s)", nm, tostring(vis), repl, why)
+		return true
+	end
+	checked[id] = { nm, false }
+	say("NPC %s: could not replace broken visual %s -> kept OFFLINE", nm, tostring(vis))
+	return false
+end
+
+local visual_installed = false
+local function install_visual_guard()
+	if visual_installed or not CFG.visual_guard then return end
+	local cls = se_stalker and se_stalker.se_stalker
+	if not cls then return end
+	local orig = cls.can_switch_online
+	if type(orig) ~= "function" then return end
+	cls.can_switch_online = function(self, ...)
+		local ok, pass = pcall(ensure_visual, self)
+		if ok and pass == false then return false end
+		return orig(self, ...)
+	end
+	visual_installed = true
+	say("visual guard installed")
+end
+
+-- второй рубеж: NPC только что создан в скваде (ещё оффлайн) -> чиним сразу
+local function on_npc_creation(squad, se_obj, spawn_smart)
+	if not CFG.visual_guard or not se_obj then return end
+	pcall(ensure_visual, se_obj)
+end
+
+----------------------------------------------------------------------------------------------------
+-- общие помощники для FIX 2-4
+----------------------------------------------------------------------------------------------------
+local function has(i) return has_alife_info(i) end
+
+local function fx(name, ...)
+	local f = xr_effects and xr_effects[name]
+	if type(f) ~= "function" then return end
+	local ok, err = pcall(f, ...)
+	if not ok then say("xr_effects.%s failed: %s", name, tostring(err)) end
+end
+
+local function snd(name)  fx("play_sound_on_actor", nil, nil, { name }) end
+local function kill_squad(story_id)  fx("kill_squad", nil, nil, { story_id }) end
+local function remove_squad(story_id)  fx("remove_special_task_squad", nil, nil, { story_id }) end
+
+-- «один раз за прохождение» через pstor игрока (сохраняется вместе с сейвом)
+local function once(key)
+	if not db.actor then return false end
+	if load_var(db.actor, key, false) then return false end
+	save_var(db.actor, key, true)
+	return true
+end
+
+----------------------------------------------------------------------------------------------------
+-- FIX 4. DOOM-задания: свой таймер у каждого задания + сброс too_late при выдаче
+----------------------------------------------------------------------------------------------------
+local DOOM = {
+	lttz_ms_protect_miracle_machine = { emission = false, kill = false },
+	lttz_ms_protect_brain_scorcher  = { emission = false, kill = false },
+	lttz_ms_decisive_blow           = { emission = true,  kill = true  },
+	lttz_ms_endgame                 = { emission = true,  kill = true  },
+}
+
+local function doom_key(task_id) return "lttz_ms_fix_doom_" .. task_id end
+
+local function arm_doom(task_id, force)
+	if not db.actor then return end
+	local k = doom_key(task_id)
+	if not force and load_ctime(db.actor, k) then return end
+	local now = game.get_game_time()
+	save_ctime(db.actor, k, now)
+	save_ctime(db.actor, "impending_doom_timer", now)   -- для совместимости с ltx/диалогами
+	if has_alife_info("too_late") then disable_info("too_late") end
+	say("doom timer armed for %s", task_id)
+end
+
+local function h_doom(tsk, task_id)
+	local cfg = DOOM[task_id]
+	local task_ini = task_manager and task_manager.task_ini
+	local p = task_ini and parse_list(task_ini, task_id, "status_functor_params")
+	if not (p and p[1]) then
+		say("status_functor_params missing for %s", task_id)
+		return
+	end
+	local limit = tonumber(p[1])
+	if not limit then return end
+
+	arm_doom(task_id, false)
+	local t0 = load_ctime(db.actor, doom_key(task_id))
+
+	if not has_alife_info("too_late") then
+		local elapsed = t0 and game.get_game_time():diffSec(t0) or 0
+		if elapsed <= limit then
+			tsk.stage = 0
+		else
+			tsk.stage = 1
+			if cfg.emission then
+				snd("blowout_impact_02")
+				fx("premature_emission")
+			end
+			give_info("too_late")
+		end
+	else
+		tsk.stage = 2
+		if cfg.kill then
+			fx("kill_actor")
+			kill_squad("stalker_stitch")
+			kill_squad("stalker_rogue")
+		end
+	end
+end
+
+----------------------------------------------------------------------------------------------------
+-- FIX 2. lttz_ms_choice
+----------------------------------------------------------------------------------------------------
+local function h_choice(tsk, task_id)
+	local deny  = has("stalker_stitch_mortal_sin_deny_the_wish")
+	local wish  = has("stalker_stitch_mortal_sin_wishful_thinking")
+	local made  = has("actor_made_wish")
+	local done  = has("lttz_ms_choice_complete")
+
+	if done then
+		tsk.stage = 3
+	elseif deny then
+		tsk.stage = 2
+		remove_squad("stalker_stitch")
+		remove_squad("stalker_rogue")
+		give_info("deny_the_wish")
+		give_info("lttz_ms_choice_complete")
+	elseif wish and made then
+		tsk.stage = 2
+		remove_squad("stalker_stitch")
+		remove_squad("stalker_rogue")
+		give_info("lttz_ms_choice_complete")
+	elseif wish then
+		tsk.stage = 1
+		if not has("wishful_thinking") then give_info("wishful_thinking") end
+	else
+		tsk.stage = 0
+	end
+end
+
+----------------------------------------------------------------------------------------------------
+-- FIX 3. lttz_ms_hospital_assault
+----------------------------------------------------------------------------------------------------
+local psi_next = 0
+
+local function h_hospital(tsk, task_id)
+	local g = has
+	if not g("kat_greh_garrison_squad_dead") then
+		tsk.stage = 0
+	elseif not g("kat_greh_sabaoth_call") then
+		tsk.stage = 1
+		snd("monolith_call_1")
+		give_info("kat_greh_sabaoth_call")
+	elseif not g("kat_greh_sabaoth_psi") then
+		tsk.stage = 2
+	elseif not g("kat_greh_sabaoth_psi_attack") then
+		tsk.stage = 3
+		snd("sabaoth_psi")
+		level.add_pp_effector("psi.ppe", 15000, false)
+		level.add_cam_effector("camera_effects\\fatigue.anm", 15000, false, "")
+		give_info("kat_greh_sabaoth_psi_attack")
+	elseif g("kat_greh_sabaoth_psi_end") and not g("kat_greh_sabaoth_mortal_sin") then
+		tsk.stage = 5
+	elseif g("kat_greh_sabaoth_psi_conversion") and not g("kat_greh_sabaoth_mortal_sin") then
+		tsk.stage = 7
+		if once("lttz_ms_fix_hospital_conv") then
+			fx("drx_sl_change_factions", nil, nil, { "zombied" })
+			snd("gimlet_teleport")
+			remove_squad("greh_sabaoth")
+		end
+	elseif g("kat_greh_sabaoth_psi_death") and not g("kat_greh_sabaoth_mortal_sin") then
+		tsk.stage = 7
+		if once("lttz_ms_fix_hospital_death") then
+			fx("kill_actor")
+			kill_squad("stalker_rogue")
+		end
+	elseif g("kat_greh_sabaoth_mortal_sin") and not g("lttz_ms_hospital_assault_task_done") then
+		tsk.stage = 6
+	elseif g("lttz_ms_hospital_assault_task_done") then
+		tsk.stage = 7
+	elseif not g("kat_greh_sabaoth_psi_end") then
+		-- psi_attack идёт, исход ещё не выбран: поддерживаем эффект, но не чаще раза в 14 с
+		-- (раньше add_pp_effector перезапускался на каждый опрос)
+		tsk.stage = 4
+		local tg = time_global()
+		if tg >= psi_next then
+			psi_next = tg + 14000
+			level.add_pp_effector("psi.ppe", 15000, false)
+		end
+	end
+end
+
+----------------------------------------------------------------------------------------------------
+-- lttz_ms_contact_lost  (спавн сквадов через защищённый create_squad - см. FIX 5)
+----------------------------------------------------------------------------------------------------
+local function h_contact_lost(tsk, task_id)
+	if not has("lim_stalker_scout_dead") then
+		tsk.stage = 0
+	elseif not has("lim_bloodsucker_ambush_squad_spawn") then
+		tsk.stage = 1
+		snd("bloodsucker_script_attack_0")
+		fx("create_squad", nil, nil, { "lim_bloodsucker_ambush_squad", "lim_smart_terrain_8" })
+		give_info("lim_bloodsucker_ambush_squad_spawn")
+	elseif has("lim_bloodsucker_ambush_squad_dead") and not has("lim_greh_patrol_squad_spawn") then
+		tsk.stage = 2
+		fx("create_squad", nil, nil, { "lim_greh_patrol_squad", "lim_smart_terrain_7" })
+		give_info("lim_greh_patrol_squad_spawn")
+	elseif has("lim_greh_patrol_squad_spawn") then
+		tsk.stage = 3
+	end
+end
+
+----------------------------------------------------------------------------------------------------
+-- установка обёртки над task_status_functor.special_steps_for_lostzone_tasks
+----------------------------------------------------------------------------------------------------
+local HANDLERS = {
+	lttz_ms_choice                  = h_choice,
+	lttz_ms_hospital_assault        = h_hospital,
+	lttz_ms_contact_lost            = h_contact_lost,
+	lttz_ms_protect_miracle_machine = h_doom,
+	lttz_ms_protect_brain_scorcher  = h_doom,
+	lttz_ms_decisive_blow           = h_doom,
+	lttz_ms_endgame                 = h_doom,
+}
+
+local orig_functor = nil
+local functor_wrapper = nil
+local warned = {}
+
+local function install_functor()
+	if not CFG.logic_fixes then return end
+	if not task_status_functor then return end
+	if task_status_functor.lttz_ms_inplace_patched then return end   -- логика уже вшита в сам файл
+	if functor_wrapper then return end   -- один раз (повторная обёртка поверх чужой могла бы зациклиться)
+	local cur = task_status_functor.special_steps_for_lostzone_tasks
+	if type(cur) ~= "function" then return end
+	orig_functor = cur
+	functor_wrapper = function(tsk, task_id)
+		if not db.actor then return end
+		local h = HANDLERS[task_id]
+		if h then
+			local ok, err = pcall(h, tsk, task_id)
+			if not ok and not warned[task_id] then
+				warned[task_id] = true
+				say("handler for %s failed: %s", task_id, tostring(err))
+			end
+			return
+		end
+		return orig_functor(tsk, task_id)
+	end
+	task_status_functor.special_steps_for_lostzone_tasks = functor_wrapper
+	say("task status functor wrapped (choice / hospital / contact_lost / 4 doom tasks)")
+end
+
+local give_installed = false
+local function install_give_task_hook()
+	if give_installed or not CFG.logic_fixes then return end
+	local cls = task_manager and task_manager.CRandomTask
+	if not cls then return end
+	local orig = cls.give_task
+	if type(orig) ~= "function" then return end
+	cls.give_task = function(self, task_id, ...)
+		if DOOM[task_id] and not (self.task_info and self.task_info[task_id]) then
+			pcall(arm_doom, task_id, true)
+		end
+		return orig(self, task_id, ...)
+	end
+	give_installed = true
+	say("give_task hook installed (doom timers reset on task start)")
+end
+
+----------------------------------------------------------------------------------------------------
+-- FIX 5 + FIX 6: xr_effects
+----------------------------------------------------------------------------------------------------
+local effects_installed = false
+
+local function weather_fx_exists(name)
+	local ok, r = pcall(function() return getFS():exist("$game_weather_effects$", name .. ".ltx") end)
+	return ok and r ~= nil and r ~= false
+end
+
+local function install_effects()
+	if effects_installed or not xr_effects then return end
+
+	if CFG.safe_squads then
+		local orig_cs = xr_effects.create_squad
+		if type(orig_cs) == "function" then
+			xr_effects.create_squad = function(actor, obj, p)
+				local sid, sname = p and p[1], p and p[2]
+				if sid and sname then
+					local board = SIMBOARD
+					local smart = board and board.smarts_by_names and board.smarts_by_names[sname]
+					if not smart then
+						say("create_squad(%s): smart '%s' not found - squad NOT created (would crash)", tostring(sid), tostring(sname))
+						return
+					end
+					if ini_sys and not ini_sys:section_exist(sid) then
+						say("create_squad: squad section '%s' not found - skipped", tostring(sid))
+						return
+					end
+				end
+				return orig_cs(actor, obj, p)
+			end
+		end
+	end
+
+	if CFG.safe_emission then
+		xr_effects.premature_emission = function(actor, npc)
+			local fxn = "fx_surge_day_3_stancia"
+			-- проверяем, что проверка файлов вообще работает: эталонный эффект из surge_manager обязан существовать
+			if weather_fx_exists("fx_blowout_day") and not weather_fx_exists(fxn) then
+				fxn = weather_fx_exists("fx_surge_day_3") and "fx_surge_day_3" or nil
+				say("weather fx fx_surge_day_3_stancia not found -> using %s", tostring(fxn))
+			end
+			if fxn then pcall(level.set_weather_fx, fxn) end
+			pcall(xr_effects.aes_earthshake, npc)
+		end
+	end
+
+	effects_installed = true
+end
+
+----------------------------------------------------------------------------------------------------
+local function install_all()
+	pcall(install_visual_guard)
+	pcall(install_functor)
+	pcall(install_give_task_hook)
+	pcall(install_effects)
+end
+
+local function on_first_update()
+	-- другие моды могли переопределить функции позже нас - проверяем ещё раз
+	install_all()
+end
+
+function on_game_start()
+	install_all()
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+	RegisterScriptCallback("squad_on_npc_creation", on_npc_creation)
+	pcall(printf, TAG .. "v1.0 loaded")
+end
