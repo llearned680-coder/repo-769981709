@@ -1,0 +1,703 @@
+--[[
+================================================================================
+ ammo_doctor.script  v1.0.0
+ S.T.A.L.K.E.R. Anomaly 1.5.x  (X-Ray 1.6, LuaJIT 2.x)
+
+ "Ammo Doctor" - whole-world diagnostics and automatic repair for ammo/magazines.
+
+ What it does (on hotkey, default F10, configurable in MCM):
+   1. Scans the WHOLE system ini (ini_sys): every ammo_* list/key (ammo_class,
+      grenade_class, caliber, trade, death, loadouts ...) for non-existent sections.
+   2. Checks ammo sections (box_size > 0, cost, inv_weight) - the cause of endless
+      loops and FATAL errors in create_ammo.
+   3. Checks magazine sections (base_type, max_mag_size).
+   4. Checks magazines\lookups.ltx (+ weapons/basetypes), default_mag/improved_mag.
+   5. Checks items\trade\*.ltx and items\settings\*.ltx (DLTX-merged).
+   6. Walks ALL server objects of the world (0..65534): magazines / weapons on
+      corpses, in stashes, at traders, on the ground - and validates their data.
+   7. Repairs broken rounds (replaced by a valid round of the same caliber) and
+      removes orphaned records.  SHIFT + key = scan only (no changes).
+   8. Writes a report: <appdata>\logs\ammo_doctor_report.txt  (+ [AMMO_DOCTOR]
+      lines in xray_*.log). Load it into the "X-Ray Modding Dashboard".
+
+ Extra:
+   * create_ammo safety net: unknown ammo section -> warning instead of
+     "FATAL ERROR: Can't open section ...".
+   * Quick silent magazine repair a few seconds after a save is loaded.
+
+ Install: put into gamedata\scripts\ (together with ammo_doctor_mcm.script).
+ NOTE: this file is intentionally pure ASCII (X-Ray logs/HUD use cp1251).
+================================================================================
+--]]
+
+VERSION  = "1.0.0"
+local TAG = "[AMMO_DOCTOR] "
+
+local SLICE_MS      = 10      -- time budget per frame, ms
+local WORLD_CHUNK   = 1000    -- ids per step
+local MAX_ID        = 65534
+local REPORT_NAME   = "ammo_doctor_report.txt"
+local REPORT_AUTO   = "ammo_doctor_report_autoload.txt"
+
+local string_find   = string.find
+local string_sub    = string.sub
+local string_format = string.format
+local string_gmatch = string.gmatch
+local table_concat  = table.concat
+
+-------------------------------------------------------------------------------
+-- (see header)
+-------------------------------------------------------------------------------
+local function mcm(key, def)
+	if ui_mcm and ui_mcm.get then
+		local ok, v = pcall(ui_mcm.get, "ammo_doctor/main/" .. key)
+		if ok and v ~= nil then return v end
+	end
+	return def
+end
+
+local function log(msg)
+	printf("%s%s", TAG, tostring(msg))
+end
+
+local function say(msg, secs)
+	-- (see header)
+	pcall(function()
+		if actor_menu and actor_menu.set_msg then
+			actor_menu.set_msg(1, TAG .. tostring(msg), secs or 6)
+		end
+	end)
+end
+
+-------------------------------------------------------------------------------
+-- (see header)
+-------------------------------------------------------------------------------
+local KEY_SKIP = {
+	ammo_mag_size = true, ammo_class = true, ammo_limit = true, ammo_elapsed = true,
+	ammo_current = true, ammo_type = true, ammo_cnt = true, ammo_in_box = true,
+	ammo_count = true, ammo_aggregate = true, ammo_mag_size_max = true,
+}
+
+local valid_cache = {}
+-- "ok" | "missing" | "nobox" | "invalid"
+local function ammo_state(sec)
+	if type(sec) ~= "string" or sec == "" then return "invalid" end
+	local c = valid_cache[sec]
+	if c then return c end
+	local r
+	if not ini_sys:section_exist(sec) then
+		r = "missing"
+	else
+		local bs = ini_sys:line_exist(sec, "box_size") and tonumber(ini_sys:r_string(sec, "box_size"))
+		if not bs or bs < 1 then r = "nobox" else r = "ok" end
+	end
+	valid_cache[sec] = r
+	return r
+end
+
+local sec_cache = {}
+local function sec_info(sec)
+	local i = sec_cache[sec]
+	if i then return i end
+	i = { cls = "", ammo = false, mag = false, wpn = false, npc = false, item = false }
+	if ini_sys:section_exist(sec) then
+		i.cls  = ini_sys:r_string_ex(sec, "class") or ""
+		i.item = ini_sys:line_exist(sec, "inv_grid_x")
+		i.ammo = (i.cls == "AMMO" or i.cls == "AMMO_S") and i.item
+		i.mag  = i.item and (SYS_GetParam(1, sec, "is_mag") and true or false)
+		i.npc  = (i.cls == "AI_STL" or i.cls == "AI_STL_S" or i.cls == "SM_STALK" or i.cls == "AI_TRADE") or false
+	end
+	sec_cache[sec] = i
+	return i
+end
+
+-------------------------------------------------------------------------------
+-- (see header)
+-------------------------------------------------------------------------------
+local S            -- current job
+local last_report  -- path/text of the last report
+local running = false
+
+local function new_state(opts)
+	return {
+		opts = opts,
+		t0 = time_global(),
+		stage = 1,
+		items = nil,
+		idx = 0,
+		errors = 0,
+		findings = {},           -- {level, code, msg}
+		counts = { CRIT = 0, WARN = 0, INFO = 0, FIXED = 0 },
+		missing = {},            -- ref -> {n, state, where}
+		missing_list = {},
+		stats = { sections = 0, objects = 0, ammo_boxes = 0, mags = 0, weapons = 0,
+		          mag_entries = 0, rounds = 0, bad_rounds = 0, corpse_mags = 0,
+		          lookups = 0, extra_sections = 0, orphans = 0, repaired_entries = 0 },
+	}
+end
+
+local function add(level, code, msg)
+	S.counts[level] = (S.counts[level] or 0) + 1
+	local list = S.findings
+	if #list < 4000 then
+		list[#list + 1] = { level, code, msg }
+	end
+end
+
+local function note_missing(ref, state, where)
+	local m = S.missing[ref]
+	if not m then
+		m = { n = 0, state = state, where = {} }
+		S.missing[ref] = m
+		S.missing_list[#S.missing_list + 1] = ref
+	end
+	m.n = m.n + 1
+	if #m.where < 10 then m.where[#m.where + 1] = where end
+end
+
+-------------------------------------------------------------------------------
+-- (see header)
+-------------------------------------------------------------------------------
+local function scan_section(ini, sec, label, is_sys)
+	S.stats.sections = S.stats.sections + 1
+	local info = is_sys and sec_info(sec) or nil
+	local is_ammo = info and info.ammo or false
+
+	if is_ammo then
+		S.stats.ammo_boxes = S.stats.ammo_boxes + 1
+		local bs = ini:line_exist(sec, "box_size") and tonumber(ini:r_string(sec, "box_size"))
+		if not bs or bs < 1 then
+			add("CRIT", "AMMO_NO_BOX_SIZE", sec .. ": box_size missing or < 1 (create_ammo: FATAL / endless loop)")
+		end
+		if not ini:line_exist(sec, "cost") then
+			add("WARN", "AMMO_NO_COST", sec .. ": no cost parameter (trade)")
+		end
+		if not ini:line_exist(sec, "inv_weight") then
+			add("WARN", "AMMO_NO_WEIGHT", sec .. ": no inv_weight parameter (magazine weight)")
+		end
+	end
+
+	local n = ini:line_count(sec)
+	for i = 0, n - 1 do
+		local ok, k, v = ini:r_line(sec, i, "", "")
+		if ok and k then
+			-- (see header)
+			if string_sub(k, 1, 5) == "ammo_" and not KEY_SKIP[k] and not is_ammo
+			   and v and string_find(v, "^[%d%.,%s%-]*$") then
+				local st = ammo_state(k)
+				if st ~= "ok" then note_missing(k, st, label .. ":" .. sec .. " [key]") end
+			end
+			-- (see header)
+			if v and v ~= "" and string_find(v, "ammo_", 1, true) then
+				for tok in string_gmatch(v, "[^,%s]+") do
+					if string_find(tok, "^ammo_[%w%._%-%+]+$") and not KEY_SKIP[tok] then
+						local st = ammo_state(tok)
+						if st ~= "ok" then
+							note_missing(tok, st, label .. ":" .. sec .. "/" .. k)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	-- (see header)
+	if info and info.mag and sec ~= "tch_mag_base" and not SYS_GetParam(1, sec, "old_mag", false) then
+		S.stats.mags = S.stats.mags + 1
+		local bt  = SYS_GetParam(0, sec, "base_type")
+		local cap = SYS_GetParam(2, sec, "max_mag_size")
+		if not bt then
+			add("CRIT", "MAG_NO_BASE_TYPE", sec .. ": magazine has no base_type")
+		end
+		if not cap or cap < 1 then
+			add("CRIT", "MAG_NO_CAPACITY", sec .. ": max_mag_size missing or < 1")
+		end
+	end
+end
+
+-------------------------------------------------------------------------------
+-- (see header)
+-------------------------------------------------------------------------------
+local LK, LKW
+local function get_lookups()
+	if not LK then LK = ini_file("magazines\\lookups.ltx") end
+	if not LKW then LKW = ini_file("magazines\\weapons\\importer.ltx") end
+	return LK, LKW
+end
+
+local function lk_caliber(basetype)
+	local lk = get_lookups()
+	if not (basetype and lk:section_exist(basetype) and lk:line_exist(basetype, "caliber")) then return nil end
+	local out = {}
+	for tok in string_gmatch(lk:r_string(basetype, "caliber"), "[^,%s]+") do out[#out + 1] = tok end
+	return out
+end
+
+local function valid_caliber(basetype)
+	local all = lk_caliber(basetype)
+	if not all then return nil end
+	local ok = {}
+	for i = 1, #all do
+		if ammo_state(all[i]) == "ok" then ok[#ok + 1] = all[i] end
+	end
+	return ok
+end
+
+local function scan_lookup_section(sec)
+	local lk = get_lookups()
+	S.stats.lookups = S.stats.lookups + 1
+	scan_section(lk, sec, "lookups", false)
+
+	if lk:line_exist(sec, "caliber") then
+		local valid = valid_caliber(sec)
+		if valid and #valid == 0 then
+			add("CRIT", "BASETYPE_EMPTY_CALIBER", sec .. ": caliber has no existing ammo section at all")
+		end
+	end
+	for _, key in ipairs({ "default_mag", "improved_mag" }) do
+		if lk:line_exist(sec, key) then
+			local m = lk:r_string(sec, key)
+			if m and m ~= "" and not ini_sys:section_exist(m) then
+				add("CRIT", "WEAPON_MAG_MISSING", sec .. "/" .. key .. " -> '" .. m .. "' does not exist (alife_create_item fails on a corpse)")
+				note_missing(m, "missing", "lookups:" .. sec .. "/" .. key)
+			end
+		end
+	end
+	-- (see header)
+	local n = lk:line_count(sec)
+	for i = 0, n - 1 do
+		local ok, k, v = lk:r_line(sec, i, "", "")
+		if ok and k and string_sub(k, 1, 5) == "ammo_" and v and not string_find(v, "^[%d%.,%s%-]*$") then
+			if not lk:section_exist(v) then
+				add("WARN", "WEAPON_BASETYPE_UNKNOWN", sec .. ": " .. k .. " = " .. v .. " (no such base_type in lookups)")
+			end
+		end
+	end
+end
+
+-------------------------------------------------------------------------------
+-- (see header)
+-------------------------------------------------------------------------------
+local function list_ltx(dir)
+	local out = {}
+	local ok = pcall(function()
+		local flist = getFS():file_list_open_ex("$game_config$", bit_or(FS.FS_ListFiles, FS.FS_RootOnly), dir .. "*.ltx")
+		local cnt = flist and flist:Size() or 0
+		for i = 0, cnt - 1 do
+			local f = flist:GetAt(i)
+			local name = f and f:NameShort()
+			if name and string_sub(name, 1, 4) ~= "mod_" and string_find(name, "%.ltx$") then
+				out[#out + 1] = dir .. name
+			end
+		end
+	end)
+	return out
+end
+
+-------------------------------------------------------------------------------
+-- (see header)
+-------------------------------------------------------------------------------
+local function parent_section_of(sec)
+	return SYS_GetParam(0, sec, "parent_section", sec) or sec
+end
+
+-- (see header)
+local function diagnose_data(id, sec, info, data, fix, where)
+	local problems = 0
+	if type(data.loaded) ~= "table" then
+		add("CRIT", "MAGDATA_NO_LOADED", where .. ": no loaded table")
+		if fix then data.loaded = {} end
+		return 1
+	end
+
+	local msec = data.section
+	local is_wpn_data = not info.mag
+	if is_wpn_data and msec and msec ~= "no_mag" then
+		if not (type(msec) == "string" and ini_sys:section_exist(msec)) then
+			add("CRIT", "WEAPON_MAG_SECTION_BAD", where .. ": magazine section stored in weapon '" .. tostring(msec) .. "' does not exist")
+			note_missing(tostring(msec), "missing", "magdata:" .. where)
+			problems = problems + 1
+			if fix then
+				local def
+				pcall(function() def = magazine_binder.weapon_default_magazine(sec) end)
+				if def and ini_sys:section_exist(def) then data.section = def end
+			end
+		end
+	elseif info.mag and msec ~= sec then
+		add("WARN", "MAG_SECTION_MISMATCH", where .. ": section in data '" .. tostring(msec) .. "' differs from real '" .. sec .. "'")
+		if fix then data.section = sec end
+		problems = problems + 1
+	end
+
+	-- (see header)
+	local allowed, fallback
+	local bt = (type(data.section) == "string" and data.section ~= "no_mag") and SYS_GetParam(0, data.section, "base_type") or nil
+	local valid = bt and valid_caliber(bt) or nil
+	if valid and #valid > 0 then
+		allowed = {}
+		for i = 1, #valid do allowed[valid[i]] = true end
+		fallback = valid[1]
+	end
+
+	local loaded = data.loaded
+	local maxn = table.maxn(loaded)
+	local fixed_list, changed = {}, false
+	for i = 1, maxn do
+		local r = loaded[i]
+		S.stats.rounds = S.stats.rounds + 1
+		local st = ammo_state(r)
+		if st ~= "ok" then
+			S.stats.bad_rounds = S.stats.bad_rounds + 1
+			problems = problems + 1
+			changed = true
+			local rr = (r == nil) and "<nil>" or tostring(r)
+			note_missing(rr, (r == nil) and "invalid" or st, "magdata:" .. where)
+			if fallback then fixed_list[#fixed_list + 1] = fallback end
+		elseif allowed and not allowed[r] then
+			problems = problems + 1
+			changed = true
+			add("WARN", "FOREIGN_ROUND", where .. ": round '" .. r .. "' does not fit caliber " .. tostring(bt))
+			fixed_list[#fixed_list + 1] = fallback
+		else
+			fixed_list[#fixed_list + 1] = r
+			fallback = fallback or r
+		end
+	end
+
+	local cap = (type(data.section) == "string") and SYS_GetParam(2, data.section, "max_mag_size") or nil
+	if cap and #fixed_list > cap then
+		add("WARN", "MAG_OVERFLOW", where .. ": " .. #fixed_list .. " rounds, capacity is " .. cap)
+		problems = problems + 1
+		changed = true
+		while #fixed_list > cap do fixed_list[#fixed_list] = nil end
+	end
+
+	if changed and fix then
+		for i = 1, maxn do loaded[i] = nil end
+		for i = 1, #fixed_list do loaded[i] = fixed_list[i] end
+	end
+	return problems
+end
+
+local function parent_label(se)
+	local p = se.parent_id
+	if p and p ~= 65535 and p ~= 0 and p < 65535 then
+		local pse = alife():object(p)
+		if pse then
+			local dead = ""
+			local ok, alive = pcall(function() return pse:alive() end)
+			if ok and alive == false then dead = "CORPSE " end
+			return dead .. (pse:name() or "?") .. " (" .. pse:section_name() .. ", id " .. p .. ")", (dead ~= "")
+		end
+	end
+	return "ground / no parent", false
+end
+
+local function check_storage_entry(id, se, sec, info, fix)
+	local get_data = magazine_binder.get_data
+	local data = get_data(id)
+	if type(data) ~= "table" then return end
+	S.stats.mag_entries = S.stats.mag_entries + 1
+
+	local plabel, on_corpse = parent_label(se)
+	local where = sec .. " id " .. id .. " [" .. plabel .. "]"
+	local probs = diagnose_data(id, sec, info, data, fix, where)
+	if probs > 0 then
+		if on_corpse then S.stats.corpse_mags = S.stats.corpse_mags + 1 end
+		add("CRIT", "BAD_MAG_DATA", where .. ": problems: " .. probs .. (on_corpse and "  <-- crash when looting this corpse" or ""))
+		if fix then
+			magazine_binder.set_data(id, data)
+			S.stats.repaired_entries = S.stats.repaired_entries + 1
+			add("FIXED", "MAG_DATA_REPAIRED", where)
+		end
+	end
+end
+
+-------------------------------------------------------------------------------
+-- (see header)
+-------------------------------------------------------------------------------
+local STAGES = {}
+
+STAGES[#STAGES + 1] = {
+	name = "system.ltx: sections, ammo references, magazines",
+	prepare = function()
+		local items = {}
+		ini_sys:section_for_each(function(sec) items[#items + 1] = sec return false end)
+		return items
+	end,
+	process = function(sec) scan_section(ini_sys, sec, "system", true) end,
+}
+
+STAGES[#STAGES + 1] = {
+	name = "magazines\\lookups.ltx: base types and weapons",
+	prepare = function()
+		local lk = get_lookups()
+		local items = {}
+		lk:section_for_each(function(sec) items[#items + 1] = sec return false end)
+		return items
+	end,
+	process = scan_lookup_section,
+}
+
+STAGES[#STAGES + 1] = {
+	name = "items\\trade, items\\settings: trade, death, loot",
+	prepare = function()
+		local files = list_ltx("items\\trade\\")
+		local more  = list_ltx("items\\settings\\")
+		for i = 1, #more do files[#files + 1] = more[i] end
+		local items = {}
+		for _, fname in ipairs(files) do
+			local ok, ini = pcall(ini_file, fname)
+			if ok and ini then
+				ini:section_for_each(function(sec) items[#items + 1] = { ini = ini, sec = sec, file = fname } return false end)
+			end
+		end
+		return items
+	end,
+	process = function(it)
+		S.stats.extra_sections = S.stats.extra_sections + 1
+		scan_section(it.ini, it.sec, it.file, false)
+	end,
+}
+
+STAGES[#STAGES + 1] = {
+	name = "WORLD: all server objects, magazines/weapons/corpses",
+	prepare = function()
+		local items = {}
+		for a = 0, MAX_ID, WORLD_CHUNK do items[#items + 1] = a end
+		return items
+	end,
+	process = function(a)
+		local sim = alife()
+		local fix = S.opts.fix
+		local lk, lkw = get_lookups()
+		for id = a, math.min(a + WORLD_CHUNK - 1, MAX_ID) do
+			local se = sim:object(id)
+			if se then
+				S.stats.objects = S.stats.objects + 1
+				local sec = se:section_name()
+				local info = sec_info(sec)
+				if not ini_sys:section_exist(sec) then
+					add("CRIT", "OBJ_SECTION_MISSING", "object id " .. id .. " has a non-existent section " .. tostring(sec))
+				elseif info.mag then
+					check_storage_entry(id, se, sec, info, fix)
+				elseif info.item and lkw:section_exist(parent_section_of(sec)) then
+					S.stats.weapons = S.stats.weapons + 1
+					check_storage_entry(id, se, sec, info, fix)
+				end
+			end
+		end
+	end,
+}
+
+STAGES[#STAGES + 1] = {
+	name = "orphaned magazine data records",
+	prepare = function()
+		local items = {}
+		if magazine_binder and magazine_binder.get_all_data then
+			for id in pairs(magazine_binder.get_all_data()) do items[#items + 1] = id end
+		end
+		return items
+	end,
+	process = function(id)
+		local se = (type(id) == "number" and id < 65535) and alife():object(id) or nil
+		if not se then
+			S.stats.orphans = S.stats.orphans + 1
+			if S.opts.fix then magazine_binder.set_data(id, nil) end
+		end
+	end,
+	finish = function()
+		if S.stats.orphans > 0 then
+			add(S.opts.fix and "FIXED" or "INFO", "ORPHAN_MAG_DATA",
+				"data records without server object: " .. S.stats.orphans .. (S.opts.fix and " (removed)" or ""))
+		end
+	end,
+}
+
+-------------------------------------------------------------------------------
+-- (see header)
+-------------------------------------------------------------------------------
+local function write_report(text, name)
+	local candidates = {}
+	pcall(function()
+		local fs = getFS()
+		candidates[#candidates + 1] = fs:update_path("$logs$", "")
+		candidates[#candidates + 1] = fs:update_path("$app_data_root$", "") .. "logs\\"
+		candidates[#candidates + 1] = fs:update_path("$game_saves$", "")
+	end)
+	for _, dir in ipairs(candidates) do
+		if dir and dir ~= "" then
+			local path = dir .. (name or REPORT_NAME)
+			local ok, f = pcall(io.open, path, "wb")
+			if ok and f then
+				f:write(text)
+				f:close()
+				return path
+			end
+		end
+	end
+	return nil
+end
+
+local function build_report()
+	local L = {}
+	local c, st = S.counts, S.stats
+	L[#L + 1] = "=== AMMO DOCTOR REPORT v" .. VERSION .. " ==="
+	L[#L + 1] = string_format("[MODE] %s", S.opts.fix and "scan+repair" or "scan-only")
+	L[#L + 1] = string_format("[TIME] %.1f s", (time_global() - S.t0) / 1000)
+	L[#L + 1] = string_format("[SUMMARY] crit=%d warn=%d info=%d fixed=%d missing_sections=%d internal_errors=%d",
+		c.CRIT, c.WARN, c.INFO, c.FIXED, #S.missing_list, S.errors)
+	L[#L + 1] = string_format("[STATS] sections=%d objects=%d ammo_defs=%d mag_defs=%d weapons=%d mag_entries=%d rounds=%d bad_rounds=%d corpse_mags=%d lookups=%d extra_sections=%d orphans=%d repaired=%d",
+		st.sections, st.objects, st.ammo_boxes, st.mags, st.weapons, st.mag_entries, st.rounds,
+		st.bad_rounds, st.corpse_mags, st.lookups, st.extra_sections, st.orphans, st.repaired_entries)
+	L[#L + 1] = ""
+	table.sort(S.missing_list)
+	for _, ref in ipairs(S.missing_list) do
+		local m = S.missing[ref]
+		L[#L + 1] = string_format("[MISSING_SECTION] %s | state=%s | refs=%d | where=%s",
+			ref, m.state, m.n, table_concat(m.where, " ; "))
+	end
+	L[#L + 1] = ""
+	for _, f in ipairs(S.findings) do
+		L[#L + 1] = string_format("[%s] %s | %s", f[1], f[2], f[3])
+	end
+	L[#L + 1] = "=== END ==="
+	return L
+end
+
+local function finalize()
+	local L = build_report()
+	local c = S.counts
+	local quiet = S.opts.silent and c.CRIT == 0 and c.FIXED == 0 and c.WARN == 0
+	for i = 1, math.min(#L, quiet and 6 or 400) do log(L[i]) end
+	-- the silent auto-check on load must never overwrite the full F10 report
+	local path = nil
+	if not quiet then
+		path = write_report(table_concat(L, "\n") .. "\n", S.opts.silent and REPORT_AUTO or REPORT_NAME)
+	end
+	last_report = { path = path, lines = L }
+	running = false
+
+	local msg = string_format("done: CRIT %d / WARN %d / FIXED %d / missing sections: %d. %s",
+		c.CRIT, c.WARN, c.FIXED, #S.missing_list,
+		path and ("Report: " .. path) or "Report: see xray*.log ([AMMO_DOCTOR] lines)")
+	log(msg)
+	if not quiet then say(msg, 12) end
+end
+
+local function run_slice()
+	if not S then return true end
+	local deadline = time_global() + SLICE_MS
+	while S.stage <= #STAGES do
+		local st = STAGES[S.stage]
+		if not S.items then
+			local ok, items = pcall(st.prepare)
+			if not ok then
+				S.errors = S.errors + 1
+				add("WARN", "DOCTOR_INTERNAL", "stage '" .. st.name .. "' failed to prepare: " .. tostring(items))
+				items = {}
+			end
+			S.items, S.idx = items or {}, 0
+			log(string_format("stage %d/%d: %s (%d)", S.stage, #STAGES, st.name, #S.items))
+			if not S.opts.silent then say(string_format("stage %d/%d: %s", S.stage, #STAGES, st.name), 3) end
+		end
+		local n, cnt = #S.items, 0
+		while S.idx < n do
+			S.idx = S.idx + 1
+			local ok, err = pcall(st.process, S.items[S.idx])
+			if not ok then
+				S.errors = S.errors + 1
+				if S.errors <= 25 then
+					add("WARN", "DOCTOR_INTERNAL", "stage '" .. st.name .. "' error: " .. tostring(err))
+				end
+			end
+			cnt = cnt + 1
+			if cnt % 16 == 0 and time_global() >= deadline then return false end
+		end
+		if st.finish then pcall(st.finish) end
+		S.stage, S.items = S.stage + 1, nil
+	end
+	finalize()
+	return true
+end
+
+-------------------------------------------------------------------------------
+-- (see header)
+-------------------------------------------------------------------------------
+-- opts: { fix = bool, silent = bool, only_world = bool }
+function start(opts)
+	if running then
+		say("scan is already running...", 3)
+		return false
+	end
+	opts = opts or {}
+	if not alife() then
+		say("a running game (alife) is required", 4)
+		return false
+	end
+	-- (see header)
+	valid_cache, sec_cache = {}, {}
+	S = new_state(opts)
+	if opts.only_world then S.stage = 4 end
+	running = true
+	log("scan started, mode: " .. (opts.fix and "scan+repair" or "scan-only"))
+	say("scan started (" .. (opts.fix and "scan + repair" or "read only") .. ")", 4)
+	RemoveTimeEvent("ammo_doctor", "tick")
+	CreateTimeEvent("ammo_doctor", "tick", 0, run_slice)
+	return true
+end
+
+function get_last_report()
+	return last_report
+end
+
+function is_running()
+	return running
+end
+
+-------------------------------------------------------------------------------
+-- (see header)
+-------------------------------------------------------------------------------
+local reported_spawn = {}
+local function install_guard()
+	if _G.__ammo_doctor_guard then return end
+	local orig = _G.create_ammo
+	if type(orig) ~= "function" then return end
+	_G.create_ammo = function(section, position, lvi, gvi, pid, num)
+		if ammo_state(section) ~= "ok" then
+			local key = tostring(section)
+			if not reported_spawn[key] then
+				reported_spawn[key] = true
+				printf("%s! create_ammo skipped: section '%s' (%s) - FATAL error prevented", TAG, key, tostring(ammo_state(section)))
+			end
+			return {}
+		end
+		return orig(section, position, lvi, gvi, pid, num)
+	end
+	_G.__ammo_doctor_guard = true
+end
+
+-------------------------------------------------------------------------------
+-- (see header)
+-------------------------------------------------------------------------------
+function on_key_press(dik)
+	local key = mcm("key_scan", DIK_keys.DIK_F10)
+	if dik ~= key then return end
+	if not db.actor then return end
+	local shift = (key_state(DIK_keys.DIK_LSHIFT) or 0) ~= 0 or (key_state(DIK_keys.DIK_RSHIFT) or 0) ~= 0
+	start({ fix = (mcm("auto_fix", true) and not shift) and true or false })
+end
+
+local function on_first_update()
+	if not mcm("auto_on_load", true) then return end
+	CreateTimeEvent("ammo_doctor", "autoload", 3, function()
+		pcall(start, { fix = true, silent = true, only_world = true })
+		return true
+	end)
+end
+
+function on_game_start()
+	pcall(install_guard)
+	RegisterScriptCallback("on_key_press", on_key_press)
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+end
