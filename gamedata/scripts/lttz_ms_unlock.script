@@ -1,0 +1,1080 @@
+--[[
+	lttz_ms_unlock.script   v1.0
+	-----------------------------------------------------------------------------------------------
+	LTTZ «Смертный грех» (Mortal Sin) - ПОЛНАЯ РАЗБЛОКИРОВКА СЮЖЕТКИ ДЛЯ ТЕСТА.
+	Положить в  gamedata/scripts/  (рядом с lttz_ms_fixes.script; файлы игры/мода НЕ перезаписываются).
+
+	Принцип: скрипт НЕ копирует задания в обход игры. Всё идёт штатными механизмами LTTZ:
+	task_manager:give_task() -> on_init -> xr_effects.create_squad() / create_special_task_squad()
+	-> инфопорции -> диалоги -> on_complete. Скрипт лишь выставляет те инфопорции, которые в обычной
+	игре даёт предыдущий кусок сюжета, и страхует места, где LTTZ ломается.
+
+	[1] АВТО-РАЗБЛОКИРОВКА (новая игра / первая загрузка сейва)
+	    - выдаёт  voronin / dushman / sidorovich / cold / lukash / sakharov _living_legend_finish
+	      -> у лидера вашей фракции сразу появляется диалог «Смертный грех» (mortal_sin_*).
+	    - открывает маршруты быстрого перемещения, нужные сюжетке (lim:cit lim:red lim:kat kat:aes2 aes2:gen aes2:s_lab).
+
+	[2] ДИРЕКТОР КВЕСТА - прыжок на ЛЮБУЮ из 23 стадий (видны в консоли:  lttz_ms list)
+	    Перед прыжком чистятся все MS-задания, MS-отряды (по секциям из squad_descr_lostzone_ms.ltx)
+	    и MS-инфопорции; затем в нужном порядке выдаются инфопорции прошлых стадий, предметы,
+	    «постоянные» отряды (Стич, Rogue, ударные группы) и штатное задание стадии (его on_init
+	    спавнит отряды этой стадии).
+
+	    Горячие клавиши (держать Ctrl + Shift):
+	        PageUp    следующая стадия          PageDown  предыдущая стадия
+	        Home      заново запустить стадию   End       телепорт к цели стадии
+	        Insert    статус                    Delete    полный сброс сюжетки
+	    Консоль отладки (debug menu / ui_debug_main):   lttz_ms help
+
+	[3] СТРАХОВКА ОТ ТИПОВЫХ ПОЛОМОК LTTZ
+	    - дубль story_id (kat_/gen_greh_sabaoth_squad оба = «greh_sabaoth»): движок молча отказывается
+	      регистрировать второй -> remove_special_task_squad/задания смотрят не на тот отряд.
+	      Теперь старый отряд с тем же story_id убирается ДО создания нового, а повторное создание
+	      уже живого отряда пропускается (двойной give_task из диалога больше не плодит копии).
+	    - WATCHDOG: если у активного MS-задания отряд из on_init так и не появился (create_squad
+	      тихо вернул nil) - он создаётся повторно (до 3 попыток), пока не сработает инфопорция смерти.
+	    - диалог kat_greh_sabaoth_start (его нет ни в одном XML, а на него ссылается sar_greh_sabaoth)
+	      добавляется файлом configs/gameplay/dialogs_lttz_ms_unlock.xml через DLTX.
+	-----------------------------------------------------------------------------------------------
+]]
+
+local TAG = "[lttz_ms_unlock] "
+
+-- @@CFG_BEGIN
+local CFG = {
+	auto_unlock      = true,   -- [1] выдать *_living_legend_finish при первой загрузке
+	open_routes      = true,   -- [1] открыть маршруты сюжетки
+	squad_guard      = true,   -- [3] защита от дублей story_id / повторного создания отряда
+	watchdog         = true,   -- [3] повторный спавн «потерянных» отрядов активных заданий
+	hotkeys          = true,   -- [2] Ctrl+Shift+PgUp/PgDn/Home/End/Ins/Del
+	console          = true,   -- [2] команда  lttz_ms  в консоли отладки
+	teleport_on_jump = false,  -- [2] после прыжка сразу телепортировать к цели стадии
+	hud_messages     = true,   -- сообщения в углу экрана
+	verbose          = true,   -- строки в xray_*.log
+}
+-- @@CFG_END
+
+----------------------------------------------------------------------------------------------------
+-- ДАННЫЕ (сгенерированы из squad_descr_lostzone_ms.ltx / tm_lostzone_ms.ltx / dialogs_lostzone_ms.xml)
+----------------------------------------------------------------------------------------------------
+-- @@DATA_BEGIN
+local MS_SQUADS = {
+	["bar_greh_envoy_squad"] = { story = "bar_greh_envoy", death = "greh_envoy_dead", smart = "bar_visitors" },
+	["cit_greh_envoy_squad"] = { story = "cit_greh_envoy", death = "greh_envoy_dead", smart = "cit_killers" },
+	["esc_greh_envoy_squad"] = { story = "esc_greh_envoy", death = "greh_envoy_dead", smart = "esc_smart_terrain_2_12" },
+	["mar_greh_envoy_squad"] = { story = "mar_greh_envoy", death = "greh_envoy_dead", smart = "mar_smart_terrain_base" },
+	["mil_greh_envoy_squad"] = { story = "mil_greh_envoy", death = "greh_envoy_dead", smart = "mil_smart_terrain_7_7" },
+	["yan_greh_envoy_squad"] = { story = "yan_greh_envoy", death = "greh_envoy_dead", smart = "yan_smart_terrain_6_4" },
+	["red_forest_greh_squad"] = { story = "red_forest_greh_squad", death = "red_forest_greh_squad_dead", smart = "red_smart_terrain_6_3" },
+	["stalker_stitch_ms_squad"] = { story = "stalker_stitch", death = "stalker_stitch_dead", smart = "red_smart_terrain_3_2" },
+	["bar_greh_ambush_squad"] = { story = "greh_ambush_squad", death = "greh_ambush_squad_dead", smart = "bar_dolg_bunker" },
+	["cit_greh_ambush_squad"] = { story = "greh_ambush_squad", death = "greh_ambush_squad_dead", smart = "cit_killers" },
+	["esc_greh_ambush_squad"] = { story = "greh_ambush_squad", death = "greh_ambush_squad_dead", smart = "esc_smart_terrain_2_12" },
+	["mar_greh_ambush_squad"] = { story = "greh_ambush_squad", death = "greh_ambush_squad_dead", smart = "mar_smart_terrain_base" },
+	["mil_greh_ambush_squad"] = { story = "greh_ambush_squad", death = "greh_ambush_squad_dead", smart = "mil_smart_terrain_7_8" },
+	["yan_greh_ambush_squad"] = { story = "greh_ambush_squad", death = "greh_ambush_squad_dead", smart = "yan_smart_terrain_6_4" },
+	["yan_greh_miracle_squad_1"] = { story = "yan_greh_miracle_squad_1", death = "yan_greh_miracle_squad_1_dead", smart = "yan_smart_terrain_2_4" },
+	["yan_greh_miracle_squad_2"] = { story = "yan_greh_miracle_squad_2", death = "yan_greh_miracle_squad_2_dead", smart = "x162_st_snork" },
+	["yan_greh_miracle_squad_3"] = { story = "yan_greh_miracle_squad_3", death = "yan_greh_miracle_squad_3_dead", smart = "x162_st_burer" },
+	["rad_greh_scorcher_squad"] = { story = "rad_greh_scorcher_squad", death = "rad_greh_scorcher_squad_dead", smart = "rad_antenna_patrol" },
+	["stalker_rogue_ms_squad"] = { story = "stalker_rogue", death = "stalker_rogue_dead", smart = "lim_smart_terrain_1" },
+	["lim_stalker_rogue_squad"] = { story = nil, death = nil, smart = "lim_smart_terrain_1" },
+	["lim_dolg_assault_squad"] = { story = "lim_dolg_assault_squad", death = "lim_assault_squad_dead", smart = nil },
+	["lim_killer_assault_squad"] = { story = "lim_killer_assault_squad", death = "lim_assault_squad_dead", smart = nil },
+	["lim_stalker_assault_squad"] = { story = "lim_stalker_assault_squad", death = "lim_assault_squad_dead", smart = nil },
+	["lim_csky_assault_squad"] = { story = "lim_csky_assault_squad", death = "lim_assault_squad_dead", smart = nil },
+	["lim_freedom_assault_squad"] = { story = "lim_freedom_assault_squad", death = "lim_assault_squad_dead", smart = nil },
+	["lim_ecolog_assault_squad"] = { story = "lim_ecolog_assault_squad", death = "lim_assault_squad_dead", smart = nil },
+	["lim_greh_recon_squad"] = { story = nil, death = "lim_greh_recon_squad_dead", smart = "lim_smart_terrain_1" },
+	["lim_greh_forward_squad"] = { story = nil, death = "lim_greh_forward_squad_dead", smart = "lim_smart_terrain_3" },
+	["lim_greh_assault_squad_1"] = { story = "lim_greh_assault_squad_1", death = "lim_greh_assault_squad_1_dead", smart = "lim_smart_terrain_4" },
+	["greh_castigator_1_squad"] = { story = "greh_castigator_1", death = "greh_castigator_1_dead", smart = "lim_smart_terrain_4" },
+	["lim_greh_assault_squad_2"] = { story = "lim_greh_assault_squad_2", death = "lim_greh_assault_squad_2_dead", smart = "lim_smart_terrain_5" },
+	["greh_castigator_2_squad"] = { story = "greh_castigator_2", death = "greh_castigator_2_dead", smart = "lim_smart_terrain_5" },
+	["lim_greh_assault_squad_3"] = { story = "lim_greh_assault_squad_3", death = "lim_greh_assault_squad_3_dead", smart = "lim_smart_terrain_6" },
+	["greh_castigator_3_squad"] = { story = "greh_castigator_3", death = "greh_castigator_3_dead", smart = "lim_smart_terrain_6" },
+	["greh_prisoner_squad"] = { story = "greh_prisoner", death = "greh_prisoner_dead", smart = "lim_smart_terrain_1" },
+	["lim_stalker_scout_squad"] = { story = "lim_stalker_scout", death = "lim_stalker_scout_dead", smart = "lim_smart_terrain_8" },
+	["lim_bloodsucker_ambush_squad"] = { story = "lim_bloodsucker_ambush_squad", death = "lim_bloodsucker_ambush_squad_dead", smart = "lim_smart_terrain_8" },
+	["lim_greh_patrol_squad"] = { story = "lim_greh_patrol_squad", death = "lim_greh_patrol_squad_dead", smart = "lim_smart_terrain_8" },
+	["lim_greh_outpost_squad"] = { story = "lim_greh_outpost_squad", death = "lim_greh_outpost_squad_dead", smart = "lim_smart_terrain_9" },
+	["lim_greh_remnant_squad"] = { story = "lim_greh_remnant_squad", death = "lim_greh_remnant_squad_dead", smart = "lim_smart_terrain_10" },
+	["kat_greh_garrison_squad"] = { story = "kat_greh_garrison_squad", death = "kat_greh_garrison_squad_dead", smart = "katacomb_smart_terrain" },
+	["kat_greh_sabaoth_squad"] = { story = "greh_sabaoth", death = "greh_sabaoth_dead", smart = "katacomb_smart_terrain" },
+	["aes2_greh_squad1"] = { story = "aes2_greh_squad1", death = "aes2_greh_squad1_dead", smart = "aes2_monsters2" },
+	["aes2_greh_squad2"] = { story = "aes2_greh_squad2", death = "aes2_greh_squad2_dead", smart = "aes2_monsters1" },
+	["stalker_stitch_ms_gen_squad"] = { story = "stalker_stitch", death = "stalker_stitch_dead", smart = "gen_smart_terrain_lab_entrance_2" },
+	["gen_greh_ultimate_squad"] = { story = "gen_greh_ultimate_squad", death = "gen_greh_ultimate_squad_dead", smart = "gen_smart_terrain_lab_entrance" },
+	["gen_greh_sabaoth_squad"] = { story = "greh_sabaoth", death = "greh_sabaoth_dead", smart = "gen_smart_terrain_lab_entrance" },
+	["aes2_greh_defence_squad"] = { story = "aes2_greh_defence_squad", death = "aes2_greh_defence_squad_dead", smart = "aes2_monolith_camp1" },
+	["greh_castigator_5_squad"] = { story = "greh_castigator_5", death = "greh_castigator_5_dead", smart = "sar_monolith_guard" },
+	["greh_castigator_6_squad"] = { story = "greh_castigator_6", death = "greh_castigator_6_dead", smart = "sar_monolith_guard" },
+	["sar_greh_sabaoth_squad"] = { story = "sar_greh_sabaoth", death = "greh_sabaoth_dead", smart = "sar_monolith_guard" },
+	["zat_greh_resurgent_squad"] = { story = "zat_greh_resurgent_squad", death = "zat_greh_resurgent_squad_dead", smart = "zat_b103_merc_smart" },
+	["lazarus_dolg_squad"] = { story = "lazarus_dolg", death = nil, smart = "bar_dolg_general" },
+	["lazarus_killer_squad"] = { story = "lazarus_killer", death = nil, smart = "cit_killers" },
+	["lazarus_stalker_squad"] = { story = "lazarus_stalker", death = nil, smart = "esc_smart_terrain_2_12" },
+	["lazarus_csky_squad"] = { story = "lazarus_csky", death = nil, smart = "mar_smart_terrain_base" },
+	["lazarus_freedom_squad"] = { story = "lazarus_freedom", death = nil, smart = "mil_smart_terrain_7_7" },
+	["lazarus_ecolog_squad"] = { story = "lazarus_ecolog", death = nil, smart = "yan_smart_terrain_6_4" },
+}
+
+local TASK_SQUADS = {
+	["lttz_ms_start_dolg"] = {
+		{ "bar_greh_envoy_squad", "bar_visitors", "create" },
+	},
+	["lttz_ms_start_killer"] = {
+		{ "cit_greh_envoy_squad", "cit_killers", "create" },
+	},
+	["lttz_ms_start_stalker"] = {
+		{ "esc_greh_envoy_squad", "esc_smart_terrain_2_12", "create" },
+	},
+	["lttz_ms_start_csky"] = {
+		{ "mar_greh_envoy_squad", "mar_smart_terrain_base", "create" },
+	},
+	["lttz_ms_start_freedom"] = {
+		{ "mil_greh_envoy_squad", "mil_smart_terrain_7_7", "create" },
+	},
+	["lttz_ms_start_ecolog"] = {
+		{ "yan_greh_envoy_squad", "yan_smart_terrain_6_4", "create" },
+	},
+	["lttz_ms_red_forest_attackers"] = {
+		{ "red_forest_greh_squad", "red_smart_terrain_6_3", "create" },
+	},
+	["lttz_ms_runaway"] = {
+		{ "stalker_stitch_ms_squad", "red_smart_terrain_3_2", "create" },
+	},
+	["lttz_ms_ambush_dolg"] = {
+		{ "bar_greh_ambush_squad", "bar_zastava_2", "create" },
+	},
+	["lttz_ms_ambush_killer"] = {
+		{ "cit_greh_ambush_squad", "cit_killers_2", "create" },
+	},
+	["lttz_ms_ambush_stalker"] = {
+		{ "esc_greh_ambush_squad", "esc_smart_terrain_4_11", "create" },
+	},
+	["lttz_ms_ambush_csky"] = {
+		{ "mar_greh_ambush_squad", "mar_smart_terrain_5_12", "create" },
+	},
+	["lttz_ms_ambush_freedom"] = {
+		{ "mil_greh_ambush_squad", "mil_smart_terrain_7_8", "create" },
+	},
+	["lttz_ms_ambush_ecolog"] = {
+		{ "yan_greh_ambush_squad", "yan_smart_terrain_5_3", "create" },
+	},
+	["lttz_ms_protect_miracle_machine"] = {
+		{ "yan_greh_miracle_squad_1", "yan_smart_terrain_2_4", "create" },
+		{ "yan_greh_miracle_squad_2", "x162_st_snork", "create" },
+		{ "yan_greh_miracle_squad_3", "x162_st_burer", "create" },
+	},
+	["lttz_ms_protect_brain_scorcher"] = {
+		{ "rad_greh_scorcher_squad", "rad_antenna_patrol", "create" },
+	},
+	["lttz_ms_to_war"] = {
+		{ "stalker_rogue_ms_squad", "lim_smart_terrain_1", "create" },
+		{ "lim_stalker_rogue_squad", "lim_smart_terrain_1", "create" },
+		{ "lim_greh_assault_squad_1", "lim_smart_terrain_4", "create" },
+		{ "lim_greh_assault_squad_2", "lim_smart_terrain_5", "create" },
+		{ "lim_greh_assault_squad_3", "lim_smart_terrain_6", "create" },
+	},
+	["lttz_ms_urban_warfare_dolg"] = {
+		{ "lim_greh_recon_squad", "lim_smart_terrain_3", "create" },
+		{ "lim_greh_forward_squad", "lim_smart_terrain_3", "create" },
+		{ "greh_castigator_1_squad", "lim_smart_terrain_4", "create" },
+		{ "greh_castigator_2_squad", "lim_smart_terrain_5", "create" },
+		{ "greh_castigator_3_squad", "lim_smart_terrain_6", "create" },
+		{ "lim_dolg_assault_squad", "lim_smart_terrain_1", "companion" },
+	},
+	["lttz_ms_urban_warfare_killer"] = {
+		{ "lim_greh_recon_squad", "lim_smart_terrain_3", "create" },
+		{ "lim_greh_forward_squad", "lim_smart_terrain_3", "create" },
+		{ "greh_castigator_1_squad", "lim_smart_terrain_4", "create" },
+		{ "greh_castigator_2_squad", "lim_smart_terrain_5", "create" },
+		{ "greh_castigator_3_squad", "lim_smart_terrain_6", "create" },
+		{ "lim_killer_assault_squad", "lim_smart_terrain_1", "companion" },
+	},
+	["lttz_ms_urban_warfare_stalker"] = {
+		{ "lim_greh_recon_squad", "lim_smart_terrain_3", "create" },
+		{ "lim_greh_forward_squad", "lim_smart_terrain_3", "create" },
+		{ "greh_castigator_1_squad", "lim_smart_terrain_4", "create" },
+		{ "greh_castigator_2_squad", "lim_smart_terrain_5", "create" },
+		{ "greh_castigator_3_squad", "lim_smart_terrain_6", "create" },
+		{ "lim_stalker_assault_squad", "lim_smart_terrain_1", "companion" },
+	},
+	["lttz_ms_urban_warfare_csky"] = {
+		{ "lim_greh_recon_squad", "lim_smart_terrain_3", "create" },
+		{ "lim_greh_forward_squad", "lim_smart_terrain_3", "create" },
+		{ "greh_castigator_1_squad", "lim_smart_terrain_4", "create" },
+		{ "greh_castigator_2_squad", "lim_smart_terrain_5", "create" },
+		{ "greh_castigator_3_squad", "lim_smart_terrain_6", "create" },
+		{ "lim_csky_assault_squad", "lim_smart_terrain_1", "companion" },
+	},
+	["lttz_ms_urban_warfare_freedom"] = {
+		{ "lim_greh_recon_squad", "lim_smart_terrain_3", "create" },
+		{ "lim_greh_forward_squad", "lim_smart_terrain_3", "create" },
+		{ "greh_castigator_1_squad", "lim_smart_terrain_4", "create" },
+		{ "greh_castigator_2_squad", "lim_smart_terrain_5", "create" },
+		{ "greh_castigator_3_squad", "lim_smart_terrain_6", "create" },
+		{ "lim_freedom_assault_squad", "lim_smart_terrain_1", "companion" },
+	},
+	["lttz_ms_urban_warfare_ecolog"] = {
+		{ "lim_greh_recon_squad", "lim_smart_terrain_3", "create" },
+		{ "lim_greh_forward_squad", "lim_smart_terrain_3", "create" },
+		{ "greh_castigator_1_squad", "lim_smart_terrain_4", "create" },
+		{ "greh_castigator_2_squad", "lim_smart_terrain_5", "create" },
+		{ "greh_castigator_3_squad", "lim_smart_terrain_6", "create" },
+		{ "lim_ecolog_assault_squad", "lim_smart_terrain_1", "companion" },
+	},
+	["lttz_ms_war_prisoner"] = {
+		{ "greh_prisoner_squad", "lim_smart_terrain_1", "special" },
+	},
+	["lttz_ms_contact_lost"] = {
+		{ "lim_stalker_scout_squad", "lim_smart_terrain_8", "create" },
+	},
+	["lttz_ms_destruction_site"] = {
+		{ "lim_greh_outpost_squad", "lim_smart_terrain_9", "create" },
+	},
+	["lttz_ms_hospital_assault"] = {
+		{ "lim_greh_remnant_squad", "lim_smart_terrain_10", "create" },
+		{ "kat_greh_garrison_squad", "katacomb_smart_terrain", "create" },
+		{ "kat_greh_sabaoth_squad", "katacomb_smart_terrain", "create" },
+	},
+	["lttz_ms_heart_zone"] = {
+		{ "aes2_greh_squad1", "aes2_monsters2", "create" },
+		{ "aes2_greh_squad2", "aes2_monsters1", "create" },
+		{ "stalker_stitch_ms_gen_squad", "gen_smart_terrain_lab_entrance_2", "create" },
+	},
+	["lttz_ms_decisive_blow"] = {
+		{ "gen_greh_ultimate_squad", "gen_smart_terrain_lab_entrance", "create" },
+	},
+	["lttz_ms_endgame"] = {
+		{ "aes2_greh_defence_squad", "aes2_monolith_camp1", "create" },
+		{ "greh_castigator_5_squad", "sar_monolith_guard", "create" },
+		{ "greh_castigator_6_squad", "sar_monolith_guard", "create" },
+		{ "sar_greh_sabaoth_squad", "sar_monolith_guard", "create" },
+	},
+}
+
+local MS_INFOS = {
+	"actor_made_wish", "aes2_greh_defence_squad_dead", "aes2_greh_squad1_dead", "aes2_greh_squad2_dead",
+	"deny_the_wish", "forest_haunters_done", "gen_greh_sabaoth_mortal_sin_generators",
+	"gen_greh_ultimate_squad_dead", "greh_ambush_squad_dead", "greh_castigator_1_dead",
+	"greh_castigator_2_dead", "greh_castigator_3_dead", "greh_castigator_5_dead", "greh_castigator_6_dead",
+	"greh_envoy_dead", "greh_prisoner_dead", "greh_prisoner_dialog", "greh_prisoner_dialog_failure",
+	"greh_prisoner_dialog_kill", "greh_prisoner_dialog_success", "greh_sabaoth_dead", "has_stitch_decoder",
+	"kat_greh_garrison_squad_dead", "kat_greh_sabaoth_call", "kat_greh_sabaoth_mortal_sin",
+	"kat_greh_sabaoth_psi", "kat_greh_sabaoth_psi_attack", "kat_greh_sabaoth_psi_conversion",
+	"kat_greh_sabaoth_psi_death", "kat_greh_sabaoth_psi_end", "lazarus_join", "lazarus_spawn", "lazarus_story",
+	"lim_assault_squad_dead", "lim_bloodsucker_ambush_squad_dead", "lim_bloodsucker_ambush_squad_spawn",
+	"lim_greh_assault_squad_1_dead", "lim_greh_assault_squad_2_dead", "lim_greh_assault_squad_3_dead",
+	"lim_greh_forward_squad_dead", "lim_greh_outpost_squad_dead", "lim_greh_patrol_squad_dead",
+	"lim_greh_patrol_squad_spawn", "lim_greh_recon_squad_dead", "lim_greh_remnant_squad_dead",
+	"lim_stalker_scout_dead", "lim_stalker_scout_dialog", "lttz_ms_choice_complete",
+	"lttz_ms_hospital_assault_task_done", "mortal_sin", "mortal_sin_ambush", "mortal_sin_choice",
+	"mortal_sin_csky", "mortal_sin_dolg", "mortal_sin_ecolog", "mortal_sin_endgame", "mortal_sin_envoy",
+	"mortal_sin_envoy_complete", "mortal_sin_envoy_faction", "mortal_sin_envoy_goal",
+	"mortal_sin_envoy_identity", "mortal_sin_envoy_kill", "mortal_sin_freedom", "mortal_sin_killer",
+	"mortal_sin_red_forest", "mortal_sin_report", "mortal_sin_stalker", "mortal_sin_zone_hero",
+	"ms_decisive_blow", "ms_stitch_msg", "premature_emission", "premature_emission_started",
+	"psy_installation_defended", "rad_greh_scorcher_squad_dead", "red_forest_greh_squad_dead",
+	"red_forester_mortal_sin", "stalker_rogue_dead", "stalker_rogue_mortal_sin",
+	"stalker_rogue_mortal_sin_assault", "stalker_rogue_mortal_sin_contact_lost",
+	"stalker_rogue_mortal_sin_destruction", "stalker_rogue_mortal_sin_interrogation",
+	"stalker_rogue_mortal_sin_ready", "stalker_rogue_mortal_sin_warfare", "stalker_rogue_st",
+	"stalker_stitch_dead", "stalker_stitch_mortal_sin", "stalker_stitch_mortal_sin_choice",
+	"stalker_stitch_mortal_sin_decoder", "stalker_stitch_mortal_sin_deny_the_wish",
+	"stalker_stitch_mortal_sin_emission_buildup", "stalker_stitch_mortal_sin_generators",
+	"stalker_stitch_mortal_sin_move", "stalker_stitch_mortal_sin_wishful_thinking", "too_late",
+	"wishful_thinking", "yan_greh_miracle_squad_1_dead", "yan_greh_miracle_squad_2_dead",
+	"yan_greh_miracle_squad_3_dead", "zat_greh_resurgent_squad_dead",
+}
+
+local MS_TASKS = {
+	"lttz_ms_start_dolg", "lttz_ms_start_killer", "lttz_ms_start_stalker", "lttz_ms_start_csky",
+	"lttz_ms_start_freedom", "lttz_ms_start_ecolog", "lttz_ms_red_forester", "lttz_ms_red_forest_attackers",
+	"lttz_ms_runaway", "lttz_ms_needle_haystack", "lttz_ms_report_dolg", "lttz_ms_report_killer",
+	"lttz_ms_report_stalker", "lttz_ms_report_csky", "lttz_ms_report_freedom", "lttz_ms_report_ecolog",
+	"lttz_ms_ambush_dolg", "lttz_ms_ambush_killer", "lttz_ms_ambush_stalker", "lttz_ms_ambush_csky",
+	"lttz_ms_ambush_freedom", "lttz_ms_ambush_ecolog", "lttz_ms_dark_crusade",
+	"lttz_ms_protect_miracle_machine", "lttz_ms_protect_brain_scorcher", "lttz_ms_to_war",
+	"lttz_ms_urban_warfare_dolg", "lttz_ms_urban_warfare_killer", "lttz_ms_urban_warfare_stalker",
+	"lttz_ms_urban_warfare_csky", "lttz_ms_urban_warfare_freedom", "lttz_ms_urban_warfare_ecolog",
+	"lttz_ms_war_prisoner", "lttz_ms_contact_lost", "lttz_ms_destruction_site", "lttz_ms_hospital_assault",
+	"lttz_ms_heart_zone", "lttz_ms_decisive_blow", "lttz_ms_confrontation", "lttz_ms_endgame", "lttz_ms_choice",
+	"lttz_ms_zone_hero_dolg", "lttz_ms_zone_hero_killer", "lttz_ms_zone_hero_stalker", "lttz_ms_zone_hero_csky",
+	"lttz_ms_zone_hero_freedom", "lttz_ms_zone_hero_ecolog",
+}
+-- @@DATA_END
+
+----------------------------------------------------------------------------------------------------
+-- ПОМОЩНИКИ
+----------------------------------------------------------------------------------------------------
+local function log(fmt, ...)
+	if not CFG.verbose then return end
+	local n = select("#", ...)
+	local a = { ... }
+	for i = 1, n do a[i] = tostring(a[i]) end
+	pcall(function() printf(TAG .. fmt, unpack(a, 1, n)) end)
+end
+
+local function hud(text)
+	log("%s", text)
+	if not CFG.hud_messages or not db.actor then return end
+	pcall(function()
+		db.actor:give_game_news("Mortal Sin Director", text, "ui_iconsTotal_locations", 0, 7000, 0)
+	end)
+end
+
+local function give(info)
+	if not db.actor then return end
+	pcall(give_info, info)
+end
+
+local function revoke(info)
+	if not db.actor then return end
+	pcall(disable_info, info)
+end
+
+local function has(info)
+	local ok, r = pcall(has_alife_info, info)
+	return ok and r and true or false
+end
+
+local function svar(key, default)
+	if not db.actor then return default end
+	local ok, v = pcall(load_var, db.actor, key, default)
+	if ok and v ~= nil then return v end
+	return default
+end
+
+local function set_var(key, val)
+	if db.actor then pcall(save_var, db.actor, key, val) end
+end
+
+----------------------------------------------------------------------------------------------------
+-- ФРАКЦИЯ ИГРОКА
+----------------------------------------------------------------------------------------------------
+local FACTION_ORDER = { "dolg", "killer", "stalker", "csky", "freedom", "ecolog" }
+local FACTION_OK = {}
+for _, f in ipairs(FACTION_ORDER) do FACTION_OK[f] = true end
+
+local LEADER_INFO = {
+	dolg    = "voronin_living_legend_finish",
+	killer  = "dushman_living_legend_finish",
+	stalker = "sidorovich_living_legend_finish",
+	csky    = "cold_living_legend_finish",
+	freedom = "lukash_living_legend_finish",
+	ecolog  = "sakharov_living_legend_finish",
+}
+
+-- story_id лидера фракции (так же, как target в tm_lostzone_ms.ltx)
+local LEADER_STORY = {
+	dolg    = "bar_dolg_leader",
+	killer  = "cit_killers_merc_trader_stalker",
+	stalker = "esc_m_trader",
+	csky    = "mar_smart_terrain_base_stalker_leader_marsh",
+	freedom = "mil_smart_terrain_7_7_freedom_leader_stalker",
+	ecolog  = "yan_stalker_sakharov",
+}
+
+local ENVOY_STORY = {
+	dolg    = "bar_greh_envoy",
+	killer  = "cit_greh_envoy",
+	stalker = "esc_greh_envoy",
+	csky    = "mar_greh_envoy",
+	freedom = "mil_greh_envoy",
+	ecolog  = "yan_greh_envoy",
+}
+
+local forced_faction = nil
+
+local function cur_faction()
+	if forced_faction then return forced_faction end
+	local ok, f = pcall(function() return get_actor_true_community() end)
+	if ok and f and FACTION_OK[f] then return f end
+	return "stalker"
+end
+
+local function sub(s)
+	if type(s) ~= "string" then return s end
+	local f = cur_faction()
+	s = string.gsub(s, "@LEADER", LEADER_STORY[f])
+	s = string.gsub(s, "@ENVOY", ENVOY_STORY[f])
+	s = string.gsub(s, "@F", f)
+	return s
+end
+
+----------------------------------------------------------------------------------------------------
+-- ОТРЯДЫ
+----------------------------------------------------------------------------------------------------
+local function sq_section(sq)
+	if not sq then return nil end
+	local ok, s = pcall(sq.section_name, sq)
+	if ok then return s end
+	return nil
+end
+
+local function find_squad(section)
+	local b = SIMBOARD
+	if not (b and b.squads) then return nil end
+	for id in pairs(b.squads) do
+		local sq = alife_object(id)
+		if sq and sq_section(sq) == section then return sq end
+	end
+	return nil
+end
+
+local function story_squad(story)
+	if not story then return nil end
+	local ok, sq = pcall(get_story_squad, story)
+	if ok then return sq end
+	return nil
+end
+
+local function squad_alive(section)
+	local info = MS_SQUADS[section]
+	if info and info.story then
+		local sq = story_squad(info.story)
+		if sq and sq_section(sq) == section then return true end
+	end
+	return find_squad(section) ~= nil
+end
+
+local function remove_squad_obj(sq)
+	if not sq then return end
+	pcall(function()
+		if axr_companions and axr_companions.dismiss_special_squad then
+			axr_companions.dismiss_special_squad(sq)
+		end
+	end)
+	pcall(function() SIMBOARD:remove_squad(sq) end)
+end
+
+local function remove_all_ms_squads()
+	local list = {}
+	if SIMBOARD and SIMBOARD.squads then
+		for id in pairs(SIMBOARD.squads) do
+			local sq = alife_object(id)
+			local s = sq and sq_section(sq)
+			if s and MS_SQUADS[s] then list[#list + 1] = sq end
+		end
+	end
+	for _, sq in ipairs(list) do remove_squad_obj(sq) end
+	return #list
+end
+
+-- вызвать ПЕРЕД созданием отряда. false = создавать не надо (уже существует)
+local function guard_before_create(section)
+	local info = MS_SQUADS[section]
+	if not info then return true end
+	if find_squad(section) then
+		log("squad %s already exists - creation skipped", section)
+		return false
+	end
+	if info.story then
+		local other = story_squad(info.story)
+		if other then
+			local osec = sq_section(other)
+			if osec ~= section then
+				log("story_id '%s' is held by %s -> removing it before creating %s", info.story, osec, section)
+				remove_squad_obj(other)
+			end
+		end
+	end
+	return true
+end
+
+-- безопасный спавн: kind = create | special | companion
+local function spawn_squad(section, smart, kind)
+	if not db.actor then return false end
+	if squad_alive(section) then return true end
+	if not (SIMBOARD and SIMBOARD.smarts_by_names and SIMBOARD.smarts_by_names[smart]) then
+		log("spawn %s: smart '%s' not found on board (is the level/all.spawn complete?)", section, smart)
+		return false
+	end
+	local fn
+	if kind == "special" then fn = xr_effects.create_special_task_squad
+	elseif kind == "companion" then fn = xr_effects.setup_companion_special_task
+	else fn = xr_effects.create_squad end
+	if type(fn) ~= "function" then
+		log("spawn %s: effect for kind '%s' not found", section, kind)
+		return false
+	end
+	local ok, err = pcall(fn, db.actor, db.actor, { section, smart })
+	if not ok then log("spawn %s failed: %s", section, err) end
+	return squad_alive(section)
+end
+
+----------------------------------------------------------------------------------------------------
+-- СТАДИИ СЮЖЕТКИ.   @F = фракция игрока, @LEADER = story_id лидера, @ENVOY = story_id посланника
+--   infos   - инфопорции, которые к НАЧАЛУ стадии уже должны быть (накопительно по предыдущим стадиям)
+--   give    - штатные задания стадии (их on_init спавнит отряды)
+--   ensure  - «постоянные» отряды, которые в обычной игре уже живут к этой стадии
+--   items   - квестовые предметы, нужные диалогам стадии
+--   routes  - маршруты, открытые к этой стадии
+--   doom    - стадия с таймером impending_doom (взвести перед выдачей задания)
+--   go      - куда телепортировать (story_id или имя смарта)
+----------------------------------------------------------------------------------------------------
+local ROGUE = { "stalker_rogue_ms_squad", "lim_smart_terrain_1", "create" }
+local LIM_ASSAULT = {
+	ROGUE,
+	{ "lim_stalker_rogue_squad", "lim_smart_terrain_1", "create" },
+	{ "lim_greh_assault_squad_1", "lim_smart_terrain_4", "create" },
+	{ "lim_greh_assault_squad_2", "lim_smart_terrain_5", "create" },
+	{ "lim_greh_assault_squad_3", "lim_smart_terrain_6", "create" },
+}
+local STITCH_GEN = { "stalker_stitch_ms_gen_squad", "gen_smart_terrain_lab_entrance_2", "create" }
+
+local STAGES = {
+	{ id = "entry", title = "Faction leader offers 'Mortal Sin'",
+	  hint = "Talk to your faction leader (dialog 'Mortal Sin').",
+	  infos = {}, give = {}, go = "@LEADER" },
+
+	{ id = "start", title = "Task 1: envoy of Sin",
+	  hint = "Find the Sin envoy and talk to him.",
+	  infos = { "mortal_sin", "mortal_sin_@F" },
+	  give = { "lttz_ms_start_@F" }, go = "@ENVOY" },
+
+	{ id = "envoy_done", title = "Report envoy to leader",
+	  hint = "Return to your leader: dialog about the envoy.",
+	  infos = { "mortal_sin_envoy", "mortal_sin_envoy_identity", "mortal_sin_envoy_faction", "mortal_sin_envoy_goal", "mortal_sin_envoy_complete" },
+	  give = { "lttz_ms_start_@F" }, go = "@LEADER" },
+
+	{ id = "red_forester", title = "Task 2: Red Forest technician",
+	  hint = "Talk to the Red Forest technician (Red Forester).",
+	  infos = { "mortal_sin_red_forest", "red_forester_who_are_you" },
+	  give = { "lttz_ms_red_forester" }, go = "red_forester_tech" },
+
+	{ id = "attackers", title = "Task 3: Red Forest attackers",
+	  hint = "Kill the Sin squad at red_smart_terrain_6_3, loot attackers_pda.",
+	  infos = { "red_forester_mortal_sin" },
+	  give = { "lttz_ms_red_forest_attackers" }, go = "red_smart_terrain_6_3" },
+
+	{ id = "runaway", title = "Task 4: runaway (Stitch)",
+	  hint = "Find Stitch at red_smart_terrain_3_2 and talk to him.",
+	  infos = { "red_forest_greh_squad_dead", "forest_haunters_done" },
+	  items = { "attackers_pda" },
+	  give = { "lttz_ms_runaway" }, go = "red_smart_terrain_3_2" },
+
+	{ id = "needle", title = "Task 5: needle in a haystack (decoder)",
+	  hint = "Find the stitch_decoder (radio beacon), bring it to Stitch.",
+	  infos = { "stalker_stitch_mortal_sin" },
+	  ensure = { { "stalker_stitch_ms_squad", "red_smart_terrain_3_2", "create" } },
+	  give = { "lttz_ms_needle_haystack" }, go = "stalker_stitch" },
+
+	{ id = "report", title = "Task 6: report to leader",
+	  hint = "Give the report to your faction leader.",
+	  infos = { "stalker_stitch_mortal_sin_decoder", "has_stitch_decoder" },
+	  items = { "attackers_pda" },
+	  give = { "lttz_ms_report_@F" }, go = "@LEADER" },
+
+	{ id = "ambush", title = "Task 7: ambush",
+	  hint = "Defend the base from the Sin ambush squad.",
+	  infos = { "mortal_sin_report" },
+	  give = { "lttz_ms_ambush_@F" }, go = "greh_ambush_squad" },
+
+	{ id = "doom_machine", title = "Task 8a: dark crusade + protect miracle machine",
+	  hint = "Timed! Defend the miracle machine (Yantar) - 3 Sin squads.",
+	  infos = { "greh_ambush_squad_dead", "mortal_sin_ambush" }, doom = true,
+	  give = { "lttz_ms_dark_crusade", "lttz_ms_protect_miracle_machine" }, go = "yan_smart_terrain_2_4" },
+
+	{ id = "doom_scorcher", title = "Task 8b: dark crusade + protect brain scorcher",
+	  hint = "Timed! Defend the Brain Scorcher (Radar) - Sin squad.",
+	  infos = { "greh_ambush_squad_dead", "mortal_sin_ambush" }, doom = true,
+	  give = { "lttz_ms_dark_crusade", "lttz_ms_protect_brain_scorcher" }, go = "rad_antenna_patrol" },
+
+	{ id = "to_war", title = "Task 9: to war (Limansk, Rogue)",
+	  hint = "Go to Limansk, talk to Rogue.",
+	  infos = { "psy_installation_defended" },
+	  routes = { { "lim", "cit" }, { "lim", "red" } },
+	  give = { "lttz_ms_dark_crusade", "lttz_ms_to_war" }, go = "stalker_rogue" },
+
+	{ id = "urban_warfare", title = "Task 10: urban warfare",
+	  hint = "Kill 3 castigators (Limansk). Allied assault squad follows you.",
+	  infos = { "stalker_rogue_mortal_sin" },
+	  ensure = LIM_ASSAULT,
+	  give = { "lttz_ms_urban_warfare_@F" }, go = "lim_smart_terrain_4" },
+
+	{ id = "prisoner", title = "Task 11: prisoner",
+	  hint = "Talk to the Sin prisoner, then report to Rogue.",
+	  infos = { "greh_castigator_1_dead", "greh_castigator_2_dead", "greh_castigator_3_dead", "stalker_rogue_mortal_sin_warfare" },
+	  ensure = { ROGUE },
+	  give = { "lttz_ms_war_prisoner" }, go = "greh_prisoner" },
+
+	{ id = "contact_lost", title = "Task 12: contact lost (scout + PDA)",
+	  hint = "Find the contact_lost_pda and the scout (lim_smart_terrain_8).",
+	  infos = { "greh_prisoner_dialog", "greh_prisoner_dialog_success", "stalker_rogue_mortal_sin_interrogation" },
+	  ensure = { ROGUE },
+	  give = { "lttz_ms_contact_lost" }, go = "lim_smart_terrain_8" },
+
+	{ id = "destruction", title = "Task 13: destruction site (outpost)",
+	  hint = "Destroy the Sin outpost at lim_smart_terrain_9.",
+	  infos = { "lim_stalker_scout_dialog", "stalker_rogue_mortal_sin_contact_lost", "stalker_rogue_mortal_sin_ready" },
+	  ensure = { ROGUE },
+	  give = { "lttz_ms_destruction_site" }, go = "lim_smart_terrain_9" },
+
+	{ id = "hospital", title = "Task 14: hospital assault (Katacomb)",
+	  hint = "Storm the hospital: garrison, then Sabaoth dialog (psi).",
+	  infos = { "lim_greh_outpost_squad_dead", "stalker_rogue_mortal_sin_destruction" },
+	  routes = { { "lim", "kat" } }, ensure = { ROGUE },
+	  give = { "lttz_ms_hospital_assault" }, go = "katacomb_smart_terrain" },
+
+	{ id = "heart_zone", title = "Task 15: heart of the Zone (Stancia 2)",
+	  hint = "Kill 2 Sin squads at aes2, talk to Stitch.",
+	  infos = { "lim_greh_remnant_squad_dead", "kat_greh_garrison_squad_dead", "kat_greh_sabaoth_call", "kat_greh_sabaoth_psi",
+	            "kat_greh_sabaoth_psi_attack", "kat_greh_sabaoth_psi_end", "kat_greh_sabaoth_mortal_sin",
+	            "lttz_ms_hospital_assault_task_done", "stalker_rogue_mortal_sin_assault" },
+	  routes = { { "kat", "aes2" }, { "aes2", "gen" } }, ensure = { ROGUE },
+	  give = { "lttz_ms_heart_zone" }, go = "aes2_monsters1" },
+
+	{ id = "decisive_blow", title = "Task 16: decisive blow (timed)",
+	  hint = "Timed! Kill the Ultimate squad at the generators.",
+	  infos = { "aes2_greh_squad1_dead", "aes2_greh_squad2_dead", "stalker_stitch_mortal_sin_emission_buildup",
+	            "stalker_stitch_mortal_sin_move", "stalker_stitch_mortal_sin_generators" },
+	  doom = true, ensure = { ROGUE, STITCH_GEN },
+	  give = { "lttz_ms_decisive_blow" }, go = "gen_smart_terrain_lab_entrance" },
+
+	{ id = "confrontation", title = "Task 17: confrontation (Sabaoth at generators)",
+	  hint = "Talk to Sabaoth at the generators (starts premature emission).",
+	  infos = { "gen_greh_ultimate_squad_dead", "ms_decisive_blow" },
+	  ensure = { ROGUE, STITCH_GEN, { "gen_greh_sabaoth_squad", "gen_smart_terrain_lab_entrance", "special" } },
+	  give = { "lttz_ms_confrontation" }, go = "greh_sabaoth" },
+
+	{ id = "endgame", title = "Task 18: endgame (Sarcophagus)",
+	  hint = "Timed! Reach the Sarcophagus, kill castigators 5/6 and Sabaoth.",
+	  infos = { "premature_emission", "premature_emission_started", "gen_greh_sabaoth_mortal_sin_generators" },
+	  doom = true, routes = { { "aes2", "s_lab" } }, ensure = { ROGUE, STITCH_GEN },
+	  give = { "lttz_ms_endgame" }, go = "aes2_monolith_camp1" },
+
+	{ id = "choice", title = "Task 19: the choice (Stitch)",
+	  hint = "Talk to Stitch: deny the wish or make it.",
+	  infos = { "greh_castigator_5_dead", "greh_castigator_6_dead", "greh_sabaoth_dead", "mortal_sin_endgame" },
+	  ensure = { ROGUE, STITCH_GEN },
+	  give = { "lttz_ms_choice" }, go = "stalker_stitch" },
+
+	{ id = "zone_hero", title = "Task 20: hero of the Zone (final report)",
+	  hint = "Report to your leader to finish the storyline.",
+	  infos = { "stalker_stitch_mortal_sin_choice", "stalker_stitch_mortal_sin_deny_the_wish", "deny_the_wish",
+	            "lttz_ms_choice_complete", "mortal_sin_choice" },
+	  give = { "lttz_ms_zone_hero_@F" }, go = "@LEADER" },
+}
+
+----------------------------------------------------------------------------------------------------
+-- МАРШРУТЫ / ПРЕДМЕТЫ
+----------------------------------------------------------------------------------------------------
+local MS_ROUTES = {
+	{ "lim", "cit" }, { "lim", "red" }, { "lim", "kat" },
+	{ "kat", "aes2" }, { "aes2", "gen" }, { "aes2", "s_lab" },
+	{ "cit", "lim" }, { "mil", "red" }, { "jup", "red" },
+}
+
+local function open_route(a, b)
+	pcall(function() txr_routes.open_route(a, b, true) end)
+end
+
+local function open_ms_routes()
+	for _, r in ipairs(MS_ROUTES) do open_route(r[1], r[2]) end
+end
+
+local function ensure_item(section)
+	if not db.actor then return end
+	local ok, have = pcall(function() return db.actor:object(section) end)
+	if ok and have then return end
+	pcall(function()
+		alife_create_item(section, db.actor)
+		if news_manager and news_manager.relocate_item then news_manager.relocate_item(db.actor, "in", section) end
+	end)
+end
+
+local function arm_doom()
+	if not db.actor then return end
+	pcall(function() save_ctime(db.actor, "impending_doom_timer", game.get_game_time()) end)
+	revoke("too_late")
+end
+
+local function unlock_prereqs()
+	for _, f in ipairs(FACTION_ORDER) do give(LEADER_INFO[f]) end
+	give("stalker_rogue_st")    -- открывает диалог «ремонт» у Rogue (иначе недостижим)
+end
+
+----------------------------------------------------------------------------------------------------
+-- ОЧИСТКА / ПРИМЕНЕНИЕ СТАДИИ
+----------------------------------------------------------------------------------------------------
+local busy = false
+local wd_tries = {}
+
+local function wd_key(task, section) return "lttz_wd_" .. task .. "_" .. section end
+
+local function cleanup_state()
+	local tm = task_manager.get_task_manager()
+	for _, id in ipairs(MS_TASKS) do
+		if tm.task_info[id] then pcall(tm.set_task_cancelled, tm, id) end
+	end
+	local n = remove_all_ms_squads()
+	for _, i in ipairs(MS_INFOS) do revoke(i) end
+	revoke("too_late")
+	for task, list in pairs(TASK_SQUADS) do
+		for _, e in ipairs(list) do set_var(wd_key(task, e[1]), nil) end
+	end
+	wd_tries = {}
+	set_var("lttz_ms_dir_stage", 0)
+	return n
+end
+
+local function apply_stage(idx)
+	local st = STAGES[idx]
+	if not st then return false end
+
+	unlock_prereqs()
+	for i = 1, idx do
+		local s = STAGES[i]
+		for _, inf in ipairs(s.infos or {}) do give(sub(inf)) end
+		for _, r in ipairs(s.routes or {}) do open_route(r[1], r[2]) end
+	end
+	if st.doom then arm_doom() end
+	for _, it in ipairs(st.items or {}) do ensure_item(it) end
+	for _, e in ipairs(st.ensure or {}) do spawn_squad(e[1], e[2], e[3]) end
+
+	local tm = task_manager.get_task_manager()
+	for _, t in ipairs(st.give or {}) do
+		local id = sub(t)
+		if tm.task_info[id] then tm.task_info[id] = nil end  -- отмена из cleanup уже должна была отработать
+		local ok, err = pcall(tm.give_task, tm, id)
+		if not ok then log("give_task(%s) failed: %s", id, err) end
+	end
+
+	set_var("lttz_ms_dir_stage", idx)
+	return true
+end
+
+----------------------------------------------------------------------------------------------------
+-- ТЕЛЕПОРТ К ЦЕЛИ
+----------------------------------------------------------------------------------------------------
+local function resolve_target(key)
+	if not key then return nil end
+	key = sub(key)
+	-- story-объект (NPC / отряд)
+	local ok, se = pcall(get_story_se_object, key)
+	if ok and se then
+		-- отряд: берём его смарт-террейн
+		if se.smart_id and SIMBOARD and SIMBOARD.smarts and SIMBOARD.smarts[se.smart_id] then
+			local smrt = SIMBOARD.smarts[se.smart_id].smrt
+			if smrt then return smrt end
+		end
+		return se
+	end
+	-- смарт-террейн по имени
+	if SIMBOARD and SIMBOARD.smarts_by_names and SIMBOARD.smarts_by_names[key] then
+		return SIMBOARD.smarts_by_names[key]
+	end
+	return nil
+end
+
+local function goto_stage(idx)
+	local st = STAGES[idx]
+	if not st or not db.actor then return "no stage" end
+	local se = resolve_target(st.go)
+	if not se then
+		return "target '" .. tostring(st.go) .. "' not found (squad not spawned yet or smart missing)"
+	end
+	local pos, lvid, gvid = se.position, se.m_level_vertex_id, se.m_game_vertex_id
+	local same = false
+	pcall(function()
+		local lname = alife():level_name(game_graph():vertex(gvid):level_id())
+		same = (lname == level.name())
+	end)
+	if same then
+		pcall(function() db.actor:set_actor_position(pos) end)
+	else
+		pcall(function() ChangeLevel(pos, lvid, gvid, VEC_ZERO, true) end)
+	end
+	return "teleport -> " .. tostring(st.go)
+end
+
+----------------------------------------------------------------------------------------------------
+-- ПУБЛИЧНОЕ API ДИРЕКТОРА
+----------------------------------------------------------------------------------------------------
+local function cur_idx()
+	return tonumber(svar("lttz_ms_dir_stage", 0)) or 0
+end
+
+function stage_count() return #STAGES end
+
+function jump(idx, silent)
+	if not db.actor then return "no actor" end
+	if busy then return "busy - wait 3 seconds" end
+	idx = tonumber(idx)
+	if not idx then return "bad stage" end
+	if idx < 1 then idx = 1 end
+	if idx > #STAGES then idx = #STAGES end
+	busy = true
+	local st = STAGES[idx]
+	hud(string.format("JUMP -> %d/%d  %s  (faction: %s)", idx, #STAGES, st.title, cur_faction()))
+	local ok, n = pcall(cleanup_state)
+	if not ok then log("cleanup failed: %s", n) end
+	CreateTimeEvent("lttz_ms_unlock", "apply_" .. tostring(idx) .. "_" .. tostring(time_global()), 2.5, function()
+		local okA, err = pcall(apply_stage, idx)
+		busy = false
+		if not okA then
+			hud("stage apply FAILED: " .. tostring(err))
+			return true
+		end
+		hud(string.format("STAGE %d/%d ready: %s", idx, #STAGES, st.hint or ""))
+		if CFG.teleport_on_jump then log("%s", goto_stage(idx)) end
+		return true
+	end)
+	return "jumping to " .. idx .. " (" .. st.id .. ") ..."
+end
+
+function next_stage() return jump(math.min(cur_idx() + 1, #STAGES)) end
+function prev_stage() return jump(math.max(cur_idx() - 1, 1)) end
+function rerun_stage() return jump(math.max(cur_idx(), 1)) end
+function goto_current() return goto_stage(math.max(cur_idx(), 1)) end
+
+function full_reset()
+	if busy then return "busy" end
+	local n = cleanup_state()
+	unlock_prereqs()
+	hud("MS state reset (" .. tostring(n) .. " squads removed). Stage 'entry' - talk to your faction leader.")
+	return "reset done"
+end
+
+local function stage_by_name(w)
+	local n = tonumber(w)
+	if n then return n end
+	for i, s in ipairs(STAGES) do if s.id == w then return i end end
+	return nil
+end
+
+function status_lines()
+	local L = {}
+	local idx = cur_idx()
+	L[#L + 1] = string.format("faction=%s  stage=%d/%d (%s)", cur_faction(), idx, #STAGES, STAGES[idx] and STAGES[idx].id or "-")
+	local tm = task_manager.get_task_manager()
+	for _, id in ipairs(MS_TASKS) do
+		local rt = tm.task_info[id]
+		if rt then
+			L[#L + 1] = string.format("  task %s  status=%s stage=%s", id, tostring(rt.status), tostring(rt.stage))
+			for _, e in ipairs(TASK_SQUADS[id] or {}) do
+				L[#L + 1] = string.format("      squad %-30s %s", e[1], squad_alive(e[1]) and "ALIVE" or "missing")
+			end
+		end
+	end
+	return L
+end
+
+----------------------------------------------------------------------------------------------------
+-- ВАЖНО: ЗАЩИТА create_squad (дубли story_id и повторное создание)
+----------------------------------------------------------------------------------------------------
+local guard_installed = false
+
+local function install_guard()
+	if guard_installed or not CFG.squad_guard then return end
+	if not (xr_effects and type(xr_effects.create_squad) == "function") then return end
+	local orig = xr_effects.create_squad
+	xr_effects.create_squad = function(actor, obj, p)
+		local section = p and p[1]
+		if section then
+			local ok, go = pcall(guard_before_create, section)
+			if ok and go == false then return end
+		end
+		return orig(actor, obj, p)
+	end
+	guard_installed = true
+	log("create_squad guard installed")
+end
+
+----------------------------------------------------------------------------------------------------
+-- WATCHDOG
+----------------------------------------------------------------------------------------------------
+local wd_next = 0
+
+local function watchdog(force)
+	if not CFG.watchdog or not db.actor or not SIMBOARD then return end
+	local now = time_global()
+	if not force and now < wd_next then return end
+	wd_next = now + 5000
+	local tm = task_manager.get_task_manager()
+	for id, rt in pairs(tm.task_info) do
+		local list = TASK_SQUADS[id]
+		if list and rt.status ~= "completed" and rt.status ~= "fail" then
+			for _, e in ipairs(list) do
+				local sec, smart, kind = e[1], e[2], e[3]
+				local key = wd_key(id, sec)
+				if not svar(key, false) then
+					if squad_alive(sec) then
+						set_var(key, true)                      -- отряд был: если исчезнет - значит убит, не воскрешаем
+					else
+						local info = MS_SQUADS[sec]
+						local dead = info and info.death and has(info.death)
+						local tk = id .. "/" .. sec
+						local tries = wd_tries[tk] or 0
+						if (not dead) and tries < 4 then
+							wd_tries[tk] = tries + 1
+							if tries >= 1 or force then          -- первый проход только ждём
+								log("watchdog: squad %s of task %s is missing -> spawn at %s", sec, id, smart)
+								spawn_squad(sec, smart, kind)
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
+----------------------------------------------------------------------------------------------------
+-- АВТО-РАЗБЛОКИРОВКА
+----------------------------------------------------------------------------------------------------
+function unlock_all(force)
+	if not db.actor then return "no actor" end
+	if not force and svar("lttz_ms_unlock_done", false) then return "already unlocked" end
+	unlock_prereqs()
+	if CFG.open_routes then open_ms_routes() end
+	set_var("lttz_ms_unlock_done", true)
+	hud("Mortal Sin unlocked: talk to your faction leader. Ctrl+Shift+PgUp/PgDn = jump between stages. Console: lttz_ms help")
+	return "unlocked"
+end
+
+----------------------------------------------------------------------------------------------------
+-- КЛАВИШИ
+----------------------------------------------------------------------------------------------------
+local held = {}
+
+local function K(a, b)
+	local t = DIK_keys
+	if not t then return -1 end
+	return t[a] or (b and t[b]) or -1
+end
+
+local function on_key_press(dik)
+	held[dik] = true
+	if not CFG.hotkeys or not db.actor then return end
+	local ctrl  = held[K("DIK_LCONTROL")] or held[K("DIK_RCONTROL")]
+	local shift = held[K("DIK_LSHIFT")] or held[K("DIK_RSHIFT")]
+	if not (ctrl and shift) then return end
+	local res
+	if dik == K("DIK_PRIOR", "DIK_PGUP") then res = next_stage()
+	elseif dik == K("DIK_NEXT", "DIK_PGDN") then res = prev_stage()
+	elseif dik == K("DIK_HOME") then res = rerun_stage()
+	elseif dik == K("DIK_END") then res = goto_current()
+	elseif dik == K("DIK_DELETE") then res = full_reset()
+	elseif dik == K("DIK_INSERT") then
+		local L = status_lines()
+		for _, l in ipairs(L) do log("%s", l) end
+		hud(L[1] or "status")
+		return
+	end
+	if res then hud(res) end
+end
+
+local function on_key_release(dik)
+	held[dik] = nil
+end
+
+----------------------------------------------------------------------------------------------------
+-- КОНСОЛЬ ОТЛАДКИ   (debug menu -> «lttz_ms ...»)
+----------------------------------------------------------------------------------------------------
+local function out(owner, line)
+	if owner and owner.SendOutput then pcall(function() owner:SendOutput("%s", line) end) end
+end
+
+local function console_cmd(me, txt, owner, p)
+	local a = {}
+	for w in string.gmatch(tostring(txt or ""), "%S+") do a[#a + 1] = w end
+	local c = string.lower(a[1] or "help")
+
+	if c == "help" then
+		out(owner, "lttz_ms list                 - list all stages")
+		out(owner, "lttz_ms jump <n|id>          - jump to stage (cleans MS state, spawns squads, gives tasks)")
+		out(owner, "lttz_ms next | prev | rerun  - move between stages")
+		out(owner, "lttz_ms tp                   - teleport to current stage target")
+		out(owner, "lttz_ms status               - tasks / squads / watchdog")
+		out(owner, "lttz_ms fix                  - force watchdog now (respawn missing squads)")
+		out(owner, "lttz_ms squads               - list live MS squads")
+		out(owner, "lttz_ms faction <f>          - dolg killer stalker csky freedom ecolog (or 'auto')")
+		out(owner, "lttz_ms unlock               - re-give leader infos + open routes")
+		out(owner, "lttz_ms reset                - wipe all MS tasks/squads/infos")
+		return "keys: Ctrl+Shift + PgUp/PgDn/Home/End/Ins/Del"
+	elseif c == "list" then
+		local cur = cur_idx()
+		for i, s in ipairs(STAGES) do
+			out(owner, string.format("%s%2d  %-14s %s", i == cur and ">" or " ", i, s.id, s.title))
+		end
+		return #STAGES .. " stages"
+	elseif c == "jump" or c == "j" then
+		local n = stage_by_name(a[2] or "")
+		if not n then return "usage: lttz_ms jump <number|stage_id>" end
+		return jump(n)
+	elseif c == "next" then return next_stage()
+	elseif c == "prev" then return prev_stage()
+	elseif c == "rerun" then return rerun_stage()
+	elseif c == "tp" or c == "goto" then return goto_current()
+	elseif c == "status" then
+		for _, l in ipairs(status_lines()) do out(owner, l) end
+		return "ok"
+	elseif c == "fix" then
+		watchdog(true)
+		return "watchdog executed"
+	elseif c == "squads" then
+		local n = 0
+		if SIMBOARD and SIMBOARD.squads then
+			for id in pairs(SIMBOARD.squads) do
+				local sq = alife_object(id)
+				local s = sq and sq_section(sq)
+				if s and MS_SQUADS[s] then
+					n = n + 1
+					out(owner, string.format("%-34s id=%s online=%s story=%s", s, id, tostring(sq.online), tostring(MS_SQUADS[s].story)))
+				end
+			end
+		end
+		return n .. " MS squads alive"
+	elseif c == "faction" then
+		local f = a[2]
+		if f == "auto" or not f then forced_faction = nil return "faction: auto (" .. cur_faction() .. ")" end
+		if not FACTION_OK[f] then return "unknown faction" end
+		forced_faction = f
+		pcall(function() set_actor_true_community(f, true) end)
+		return "faction -> " .. f
+	elseif c == "unlock" then return unlock_all(true)
+	elseif c == "reset" then return full_reset()
+	end
+	return "unknown command; type: lttz_ms help"
+end
+
+local function register_console()
+	if not CFG.console then return end
+	local ok, tbl = pcall(function() return debug_cmd_list.command_get_list() end)
+	if ok and type(tbl) == "table" then
+		tbl.lttz_ms = console_cmd
+		log("console command 'lttz_ms' registered")
+	end
+end
+
+----------------------------------------------------------------------------------------------------
+-- ЗАПУСК
+----------------------------------------------------------------------------------------------------
+local function install_all()
+	pcall(install_guard)
+	pcall(register_console)
+end
+
+local function on_first_update()
+	busy = false     -- после загрузки сейва незавершённый прыжок не должен блокировать директор
+	install_all()   -- другие моды могли переопределить create_squad позже
+	if CFG.auto_unlock then pcall(unlock_all, false) end
+end
+
+local function on_update()
+	local ok, err = pcall(watchdog, false)
+	if not ok then log("watchdog error: %s", err) end
+end
+
+function on_game_start()
+	install_all()
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+	RegisterScriptCallback("actor_on_update", on_update)
+	RegisterScriptCallback("on_key_press", on_key_press)
+	RegisterScriptCallback("on_key_release", on_key_release)
+	pcall(printf, TAG .. "v1.0 loaded")
+end
