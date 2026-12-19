@@ -1,0 +1,390 @@
+-- [FX:params:begin]
+local P = {
+	line_ms = 360, open_ms = 640, settle_ms = 520, quick_ms = 360,
+	ease = "cubic",
+	accent = { 232, 124, 28 },
+	line_alpha = 235, glow_alpha = 52, edge_alpha = 150, veil_alpha = 190,
+	vignette = true, title = true,
+	amb_delay_ms = 200, amb_fade_in_ms = 6200, amb_fade_out_ms = 1100,
+	hover_rel = 0.45, click_rel = 0.2,
+}
+-- [FX:params:end]
+
+local DEF = { snd_ui = true, snd_volume = 0.8, snd_amb = true, snd_amb_volume = 0.55, fx_intro = true }
+
+local logged = {}
+local function log_err(e)
+	e = tostring(e)
+	if logged[e] then return end
+	logged[e] = true
+	printf("! field_store_fx: %s", e)
+end
+
+local function cfg(k)
+	local ok, v = pcall(function() return field_store.CFG[k] end)
+	if ok and v ~= nil then return v end
+	return DEF[k]
+end
+
+local function is_ru()
+	local r = game.translate_string("ui_inv_repair")
+	return r and r ~= "ui_inv_repair" and r ~= "Repair" and true or false
+end
+
+local function clamp01(x) if x < 0 then return 0 elseif x > 1 then return 1 end return x end
+
+-- ======================================================================
+-- Sound bank
+-- ======================================================================
+local BANK = {
+	click = { "fs_click", "fs_click2", "fs_click3" },
+	hover = { "fs_hover" },
+	open = { "fs_open" },
+	close = { "fs_close" },
+	buy = { "fs_buy" },
+	cart = { "fs_cart" },
+	refuse = { "fs_refuse" },
+	page = { "fs_page" },
+}
+local REL = { click = P.click_rel, hover = P.hover_rel, open = 1.0, close = 0.9, buy = 0.9, cart = 0.9, refuse = 0.9, page = 0.9 }
+-- minimal gap (ms) between two plays of the same sound: stops doubling when the core and the UI both ask for it
+local GAP = { hover = 70, click = 45, buy = 260, cart = 120, refuse = 160, open = 400, close = 300, page = 300 }
+local POOL, LAST, PICK = {}, {}, {}
+
+local function voice(file)
+	local p = POOL[file]
+	if not p then p = { n = 0 }; POOL[file] = p end
+	p.n = p.n % 2 + 1
+	if not p[p.n] then p[p.n] = sound_object("interface\\" .. file) end
+	return p[p.n]
+end
+
+function snd(name)
+	if not db.actor then return end
+	if not cfg("snd_ui") then return end
+	local list = BANK[name]
+	if not list then return end
+	local now = time_global()
+	local gap = GAP[name] or 0
+	if LAST[name] and now - LAST[name] < gap then return end
+	LAST[name] = now
+	local i = 1
+	if #list > 1 then
+		i = math.random(1, #list)
+		if i == PICK[name] then i = i % #list + 1 end
+		PICK[name] = i
+	end
+	local vol = math.max(0, math.min(1, (cfg("snd_volume") or 0.8) * (REL[name] or 1)))
+	local ok, err = pcall(function()
+		local so = voice(list[i])
+		so:play(db.actor, 0, sound_object.s2d)
+		so.volume = vol -- the volume is applied to the playing instance, so it is set after play()
+	end)
+	if not ok then log_err(err) end
+end
+
+-- ======================================================================
+-- Ambient (looped, faded)
+-- ======================================================================
+local AMB = { so = nil, k = 0, want = false, off = false, start_at = 0, last = 0, retry = 0, vol = -1 }
+
+local function amb_playing()
+	if not AMB.so then return false end
+	local ok, r = pcall(function() return AMB.so:playing() end)
+	return ok and r and true or false
+end
+
+local function amb_start_playback()
+	local ok, err = pcall(function()
+		if not AMB.so then AMB.so = sound_object("interface\\fs_amb_menu") end
+		local flags = sound_object.s2d
+		local okl, lf = pcall(function() return sound_object.looped end)
+		if okl and lf then flags = flags + lf end
+		AMB.so:play(db.actor, 0, flags)
+		AMB.so.volume = 0
+		AMB.vol = 0
+	end)
+	if not ok then log_err(err) end
+end
+
+local function amb_tick()
+	if not db.actor then return end
+	if not AMB.want and AMB.k <= 0 and not AMB.so then return end
+	local now = time_global()
+	local dt = now - AMB.last
+	AMB.last = now
+	if dt < 0 or dt > 250 then dt = 250 end
+	if AMB.want then
+		local okui, open = pcall(function() return field_store_ui.is_open() end)
+		if okui and not open then AMB.want = false end -- the window was closed by another path
+	end
+	local on = AMB.want and not AMB.off and cfg("snd_ui") and cfg("snd_amb") and now >= AMB.start_at
+	local goal = on and 1 or 0
+	local rate = (goal > AMB.k) and (1 / math.max(1, P.amb_fade_in_ms)) or (1 / math.max(1, P.amb_fade_out_ms))
+	if AMB.k < goal then AMB.k = math.min(goal, AMB.k + rate * dt)
+	elseif AMB.k > goal then AMB.k = math.max(goal, AMB.k - rate * dt) end
+	if AMB.k <= 0.0005 and goal == 0 then
+		AMB.k = 0
+		if amb_playing() then pcall(function() AMB.so:stop() end) end
+		AMB.vol = -1
+		return
+	end
+	if not amb_playing() and now >= AMB.retry then
+		AMB.retry = now + 1000 -- watchdog: restarts the loop if the engine dropped it
+		amb_start_playback()
+	end
+	local full = math.max(0, math.min(1, cfg("snd_amb_volume") or 0.55))
+	local v = full * AMB.k * AMB.k -- squared ramp = smooth for the ear
+	if math.abs(v - AMB.vol) > 0.002 and AMB.so then
+		AMB.vol = v
+		pcall(function() AMB.so.volume = v end)
+	end
+end
+
+function toggle_amb()
+	AMB.off = not AMB.off
+	return not AMB.off
+end
+
+function amb_text(on)
+	if is_ru() then
+		return on and "\221\236\225\232\229\237\242 \242\238\240\227\238\226\235\232: \226\234\235  [V]" or "\221\236\225\232\229\237\242 \242\238\240\227\238\226\235\232: \226\251\234\235  [V]"
+	end
+	return on and "Store ambient: on  [V]" or "Store ambient: off  [V]"
+end
+
+-- ======================================================================
+-- Opening transition (overlay widgets, topmost children of the store window)
+-- ======================================================================
+local W, C = nil, {}
+local S = { active = false, mode = "intro", t0 = nil, snd = nil, trader = false }
+local ORDER = { "dim", "vig", "top", "bot", "edge_t", "edge_b", "glow", "line" }
+local BLACK, WHITE = { 0, 0, 0 }, { 255, 255, 255 }
+local TITLE_C, SUB_C = { 240, 232, 210 }, { 165, 160, 148 }
+
+local EASE = {
+	cubic = { out = function(p) return 1 - (1 - p) ^ 3 end, io = function(p) if p < 0.5 then return 4 * p * p * p end return 1 - ((-2 * p + 2) ^ 3) / 2 end },
+	quint = { out = function(p) return 1 - (1 - p) ^ 5 end, io = function(p) if p < 0.5 then return 16 * p ^ 5 end return 1 - ((-2 * p + 2) ^ 5) / 2 end },
+	sine = { out = function(p) return math.sin(p * math.pi / 2) end, io = function(p) return -(math.cos(math.pi * p) - 1) / 2 end },
+}
+local function ease_out(p) return (EASE[P.ease] or EASE.cubic).out(clamp01(p)) end
+local function ease_io(p) return (EASE[P.ease] or EASE.cubic).io(clamp01(p)) end
+local function smoothstep(p) p = clamp01(p); return p * p * (3 - 2 * p) end
+
+function attach(wnd, xml)
+	W, C = {}, {}
+	S.active = false
+	for _, k in ipairs(ORDER) do
+		local w = xml:InitStatic(k == "vig" and "vig" or "panel", wnd)
+		w:Show(false)
+		W[k] = w
+	end
+	local t1 = xml:InitTextWnd("t_l_c", wnd)
+	t1:Show(false)
+	W.title = t1
+	local t2 = xml:InitTextWnd("t_s_c", wnd)
+	t2:Show(false)
+	W.sub = t2
+end
+
+local function cell(k)
+	local c = C[k]
+	if not c then c = {}; C[k] = c end
+	return c
+end
+
+local function rect(k, x, y, w, h)
+	local c = cell(k)
+	local key = string.format("%.2f:%.2f:%.2f:%.2f", x, y, w, h)
+	if c.pos ~= key then
+		c.pos = key
+		W[k]:SetWndPos(vector2():set(x, y))
+		W[k]:SetWndSize(vector2():set(w, h))
+	end
+end
+
+local function visible(k, on)
+	local c = cell(k)
+	if c.vis ~= on then c.vis = on; W[k]:Show(on) end
+end
+
+local function paint(k, col, a)
+	a = math.floor(a + 0.5)
+	if a > 255 then a = 255 end
+	if a <= 0 then visible(k, false); return end
+	visible(k, true)
+	local c = cell(k)
+	local key = col[1] .. ":" .. col[2] .. ":" .. col[3] .. ":" .. a
+	if c.col ~= key then
+		c.col = key
+		W[k]:SetTextureColor(GetARGB(a, col[1], col[2], col[3]))
+	end
+end
+
+local function label(k, s, x, y, w, h, col, a)
+	a = math.floor(a + 0.5)
+	if a > 255 then a = 255 end
+	if a <= 0 or not s then visible(k, false); return end
+	visible(k, true)
+	rect(k, x, y, w, h)
+	local c = cell(k)
+	if c.txt ~= s then c.txt = s; W[k]:SetText(s) end
+	local key = col[1] .. ":" .. col[2] .. ":" .. col[3] .. ":" .. a
+	if c.col ~= key then
+		c.col = key
+		W[k]:SetTextColor(GetARGB(a, col[1], col[2], col[3]))
+	end
+end
+
+local function hide_all()
+	if not W then return end
+	for _, k in ipairs(ORDER) do visible(k, false) end
+	visible("title", false)
+	visible("sub", false)
+end
+
+local function finish()
+	hide_all()
+	S.active = false
+	S.t0 = nil
+	S.snd = nil
+end
+
+-- draws one frame, returns true when the animation is over
+local function frame(e)
+	local d = device()
+	local sy = d.height / 768
+	local th = math.max(1, math.floor(2 * sy + 0.5)) / sy -- 2 physical pixels
+	local acc = P.accent
+	if S.mode == "quick" then
+		local p = clamp01(e / P.quick_ms)
+		local k = 1 - ease_out(p)
+		rect("dim", -2, -2, 1028, 772)
+		paint("dim", BLACK, 215 * k)
+		rect("vig", -2, -2, 1028, 772)
+		paint("vig", WHITE, P.vignette and 200 * k or 0)
+		for _, n in ipairs({ "top", "bot", "edge_t", "edge_b", "glow", "line" }) do visible(n, false) end
+		visible("title", false)
+		visible("sub", false)
+		return p >= 1
+	end
+	local pl = clamp01(e / P.line_ms)
+	local po = clamp01((e - P.line_ms) / P.open_ms)
+	local ps = clamp01((e - P.line_ms - P.open_ms * 0.55) / (P.settle_ms + P.open_ms * 0.45))
+	local g = ease_io(po)
+	local top_h = 384 * (1 - g)
+	-- veil + vignette dissolve after the shutters have mostly opened
+	rect("dim", -2, -2, 1028, 772)
+	paint("dim", BLACK, P.veil_alpha * (1 - ease_out(ps)))
+	rect("vig", -2, -2, 1028, 772)
+	paint("vig", WHITE, P.vignette and 255 * (1 - ease_out(ps)) or 0)
+	-- shutters
+	if top_h > 0.25 then
+		rect("top", -2, -2, 1028, top_h + 2)
+		paint("top", BLACK, 255)
+		rect("bot", -2, 768 - top_h, 1028, top_h + 2)
+		paint("bot", BLACK, 255)
+	else
+		visible("top", false)
+		visible("bot", false)
+	end
+	-- glowing inner edges of the shutters
+	local ea = P.edge_alpha * (math.sin(math.pi * po) ^ 0.7)
+	rect("edge_t", -2, top_h - th, 1028, th)
+	paint("edge_t", acc, ea)
+	rect("edge_b", -2, 768 - top_h, 1028, th)
+	paint("edge_b", acc, ea)
+	-- light leaking through the gap
+	local gh = 6 + 120 * g
+	rect("glow", -2, 384 - gh / 2, 1028, gh)
+	paint("glow", acc, P.glow_alpha * clamp01(e / 90) * (1 - po * po))
+	-- the thin line that grows from the centre
+	local lw = 1028 * ease_out(pl)
+	rect("line", (1024 - lw) / 2, 384 - th / 2, lw, th)
+	local la = P.line_alpha * (0.80 + 0.20 * math.sin(e / 45)) * clamp01(e / 60) * (1 - clamp01(po * 2) ^ 1.5)
+	paint("line", acc, lw > 1 and la or 0)
+	-- caption
+	if P.title and S.title then
+		local ta = 255 * smoothstep(e / (P.line_ms * 0.8)) * (1 - clamp01(po / 0.4))
+		label("title", S.title, 0, 384 - 46, 1024, 30, TITLE_C, ta)
+		local n = math.floor(e / 170) % 4
+		label("sub", S.sub .. string.rep(".", n) .. string.rep(" ", 3 - n), 0, 384 + 12, 1024, 20, SUB_C, ta * 0.8)
+	else
+		visible("title", false)
+		visible("sub", false)
+	end
+	return e >= P.line_ms + P.open_ms + P.settle_ms
+end
+
+function begin_open(is_trader)
+	AMB.want = true
+	AMB.start_at = time_global() + P.amb_delay_ms
+	if W and cfg("fx_intro") then
+		local ru = is_ru()
+		S.active, S.mode, S.t0, S.snd = true, "intro", nil, "open"
+		S.trader = is_trader and true or false
+		S.title = ru and "\199\206\205\192 \183 \210\206\208\195\206\194\192\223 \209\197\210\220" or "ZONE  -  TRADE NETWORK"
+		if S.trader then
+			S.sub = ru and "\241\238\229\228\232\237\229\237\232\229 \241 \242\238\240\227\238\226\246\229\236" or "linking to the trader"
+		else
+			S.sub = ru and "\231\224\249\232\249\184\237\237\251\233 \234\224\237\224\235 \241\226\255\231\232" or "secure channel"
+		end
+		frame(0) -- the very first frame is already covered by the shutters
+	else
+		S.active = false
+		snd("open")
+	end
+end
+
+function pulse()
+	snd("page")
+	if not (W and cfg("fx_intro")) then return end
+	if S.active and S.mode == "intro" then return end
+	S.active, S.mode, S.t0, S.snd = true, "quick", nil, nil
+	frame(0)
+end
+
+function update()
+	amb_tick()
+	if not (W and S.active) then return end
+	local now = time_global()
+	if not S.t0 then
+		-- the first Update comes after the heavy first draw: the timeline (and the open sound) start here
+		S.t0 = now
+		if S.snd then snd(S.snd); S.snd = nil end
+	end
+	if frame(now - S.t0) then finish() end
+end
+
+function input_locked()
+	if not (S.active and S.mode == "intro") then return false end
+	if not S.t0 then return true end
+	return (time_global() - S.t0) < (P.line_ms + P.open_ms * 0.45)
+end
+
+function is_active() return S.active end
+
+function on_close(silent)
+	finish()
+	AMB.want = false
+	if not silent then snd("close") end
+end
+
+-- ======================================================================
+-- Callbacks
+-- ======================================================================
+local function reset_all()
+	AMB.so, AMB.k, AMB.want, AMB.vol = nil, 0, false, -1
+	POOL = {}
+	S.active, S.t0 = false, nil
+end
+
+local function save_state(m_data) m_data.fs_fx_amb_off = AMB.off end
+local function load_state(m_data) AMB.off = m_data.fs_fx_amb_off == true end
+
+function on_game_start()
+	RegisterScriptCallback("actor_on_update", amb_tick)
+	RegisterScriptCallback("actor_on_net_destroy", reset_all)
+	RegisterScriptCallback("save_state", save_state)
+	RegisterScriptCallback("load_state", load_state)
+end
