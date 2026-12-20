@@ -1,0 +1,817 @@
+local enable_debug = false
+
+local ini_weather = ini_file("environment\\dynamic_weather_graphs.ltx")
+local weather_tbl = utils_data.collect_section(ini_weather, "weather_cycles")
+
+-- [PATCH default_weather] Погода по умолчанию: foggy / w_foggy1 (раньше reality / w_reality1).
+-- Пресет w_reality1_nvg (ПНВ) здесь НЕ используется и этим патчем не затрагивается.
+local DEFAULT_CYCLE  = "foggy"
+local DEFAULT_PRESET = "w_foggy1"
+
+-- [PATCH weather_chances:BEGIN]
+-- Шансы появления погоды. Значения — ВЕСА (не обязательно в сумме 100): шанс = вес / сумма весов.
+-- Вес 0 = никогда. Пресеты ПНВ (w_*_nvg) в мировой пул не попадают.
+local CYCLE_CHANCES = {
+	["foggy"] = 78,
+	["reality"] = 16,
+	["rain"] = 17,
+}
+
+local PRESET_CHANCES = {
+	["foggy"] = {
+		["w_foggy1"] = 92,
+		["w_foggy2"] = 3,
+	},
+	["reality"] = {
+		["w_reality1"] = 99,
+		["w_reality2"] = 31,
+	},
+}
+
+local EXCLUDED_PRESETS = {
+	["w_reality1_nvg"] = true,
+}
+
+-- Цикл, которого нет в CYCLE_CHANCES, не выбирается. Пресет, которого нет в PRESET_CHANCES[цикл], не выбирается
+-- (если для цикла вообще нет таблицы — выбор равномерный, как в оригинале).
+local DEFAULT_CYCLE_CHANCE  = 0
+local DEFAULT_PRESET_CHANCE = 0
+
+local preset_exists_cache = {}
+local function preset_file_exists(name)
+	if preset_exists_cache[name] == nil then
+		preset_exists_cache[name] = (getFS():exist("$game_config$", "environment\\weathers\\" .. name .. ".ltx") ~= nil)
+	end
+	return preset_exists_cache[name]
+end
+
+-- list = { {key, weight}, {key, weight}, ... }
+local function weighted_pick(list)
+	local total = 0
+	for i = 1, #list do
+		total = total + list[i][2]
+	end
+	if total <= 0 then
+		return nil
+	end
+	local roll = math.random() * total
+	local acc = 0
+	for i = 1, #list do
+		acc = acc + list[i][2]
+		if roll < acc then
+			return list[i][1]
+		end
+	end
+	return list[#list][1]
+end
+-- [PATCH weather_chances:END]
+
+local prev_sec = 0
+local diff_sec = 0
+local last_amb = {}
+valid_levels = {}
+bLevelUnderground = false
+
+local big_maps = {
+	["jupiter"] = true,
+	["zaton"] = true,
+	["pripyat"] = true,
+	["l12_stancia"] = true,
+	["l12_stancia_2"] = true,
+	["k00_marsh"] = true,
+}
+
+local function pick_weighted_preset(cycle, presets_table)
+	-- [PATCH weather_chances] выбор пресета внутри цикла по весам PRESET_CHANCES
+	if not (cycle and presets_table and presets_table[cycle]) then
+		return nil
+	end
+
+	local avail = presets_table[cycle]
+	local chances = PRESET_CHANCES[cycle]
+
+	-- пресеты из конфига, чьи .ltx реально существуют, считаем доступными (как раньше w_foggy2)
+	if chances then
+		for name, w in pairs(chances) do
+			if w > 0 and not EXCLUDED_PRESETS[name] and not avail[name] and preset_file_exists(name) then
+				avail[name] = true
+			end
+		end
+	end
+
+	local list = {}
+	for name, _ in pairs(avail) do
+		if not EXCLUDED_PRESETS[name] then
+			local w = chances and chances[name]
+			if w == nil then
+				w = chances and DEFAULT_PRESET_CHANCE or 1
+			end
+			if w > 0 then
+				list[#list + 1] = { name, w }
+			end
+		end
+	end
+
+	local pick = weighted_pick(list)
+	if pick then
+		return pick
+	end
+
+	-- fallback: любой неисключённый пресет цикла (поведение оригинала)
+	local any = {}
+	for name, _ in pairs(avail) do
+		if not EXCLUDED_PRESETS[name] then
+			any[#any + 1] = name
+		end
+	end
+	if #any > 0 then
+		return any[math.random(#any)]
+	end
+	return nil
+end
+
+
+
+--------------------------------------
+class "WeatherManager"
+
+function WeatherManager:__init()
+	self.weather_file = nil
+	self.transition_period = false
+	self.pre_blowout_period = false
+	self.curr_weather = ""
+	self.next_weather = ""
+	self.last_hour = 0
+	self.next_hour = 0
+	self.last_period_change_date = game.get_game_time()
+	self.forced_weather_change_on_time_change = false
+	
+	self.wfx_time = 0
+	self.weather_fx = nil
+	self.weatherType = "[default]"
+	self.update_time = 0
+	self.ini = ini_weather
+	if not self.ini then
+		printe("!ERROR when open weather_dynamic_graphs.ltx")
+	end
+	self.dof_factor = 1
+	
+	self.presets = {}
+	for i=1,#weather_tbl do
+		self.presets[weather_tbl[i]] = utils_data.parse_ini_section_to_bool_array(self.ini, "cycle_" .. weather_tbl[i], true)
+	end
+	self.presets_pre_blowout = utils_data.parse_ini_section_to_bool_array(self.ini, "cycle_pre_blowout", true)
+	
+	self.weather_storage = {}
+	self.cycle = DEFAULT_CYCLE
+	self.preset = DEFAULT_PRESET
+	
+	self.inited_time = 0
+	self.meteorites_particle = nil
+	self.meteorites_on = false
+	self.boundaries = {
+		k00_marsh 			= {{-550,760},{-550,-736},{940,-737},{940,760}},
+		k01_darkscape 		= {{-494,697},{-673,-485},{447,-591},{308,678}},
+		k02_trucks_cemetery = {{-386,468},{-386,-468},{386,-468},{386,468}},
+		l01_escape 			= {{-464,963},{-315,-630},{403,-633},{404,965}},
+		l02_garbage			= {{-367,315},{-367,-420},{368,-420},{368,315}},
+		l03_agroprom 		= {{-268,245},{-263,-373},{351,-377},{352,242}},
+		l04_darkvalley		= {{-524,499},{-517,-930},{518,-934},{516,502}},
+		l05_bar 			= {{-511,511},{-511,-511},{510,-511},{511,511}},
+		l06_rostok 			= {{-511,511},{-511,-511},{511,-511},{511,511}},
+		l07_military 		= {{-443,508},{-443,-131},{196,-131},{195,507}},
+		l08_yantar 			= {{-282,137},{-282,-431},{282,-431},{286,136}},
+		l09_deadcity 		= {{-324,313},{-362,-328},{279,-328},{279,313}},
+		l10_limansk 		= {{-500,582},{-500,-416},{500,-417},{500,582}},
+		l10_radar 			= {{-318,557},{-318,-658},{890,-658},{890,557}},
+		l10_red_forest 		= {{-317,196},{-317,-503},{381,-503},{382,196}},
+		l11_hospital		= {{-121,919},{-121,535},{-50,536},{-50,919}},
+		l11_pripyat 		= {{-628,778},{-627,-520},{670,-520},{671,779}},
+		l12_stancia 		= {{-600,850},{-600,-747},{1525,-747},{1728,849}},
+		l12_stancia_2 		= {{-600,850},{-600,-747},{1525,-747},{1728,849}},
+		l13_generators 		= {{-499,209},{-499,-853},{540,-853},{540,209}},
+		zaton 				= {{0,-600},{400,-590},{580,-460},{800,-390},{800,830},{-445,820},{-490,715},{-567,607},{-620,423},{-622,-231},{-615,-470},{-568,-568},{-400,-590}},
+		jupiter 			= {{-660,640},{-660,-680},{660,-680},{660,640}},
+		pripyat 			= {{700,700},{-700,700},{-700,-700},{700,-700}}
+	}
+	
+	self.storm_directions = {
+		{-50,10},		{30,90},		{40,130},		{-110,-70},
+		{10,60},		{-140,-70},		{-40,20},		{90,160},
+		{-190,-140},	{10,90},		{120,170},		{-90,-20},
+		{30,130},		{130,170},		{-130,-70},		{-10,50},
+		{-170,-110},	{-80,-20},		{-190,-150},	{-60,-20},
+		{-60,-30},		{-190,-150},	{-80,-20},		{50,110}
+	}
+
+	self.distant_sounds = utils_data.collect_section(self.ini, "distant_storm_sounds")
+	self.thunders = {}
+	self.thunder_index = 1
+	self.distant_storm_prob = 0.5
+
+	if (is_empty(valid_levels)) then 
+		local gini = game_ini()
+		local levels = utils_data.collect_section(gini,"level_maps_single")
+		for i = 1,#levels do
+			local wthr = gini:r_string_ex(levels[i],"weathers")
+			if (wthr == "atmosfear") then
+				valid_levels[levels[i]] = true
+			end
+		end
+	end
+
+	bLevelUnderground = valid_levels[level.name()] == nil
+	SetEvent("underground", bLevelUnderground)
+	
+	self.brightness = ui_options.get("video/night/brightness") or "slight"
+	self.brightness_table = {
+		["bright"] = {},
+		["medium"] = {},
+		["slight"] = {},
+		["dark"]   = {},
+	}
+	
+	local r_curr = get_console_cmd(0,"renderer")
+	local r_tbl = {
+		["renderer_r1"]     = "r1",
+		["renderer_r2a"]    = "r2",
+		["renderer_r2"]     = "r2",
+		["renderer_r2.5"]   = "r2",
+		["renderer_r3"]     = "r3",
+		["renderer_r4"]     = "r4",
+	}
+	
+	for br,_ in pairs(self.brightness_table) do
+		local result, param, value = "","",""
+		local sec = "brightness_" .. br
+		if ini_weather:section_exist(sec) then
+			local n = ini_weather:line_count(sec)
+			for i=0,n-1 do
+				result, param, value = ini_weather:r_line_ex(sec,i,"","")
+				local str = str_explode(param,"%.")
+				local r = str[2]
+				local w = str[3]
+				local name = str[4]
+				if r and w and name and value and ((r_tbl[r_curr] == r) or (r == "rr")) then
+					local v = str_explode(value,",")
+					if v and v[2] then
+						if (not self.brightness_table[br][w]) then self.brightness_table[br][w] = {} end
+						if (not self.brightness_table[br][w][name]) then self.brightness_table[br][w][name] = {} end
+					
+						local h = str_explode(v[2],":")
+						for ii=1,#h do
+							self.brightness_table[br][w][name][tonumber(h[ii])] = true
+						end
+						
+						local v1 = tonumber(v[1]) or 0
+						local vp = self.brightness_table[br][w][name].value
+						self.brightness_table[br][w][name].value = vp and vp + v1 or v1
+					end
+				end
+			end
+		end
+	end
+end
+
+function WeatherManager:reset()
+	local gini = game_ini()
+	local wthr = gini:r_string_ex(level.name(),"weathers") or "[default]"
+	self.weatherType = wthr
+
+	bLevelUnderground = valid_levels[level.name()] == nil
+	SetEvent("underground", bLevelUnderground)
+
+	if (type(weather.is_paused) == "function") and weather.is_paused() then
+		weather.pause(false)
+	end
+
+	self.inited_time = game.get_game_time()
+	self.last_hour = level.get_time_hours()
+	self.next_hour = (self.last_hour + 1) % 24
+	
+	local rnd = (math.random(1,100)/100)
+	if (rnd <= self.distant_storm_prob) and valid_levels[level.name()] then
+		self.distant_storm_on = true
+	else
+		self.distant_storm_on = false
+	end
+
+	self.forced_weather_change_on_time_change = true
+	self:select_weather(true)
+end
+
+function WeatherManager:update()
+	if (self.___timer and time_global() < self.___timer) then 
+		return
+	end
+	self.___timer = time_global() + 2000
+	
+	local current_hour = level.get_time_hours()
+	if self.last_hour ~= current_hour or self.forced_weather_change_on_time_change then
+		local diff_hours = (current_hour - self.last_hour + 24) % 24
+		local is_jump = (diff_hours ~= 1) or self.forced_weather_change_on_time_change
+		
+		self.last_hour = current_hour
+		self.next_hour = (self.last_hour + 1) % 24
+		
+		if is_jump then
+			self.transition_period = false
+		end
+		
+		self:change_period()
+		self:select_weather(is_jump)
+	end
+
+	if not (axr_main.weapon_is_zoomed) then
+		self:apply_dof()
+	end
+	
+	diff_sec = math.ceil(game.get_game_time():diffSec(self.inited_time)/level.get_time_factor())
+	if (prev_sec ~= diff_sec) then
+		prev_sec = diff_sec
+		if (string.sub(self.levelWeather or "", 1, 9) == "atmosfear") then
+			self:meteorites()
+			self:distant_storm()
+		end
+	end
+end
+
+function WeatherManager:change_period()
+	local current_date = game.get_game_time()
+
+	local diff_s = math.floor(surge_manager.SurgeManager._delta - current_date:diffSec(surge_manager.SurgeManager.last_surge_time))
+	local diff_p = psi_storm_manager and math.floor(psi_storm_manager.PsiStormManager._delta - current_date:diffSec(psi_storm_manager.PsiStormManager.last_psi_storm_time)) or 0
+
+	if (diff_s < 7200 and ui_options.get("alife/event/emission_state")) or (diff_p < 7200 and ui_options.get("alife/event/psi_storm_state")) or level.is_wfx_playing() then
+		self.pre_blowout_period = true
+		self:reset_change_date(false, 1*60*60)
+	end
+
+	if self:is_next_change_date(self.cycle) then
+		self.cycle = self:get_next_weather_cycle(self.cycle)
+		self.preset = pick_weighted_preset(self.cycle, self.presets)
+		self:reset_change_date(true)
+		self.transition_period = true
+	end
+end
+
+function WeatherManager:select_weather(now)
+	if self.forced_weather_change_on_time_change then
+		now = true
+		self.forced_weather_change_on_time_change = false
+	end
+
+	local weather_valid = false
+	local weather_cycle
+	local wthr = self.weatherType
+	if not (wthr) then 
+		return
+	end
+	
+	if (wthr == "atmosfear") then
+		weather_valid = true
+		
+		if (self.transition_period == true) then
+			self.transition_period = false
+			if self.presets["cloudy"] then
+				wthr = wthr .. "_transition"
+				weather_cycle = "cloudy"
+			else
+				weather_cycle = (self.cycle and self.presets[self.cycle]) and self.cycle or DEFAULT_CYCLE
+				wthr = wthr .. "_" .. weather_cycle
+			end
+			
+		elseif (self.pre_blowout_period == true) then
+			wthr = wthr .. "_pre_blowout"
+			weather_cycle = "pre_blowout"
+			self.pre_blowout_period = false
+			
+		else 
+			if not (self.cycle) or not (self.presets[self.cycle]) then
+				self.cycle = DEFAULT_CYCLE
+			end
+			weather_cycle = self.cycle
+			wthr = wthr .. "_" .. weather_cycle
+		end
+	end
+	
+	self.levelWeather = wthr
+
+	self.weather_file = nil
+	if weather_valid then
+		if self.presets[weather_cycle] then
+			if self.preset and self.presets[weather_cycle][self.preset] then
+				self.weather_file = self.preset
+			else
+				self.preset = pick_weighted_preset(weather_cycle, self.presets)
+				self.weather_file = self.preset
+			end
+		elseif (weather_cycle == "pre_blowout") then
+			self.weather_file = random_key_table(self.presets_pre_blowout)
+		end
+		
+		if now then
+			self.curr_weather = self.preset
+			self.next_weather = self.preset
+		else
+			self.curr_weather = self.next_weather
+			self.next_weather = self.preset
+		end
+	else
+		self.weather_file = wthr
+	end
+	
+	if now then
+		self.last_hour = level.get_time_hours()
+		self.next_hour = (self.last_hour + 1) % 24
+	end
+		
+	if (self.weather_fx) then
+		level.start_weather_fx_from_time(self.weather_fx, self.wfx_time)
+		self.weather_fx = nil 
+		self.wfx_time = 0
+	else
+		if (not self.weather_file) then
+			self.cycle = DEFAULT_CYCLE
+			self.preset = DEFAULT_PRESET
+			self.weather_file = DEFAULT_PRESET
+		end
+		
+		if (type(weather.is_paused) == "function") and weather.is_paused() then
+			weather.pause(false)
+		end
+		
+		level.set_weather(self.weather_file, now)
+	end
+	
+	self:set_brightness_boosts()
+end
+
+function WeatherManager:get_next_weather_cycle(curr_weather)
+	-- [PATCH weather_chances] выбор цикла по весам CYCLE_CHANCES.
+	-- Текущий цикл НЕ исключается, поэтому доминирующий цикл может идти несколько периодов подряд.
+	-- MCM "…_occurrence": <=1 выключено, 2 = вес x0.5 (редко), 3 = полный вес.
+	local list = {}
+	for i = 1, #weather_tbl do
+		local cycle = weather_tbl[i]
+		local val = tonumber(ui_options.get("video/weather/" .. cycle .. "_occurrence")) or 3
+		local w = CYCLE_CHANCES[cycle]
+		if w == nil then
+			w = DEFAULT_CYCLE_CHANCE
+		end
+		if (w > 0) and (val > 1.5) and self.presets[cycle] then
+			if val <= 2.5 then
+				w = w * 0.5
+			end
+			list[#list + 1] = { cycle, w }
+		end
+	end
+
+	local pick = weighted_pick(list)
+	if not pick then
+		pick = get_random_weather()
+	end
+
+	self.weather_storage[#self.weather_storage + 1] = pick
+	while #self.weather_storage > 8 do
+		table.remove(self.weather_storage, 1)
+	end
+	return pick
+end
+
+function WeatherManager:reset_change_date(cycle_change, _s)
+	local Y, M, D, h, m, s, ms = 0, 0, 0, 0, 0, 0, 0
+	Y, M, D, h, m, s, ms = self.last_period_change_date:get(Y, M, D, h, m, s, ms)
+	if (not cycle_change) then
+		self.last_period_change_date:set(Y, M, D, h, m, s + _s, ms)
+	else
+		self.last_period_change_date = game.get_game_time()
+	end
+end
+
+function WeatherManager:is_next_change_date(weather_cycle)
+	local len = ui_options.get("video/weather/" .. (weather_cycle or DEFAULT_CYCLE) .. "_period") or 6
+	local hour = math.random(math.ceil(len*2/3), len)
+	local diff = math.ceil(game.get_game_time():diffSec(self.last_period_change_date))
+	return diff > (hour * 3600)
+end
+
+function WeatherManager:forced_weather_change()
+	self.forced_weather_change_on_time_change = true
+end
+
+function WeatherManager:get_hour_as_string(h)
+	if (h > 23) then
+		h = h - 24
+	end
+	if (h < 10) then
+		return "0" .. tostring(h) .. ":00:00"
+	else
+		return tostring(h) .. ":00:00"
+	end
+end
+
+function WeatherManager:get_moon_phase()
+	local months = {31,28,31,30,31,30,31,31,30,31,30,31}
+	local g_time = game.get_game_time()
+	local Y, M, D, h, m, s, ms = 0, 0, 0, 0, 0, 0, 0
+	Y, M, D, h, m, s, ms = g_time:get(Y, M, D, h, m, s, ms)
+	local day = 365*(Y-2010)+D
+	for mm = 1, M-1 do
+		day = day + months[mm]
+	end
+	if h >= 12 then
+		day = day + 1
+	end
+	local moon = ui_options.get("video/night/moon_cycle")
+	local phase
+	if moon == 28 then
+		phase = math.floor(math.mod(day,28)/3.5)
+	elseif moon == 8 then
+		phase = math.mod(day,8)
+	else
+		phase = string.sub(moon,5)
+	end
+	return tostring(phase)
+end
+
+function WeatherManager:set_brightness_boosts()
+	if (type(weather.boost_reset) ~= "function") then
+		return
+	end
+	
+	weather.boost_reset()
+	
+	local wr = self.weather_file
+	local br = self.brightness
+	if not (wr and br and self.brightness_table[br]) then
+		return
+	end
+	
+	local function gather_params(param_table, br_table)
+		if (br_table) then
+			local hour = self.last_hour
+			for param,v in pairs(br_table) do
+				if v[hour] then
+					local value = v.value
+					if value and value ~= 0 then
+						param_table[param] = param_table[param] and (param_table[param] + value) or value
+					end
+				end
+			end
+		end
+	end
+	
+	local t = {}
+	gather_params(t, self.brightness_table[br][wr])
+	gather_params(t, self.brightness_table[br]["all"])
+	
+	if is_not_empty(t) then
+		for param,value in pairs(t) do
+			weather.boost_value(param, value)
+		end
+	end
+end
+
+function WeatherManager:get_curr_weather()
+	return self.cycle
+end
+
+function WeatherManager:get_curr_weather_preset()
+	return self.preset
+end
+
+function WeatherManager:get_curr_ambient()
+	local hr = level.get_time_hours()
+	local wthr = level.get_weather()
+	if (hr == last_amb.hr) and (wthr == last_amb.wthr) and last_amb.amb then
+		return last_amb.amb
+	end
+	
+	local ini = wthr and ini_file("environment\\weathers\\" .. wthr .. ".ltx")
+	local hr_string = self:get_hour_as_string(hr)
+	local amb = ini and hr_string and ini:section_exist(hr_string) and ini:r_string_ex(hr_string,"ambient") or ""
+	
+	last_amb.hr = hr
+	last_amb.wthr = wthr
+	last_amb.amb = amb
+	
+	return amb
+end
+
+function WeatherManager:apply_dof()
+end
+
+function WeatherManager:launch_meteorites()
+	if self.meteorites_particle ~= nil then
+		self.meteorites_particle:stop()
+	end
+	self.meteorites_particle = particles_object("crommcruac\\meteorites")
+	local actor_pos = db.actor:position()
+	local particle_pos = vector():set(actor_pos.x, actor_pos.y + 500, actor_pos.z)
+	self.meteorites_particle:play_at_pos(particle_pos)
+end
+
+function WeatherManager:stop_meteorites()
+	if (self.meteorites_particle ~= nil) then
+		self.meteorites_particle:stop()
+		self.meteorites_particle = nil
+	end
+end
+
+function WeatherManager:meteorites()
+	if (level.get_time_hours() >= 22 or level.get_time_hours() < 4) and ((string.find(self.curr_weather,"clear") and level.get_time_minutes() <= 30) or (string.find(self.next_weather,"clear") and level.get_time_minutes() >= 30)) and (not level.is_wfx_playing()) then
+		if self.meteorites_particle == nil then
+			self:launch_meteorites()
+		else
+			local actor_pos = db.actor:position()
+			local particle_pos = vector():set(actor_pos.x, actor_pos.y + 500, actor_pos.z)
+			self.meteorites_particle:move_to(particle_pos,VEC_Z)
+		end
+	else
+		self:stop_meteorites()
+	end
+end
+
+function WeatherManager:distant_storm()
+	local is_stormy = string.find(self.next_weather or "", "rain") or string.find(self.next_weather or "", "foggy") or string.find(self.next_weather or "", "cloudy")
+	if self.distant_storm_on == nil and is_stormy and level.get_time_minutes() >= 30 then
+		local rnd = (math.random(1,100)/100)
+		if (rnd <= self.distant_storm_prob) then
+			self.distant_storm_on = true
+			self.thunders = {}
+			self.thunder_index = 1
+		else
+			self.distant_storm_on = false
+		end
+	end
+
+	for key,thunder in pairs(self.thunders) do
+		local life_time = diff_sec - thunder.start_time
+		if (life_time >= 30) then
+			if thunder.sound ~= nil and thunder.sound:playing() then
+				thunder.sound:stop()
+			end
+			self.thunders[key] = nil
+		end
+		if life_time >= 4 and life_time < 30 and thunder.hit == false then
+			if thunder.sound ~= nil and thunder.sound:playing() then
+				thunder.sound:stop()
+			end
+			if thunder.sound ~= nil then
+				thunder.sound:play_at_pos(db.actor, thunder.sound_pos)
+				thunder.sound.volume = 0.33
+			end
+			thunder.hit = true
+		end
+	end
+	
+	if self.distant_storm_on == true and is_stormy and (not level.is_wfx_playing()) then
+		if self.next_thunder_at == nil then
+			self.next_thunder_at = diff_sec + math.random(5, 10)
+		end
+		if self.next_thunder_at <= diff_sec then
+			self.next_thunder_at = diff_sec + math.random(5, 10)
+		end
+	end
+
+	if self.distant_storm_on ~= nil and (not is_stormy) and level.get_time_minutes() >= 30 then
+		self.distant_storm_on = nil
+		self.next_thunder_at = nil
+	end
+end
+
+function WeatherManager:inside_boundaries(x, y)
+	local inside = false
+	if self.boundaries[level.name()] ~= nil then
+		local vert = self.boundaries[level.name()]
+		local i = 0
+		local j = #vert
+		for i = 1, #vert do
+			if (vert[i][2] < y and vert[j][2] >= y or vert[j][2] < y and vert[i][2] >= y) then
+				if (vert[i][1] + (y - vert[i][2])/(vert[j][2] - vert[i][2])*(vert[j][1] - vert[i][1]) < x) then
+					inside = not inside
+				end
+			end
+			j = i
+		end
+	end
+	return inside
+end
+
+function WeatherManager:load_state(m_data)
+	if not (m_data.weather_manager) then 
+		self.cycle = DEFAULT_CYCLE
+		self.preset = DEFAULT_PRESET
+		self.weather_storage = {}
+		self.last_period_change_date = game.get_game_time()
+		return
+	end
+	self.levelWeather = m_data.weather_manager.levelWeather
+	self.cycle = (m_data.weather_manager.cycle == "reality" or m_data.weather_manager.cycle == "rain" or m_data.weather_manager.cycle == "foggy") and m_data.weather_manager.cycle or DEFAULT_CYCLE
+	self.preset = m_data.weather_manager.preset or DEFAULT_PRESET
+
+	if self.preset == "w_reality3" then
+		self.preset = "w_reality1"
+	end
+
+	self.weather_storage = m_data.weather_manager.weather_storage or {}
+	self.last_period_change_date = m_data.weather_manager.last_period_change_date and utils_data.CTime_from_table(m_data.weather_manager.last_period_change_date) or game.get_game_time()
+	
+	if (not bLevelUnderground) then 
+		self.update_time = m_data.weather_manager.update_time
+		self.weather_fx = m_data.weather_manager.weather_fx
+		self.wfx_time = m_data.weather_manager.weather_fx_time or 0
+	end
+end 
+
+
+function WeatherManager:save_state(m_data)
+	m_data.weather_manager = {}
+	m_data.weather_manager.levelWeather = self.levelWeather
+	m_data.weather_manager.cycle = self.cycle
+	m_data.weather_manager.preset = self.preset
+	m_data.weather_manager.weather_storage = self.weather_storage
+	m_data.weather_manager.last_period_change_date = self.last_period_change_date and utils_data.CTime_to_table(self.last_period_change_date) or game.get_game_time()
+	
+	if (not bLevelUnderground) then 
+		m_data.weather_manager.update_time = self.update_time
+		if (level.is_wfx_playing()) then
+			m_data.weather_manager.weather_fx = level.get_weather()
+			m_data.weather_manager.weather_fx_time = level.get_wfx_time() or 0
+		end
+	end
+end 
+
+function WeatherManager:finalize()
+	if (self.meteorites_particle and self.meteorites_particle:playing()) then
+		self.meteorites_particle:stop()
+	end
+	for key,thunder in pairs(self.thunders) do
+		if (thunder.effect and thunder.effect:playing()) then 
+			thunder.effect:stop()
+		end
+	end
+end
+
+function WeatherManager:Print(fmt, ...)
+	if enable_debug then
+		printf("WeatherManager [%s] [%s] | " .. fmt, self.preset, self.last_hour, ...)
+	end
+end
+
+--------------------------------------------------------------------------------
+local weather_manager = nil
+function get_weather_manager()
+	weather_manager = weather_manager or WeatherManager()
+	return weather_manager
+end
+
+function get_random_weather()
+	-- [PATCH weather_chances] взвешенный выбор цикла (fallback), веса из CYCLE_CHANCES
+	local list = {}
+	for cycle, w in pairs(CYCLE_CHANCES) do
+		local val = tonumber(ui_options.get("video/weather/" .. cycle .. "_occurrence")) or 3
+		if (w > 0) and (val > 1) then
+			if val <= 2.5 then
+				w = w * 0.5
+			end
+			list[#list + 1] = { cycle, w }
+		end
+	end
+
+	local pick = weighted_pick(list)
+	if pick then
+		return pick
+	end
+
+	return DEFAULT_CYCLE
+end
+
+--------------------------------------------------------------------------------
+local function update_settings()
+	local wm = get_weather_manager()
+	local br_new = ui_options.get("video/night/brightness")
+	local br_prev = wm and wm.brightness
+	if (br_new ~= br_prev) then
+		wm.brightness = br_new
+		wm:set_brightness_boosts()
+	end
+end
+
+local function actor_on_sleep(hours)
+	local wm = get_weather_manager()
+	if wm then
+		wm.transition_period = false
+		wm.forced_weather_change_on_time_change = true
+		wm.last_hour = level.get_time_hours()
+		wm.next_hour = (wm.last_hour + 1) % 24
+		wm:change_period()
+		wm:select_weather(true)
+	end
+end
+
+function on_game_start()
+	RegisterScriptCallback("on_option_change", update_settings)
+	RegisterScriptCallback("actor_on_sleep", actor_on_sleep)
+end
