@@ -1,0 +1,572 @@
+--[[
+	ZL Distress  |  S.T.A.L.K.E.R. Anomaly 1.5.x  (X-Ray 1.6, LuaJIT)
+	-------------------------------------------------------------------
+	Сигнал бедствия погибшего NPC. Новый файл, чужие скрипты не правятся на диске.
+
+	Механика (работает ТОЛЬКО вокруг игрока, а не в А-Лайфе целом):
+	  1. При смерти сталкера (npc_on_death_callback) в радиусе CFG.radius от игрока бросается кость.
+	     Шанс зависит от РАНГА: новичок - 0%, ... легенда - 85%. Результат детерминирован по id NPC.
+	  2. Если сигнал подан - ищется САМЫЙ БЛИЖАЙШИЙ онлайн-отряд (в радиусе CFG.search_radius), который к погибшему
+	     нейтрален или дружественен (или из его фракции). Монстры, зомби, компаньоны, сюжетные и заложники исключены.
+	  3. Отряд получает приказ: легким бегом (move.run + anim.free, у цели anim.danger) идти к трупу сразу.
+	     Реализовано через перехват xr_reach_task (evaluate / commander_execute / soldier_execute) - monkey patch в рантайме.
+	     Если патч не удался - включается запасной драйвер на npc_on_update.
+	  4. Состояние (подан / в пути / прибыл / отклика нет) читает окно инвентаря трупа: zl_distress.info(npc_id).
+	[ZLP18] Сигнал подаёт ТОЛЬКО тот NPC, который реально вёл огонь по игроку (см. блок «NPC стрелял в игрока»):
+			тихое убийство (нож, глушитель из засады, смерть до того как NPC заметил игрока, смерть от мутанта/аномалии)
+			сигнала не даёт. Настройки: CFG.require_shot_at_actor, CFG.shot_window_sec.
+		Сохраняется в сейве: m_data.zl_distress (в т.ч. память о выстрелах по игроку).
+]]
+
+local U = zl_corpse_loot.u8
+local seeded = zl_corpse_loot.seeded
+
+CFG = {
+	enabled          = true,
+	radius           = 220,    -- труп должен быть не дальше от игрока (м), иначе механика не включается
+	search_radius    = 320,    -- радиус поиска отряда от трупа (м)
+	arrive_dist      = 9,      -- считается «прибыл» (м)
+	stay_sec         = 30,     -- сколько отряд остаётся у тела
+	timeout_sec      = 300,    -- максимум на дорогу
+	retry_sec        = 60,     -- сколько искать отряд, если рядом никого нет
+	max_squads       = 1,      -- сколько ближайших отрядов откликаются
+	chance_scale     = 1.0,    -- множитель шанса (0 = выключить, 2 = вдвое чаще)
+	only_actor_kills = false,  -- true: сигнал только если труп - дело рук игрока
+	-- [ZLP18] сигнал только если NPC СТРЕЛЯЛ В ИГРОКА (тихо убитый сигнала не подаёт)
+	require_shot_at_actor = true,
+	shot_window_sec  = 120,    -- «стрелял» считается, если последний выстрел по игроку был не раньше (сек); 0 = без ограничения
+	debug            = false,  -- true: в лог пишется, почему сигнал не подан
+}
+
+-- ранг NPC (character_rank) -> шанс подать сигнал
+local RANK_STEPS = {
+	{ 300, 0.02 },   -- ученик
+	{ 600, 0.06 },   -- опытный
+	{ 900, 0.14 },   -- профессионал
+	{ 1200, 0.28 },  -- ветеран
+	{ 1500, 0.45 },  -- эксперт
+	{ 1800, 0.65 },  -- мастер
+	{ 2000, 0.85 },  -- легенда
+}
+
+SIG = {}          -- [npc_id] = запись сигнала (в сейве)
+SIG_ORDER = {}    -- порядок записей для обрезки
+ORDERS = {}       -- [squad_id] = приказ отряду (в сейве)
+
+local MAX_SIG = 300
+local HOOKED = false
+local HOOK_TRIED = false
+local last_tick = 0
+
+local function safe(fn, default)
+	local ok, v = pcall(fn)
+	if ok and v ~= nil then return v end
+	return default
+end
+
+function chance_for_rank(rank)
+	local p = 0
+	for _, s in ipairs(RANK_STEPS) do
+		if (rank or 0) >= s[1] then p = s[2] end
+	end
+	return p
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Время
+-- ------------------------------------------------------------------------------------------
+function clock(colon)
+	local h = safe(function() return level.get_time_hours() end, 0)
+	local m = safe(function() return level.get_time_minutes() end, 0)
+	return string.format(colon == false and "%02d %02d" or "%02d:%02d", h, m)
+end
+
+local function now_tbl()
+	local t = game.get_game_time()
+	local Y, M, D, h, m, s, ms = 0, 0, 0, 0, 0, 0, 0
+	Y, M, D, h, m, s, ms = t:get(Y, M, D, h, m, s, ms)
+	return { Y = Y, M = M, D = D, h = h, m = m, s = s, ms = ms }
+end
+
+local function secs_since(tb)
+	if not tb then return 0 end
+	return safe(function()
+		local ct = game.CTime()
+		ct:set(tb.Y, tb.M, tb.D, tb.h, tb.m, tb.s, tb.ms)
+		return game.get_game_time():diffSec(ct)
+	end, 0)
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Поиск отряда
+-- ------------------------------------------------------------------------------------------
+local function point_of(rec)
+	return vector():set(rec.x, rec.y, rec.z)
+end
+
+-- возвращает расстояние до трупа, если отряд подходит, иначе nil
+local function squad_candidate(squad, rec)
+	if not squad or not squad.id or ORDERS[squad.id] then return nil end
+	if squad.online ~= true then return nil end
+	if not (squad.commander_id and squad.npc_count) then return nil end
+	if squad:npc_count() <= 0 then return nil end
+	if squad.scripted_target or squad.random_targets or squad.action_condlist then return nil end
+	local comm = squad.player_id
+	if not comm or comm == "" or comm == "zombied" then return nil end
+	if is_squad_monster and is_squad_monster[comm] then return nil end
+	if axr_companions and axr_companions.companion_squads and axr_companions.companion_squads[squad.id] then return nil end
+	local cid = squad:commander_id()
+	if not cid then return nil end   -- [ZLP4] у пустого отряда нет командира
+	if axr_task_manager and axr_task_manager.hostages_by_id and axr_task_manager.hostages_by_id[cid] then return nil end
+	-- нейтральны или дружественны к погибшему (или одна фракция)
+	if rec.comm and comm ~= rec.comm and game_relations.is_valid(comm) and game_relations.is_valid(rec.comm) then
+		if game_relations.is_factions_enemies(comm, rec.comm) then return nil end
+	end
+	local cmd = level.object_by_id(cid)
+	if not (cmd and cmd:alive()) then return nil end
+	if cmd:best_enemy() then return nil end
+	local d = cmd:position():distance_to(point_of(rec))
+	if d > CFG.search_radius or d <= CFG.arrive_dist * 2 then return nil end
+	return d
+end
+
+local function dispatch(rec)
+	local board = safe(function() return sim_board.get_sim_board() end, nil)
+	if not (board and board.squads) then return 0 end
+	local list = {}
+	for _, squad in pairs(board.squads) do
+		local ok, d = pcall(squad_candidate, squad, rec)
+		if ok and d then list[#list + 1] = { squad = squad, d = d } end
+	end
+	table.sort(list, function(a, b) return a.d < b.d end)   -- самый ближайший - первый
+	local n = 0
+	for i = 1, math.min(CFG.max_squads, #list) do
+		local sq = list[i].squad
+		ORDERS[sq.id] = {
+			npc_id = rec.id, x = rec.x, y = rec.y, z = rec.z, lvid = rec.lvid,
+			t0 = time_global(), d0 = list[i].d, dist = list[i].d,
+		}
+		rec.squads[#rec.squads + 1] = sq.id
+		rec.resp = sq.player_id
+		rec.d0, rec.dist = list[i].d, list[i].d
+		n = n + 1
+	end
+	if n > 0 then rec.state = "enroute" end
+	return n
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Подача сигнала
+-- ------------------------------------------------------------------------------------------
+local function send_signal(victim, rank)
+	local id = victim:id()
+	local pos = victim:position()
+	local tb = now_tbl()
+	local rec = {
+		id = id, sent = true, gt = tb, hh = tb.h, mm = tb.m, rank = rank,
+		comm = safe(function() return victim:character_community() end, nil),
+		x = pos.x, y = pos.y, z = pos.z, lvid = victim:level_vertex_id(),
+		level = level.name(), state = "pending", squads = {}, rt0 = time_global(), t_try = 0,
+	}
+	SIG[id] = rec
+	SIG_ORDER[#SIG_ORDER + 1] = id
+	while #SIG_ORDER > MAX_SIG do
+		local old = table.remove(SIG_ORDER, 1)
+		SIG[old] = nil
+	end
+	dispatch(rec)
+end
+
+-- ------------------------------------------------------------------------------------------
+-- [ZLP18] «NPC стрелял в игрока»: сигнал бедствия подаёт только тот, кто реально вёл огонь по игроку.
+-- Тихо убитый (нож / глушитель из засады / смерть, пока NPC не заметил игрока / смерть от мутанта) сигнал НЕ подаёт.
+-- Источники фактов (достаточно любого):
+--   1) боевая цель NPC - игрок, и число патронов в магазине его оружия уменьшилось (это выстрел);
+--   2) NPC попал по игроку (actor_on_hit_callback, who = этот NPC).
+-- ------------------------------------------------------------------------------------------
+SHOTS = {}                -- [npc_id] = time_global() последнего выстрела по игроку (в сейве хранится как возраст)
+local TRACK = {}          -- [npc_id] = { wid, ammo, seen } - наблюдение за боезапасом (в сейв не пишется)
+local NEXT_T = {}         -- [npc_id] = время следующей проверки (троттлинг)
+local TRACK_PERIOD = 120  -- мс между проверками одного NPC (скорострельное оружие всё равно ловится по разнице патронов)
+local last_gc = 0
+
+local function mark_shot(id)
+	if id and id ~= 0 then SHOTS[id] = time_global() end
+end
+
+function has_shot_at_actor(id)
+	local t = SHOTS[id]
+	if not t then return false end
+	local win = (CFG.shot_window_sec or 0) * 1000
+	if win <= 0 then return true end
+	return time_global() - t <= win
+end
+
+-- объект - игрок (или его оружие: так сообщает убийцу «Stealth Kill Detection Fix» при бесшумном убийстве)
+local function is_actor_obj(o)
+	if not o then return false end
+	local ok, id = pcall(function() return o:id() end)
+	if not ok then return false end
+	if id == 0 then return true end
+	local okp, pid = pcall(function() local p = o:parent(); return p and p:id() end)
+	return okp and pid == 0
+end
+
+local function track_shots(npc)
+	local id = npc:id()
+	local now = time_global()
+	local nt = NEXT_T[id]
+	if nt and now < nt then return end
+	NEXT_T[id] = now + TRACK_PERIOD
+	if not npc:alive() then return end
+	if not db.actor then return end
+	local tr = TRACK[id]
+	local be = npc:best_enemy()
+	if not (be and be:id() == 0) then
+		if tr then tr.wid = nil end   -- цель сменилась: прежний баланс патронов недействителен (иначе ложный «выстрел» после перезарядки)
+		return
+	end
+	local w = npc:active_item()
+	if not (w and IsWeapon(nil, w:clsid())) then
+		if tr then tr.wid = nil end
+		return
+	end
+	local ammo = w:get_ammo_in_magazine()
+	local wid = w:id()
+	if not tr then tr = {}; TRACK[id] = tr end
+	tr.seen = now
+	if tr.wid == wid and tr.ammo and ammo < tr.ammo then mark_shot(id) end
+	tr.wid, tr.ammo = wid, ammo
+end
+
+-- NPC попал по игроку
+local function on_actor_hit(obj, amount, dir, who, bone)
+	if not (CFG.enabled and CFG.require_shot_at_actor) then return end
+	if not who then return end
+	local ok, id = pcall(function() return who:id() end)
+	if not (ok and id and id ~= 0) then return end
+	local oks, isst = pcall(IsStalker, who)
+	if oks and isst then mark_shot(id) end
+end
+
+-- очистка памяти (раз в 10 с)
+local function gc_shots(now)
+	if now - last_gc < 10000 then return end
+	last_gc = now
+	local keep = (CFG.shot_window_sec or 0) > 0 and CFG.shot_window_sec * 1000 or 3600000
+	for id, t in pairs(SHOTS) do if now - t > keep then SHOTS[id] = nil end end
+	for id, tr in pairs(TRACK) do if now - (tr.seen or 0) > 30000 then TRACK[id] = nil end end
+	for id, t in pairs(NEXT_T) do if now - t > 30000 then NEXT_T[id] = nil end end
+end
+
+local function try_signal(victim, who)
+	if not (victim and IsStalker(victim)) then return end
+	local id = victim:id()
+	if id == 0 or SIG[id] then return end
+	local actor = db.actor
+	if not actor then return end
+	if victim:position():distance_to(actor:position()) > CFG.radius then return end   -- только вокруг игрока
+	if CFG.only_actor_kills and not is_actor_obj(who) then return end
+	-- [ZLP18] умер, не стреляя в игрока (тихое убийство / не заметил / убит мутантом) - сигнала бедствия нет
+	if CFG.require_shot_at_actor and not has_shot_at_actor(id) then
+		if CFG.debug then printf("[zl_distress] id=%s умер, не стреляя в игрока - сигнала нет", tostring(id)) end
+		return
+	end
+	local rank = safe(function() return victim:character_rank() end, 0)
+	local p = chance_for_rank(rank) * CFG.chance_scale
+	if p <= 0 then return end
+	local roll = seeded(id, 311)()
+	if roll >= p then return end
+	send_signal(victim, rank)
+end
+
+local function on_death(victim, who)
+	if not CFG.enabled then return end
+	local ok, err = pcall(try_signal, victim, who)
+	if not ok then printf("[zl_distress] on_death: %s", tostring(err)) end
+	-- [ZLP18] решение принято - память о выстрелах этого NPC больше не нужна
+	local okv, vid = pcall(function() return victim:id() end)
+	if okv and vid then SHOTS[vid], TRACK[vid], NEXT_T[vid] = nil, nil, nil end
+end
+
+-- для отладки из консоли/другого скрипта: принудительно подать сигнал
+function debug_force(npc)
+	if npc and not SIG[npc:id()] then send_signal(npc, safe(function() return npc:character_rank() end, 0)) end
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Движение отряда: лёгкий бег (run + free), у цели - настороженно (danger)
+-- ------------------------------------------------------------------------------------------
+local function mark_arrived(ord)
+	if ord.arrived then return end
+	ord.arrived = time_global()
+	local rec = SIG[ord.npc_id]
+	if rec then rec.state = "arrived"; rec.dist = 0 end
+end
+
+local function drive(npc, ord)
+	local d = npc:position():distance_to(vector():set(ord.x, ord.y, ord.z))
+	if d <= CFG.arrive_dist then
+		mark_arrived(ord)
+		npc:set_movement_type(move.stand)
+		npc:set_mental_state(anim.danger)
+		return
+	end
+	if npc:path_type() ~= game_object.level_path then npc:set_path_type(game_object.level_path) end
+	npc:set_sight(look.path_dir, nil, 0)
+	npc:set_body_state(move.standing)
+	-- [ZLP4] execute() вызывается КАЖДЫЙ кадр: путь пересчитывался 60 раз/сек и «дёргал» отряд.
+	-- Теперь вершина назначается не чаще раза в секунду (и сразу, если NPC перестал идти).
+	local now = time_global()
+	ord.path_t = ord.path_t or {}
+	local nid = npc:id()
+	local last = ord.path_t[nid]
+	if not last or now - last > 1000 or npc:movement_type() == move.stand then
+		ord.path_t[nid] = now
+		utils_obj.send_to_nearest_accessible_vertex(npc, ord.lvid, "zl_distress")
+	end
+	npc:set_movement_type(move.run)
+	npc:set_mental_state(d <= 40 and anim.danger or anim.free)
+end
+
+local function install_hooks()
+	if HOOK_TRIED then return end
+	HOOK_TRIED = true
+	local ok, err = pcall(function()
+		local A = xr_reach_task.action_reach_task_location
+		local E = xr_reach_task.evaluator_reached_task_location
+		local old_cmd, old_sol, old_eval = A.commander_execute, A.soldier_execute, E.evaluate
+		if not (old_cmd and old_sol and old_eval) then error("xr_reach_task: методы не найдены") end
+
+		-- «задача ещё не выполнена» -> включается действие reach_task
+		E.evaluate = function(self)
+			if next(ORDERS) ~= nil then
+				local o = self.object
+				if o and o:alive() then
+					local sq = get_object_squad(o)
+					if sq and ORDERS[sq.id] then return true end
+				end
+			end
+			return old_eval(self)
+		end
+
+		A.commander_execute = function(self, squad)
+			local ord = ORDERS[squad.id]
+			if ord then
+				local npc = self.object
+				if npc:is_talking() then
+					npc:set_movement_type(move.stand)
+					return
+				end
+				drive(npc, ord)
+				return
+			end
+			return old_cmd(self, squad)
+		end
+
+		A.soldier_execute = function(self, squad)
+			local ord = ORDERS[squad.id]
+			if ord and not squad.assigned_target_id then
+				squad.assigned_target_id = squad.smart_id or squad.id
+				local ok2, res = pcall(old_sol, self, squad)
+				squad.assigned_target_id = nil
+				if not ok2 then error(res) end
+				return res
+			end
+			return old_sol(self, squad)
+		end
+	end)
+	HOOKED = ok
+	if not ok then
+		printf("[zl_distress] hook xr_reach_task не установлен (%s) - включён запасной драйвер", tostring(err))
+	end
+end
+
+-- запасной вариант: если перехват xr_reach_task недоступен
+local function on_npc_update(npc)
+	if CFG.enabled and CFG.require_shot_at_actor then pcall(track_shots, npc) end   -- [ZLP18]
+	if HOOKED or next(ORDERS) == nil then return end
+	if not (npc and npc:alive()) then return end
+	local sq = get_object_squad(npc)
+	local ord = sq and ORDERS[sq.id]
+	if not ord then return end
+	if npc:best_enemy() then return end
+	drive(npc, ord)
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Обновление (раз в 0.5 с)
+-- ------------------------------------------------------------------------------------------
+local function end_order(sid)
+	local ord = ORDERS[sid]
+	if not ord then return end
+	ORDERS[sid] = nil
+	local rec = SIG[ord.npc_id]
+	if rec then
+		if ord.arrived then rec.state = "arrived"
+		elseif rec.state == "enroute" then rec.state = "lost" end
+	end
+end
+
+local function update_one_order(now, sid, ord)
+	do
+		local squad = alife_object(sid)
+		if not (squad and squad.npc_count and squad:npc_count() > 0) then
+			end_order(sid)
+		else
+			local cmd = level.object_by_id(squad:commander_id())
+			if cmd and cmd:alive() then
+				local d = cmd:position():distance_to(vector():set(ord.x, ord.y, ord.z))
+				ord.dist = d
+				local rec = SIG[ord.npc_id]
+				if rec and not ord.arrived then rec.dist = d end
+				if d <= CFG.arrive_dist then mark_arrived(ord) end
+				if now - ord.t0 > CFG.timeout_sec * 1000 then
+					end_order(sid)
+				elseif ord.arrived and now - ord.arrived > CFG.stay_sec * 1000 then
+					end_order(sid)
+				end
+			elseif now - ord.t0 > 4000 then
+				end_order(sid)   -- отряд ушёл в оффлайн: механика только для игрока
+			end
+		end
+	end
+end
+
+-- [ZLP4] ошибка в одном приказе больше не обрывает обработку остальных (и update_pending)
+local function update_orders(now)
+	local ids = {}
+	for sid in pairs(ORDERS) do ids[#ids + 1] = sid end
+	for _, sid in ipairs(ids) do
+		local ord = ORDERS[sid]
+		if ord then
+			local ok, err = pcall(update_one_order, now, sid, ord)
+			if not ok then
+				printf("[zl_distress] order %s: %s", tostring(sid), tostring(err))
+				pcall(end_order, sid)
+			end
+		end
+	end
+end
+
+local function update_pending(now)
+	for _, rec in pairs(SIG) do
+		if rec.state == "pending" then
+			if now - (rec.rt0 or now) > CFG.retry_sec * 1000 then
+				rec.state = "unanswered"
+			elseif now - (rec.t_try or 0) > 2500 then
+				rec.t_try = now
+				pcall(dispatch, rec)
+			end
+		end
+	end
+end
+
+local function on_actor_update()
+	local now = time_global()
+	if now - last_tick < 500 then return end
+	last_tick = now
+	if not HOOK_TRIED then install_hooks() end
+	if not CFG.enabled then return end
+	gc_shots(now)   -- [ZLP18]
+	local ok, err = pcall(update_orders, now)
+	if not ok then printf("[zl_distress] update_orders: %s", tostring(err)) end
+	ok, err = pcall(update_pending, now)
+	if not ok then printf("[zl_distress] update_pending: %s", tostring(err)) end
+end
+
+-- ------------------------------------------------------------------------------------------
+-- API для окна инвентаря
+-- ------------------------------------------------------------------------------------------
+-- state: none | pending | enroute | arrived | unanswered | lost
+function info(npc_id)
+	local r = SIG[npc_id]
+	if not r then return { sent = false, state = "none" } end
+	return {
+		sent = true, state = r.state, hh = r.hh or 0, mm = r.mm or 0,
+		ago = math.floor(secs_since(r.gt) / 60), dist = math.floor(r.dist or 0), d0 = r.d0 or 0,
+		comm = r.resp, rank = r.rank or 0,
+	}
+end
+
+-- ------------------------------------------------------------------------------------------
+-- [ZLP4] Диагностика режима «Сигнал бедствия»
+-- Вызов из консоли/другого скрипта:  zl_distress.diagnose()  - отчёт в лог (xray_*.log) и таблица с итогами.
+-- ------------------------------------------------------------------------------------------
+function diagnose(quiet)
+	local rep = { ok = true, lines = {}, problems = {} }
+	local function line(fmt, ...) local t = string.format(fmt, ...); rep.lines[#rep.lines + 1] = t; if not quiet then printf("[zl_distress:diag] %s", t) end end
+	local function problem(fmt, ...) local t = string.format(fmt, ...); rep.ok = false; rep.problems[#rep.problems + 1] = t; line("ПРОБЛЕМА: %s", t) end
+	local function need(name, v) if not v then problem("не найден API: %s", name) end end
+
+	need("xr_reach_task.action_reach_task_location", pcall(function() return xr_reach_task.action_reach_task_location end) and xr_reach_task.action_reach_task_location)
+	need("xr_reach_task.evaluator_reached_task_location", pcall(function() return xr_reach_task.evaluator_reached_task_location end) and xr_reach_task.evaluator_reached_task_location)
+	need("sim_board.get_sim_board", sim_board and sim_board.get_sim_board)
+	need("game_relations.is_factions_enemies", game_relations and game_relations.is_factions_enemies)
+	need("utils_obj.send_to_nearest_accessible_vertex", utils_obj and utils_obj.send_to_nearest_accessible_vertex)
+	need("get_object_squad", rawget(_G, "get_object_squad"))
+	if not HOOKED then problem("hook xr_reach_task НЕ установлен - работает запасной драйвер npc_on_update (менее надёжен)") end
+	if not CFG.enabled then line("режим выключен (CFG.enabled = false)") end
+	local ns, no, np = 0, 0, 0
+	for _, r in pairs(SIG) do ns = ns + 1; if r.state == "pending" then np = np + 1 end end
+	for sid, o in pairs(ORDERS) do
+		no = no + 1
+		local sq = alife_object(sid)
+		line("приказ: отряд %s, цель NPC %s, дистанция %.0f м, %s", tostring(sid), tostring(o.npc_id), o.dist or -1, o.arrived and "прибыл" or "в пути")
+		if not sq then problem("приказ для несуществующего отряда %s (будет снят автоматически)", tostring(sid)) end
+	end
+	line("сигналов в базе: %d (в ожидании отряда: %d), активных приказов: %d, hook=%s", ns, np, no, tostring(HOOKED))
+	local nsh = 0
+	for _ in pairs(SHOTS) do nsh = nsh + 1 end
+	line("[ZLP18] только если NPC стрелял в игрока: %s, окно %s с, записей о выстрелах: %d", tostring(CFG.require_shot_at_actor), tostring(CFG.shot_window_sec), nsh)
+	if ns > MAX_SIG then problem("сигналов больше лимита %d", MAX_SIG) end
+	return rep
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Сейв
+-- ------------------------------------------------------------------------------------------
+local function save_state(m_data)
+	local nowg, ages = time_global(), {}
+	for id, t in pairs(SHOTS) do ages[id] = nowg - t end
+	m_data.zl_distress = { sig = SIG, order = SIG_ORDER, orders = ORDERS, shots = ages }
+end
+
+local function load_state(m_data)
+	local s = m_data.zl_distress
+	SIG, SIG_ORDER, ORDERS = {}, {}, {}
+	SHOTS, TRACK, NEXT_T = {}, {}, {}   -- [ZLP18]
+	if s then
+		SIG = s.sig or {}
+		SIG_ORDER = s.order or {}
+		ORDERS = s.orders or {}
+	end
+	local now = time_global()
+	for _, o in pairs(ORDERS) do
+		o.t0 = now
+		if o.arrived then o.arrived = now end
+	end
+	for _, r in pairs(SIG) do r.rt0 = now end
+	if s and type(s.shots) == "table" then   -- [ZLP18]
+		for id, age in pairs(s.shots) do SHOTS[id] = now - age end
+	end
+end
+
+local function on_first_update()
+	install_hooks()
+	-- [ZLP4] самопроверка при старте: в лог попадут только найденные проблемы
+	local ok, rep = pcall(diagnose, true)
+	if ok and rep and not rep.ok then
+		for _, t in ipairs(rep.problems) do printf("[zl_distress] ПРОБЛЕМА: %s", t) end
+	end
+end
+
+function on_game_start()
+	RegisterScriptCallback("save_state", save_state)
+	RegisterScriptCallback("load_state", load_state)
+	RegisterScriptCallback("npc_on_death_callback", on_death)
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+	RegisterScriptCallback("actor_on_update", on_actor_update)
+	RegisterScriptCallback("npc_on_update", on_npc_update)
+	pcall(RegisterScriptCallback, "actor_on_hit_callback", on_actor_hit)   -- [ZLP18]
+end
