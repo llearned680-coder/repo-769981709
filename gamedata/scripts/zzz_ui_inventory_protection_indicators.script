@@ -1,0 +1,605 @@
+-- ============================================================================
+--  zzz_ui_inventory_protection_indicators.script
+--  Protection indicators for the inventory stat panel (S.T.A.L.K.E.R. Anomaly 1.5.x)
+--
+--  [PROT_NUM v2]  Layout of every protection row (radiation, chemical, shock, burn, psi, wound, fire wound):
+--
+--      [ icon ] [ 73% ] [ o ]
+--
+--  * the 7 old progress bars (and the green/red "preview" bars of Better Stats Bars) are GONE,
+--    the number itself is the value: percent of the maximum protection (100% = max)
+--  * the number is placed right next to its icon (same geometry as hunger / thirst / sleep numbers,
+--    so the vertical alignment is identical in every row)
+--  * the round indicator is drawn AFTER the number and follows its width
+--  * every indicator has ONE common shape: a circle
+--        style "round" : classic flat circles (disc / ring / ring+dot / arrows inside a disc)
+--        style "eft"   : Escape-from-Tarkov-like thin ring split in 4 segments (0..4 segments lit)
+--  * indicator meaning depends on CFG.mode:
+--        tier      color by protection level (red -> green -> cyan)
+--        location  protection vs. recommended protection for the CURRENT level
+--        wear      how much protection is lost because of worn outfit / helmet
+--        source    dominant source of protection (outfit / helmet / artefact / booster)
+--        threat    shape changes when the threat is active right now (radiation, psi, bleeding)
+--        bonus     artefacts + boosters: up (bonus) / down (penalty) / flat
+--
+--  File name starts with "zzz_" on purpose: it must be loaded AFTER
+--  ui_inventory.script and zz_ui_inventory_better_stats_bars.script.
+--  Textures: textures/ui/ui_protection_indicators.dds + configs/ui/textures_descr/ui_protection_indicators.xml
+-- ============================================================================
+
+-- >>> CONFIG BEGIN
+local CFG = {
+	enabled         = true,
+	mode            = "location",
+	style           = "eft",
+	show_percent    = true,
+	text_colored    = false,
+	preview_numbers = false,
+	dot_size        = 12,
+	dot_gap         = 4,
+	dot_dy          = 0,
+	dot_follow      = true,
+	text_x          = 22,
+	text_y          = 7,
+	text_h          = 20,
+	digit_w         = 6.2,
+	pct_w           = 9.2,
+	font            = "letterica16",
+	default_tier    = 4,
+	thr_low         = 20,
+	thr_mid         = 45,
+	thr_high        = 75,
+	loc_ok          = 1,
+	loc_warn        = 0.6,
+	loc_bad         = 0.3,
+	stats = { radia = true, acid = true, shock = true, fire = true, psi = true, wound = true, fire_wound = true, health = false },
+	colors = {
+		grey   = {255, 110, 110, 110},
+		red    = {255, 235, 60, 50},
+		orange = {255, 255, 140, 30},
+		yellow = {255, 245, 215, 40},
+		green  = {255, 70, 220, 90},
+		max    = {255, 80, 220, 255},
+		cyan   = {255, 90, 200, 230},
+		outfit = {255, 90, 150, 255},
+		helm   = {255, 60, 220, 210},
+		arty   = {255, 190, 110, 255},
+		boost  = {255, 255, 200, 60},
+		text   = {255, 225, 225, 225},
+		plus   = {255, 100, 255, 100},
+		minus  = {255, 255, 80, 80},
+	},
+	tiers = {
+		[1] = { radia = 5, acid = 5, shock = 5, fire = 5, psi = 0, wound = 15, fire_wound = 25 },
+		[2] = { radia = 15, acid = 10, shock = 15, fire = 15, psi = 10, wound = 30, fire_wound = 40 },
+		[3] = { radia = 30, acid = 25, shock = 30, fire = 30, psi = 25, wound = 45, fire_wound = 55 },
+		[4] = { radia = 55, acid = 45, shock = 50, fire = 50, psi = 50, wound = 60, fire_wound = 70 },
+		[5] = { radia = 80, acid = 65, shock = 65, fire = 65, psi = 80, wound = 75, fire_wound = 85 },
+	},
+}
+-- <<< CONFIG END
+
+-- level name -> danger tier (1 = safe ... 5 = deadly). Unknown levels use CFG.default_tier
+local LEVEL_TIER = {
+	l01_escape = 1, l05_bar = 1, l06_rostok = 2, zaton = 2,
+	l02_garbage = 2, k00_marsh = 2, jupiter = 3, y04_pole = 3,
+	l03_agroprom = 3, l03u_agr_underground = 3, l04_darkvalley = 3, k01_darkscape = 3,
+	k02_trucks_cemetery = 3, l07_military = 3, l08_yantar = 3, l09_deadcity = 3,
+	jupiter_underground = 3, l04u_labx18 = 4, l10_radar = 4, l10_limansk = 4,
+	l10_red_forest = 4, l10u_bunker = 4, l08u_brainlab = 5, labx8 = 5,
+	pripyat = 5, l11_pripyat = 5, l12_stancia = 5, l12_stancia_2 = 5,
+	l12u_sarcofag = 5, l12u_control_monolith = 5,
+}
+
+-- sprite sets (ids from configs/ui/textures_descr/ui_protection_indicators.xml)
+-- kind -> texture id. Every sprite is a CIRCLE based shape.
+local SPRITES = {
+	round = {
+		dot = "prot_ind_dot", ring = "prot_ind_ring", diamond = "prot_ind_diamond",
+		up = "prot_ind_up", down = "prot_ind_down", square = "prot_ind_square",
+		target = "prot_ind_target", flat = "prot_ind_flat",
+	},
+	eft = {
+		dot = "prot_ind_e_seg4", ring = "prot_ind_e_ring", diamond = "prot_ind_e_seg1",
+		up = "prot_ind_e_up", down = "prot_ind_e_down", square = "prot_ind_e_square",
+		target = "prot_ind_e_target", flat = "prot_ind_e_flat",
+	},
+}
+
+local STAT_ORDER = { "radia", "acid", "shock", "fire", "psi", "wound", "fire_wound", "health" }
+
+-- per-instance data (weak keys, we never touch the class instance fields)
+local INST = setmetatable({}, { __mode = "k" })
+
+-- ----------------------------------------------------------------------------
+-- helpers
+-- ----------------------------------------------------------------------------
+local function tr(key)
+	return game.translate_string(key)
+end
+
+local function argb(c)
+	return GetARGB(c[1], c[2], c[3], c[4])
+end
+
+local function round(v)
+	return math.floor(v + 0.5)
+end
+
+local function get_font()
+	if CFG.font == "letterica18" then
+		return GetFontLetterica18Russian()
+	elseif CFG.font == "small" then
+		return GetFontSmall()
+	end
+	return GetFontLetterica16Russian()
+end
+
+local function load_mcm()
+	if not (ui_mcm and ui_mcm.get) then return end
+	local v
+	v = ui_mcm.get("prot_ind/enabled")
+	if v ~= nil then CFG.enabled = v end
+	v = ui_mcm.get("prot_ind/mode")
+	if v ~= nil and v ~= "" then CFG.mode = v end
+	v = ui_mcm.get("prot_ind/style")
+	if v ~= nil and (v == "round" or v == "eft") then CFG.style = v end
+	v = ui_mcm.get("prot_ind/show_percent")
+	if v ~= nil then CFG.show_percent = v end
+	v = ui_mcm.get("prot_ind/text_colored")
+	if v ~= nil then CFG.text_colored = v end
+	v = ui_mcm.get("prot_ind/preview_numbers")
+	if v ~= nil then CFG.preview_numbers = v end
+end
+
+-- approximate width (UI units) of a short text, used to glue the indicator to the number
+local function text_width(s)
+	local w = 0
+	for i = 1, #s do
+		local c = string.sub(s, i, i)
+		if c >= "0" and c <= "9" then
+			w = w + CFG.digit_w
+		elseif c == "%" then
+			w = w + CFG.pct_w
+		elseif c == " " then
+			w = w + 3
+		elseif c == "(" or c == ")" then
+			w = w + 4
+		elseif c == "+" then
+			w = w + 6
+		else
+			w = w + 5
+		end
+	end
+	return w
+end
+
+-- ratio 0..1 of the stat exactly as the (hidden) progress bar holds it
+local function stat_ratio(self, name)
+	local st = self.stat and self.stat[name]
+	if st and st.bar then
+		local ok, v = pcall(function() return st.bar:GetProgressPos() end)
+		if ok and type(v) == "number" then
+			return clamp(v, 0, 1)
+		end
+	end
+	if name == "health" then
+		return clamp(db.actor and db.actor.health or 0, 0, 1)
+	end
+	local sl = self.stat_list and self.stat_list[name]
+	local mx = sl and sl.max or 1
+	if (not mx) or mx <= 0 then mx = 1 end
+	local o = self.stat_outfit and self.stat_outfit[name] or 0
+	local h = self.stat_helm and self.stat_helm[name] or 0
+	local a = self.stat_arty and self.stat_arty[name] or 0
+	local b = self.stat_boost and self.stat_boost[name] or 0
+	return clamp((o + h + a + b) / mx, 0, 1)
+end
+
+-- ratio 0..1 of the "preview" value (item under the cursor), nil when there is no preview
+local function preview_ratio(self, name)
+	local bs = self.bonus_stat and self.bonus_stat[name]
+	if not (bs and bs.bar) then return nil end
+	local ok, v = pcall(function() return bs.bar:GetProgressPos() end)
+	if ok and type(v) == "number" and v > 0 then
+		return clamp(v, 0, 1)
+	end
+	return nil
+end
+
+local function stat_max(self, name)
+	local sl = self.stat_list and self.stat_list[name]
+	local mx = sl and sl.max or 1
+	if (not mx) or mx <= 0 then mx = 1 end
+	return mx
+end
+
+-- raw parts (outfit, helmet, artefacts, boosters) converted to percent points
+local function stat_parts_pct(self, name)
+	local mx = stat_max(self, name)
+	local o = (self.stat_outfit and self.stat_outfit[name] or 0) / mx * 100
+	local h = (self.stat_helm and self.stat_helm[name] or 0) / mx * 100
+	local a = (self.stat_arty and self.stat_arty[name] or 0) / mx * 100
+	local b = (self.stat_boost and self.stat_boost[name] or 0) / mx * 100
+	return o, h, a, b
+end
+
+local function tier_color(pct)
+	local C = CFG.colors
+	if pct >= 100 then return C.max end
+	if pct >= CFG.thr_high then return C.green end
+	if pct >= CFG.thr_mid then return C.yellow end
+	if pct >= CFG.thr_low then return C.orange end
+	if pct > 0 then return C.red end
+	return C.grey
+end
+
+-- number of lit ring segments (0..4) for the "eft" style
+local function tier_segs(pct)
+	if pct >= CFG.thr_high then return 4 end
+	if pct >= CFG.thr_mid then return 3 end
+	if pct >= CFG.thr_low then return 2 end
+	if pct > 0 then return 1 end
+	return 0
+end
+
+local function current_level()
+	local lvl = ""
+	if level and level.name then
+		lvl = level.name() or ""
+	end
+	local tier = LEVEL_TIER[lvl] or CFG.default_tier
+	return lvl, tier
+end
+
+local function threat_active(name)
+	local actor = db.actor
+	if not actor then return false end
+	if name == "radia" then
+		return (actor.radiation or 0) > 0.001
+	elseif name == "psi" then
+		return (actor.psy_health or 1) < 0.999
+	elseif name == "wound" or name == "fire_wound" then
+		return (actor.bleeding or 0) > 0
+	end
+	return false
+end
+
+-- returns: color table, sprite kind, extra hint line (or nil), lit segments 0..4 (or nil)
+local function evaluate(self, name, pct)
+	local C = CFG.colors
+	local mode = CFG.mode
+
+	if name == "health" then
+		return tier_color(pct), "dot", nil, tier_segs(pct)
+	end
+
+	if mode == "location" then
+		local lvl, tier = current_level()
+		local row = CFG.tiers[tier] or CFG.tiers[3]
+		local need = row and row[name] or 0
+		if need <= 0 then
+			return C.cyan, "ring", tr("prot_ind_loc_none"), nil
+		end
+		local r = pct / need
+		local line = tr("prot_ind_loc_need") .. ": " .. need .. "%  (" .. tr("prot_ind_loc_tier") .. " " .. tier .. ")"
+		if lvl ~= "" then line = line .. "\n" .. lvl end
+		if r >= CFG.loc_ok then return C.green, "dot", line, 4 end
+		if r >= CFG.loc_warn then return C.yellow, "dot", line, 3 end
+		if r >= CFG.loc_bad then return C.orange, "diamond", line, 2 end
+		return C.red, "diamond", line, (pct > 0) and 1 or 0
+
+	elseif mode == "wear" then
+		local o, h, a, b = stat_parts_pct(self, name)
+		local po, ph, pa, pb = math.max(o, 0), math.max(h, 0), math.max(a, 0), math.max(b, 0)
+		local sum = po + ph + pa + pb
+		local lost = 0
+		if sum > 0 then
+			local actor = db.actor
+			local outfit = actor and actor:item_in_slot(7)
+			local helm = actor and actor:item_in_slot(12)
+			local co = outfit and math.max(outfit:condition(), 0.01) or 1
+			local ch = helm and math.max(helm:condition(), 0.01) or 1
+			local potential = pct * (1 + (po / sum) * (1 / co - 1) + (ph / sum) * (1 / ch - 1))
+			lost = math.min(potential, 100) - pct
+			if lost < 0 then lost = 0 end
+		end
+		local line = tr("prot_ind_wear_lost") .. ": " .. round(lost) .. "%"
+		if lost < 0.5 then return C.green, "dot", line, 4 end
+		if lost < 5 then return C.yellow, "dot", line, 3 end
+		if lost < 15 then return C.orange, "diamond", line, 2 end
+		return C.red, "diamond", line, 1
+
+	elseif mode == "source" then
+		local o, h, a, b = stat_parts_pct(self, name)
+		local best, color = 0.01, C.grey
+		if o > best then best = o; color = C.outfit end
+		if h > best then best = h; color = C.helm end
+		if a > best then best = a; color = C.arty end
+		if b > best then best = b; color = C.boost end
+		return color, "square", nil, nil
+
+	elseif mode == "threat" then
+		if threat_active(name) then
+			local col = (name == "psi") and C.arty or C.red
+			return col, "target", tr("prot_ind_threat_active"), nil
+		end
+		return tier_color(pct), "ring", nil, nil
+
+	elseif mode == "bonus" then
+		local _, _, a, b = stat_parts_pct(self, name)
+		local d = a + b
+		local line = tr("prot_ind_bonus") .. ": " .. (d > 0 and "+" or "") .. round(d) .. "%"
+		if d > 0.5 then return C.green, "up", line, nil end
+		if d < -0.5 then return C.red, "down", line, nil end
+		return C.grey, "flat", line, nil
+	end
+
+	-- default: tier
+	return tier_color(pct), "dot", nil, tier_segs(pct)
+end
+
+-- texture id for (kind, segs) in the current style
+local function pick_sprite(kind, segs)
+	if CFG.style == "eft" and segs ~= nil then
+		return "prot_ind_e_seg" .. segs
+	end
+	local set = SPRITES[CFG.style] or SPRITES.round
+	return set[kind] or set.dot
+end
+
+-- ----------------------------------------------------------------------------
+-- widgets
+-- ----------------------------------------------------------------------------
+local function build_indicator(self, data, name)
+	local st = self.stat[name]
+	local base_h = st.base:GetHeight()
+
+	-- 1) the old progress bars are not drawn any more (the bar object stays as a hidden value holder)
+	pcall(function() st.bar:Show(false) end)
+	pcall(function()
+		local bs = self.bonus_stat and self.bonus_stat[name]
+		if bs and bs.bar then bs.bar:Show(false) end
+	end)
+
+	local ds = CFG.dot_size
+	local ty = CFG.text_y
+	local hover_w = 112
+
+	-- 2) one container: icon + number + indicator (also used for the tooltip hit test)
+	local wnd = CUIWindow()
+	wnd:SetAutoDelete(true)
+	wnd:SetWndPos(vector2():set(0, 0))
+	wnd:SetWndSize(vector2():set(hover_w, base_h))
+	st.base:AttachChild(wnd)
+
+	-- 3) the number: same geometry as the hunger / thirst / sleep numbers => identical vertical alignment
+	local txt
+	if CFG.show_percent then
+		txt = CUITextWnd()
+		txt:SetAutoDelete(true)
+		txt:SetWndPos(vector2():set(CFG.text_x, ty))
+		txt:SetWndSize(vector2():set(hover_w - CFG.text_x, CFG.text_h))
+		txt:SetFont(get_font())
+		txt:SetTextAlignment(0)
+		txt:SetTextColor(argb(CFG.colors.text))
+		txt:SetText("0%")
+		wnd:AttachChild(txt)
+	end
+
+	-- 4) the round indicator, AFTER the number
+	local start_x = CFG.show_percent and (CFG.text_x + text_width("0%") + CFG.dot_gap) or CFG.text_x
+	local dot = CUIStatic()
+	dot:SetAutoDelete(true)
+	dot:SetWndPos(vector2():set(start_x, (base_h - ds) / 2 + CFG.dot_dy))
+	dot:SetWndSize(vector2():set(ds, ds))
+	local first = pick_sprite("dot", 0)
+	dot:InitTexture(first)
+	dot:SetStretchTexture(true)
+	wnd:AttachChild(dot)
+
+	data.items[name] = { wnd = wnd, dot = dot, txt = txt, sprite = first, pct = 0, extra = nil, base_h = base_h }
+end
+
+local function setup(self)
+	if INST[self] then return end
+	if not (self.stat and self.stat_list) then return end
+	local data = { items = {} }
+	INST[self] = data
+	for i = 1, #STAT_ORDER do
+		local name = STAT_ORDER[i]
+		if CFG.stats[name] and self.stat[name] and self.stat[name].bar and self.stat[name].base then
+			local ok, err = pcall(build_indicator, self, data, name)
+			if not ok then
+				printf("[PROT_IND] cannot build indicator for %s: %s", name, tostring(err))
+			end
+		end
+	end
+end
+
+local function update(self)
+	local data = INST[self]
+	if not data then return end
+	local actor = db.actor
+	if not actor then return end
+
+	for name, it in pairs(data.items) do
+		if not CFG.enabled then
+			it.wnd:Show(false)
+		else
+			it.wnd:Show(true)
+			local ratio
+			if name == "health" then
+				ratio = clamp(actor.health or 0, 0, 1)
+			else
+				ratio = stat_ratio(self, name)
+			end
+			local pct = round(ratio * 100)
+			local color, kind, extra, segs = evaluate(self, name, pct)
+
+			local sprite = pick_sprite(kind, segs)
+			if sprite ~= it.sprite then
+				it.dot:InitTexture(sprite)
+				it.sprite = sprite
+			end
+			it.dot:SetTextureColor(argb(color))
+
+			local str = pct .. "%"
+			local txt_color = CFG.text_colored and color or CFG.colors.text
+
+			-- optional numeric preview of the item under the cursor: 73% (+8%)
+			if CFG.preview_numbers and name ~= "health" then
+				local pr = preview_ratio(self, name)
+				if pr then
+					local delta = round(pr * 100) - pct
+					if delta > 0 then
+						str = pct .. "% (+" .. delta .. "%)"
+						txt_color = CFG.colors.plus
+					elseif delta < 0 then
+						str = pct .. "% (" .. delta .. "%)"
+						txt_color = CFG.colors.minus
+					end
+				end
+			end
+
+			if it.txt then
+				it.txt:SetText(str)
+				it.txt:SetTextColor(argb(txt_color))
+			end
+
+			-- glue the indicator to the end of the number (or keep a fixed column)
+			local dx
+			if not it.txt then
+				dx = CFG.text_x
+			elseif CFG.dot_follow then
+				dx = CFG.text_x + text_width(str) + CFG.dot_gap
+			else
+				dx = CFG.text_x + text_width("100%") + CFG.dot_gap
+			end
+			it.dot:SetWndPos(vector2():set(dx, (it.base_h - CFG.dot_size) / 2 + CFG.dot_dy))
+
+			it.pct = pct
+			it.extra = extra
+		end
+	end
+end
+
+local STAT_HINT_KEY = {
+	radia = "prot_ind_name_radia", acid = "prot_ind_name_acid", shock = "prot_ind_name_shock",
+	fire = "prot_ind_name_fire", psi = "prot_ind_name_psi", wound = "prot_ind_name_wound",
+	fire_wound = "prot_ind_name_fire_wound", health = "prot_ind_name_health",
+}
+
+local function build_hint(self, name)
+	local data = INST[self]
+	local it = data and data.items[name]
+	if not it then return nil end
+	local lines = {}
+	lines[#lines + 1] = tr(STAT_HINT_KEY[name] or name) .. ": " .. it.pct .. "%"
+	lines[#lines + 1] = tr("prot_ind_max_note")
+	if name ~= "health" then
+		local o, h, a, b = stat_parts_pct(self, name)
+		lines[#lines + 1] = tr("prot_ind_src_outfit") .. " " .. round(o) .. "%  |  " .. tr("prot_ind_src_helm") .. " " .. round(h) .. "%"
+		lines[#lines + 1] = tr("prot_ind_src_arty") .. " " .. round(a) .. "%  |  " .. tr("prot_ind_src_boost") .. " " .. round(b) .. "%"
+	end
+	if it.extra then lines[#lines + 1] = it.extra end
+	lines[#lines + 1] = tr("prot_ind_mode_" .. CFG.mode)
+	return table.concat(lines, "\n")
+end
+
+local function hovered_stat(self)
+	local data = INST[self]
+	if not data then return nil end
+	for name, it in pairs(data.items) do
+		if it.wnd:IsShown() and it.wnd:IsCursorOverWindow() then
+			return name
+		end
+	end
+	return nil
+end
+
+-- ----------------------------------------------------------------------------
+-- hooks (idempotent: safe to run again if another mod replaced a method)
+-- ----------------------------------------------------------------------------
+local wrapped = {}
+
+local function wrap(cls, method, make)
+	local cur = cls[method]
+	if cur == nil then return end
+	if cur == wrapped[method] then return end
+	wrapped[method] = make(cur)
+	cls[method] = wrapped[method]
+end
+
+local function install()
+	if not (ui_inventory and ui_inventory.UIInventory) then
+		printf("[PROT_IND] ui_inventory.UIInventory not found - mod disabled")
+		return
+	end
+	local cls = ui_inventory.UIInventory
+
+	wrap(cls, "__init", function(og)
+		return function(self, ...)
+			og(self, ...)
+			local ok, err = pcall(setup, self)
+			if not ok then printf("[PROT_IND] setup failed: %s", tostring(err)) end
+		end
+	end)
+
+	wrap(cls, "UpdateStats", function(og)
+		return function(self, ...)
+			og(self, ...)
+			local ok, err = pcall(update, self)
+			if not ok then printf("[PROT_IND] update failed: %s", tostring(err)) end
+		end
+	end)
+
+	-- the preview values (Better Stats Bars) are calculated AFTER UpdateStats, refresh the numbers once more
+	wrap(cls, "ShowBonusStats", function(og)
+		return function(self, ...)
+			og(self, ...)
+			if CFG.preview_numbers then
+				local ok, err = pcall(update, self)
+				if not ok then printf("[PROT_IND] preview failed: %s", tostring(err)) end
+			end
+		end
+	end)
+
+	-- tooltip when the cursor is over icon / number / indicator: original code calls SetHint(false) every frame
+	-- when no stat bar is hovered, we turn that call into our own hint
+	wrap(cls, "SetHint", function(og)
+		return function(self, text, pos)
+			if (not text) and CFG.enabled and (not self.found_cell) then
+				local ok, name = pcall(hovered_stat, self)
+				if ok and name then
+					local ok2, hint = pcall(build_hint, self, name)
+					if ok2 and hint then
+						return og(self, hint, pos)
+					end
+				end
+			end
+			return og(self, text, pos)
+		end
+	end)
+end
+
+local function on_option_change()
+	load_mcm()
+	local gui = ui_inventory and ui_inventory.GUI
+	if gui then
+		pcall(update, gui)
+	end
+end
+
+local function on_first_update()
+	load_mcm()
+	install()
+end
+
+function on_game_start()
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+	RegisterScriptCallback("on_game_load", load_mcm)
+	RegisterScriptCallback("on_option_change", on_option_change)
+end
+
+install()
