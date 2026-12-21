@@ -1,0 +1,68 @@
+--[[
+	xrs_frametime.script  (диагностика статтера)
+	Положите в gamedata/scripts, запустите игру, поиграйте 2-3 минуты, затем откройте лог (xray_*.log) и ищите строки "[frametime]".
+	  - "spike"  : кадр, который длиннее среднего в SPIKE_RATIO раз (и дольше MIN_SPIKE_MS) + сколько КБ Lua-памяти изменилось за этот кадр
+	  - "report" : раз в REPORT_MS: средний/максимальный кадр, число рывков, ГЕНЕРАЦИЯ МУСОРА Lua в КБ/с и КБ/кадр, сколько раз GC освобождал память
+	Если "alloc KB/frame" заметно падает после патчей - вы победили источник мусора.
+	Чтобы выключить без удаления файла: ENABLED = false
+--]]
+
+local ENABLED     = true
+local REPORT_MS   = 10000
+local SPIKE_RATIO = 1.6
+local MIN_SPIKE_MS = 4
+
+local ema       = 0
+local last_mem  = nil
+local next_rep  = 0
+local acc       = { frames = 0, sum = 0, max = 0, spikes = 0, alloc = 0, drops = 0 }
+
+local function reset()
+	acc.frames, acc.sum, acc.max, acc.spikes, acc.alloc, acc.drops = 0, 0, 0, 0, 0, 0
+end
+
+local function on_update()
+	local dev = device()
+	local dt  = dev.time_delta            -- мс предыдущего кадра
+	local mem = collectgarbage("count")   -- КБ
+	local tg  = time_global()
+
+	local delta = 0
+	if last_mem then
+		delta = mem - last_mem
+		if delta > 0 then
+			acc.alloc = acc.alloc + delta
+		else
+			acc.drops = acc.drops + 1
+		end
+	end
+	last_mem = mem
+
+	if dt > 0 and dt < 1000 then
+		acc.frames = acc.frames + 1
+		acc.sum    = acc.sum + dt
+		if dt > acc.max then acc.max = dt end
+		if ema > 0 and dt > MIN_SPIKE_MS and dt > ema * SPIKE_RATIO then
+			acc.spikes = acc.spikes + 1
+			printf("[frametime] spike frame=%s dt=%sms avg=%.1fms lua_delta=%.1fKB heap=%.0fKB", dev.frame, dt, ema, delta, mem)
+		end
+		ema = (ema == 0) and dt or (ema * 0.95 + dt * 0.05)
+	end
+
+	if tg >= next_rep then
+		if next_rep > 0 and acc.frames > 0 then
+			local secs = acc.sum / 1000
+			printf("[frametime] report frames=%d avg=%.2fms max=%dms spikes=%d (%.1f%%) | alloc %.0f KB/s, %.2f KB/frame | gc_drops=%d | heap=%.0fKB",
+				acc.frames, acc.sum / acc.frames, acc.max, acc.spikes, acc.spikes * 100 / acc.frames,
+				acc.alloc / math.max(secs, 0.001), acc.alloc / acc.frames, acc.drops, mem)
+		end
+		reset()
+		next_rep = tg + REPORT_MS
+	end
+end
+
+function on_game_start()
+	if ENABLED then
+		RegisterScriptCallback("actor_on_update", on_update)
+	end
+end
