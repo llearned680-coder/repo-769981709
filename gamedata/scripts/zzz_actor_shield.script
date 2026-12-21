@@ -1,0 +1,290 @@
+--[[ =====================================================================
+  zzz_actor_shield.script  v1.0.0
+  NIL-ACTOR SHIELD + CALLBACK ISOLATOR for S.T.A.L.K.E.R. Anomaly 1.5.x
+  (X-Ray 1.6 / Monolith / OpenXRay, LuaJIT 2.x)
+
+  WHY IT EXISTS
+   Vanilla axr_main.make_callback() calls every registered callback WITHOUT pcall:
+
+       for func_or_userdata,v in pairs(intercepts[name]) do
+           func_or_userdata(...)
+
+   A single addon that touches  db.actor:xxx()  while db.actor == nil
+   (level unload, level change, teleport to another level, load) terminates the
+   whole game:
+       LUA error: ...fight_my_foes.script:25: attempt to index field 'actor' (a nil value)
+       Expression : <no expression>   Function : CScriptEngine::lua_pcall_failed
+
+   lvl_diag (hop / tour / JumpToLevel / mass spawn) creates that moment on purpose,
+   so the bug of ANY third-party addon is exposed immediately.
+
+  WHAT IT DOES
+   1. Replaces axr_main.make_callback (found through its 'intercepts' upvalue,
+      nothing in axr_main.script has to be edited).
+   2. Every handler runs inside xpcall. An error is written to
+          <appdata>/logs/actor_shield.log   and to the game log
+      with: callback name, handler  file.script:line, traceback, db.actor state.
+      The game continues (isolate mode). strict(true) logs and re-throws (vanilla).
+   3. While db.actor == nil (and a game is running) callbacks of the kind
+      *_on_update / *_on_first_update / npc_on_fighting_actor are NOT dispatched
+      at all - nobody can legitimately need the actor there.
+   4. Counts offenders -> actor_shield.top() prints a ranking:
+      "this addon crashes N times in callback X".
+
+  CONSOLE (key ~)
+     run_string actor_shield.status()
+     run_string actor_shield.top()        -- offenders ranking
+     run_string actor_shield.summary()    -- same + skipped callbacks (also called by lvl_diag.report)
+     run_string actor_shield.strict(true) -- log + re-throw (original behaviour)
+     run_string actor_shield.enable(false)-- switch the shield off completely
+     run_string actor_shield.reset()
+
+  The script does NOT replace any vanilla file.
+  ===================================================================== ]]
+
+VERSION = "1.0.0"
+
+local CFG = {
+	enabled            = true,
+	isolate            = true,   -- true: log + swallow, false: log + re-throw
+	skip_without_actor = true,
+	log_name           = "actor_shield.log",
+}
+
+local STATS = { dispatched = 0, skipped = 0, caught = 0, actor_nil = 0 }
+local SKIPPED_BY_NAME = {}
+local OFFENDERS = {}
+local intercepts, orig_make
+local installed, registered = false, false
+local unloading = false
+local fh
+
+------------------------------------------------------------------------
+-- logging
+------------------------------------------------------------------------
+local function lvl_name()
+	local ok, n = pcall(level.name)
+	return ok and n or "?"
+end
+
+local function W(msg)
+	local line = "[ACTOR-SHIELD][" .. lvl_name() .. "] " .. tostring(msg)
+	pcall(log, line)
+	if not fh then
+		local ok, f = pcall(function() return io.open(getFS():update_path("$logs$", CFG.log_name), "a") end)
+		if ok and f then
+			fh = f
+			fh:write("\n=================== ACTOR SHIELD v" .. VERSION .. " session ===================\n")
+		end
+	end
+	if fh then pcall(function() fh:write(line .. "\n"); fh:flush() end) end
+end
+
+------------------------------------------------------------------------
+-- helpers
+------------------------------------------------------------------------
+local function game_running()
+	local ok, sim = pcall(alife)
+	return ok and sim ~= nil
+end
+
+local function skip_without_actor(name)
+	if string.find(name, "_on_update$") then return true end
+	if string.find(name, "_on_first_update$") then return true end
+	if name == "npc_on_fighting_actor" then return true end
+	return false
+end
+
+local function is_actor_nil_error(err)
+	return string.find(err, "'actor'", 1, true) ~= nil and string.find(err, "nil value", 1, true) ~= nil
+end
+
+local function first_line(s)
+	return string.match(tostring(s), "^[^\n]*") or ""
+end
+
+local function describe(f, name)
+	if type(f) == "function" then
+		local ok, info = pcall(function() return debug.getinfo(f, "S") end)
+		if ok and info then
+			local src = tostring(info.source or info.short_src or "?")
+			local file = string.match(src, "([%w_%.%-]+)%.script") or src
+			return file .. ".script:" .. tostring(info.linedefined)
+		end
+		return "function(?)"
+	end
+	return "object:" .. tostring(name)
+end
+
+local function find_upvalue(fn, wanted, depth)
+	if not (debug and debug.getupvalue) then return nil end
+	for i = 1, 80 do
+		local n, v = debug.getupvalue(fn, i)
+		if not n then break end
+		if n == wanted and type(v) == "table" then return v end
+		if depth and depth > 0 and type(v) == "function" then
+			local r = find_upvalue(v, wanted, depth - 1)
+			if r then return r end
+		end
+	end
+	return nil
+end
+
+------------------------------------------------------------------------
+-- dispatcher
+------------------------------------------------------------------------
+local cur_name, cur_f, cur_args, cur_n
+
+local function runner()
+	local name, f, args, n = cur_name, cur_f, cur_args, cur_n
+	if type(f) == "function" then
+		return f(unpack(args, 1, n))
+	end
+	local m = f[name]
+	if m then return m(f, unpack(args, 1, n)) end
+end
+
+local function on_error(e)
+	local tb = ""
+	if debug and debug.traceback then tb = debug.traceback("", 2) end
+	return tostring(e) .. "\n" .. tostring(tb)
+end
+
+local function on_failure(name, f, err)
+	STATS.caught = STATS.caught + 1
+	err = tostring(err)
+	local where = describe(f, name)
+	local key = name .. "|" .. where
+	local actor_nil = is_actor_nil_error(err)
+	if actor_nil then STATS.actor_nil = STATS.actor_nil + 1 end
+	local o = OFFENDERS[key]
+	if not o then
+		o = { n = 0, cb = name, where = where, first = first_line(err), actor_nil = actor_nil, lvl = lvl_name() }
+		OFFENDERS[key] = o
+		W("CAUGHT  callback '" .. name .. "'  handler " .. where ..
+			"  (db.actor " .. (db.actor and "present" or "== nil") .. ", level_unloading=" .. tostring(unloading) .. ")\n" .. err)
+		if actor_nil then
+			W("HINT    handler " .. where .. " dereferences db.actor without a nil check.\n" ..
+			  "         Fix: first line of that function ->  if not db.actor then return end")
+		end
+	end
+	o.n = o.n + 1
+	if o.n == 10 or o.n == 100 or o.n == 1000 then
+		W("REPEAT  " .. o.where .. " in '" .. name .. "' failed " .. o.n .. " times: " .. o.first)
+	end
+	if not CFG.isolate then error(err, 0) end
+end
+
+local function shield_make_callback(name, ...)
+	if not CFG.enabled then return orig_make(name, ...) end
+	local list = intercepts[name]
+	if not list then return orig_make(name, ...) end
+
+	if CFG.skip_without_actor and db.actor == nil and skip_without_actor(name) and game_running() then
+		STATS.skipped = STATS.skipped + 1
+		SKIPPED_BY_NAME[name] = (SKIPPED_BY_NAME[name] or 0) + 1
+		return
+	end
+
+	STATS.dispatched = STATS.dispatched + 1
+	local n = select("#", ...)
+	local args = { ... }
+	for f in pairs(list) do
+		cur_name, cur_f, cur_args, cur_n = name, f, args, n
+		local ok, err = xpcall(runner, on_error)
+		if not ok then on_failure(name, f, err) end
+	end
+end
+
+------------------------------------------------------------------------
+-- install
+------------------------------------------------------------------------
+function install()
+	if installed then return true end
+	if type(axr_main) ~= "table" or type(axr_main.make_callback) ~= "function" then
+		W("INSTALL FAILED: axr_main.make_callback not found")
+		return false
+	end
+	local ups = find_upvalue(axr_main.make_callback, "intercepts", 2)
+	if type(ups) ~= "table" then
+		W("INSTALL FAILED: cannot read the 'intercepts' upvalue (debug library unavailable or make_callback is wrapped by another mod)")
+		return false
+	end
+	intercepts = ups
+	orig_make = axr_main.make_callback
+	axr_main.make_callback = shield_make_callback
+	installed = true
+	W("installed: axr_main.make_callback is now isolated (isolate=" .. tostring(CFG.isolate) .. ")")
+	return true
+end
+
+------------------------------------------------------------------------
+-- public API
+------------------------------------------------------------------------
+function enable(v)
+	CFG.enabled = (v ~= false)
+	W("shield " .. (CFG.enabled and "ENABLED" or "DISABLED"))
+end
+
+function strict(v)
+	CFG.isolate = not (v == true)
+	W("strict=" .. tostring(not CFG.isolate) .. "  (strict: log + re-throw, otherwise log + continue)")
+end
+
+function reset()
+	STATS = { dispatched = 0, skipped = 0, caught = 0, actor_nil = 0 }
+	SKIPPED_BY_NAME, OFFENDERS = {}, {}
+	W("counters reset")
+end
+
+function status()
+	W(string.format("installed=%s enabled=%s isolate=%s dispatched=%d skipped(no actor)=%d caught=%d of_them_actor_nil=%d",
+		tostring(installed), tostring(CFG.enabled), tostring(CFG.isolate),
+		STATS.dispatched, STATS.skipped, STATS.caught, STATS.actor_nil))
+end
+
+function top()
+	local arr = {}
+	for _, o in pairs(OFFENDERS) do arr[#arr + 1] = o end
+	table.sort(arr, function(a, b) return a.n > b.n end)
+	if #arr == 0 then W("TOP     no callback errors caught") return end
+	for i = 1, math.min(#arr, 20) do
+		local o = arr[i]
+		W(string.format("TOP #%d  x%d  callback=%s  handler=%s  actor_nil=%s  first_seen_on=%s\n         %s",
+			i, o.n, o.cb, o.where, tostring(o.actor_nil), o.lvl, o.first))
+	end
+end
+
+function summary()
+	status()
+	top()
+	for name, n in pairs(SKIPPED_BY_NAME) do
+		W("SKIPPED " .. name .. " x" .. n .. " (db.actor was nil)")
+	end
+end
+
+------------------------------------------------------------------------
+-- callbacks
+------------------------------------------------------------------------
+local function on_before_level_changing()
+	W("before level change from " .. lvl_name())
+end
+
+local function on_net_destroy()
+	unloading = true
+	W("actor_on_net_destroy: db.actor is nil from now on (level unload)")
+end
+
+local function on_first_update()
+	unloading = false
+	if not installed then install() end
+end
+
+function on_game_start()
+	if registered then return end
+	registered = true
+	install()
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+	RegisterScriptCallback("actor_on_net_destroy", on_net_destroy)
+	RegisterScriptCallback("on_before_level_changing", on_before_level_changing)
+end
