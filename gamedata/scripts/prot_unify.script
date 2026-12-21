@@ -1,0 +1,79 @@
+-- ============================================================================
+--  prot_unify.script                                              (PROT_UNIFY v1)
+--  ONE source of truth for every protection percentage shown in the inventory.
+--
+--  Used by
+--     zz_ui_inventory_better_stats_bars.script       (item tooltip + stat panel bars)
+--     zzz_ui_inventory_protection_indicators.script  (numbers / tooltip card of the stat panel)
+--
+--  Why this file exists
+--     Before the fix the SAME protection was calculated three different ways:
+--       1) stat panel  : read back from a HIDDEN progress bar (GetProgressPos) and rounded half-up
+--       2) item tooltip: value * stats_table magnitude, rounded with math.ceil / half-up
+--       3) preview     : its own rounding in the indicator script
+--     => 28.4% was drawn as "28%" on the panel and as "29 %" in the item description
+--        (the same happened with psi 2/3 and wound 1/2).
+--
+--  Now: the ratio (0..1) is computed by UIInventory:GetPanelRatio / GetItemProtectionRatio
+--  and converted to an integer percent ONLY by ratio_to_pct() / round_pct() of this file.
+-- ============================================================================
+
+local EPS = 0.000001   -- kills float noise such as 28.499999999 / 27.9999999
+
+-- percent points (any real number) -> integer percent, half-up
+function round_pct(v)
+	v = tonumber(v) or 0
+	return math.floor(v + 0.5 + EPS)
+end
+
+-- ratio 0..1 -> integer percent 0..100 (the ONLY place where a ratio becomes a number on screen)
+function ratio_to_pct(r)
+	r = tonumber(r) or 0
+	if r < 0 then r = 0 end
+	if r > 1 then r = 1 end
+	return round_pct(r * 100)
+end
+
+-- tooltip row key (utils_ui.stats_table) -> stat panel key
+TOOLTIP_TO_PANEL = {
+	["radiation_protection"]     = "radia",
+	["chemical_burn_protection"] = "acid",
+	["shock_protection"]         = "shock",
+	["burn_protection"]          = "fire",
+	["telepatic_protection"]     = "psi",
+	["wound_protection"]         = "wound",
+	["fire_wound_protection"]    = "fire_wound",
+}
+
+-- stat panel key -> tooltip row key
+PANEL_TO_TOOLTIP = {
+	radia      = "radiation_protection",
+	acid       = "chemical_burn_protection",
+	shock      = "shock_protection",
+	fire       = "burn_protection",
+	psi        = "telepatic_protection",
+	wound      = "wound_protection",
+	fire_wound = "fire_wound_protection",
+}
+
+-- integer percent of a protection row of an outfit / helmet tooltip.
+-- Returns nil when the row is not a protection of the panel or the item is not an outfit / helmet
+-- (the caller then keeps its own value).
+function tooltip_pct(obj, stat)
+	local name = TOOLTIP_TO_PANEL[stat]
+	if (not name) or (not obj) then return nil end
+	local gui = ui_inventory and ui_inventory.GUI
+	if not (gui and gui.GetItemProtectionRatio) then return nil end
+	local ok, ratio = pcall(gui.GetItemProtectionRatio, gui, name, obj)
+	if (not ok) or type(ratio) ~= "number" then return nil end
+	return ratio_to_pct(ratio)
+end
+
+-- integer percent of the whole stat panel row (outfit + helmet + artefacts + boosters)
+function panel_pct(name)
+	local gui = ui_inventory and ui_inventory.GUI
+	if not (gui and gui.GetPanelRatio) then return nil end
+	local ok, ratio = pcall(gui.GetPanelRatio, gui, name)
+	if (not ok) or type(ratio) ~= "number" then return nil end
+	return ratio_to_pct(ratio)
+end
