@@ -1,0 +1,1035 @@
+--[[ =====================================================================
+  rfl_diag.script  v1.0.0
+  RFL = Red Forest + Limansk  |  Full diagnostics + test bench
+  Platform : STALKER Anomaly 1.5.x (X-Ray 1.6 / OpenXRay, LuaJIT 2.x)
+
+  WHAT IT DOES
+   1. CRASH RECORDER  - wraps the risky functions of both locations (bridge, task
+      functors, create_squad, chimera scan, IGI/WTF finder ...). Every call leaves a
+      breadcrumb in  <appdata>/logs/rfl_diag.log  (flushed immediately), every Lua error
+      is logged with a full traceback BEFORE it is re-thrown. After a CTD the last lines
+      of this file show exactly what the game was doing.
+   2. HEARTBEAT      - every 10 s: level, position, Lua memory, online objects,
+      stale bridge binder detector.
+   3. AUDIT          - checks that everything the scripts reference on both levels
+      really exists (smarts, squad sections, story ids, NPCs, restrictors, task sections).
+   4. SCAN           - per level: smarts, squads without smart, objects with unknown
+      sections, objects with invalid game/level vertex.
+   5. SPAWN          - spawns squads (stalkers + mutants + WTF/IGI sets) on EVERY smart
+      terrain of the level, optionally forced online.
+   6. TOUR           - teleports the actor through every smart (online/offline cycling =
+      the most common CTD trigger).
+   7. TASKS          - gives EVERY task related to Red Forest / Limansk (DRX/lttz,
+      drx_sl_red_greh_*, auto-detected from task_manager.ltx) and drives all stages,
+      then completes / fails them (reward + callbacks are executed too).
+   8. IGI            - Weird Tasks Framework: tasks of red_greh_tech, spawn frames on all
+      smarts of both levels, finder loops.
+   9. AUTOPILOT      - one command runs everything on both levels, surviving level
+      changes (state is stored in the savegame).
+
+  QUICK START (open console with ~):
+     run_string rfl_diag.help()
+     run_string rfl_diag.full()          -- complete autopilot test of both levels
+     run_string rfl_diag.audit()         -- only existence checks
+     run_string rfl_diag.report()        -- print summary
+  ===================================================================== ]]
+
+VERSION = "1.0.0"
+
+------------------------------------------------------------------------
+-- CONFIG
+------------------------------------------------------------------------
+ENABLED          = true      -- master switch for recorder + heartbeat (rfl_diag.off() / on())
+HEARTBEAT_SEC    = 10
+INSTRUMENT       = true      -- wrap risky functions with the crash recorder
+LOG_TO_FILE      = true
+
+local LV = { red = "l10_red_forest", lim = "l10_limansk" }
+
+------------------------------------------------------------------------
+-- DATA (extracted from the scripts of both repositories)
+------------------------------------------------------------------------
+local DATA = {
+	smarts = {
+		l10_red_forest = {
+			"red_smart_terrain_3_1", "red_smart_terrain_3_2", "red_smart_terrain_4_2",
+			"red_smart_terrain_4_5", "red_smart_terrain_5_5", "red_smart_terrain_5_6",
+			"red_smart_terrain_6_3", "red_smart_terrain_6_6",
+		},
+		l10_limansk = { "lim_smart_terrain_6", "lim_smart_terrain_7", "lim_smart_terrain_8" },
+	},
+	story = {
+		l10_red_forest = {
+			"red_smart_terrain_dark_yar_spot", "red_smart_terrain_central_mine_spot",
+			"red_smart_terrain_crap_spot", "red_smart_terrain_bridge_spot",
+			"red_smart_terrain_house_lesnik_spot", "red_smart_terrain_6_3_anomaly_spot",
+			"red_smart_terrain_4_5_anomaly_spot", "red_smart_terrain_monsters_anomaly_spot",
+			"red_smart_terrain_3_2_anomaly_spot", "red_smart_terrain_6_6_anomaly_spot",
+			"red_smart_terrain_3_1_anomaly_spot",
+		},
+		l10_limansk = {
+			"lim_smart_first_zastava_spot", "lim_smart_bubbles_spot", "lim_smart_nonbuild_spot",
+			"lim_smart_dyga_spot", "lim_2c_01_ls_anomaly_spot", "lim_2c_02_ib_anomaly_spot",
+			"lim_space_restrictor_0016",
+		},
+	},
+	-- engine object names (alife object names)
+	objects = {
+		l10_red_forest = { "red_bridge", "red_greh_trader", "red_greh_tech", "red_tech_forester" },
+		l10_limansk    = {},
+		-- level transitions (txr_routes)
+		transitions = {
+			"jupiter_space_restrictor_to_red_forest", "rad_space_restrictor_to_red_forest",
+			"lim_space_restrictor_to_red_forest", "red_space_restrictor_to_limansk",
+			"cit_space_restrictor_to_limansk", "katacomb_space_restrictor_to_limansk",
+		},
+	},
+	koleso_story_id = 516,
+	-- mlr_utils.CLT: { name, game_vertex, level_vertex, expected level }
+	guide_targets = {
+		{ "red_forest_guid",     2812, 81736, "l10_red_forest" },
+		{ "red_forest_guid_mon", 2790, 3338,  "l10_red_forest" },
+	},
+	-- squad sections referenced by scripts
+	script_squads = { "lim_bloodsucker_ambush_squad", "lim_greh_patrol_squad", "simulation_chimera" },
+	-- task sections known from task_functor / task_status_functor / tasks_*.script
+	tasks = {
+		"lttz_ms_contact_lost", "lttz_ms_red_forest_attackers", "lttz_ms_runaway",
+		"cit_killers_merc_barman_mlr_task_4",
+	},
+	task_markers = { "red_smart", "lim_smart", "red_forest", "limansk", "red_greh", "lim_", "greh" },
+	-- info portions that drive lttz_ms_contact_lost (Limansk chain)
+	lim_chain_flags = {
+		"lim_stalker_scout_dead", "lim_bloodsucker_ambush_squad_spawn",
+		"lim_bloodsucker_ambush_squad_dead", "lim_greh_patrol_squad_spawn",
+	},
+	-- candidates for the spawn test (filtered by ini_sys:section_exist)
+	spawn_sections = {
+		"sim_default_stalker_0", "sim_default_bandit_0", "sim_default_killer_0", "sim_default_army_0",
+		"sim_default_dolg_0", "sim_default_freedom_0", "sim_default_csky_0", "sim_default_ecolog_0",
+		"sim_default_monolith_0", "sim_default_greh_0", "sim_default_zombied_0",
+		"simulation_boar", "simulation_flesh", "simulation_dog", "simulation_pseudodog",
+		"simulation_snork", "simulation_bloodsucker", "simulation_burer", "simulation_controller",
+		"simulation_poltergeist", "simulation_chimera", "simulation_cat", "simulation_tushkano",
+		"simulation_fracture", "simulation_zombie",
+		-- WTF / IGI sets
+		"gt_mutant_zombie", "gt_mutant_flesh", "gt_mutant_boar", "gt_mutant_psy_dog", "gt_mutant_snork",
+		"gt_mutant_lurker", "gt_mutant_poltergeist", "gt_mutant_bloodsucker", "gt_mutant_chimera",
+		"gt_mutant_burer", "gt_mutant_controller", "gt_mutant_gigant",
+		"gt_stalker_heavy_1_stalker", "gt_stalker_heavy_2_bandit", "gt_stalker_heavy_3_army",
+		"gt_stalker_guard_stalker", "gt_stalker_guard_dolg", "gt_stalker_guard_killer",
+	},
+	igi_frame_sections = {
+		"gt_stalker_heavy_1_stalker", "gt_stalker_heavy_2_killer", "gt_stalker_heavy_3_dolg",
+		"gt_mutant_boar", "gt_mutant_bloodsucker", "gt_mutant_chimera",
+		"gt_stalker_guard_stalker", "gt_stalker_guard_bandit",
+	},
+	igi_items = { "gt_package_weapon", "gt_package_artifact" },
+}
+
+------------------------------------------------------------------------
+-- STATE
+------------------------------------------------------------------------
+local STATS = { ok = 0, warn = 0, fail = 0, err = 0, spawned = 0, tasks = 0, crumbs = 0 }
+local RING, RING_MAX = {}, 60
+local fh = nil
+local INSTR = {}              -- key -> original function
+local last_crumb_t, last_crumb_k = 0, ""
+local last_hb = 0
+local last_tick = 0
+local NAME_IDX, NAME_IDX_T = nil, 0
+local SPAWNED = {}            -- ids of squads created by the test bench (persisted)
+local GIVEN = {}              -- task ids given by the test bench (persisted)
+local PLAN = nil              -- { steps = {...}, idx = 1, name = "full" } (persisted)
+local ctx = {}                -- transient step context
+local registered = false
+local stale_reported = {}
+
+------------------------------------------------------------------------
+-- LOGGING
+------------------------------------------------------------------------
+local function open_log()
+	if fh or not LOG_TO_FILE then return end
+	local ok, f = pcall(function()
+		local path = getFS():update_path("$logs$", "rfl_diag.log")
+		return io.open(path, "a")
+	end)
+	if ok and f then
+		fh = f
+		fh:write("\n=================== RFL DIAG v" .. VERSION .. " session ===================\n")
+		fh:flush()
+	end
+end
+
+local function lvl_name()
+	local ok, n = pcall(level.name)
+	return ok and n or "?"
+end
+
+local function W(tag, msg)
+	local line = "[RFL][" .. tag .. "][" .. lvl_name() .. " t=" .. tostring(math.floor((time_global() or 0) / 1000)) .. "] " .. tostring(msg)
+	RING[#RING + 1] = line
+	if #RING > RING_MAX then table.remove(RING, 1) end
+	pcall(log, line)
+	if LOG_TO_FILE then
+		open_log()
+		if fh then
+			pcall(function() fh:write(line .. "\n"); fh:flush() end)
+		end
+	end
+end
+
+local function hint(msg)
+	pcall(function() news_manager.send_tip(db.actor, tostring(msg), nil, nil, 7000) end)
+end
+
+local function OK(msg)   STATS.ok = STATS.ok + 1;     W("OK  ", msg) end
+local function WARN(msg) STATS.warn = STATS.warn + 1; W("WARN", msg) end
+local function FAIL(msg) STATS.fail = STATS.fail + 1; W("FAIL", msg) end
+
+------------------------------------------------------------------------
+-- HELPERS
+------------------------------------------------------------------------
+local function trace_handler(e)
+	return tostring(e) .. "\n" .. tostring(debug.traceback("", 2))
+end
+
+-- returns ok, result   (never throws)
+local function guard(label, fn, ...)
+	local args = { ... }
+	local n = select("#", ...)
+	local ok, res = xpcall(function() return fn(unpack(args, 1, n)) end, trace_handler)
+	if not ok then
+		STATS.err = STATS.err + 1
+		W("ERR ", label .. " -> " .. tostring(res))
+		return false, res
+	end
+	return true, res
+end
+
+local function name_index(force)
+	if NAME_IDX and not force and (time_global() - NAME_IDX_T) < 30000 then return NAME_IDX end
+	local idx = {}
+	local sim = alife()
+	if sim then
+		for id = 0, 65534 do
+			local o = sim:object(id)
+			if o then idx[o:name()] = o end
+		end
+	end
+	NAME_IDX, NAME_IDX_T = idx, time_global()
+	return idx
+end
+
+local function smart_level(s)
+	local gg = game_graph()
+	if not (s and s.m_game_vertex_id and gg:valid_vertex_id(s.m_game_vertex_id)) then return nil end
+	return alife():level_name(gg:vertex(s.m_game_vertex_id):level_id())
+end
+
+local function smarts_on_level(lvl)
+	local out = {}
+	if not (SIMBOARD and SIMBOARD.smarts) then return out end
+	for _, info in pairs(SIMBOARD.smarts) do
+		local s = info and info.smrt
+		if s and smart_level(s) == lvl then out[#out + 1] = s end
+	end
+	table.sort(out, function(a, b) return a:name() < b:name() end)
+	return out
+end
+
+local function sec_exists(sec)
+	return sec ~= nil and ini_sys:section_exist(sec)
+end
+
+local function count(t)
+	local n = 0
+	for _ in pairs(t) do n = n + 1 end
+	return n
+end
+
+local function lvl_of_key(k) return LV[k] or k end
+
+------------------------------------------------------------------------
+-- CRASH RECORDER (instrumentation)
+------------------------------------------------------------------------
+local function crumb(key)
+	local now = time_global()
+	if key == last_crumb_k and (now - last_crumb_t) < 2000 then return end
+	last_crumb_k, last_crumb_t = key, now
+	STATS.crumbs = STATS.crumbs + 1
+	W("CALL", key)
+end
+
+local function finish_call(key, ok, ...)
+	if not ok then
+		local msg = tostring((...))
+		STATS.err = STATS.err + 1
+		W("CRASH", key .. " raised a Lua error (the game would terminate here):\n" .. msg)
+		if db and db.actor then
+			W("CRASH", "actor pos = " .. tostring(db.actor:position()) .. " lvl=" .. lvl_name())
+		end
+		for i = math.max(1, #RING - 12), #RING do W("RING ", RING[i] or "") end
+		error(msg, 0)
+	end
+	return ...
+end
+
+local function make_wrapper(key, orig)
+	return function(...)
+		if ENABLED then
+			crumb(key)
+			local args = { ... }
+			local n = select("#", ...)
+			return finish_call(key, xpcall(function() return orig(unpack(args, 1, n)) end, trace_handler))
+		end
+		return orig(...)
+	end
+end
+
+local function instrument_fn(mod, fname)
+	local m = _G[mod]
+	if type(m) ~= "table" then return false end
+	local key = mod .. "." .. fname
+	local orig = m[fname]
+	if type(orig) ~= "function" or INSTR[key] then return false end
+	INSTR[key] = orig
+	local ok = pcall(function() m[fname] = make_wrapper(key, orig) end)
+	if not ok then INSTR[key] = nil end
+	return ok
+end
+
+local function instrument_module(mod)
+	local m = _G[mod]
+	if type(m) ~= "table" then return 0 end
+	local names = {}
+	for k, v in pairs(m) do
+		if type(v) == "function" then names[#names + 1] = k end
+	end
+	local n = 0
+	for _, k in ipairs(names) do
+		if instrument_fn(mod, k) then n = n + 1 end
+	end
+	return n
+end
+
+local function instrument_class(mod, cls, methods)
+	local m = _G[mod]
+	local c = type(m) == "table" and m[cls]
+	if not c then return 0 end
+	local n = 0
+	for _, meth in ipairs(methods) do
+		local key = mod .. "." .. cls .. ":" .. meth
+		local ok, orig = pcall(function() return c[meth] end)
+		if ok and type(orig) == "function" and not INSTR[key] then
+			INSTR[key] = orig
+			local okset = pcall(function() c[meth] = make_wrapper(key, orig) end)
+			if okset then n = n + 1 else INSTR[key] = nil end
+		end
+	end
+	return n
+end
+
+function install_recorder()
+	if not INSTRUMENT then return end
+	local total = 0
+	-- Red Forest bridge and map effects
+	total = total + instrument_class("bind_red_forest_bridge", "bridge_binder",
+		{ "net_spawn", "net_destroy", "update", "anim_forward", "anim_backward", "anim_stop", "animation_end_callback", "save", "load" })
+	for _, f in ipairs({ "bridge_down", "bridge_up", "bridge_stop", "anim_obj_down", "anim_obj_up", "create_squad", "create_squad_member" }) do
+		if instrument_fn("xr_effects", f) then total = total + 1 end
+	end
+	-- quest functors (lttz / DRX) and chimera scan
+	total = total + instrument_module("task_functor")
+	total = total + instrument_module("task_status_functor")
+	total = total + instrument_module("tasks_chimera_scan")
+	total = total + instrument_module("tasks_guide")
+	-- simulation
+	total = total + instrument_class("sim_board", "simulation_board", { "create_squad", "create_squad_at_named_location" })
+	-- Weird Tasks Framework (IGI)
+	for _, f in ipairs({ "spawn_squad", "create_on_smart", "get_community_by_id", "get_object_level_id", "is_common_npc" }) do
+		if instrument_fn("igi_helper", f) then total = total + 1 end
+	end
+	for _, f in ipairs({ "find_objects_in_world", "find_items_in_enemy", "get_smarts_by_lvl", "get_smarts", "get_stashes",
+		"sort_smarts_by_level", "sort_levels_by_distance" }) do
+		if instrument_fn("igi_finder", f) then total = total + 1 end
+	end
+	for _, f in ipairs({ "get_valid_quests_for_npc", "validate_task", "give_temp_task" }) do
+		if instrument_fn("igi_task_manager", f) then total = total + 1 end
+	end
+	W("INFO", "crash recorder installed, wrapped " .. total .. " functions/methods")
+end
+
+------------------------------------------------------------------------
+-- STALE BRIDGE DETECTOR  (bind_red_forest_bridge never calls db.del_bridge)
+------------------------------------------------------------------------
+local function check_bridge_stale()
+	if not (db and db.bridge_by_name) then return end
+	for bname, _ in pairs(db.bridge_by_name) do
+		local se = name_index()[bname]
+		if se then
+			local online = level.object_by_id(se.id)
+			if not online then
+				if not stale_reported[bname] then
+					stale_reported[bname] = true
+					FAIL("STALE BRIDGE BINDER: db.bridge_by_name['" .. bname .. "'] is still set although the bridge object is offline/destroyed. " ..
+						"Any xr_effects.bridge_down/up/stop now touches a destroyed object (CTD). Apply patch bind_red_forest_bridge + xr_effects.")
+				end
+			else
+				stale_reported[bname] = nil
+			end
+		end
+	end
+end
+
+------------------------------------------------------------------------
+-- HEARTBEAT
+------------------------------------------------------------------------
+local function heartbeat()
+	local pos = db.actor and db.actor:position()
+	local online = 0
+	for _ in pairs(db.storage) do online = online + 1 end
+	W("BEAT", string.format("pos=(%.0f,%.0f,%.0f) lua=%.0fKB online_storage=%d spawned=%d err=%d",
+		pos and pos.x or 0, pos and pos.y or 0, pos and pos.z or 0,
+		collectgarbage("count"), online, #SPAWNED, STATS.err))
+	guard("check_bridge_stale", check_bridge_stale)
+end
+
+------------------------------------------------------------------------
+-- TASK DISCOVERY
+------------------------------------------------------------------------
+function find_related_tasks()
+	local out, seen = {}, {}
+	local tini = task_manager and task_manager.task_ini
+	if not tini then return out end
+	for _, id in ipairs(DATA.tasks) do
+		if tini:section_exist(id) then out[#out + 1] = id; seen[id] = true end
+	end
+	tini:section_for_each(function(sec)
+		if seen[sec] then return end
+		local hit = false
+		local lsec = string.lower(sec)
+		for _, m in ipairs(DATA.task_markers) do
+			if string.find(lsec, m, 1, true) then hit = true break end
+		end
+		if not hit then
+			local okn, n = pcall(function() return tini:line_count(sec) end)
+			if okn and n then
+				for i = 0, n - 1 do
+					local okl, _, _, v = pcall(function() return tini:r_line(sec, i, "", "") end)
+					if okl and v then
+						local lv = string.lower(v)
+						for _, m in ipairs({ "red_smart", "lim_smart", "red_forest", "limansk" }) do
+							if string.find(lv, m, 1, true) then hit = true break end
+						end
+					end
+					if hit then break end
+				end
+			end
+		end
+		if hit then out[#out + 1] = sec; seen[sec] = true end
+	end)
+	return out
+end
+
+------------------------------------------------------------------------
+-- AUDIT
+------------------------------------------------------------------------
+function audit()
+	W("INFO", "================= AUDIT START =================")
+	local sim = alife()
+	local idx = name_index(true)
+
+	for _, key in ipairs({ "red", "lim" }) do
+		local lvl = LV[key]
+		W("INFO", "--- level " .. lvl .. " ---")
+		for _, sn in ipairs(DATA.smarts[lvl]) do
+			local s = SIMBOARD and SIMBOARD.smarts_by_names and SIMBOARD.smarts_by_names[sn]
+			if not s then
+				FAIL("smart terrain '" .. sn .. "' referenced by scripts does NOT exist in SIMBOARD (nil deref in task_functor / chimera scan / create_squad)")
+			else
+				local l = smart_level(s)
+				if l ~= lvl then WARN("smart '" .. sn .. "' is on level " .. tostring(l) .. ", expected " .. lvl) else OK("smart " .. sn) end
+			end
+		end
+		for _, sid in ipairs(DATA.story[lvl]) do
+			if get_story_object_id(sid) then OK("story id " .. sid) else WARN("story id '" .. sid .. "' not found (PDA spot / task target is skipped)") end
+		end
+		for _, nm in ipairs(DATA.objects[lvl]) do
+			if idx[nm] then OK("object " .. nm) else WARN("object '" .. nm .. "' not found in alife") end
+		end
+	end
+
+	for _, nm in ipairs(DATA.objects.transitions) do
+		if idx[nm] then OK("transition " .. nm) else WARN("transition restrictor '" .. nm .. "' missing") end
+	end
+
+	-- hard-coded ChangeLevel targets of the Red Forest guides (mlr_utils.CLT)
+	do
+		local gg = game_graph()
+		for _, c in ipairs(DATA.guide_targets) do
+			if not gg:valid_vertex_id(c[2]) then
+				FAIL("guide '" .. c[1] .. "': game vertex " .. c[2] .. " is invalid -> ChangeLevel() to a bad vertex = CTD")
+			else
+				local v = gg:vertex(c[2])
+				local l = sim:level_name(v:level_id())
+				if l ~= c[4] then
+					FAIL("guide '" .. c[1] .. "': gvid " .. c[2] .. " lies on " .. tostring(l) .. ", expected " .. c[4])
+				else
+					OK("guide '" .. c[1] .. "' gvid " .. c[2] .. " -> " .. l .. " (engine level vertex of gvid = " .. tostring(v:level_vertex_id()) .. ", script lvid = " .. c[3] .. ")")
+				end
+			end
+		end
+	end
+
+	if sim:story_object(DATA.koleso_story_id) then
+		OK("bridge wheel (story id 516) present")
+	else
+		WARN("story id 516 (bridge wheel) missing -> bridge_binder.se_koleso_id = nil, wheel will not rotate")
+	end
+
+	for _, sec in ipairs(DATA.script_squads) do
+		if sec_exists(sec) then OK("squad section " .. sec) else FAIL("squad section '" .. sec .. "' missing -> alife_create(unknown section) = engine fatal error (CTD)") end
+	end
+	for _, sec in ipairs(DATA.spawn_sections) do
+		if not sec_exists(sec) then W("INFO", "spawn candidate section not present (skipped in tests): " .. sec) end
+	end
+
+	local tini = task_manager and task_manager.task_ini
+	if tini then
+		for _, tid in ipairs(DATA.tasks) do
+			if tini:section_exist(tid) then OK("task section " .. tid) else WARN("task section '" .. tid .. "' not found in task_manager.ltx") end
+		end
+		W("INFO", "auto-detected related task sections: " .. #find_related_tasks())
+	else
+		WARN("task_manager.task_ini unavailable")
+	end
+
+	W("INFO", "WTF/IGI tasks framework present: " .. tostring(igi_task_manager ~= nil) .. " | DRX task_functor present: " .. tostring(task_functor ~= nil))
+	W("INFO", "================= AUDIT END  ok=" .. STATS.ok .. " warn=" .. STATS.warn .. " fail=" .. STATS.fail .. " =================")
+end
+
+------------------------------------------------------------------------
+-- SCAN
+------------------------------------------------------------------------
+function scan(lvl)
+	lvl = lvl_of_key(lvl or lvl_name())
+	W("INFO", "================= SCAN " .. lvl .. " =================")
+	local sim, gg = alife(), game_graph()
+	local smarts = smarts_on_level(lvl)
+	W("INFO", "smart terrains on level: " .. #smarts)
+	for _, s in ipairs(smarts) do
+		if not s.m_level_vertex_id or s.m_level_vertex_id == 4294967295 then FAIL("smart " .. s:name() .. " has invalid level vertex") end
+	end
+
+	local total, npc, mon, bad_sec, bad_gv, bad_lv, squads, squads_nosmart, squads_empty = 0, 0, 0, 0, 0, 0, 0, 0, 0
+	for id = 0, 65534 do
+		local o = sim:object(id)
+		if o and o.m_game_vertex_id then
+			if gg:valid_vertex_id(o.m_game_vertex_id) then
+				local l = sim:level_name(gg:vertex(o.m_game_vertex_id):level_id())
+				if l == lvl then
+					total = total + 1
+					local sec = o:section_name()
+					if not sec_exists(sec) then bad_sec = bad_sec + 1; FAIL("object " .. tostring(o:name()) .. " has unknown section " .. tostring(sec)) end
+					if o.m_level_vertex_id == 4294967295 then bad_lv = bad_lv + 1; WARN("object " .. o:name() .. " invalid level vertex") end
+					local cid = o:clsid()
+					if IsStalker(nil, cid) then npc = npc + 1 elseif IsMonster(nil, cid) then mon = mon + 1 end
+					if cid == clsid.online_offline_group_s then
+						squads = squads + 1
+						local okc, cnt = pcall(function() return o:npc_count() end)
+						if okc and cnt == 0 then squads_empty = squads_empty + 1; WARN("empty squad " .. o:name()) end
+						local tid = o.smart_id or o.current_target_id
+						if tid and tid ~= 65535 and not (SIMBOARD.smarts[tid]) then
+							squads_nosmart = squads_nosmart + 1
+							FAIL("squad " .. o:name() .. " points to missing smart id " .. tostring(tid))
+						end
+					end
+				end
+			elseif o.parent_id == 65535 then
+				bad_gv = bad_gv + 1
+				WARN("object " .. tostring(o:name()) .. " (" .. tostring(o:section_name()) .. ") has invalid game vertex " .. tostring(o.m_game_vertex_id) ..
+					" -> igi_finder.check_location()/get_object_level_id() would crash on it")
+			end
+		end
+	end
+	W("INFO", string.format("objects=%d npc=%d mutants=%d squads=%d | bad_section=%d bad_levelvertex=%d bad_gamevertex(global)=%d squads_without_smart=%d empty_squads=%d",
+		total, npc, mon, squads, bad_sec, bad_lv, bad_gv, squads_nosmart, squads_empty))
+	W("INFO", "================= SCAN END =================")
+end
+
+------------------------------------------------------------------------
+-- SPAWN / CLEANUP
+------------------------------------------------------------------------
+local function usable_sections()
+	local out = {}
+	for _, s in ipairs(DATA.spawn_sections) do
+		if sec_exists(s) then out[#out + 1] = s end
+	end
+	return out
+end
+
+local function spawn_one(smart, sec, force_online)
+	local ok, squad = guard("create_squad " .. sec .. "@" .. smart:name(), function()
+		return SIMBOARD:create_squad(smart, sec)
+	end)
+	if ok and squad then
+		SPAWNED[#SPAWNED + 1] = squad.id
+		STATS.spawned = STATS.spawned + 1
+		if force_online then squad.force_online = true end
+		return true
+	end
+	return false
+end
+
+function spawn(lvl, per_smart, force_online)
+	lvl = lvl_of_key(lvl or lvl_name())
+	per_smart = tonumber(per_smart) or 2
+	local secs = usable_sections()
+	local smarts = smarts_on_level(lvl)
+	if #secs == 0 or #smarts == 0 then
+		WARN("spawn: nothing to spawn (sections=" .. #secs .. ", smarts=" .. #smarts .. ")")
+		return
+	end
+	ctx.spawn_list = {}
+	local k = 0
+	for _, s in ipairs(smarts) do
+		for _ = 1, per_smart do
+			k = k + 1
+			ctx.spawn_list[#ctx.spawn_list + 1] = { s, secs[(k - 1) % #secs + 1], force_online and (k % 5 == 0) }
+		end
+	end
+	ctx.spawn_i = 1
+	ctx.spawn_active = true
+	W("INFO", "spawn queue: " .. #ctx.spawn_list .. " squads on " .. lvl)
+end
+
+function cleanup()
+	local n = 0
+	for i = #SPAWNED, 1, -1 do
+		local se = alife_object(SPAWNED[i])
+		if se then
+			guard("release squad " .. SPAWNED[i], function()
+				if se.remove_squad then se:remove_squad() else alife_release(se) end
+			end)
+			n = n + 1
+		end
+		SPAWNED[i] = nil
+	end
+	W("INFO", "cleanup: released " .. n .. " test squads")
+end
+
+------------------------------------------------------------------------
+-- TASKS
+------------------------------------------------------------------------
+local function give_task(id, giver)
+	local tm = task_manager.get_task_manager()
+	if tm.task_info[id] then return true end
+	local ok = guard("give_task " .. id, function() tm:give_task(id, giver) end)
+	if ok then
+		GIVEN[#GIVEN + 1] = id
+		STATS.tasks = STATS.tasks + 1
+		W("INFO", "task given: " .. id)
+	end
+	return ok
+end
+
+function tasks_give_all()
+	local list = find_related_tasks()
+	W("INFO", "giving " .. #list .. " related tasks")
+	for _, id in ipairs(list) do give_task(id, nil) end
+end
+
+local function drive_stage(stage)
+	local tm = task_manager.get_task_manager()
+	for _, id in ipairs(GIVEN) do
+		local t = tm.task_info[id]
+		if t then
+			t.stage = stage
+			W("INFO", "task " .. id .. " -> stage " .. stage)
+		end
+	end
+end
+
+function tasks_complete(fail_every)
+	local tm = task_manager.get_task_manager()
+	local i = 0
+	for _, id in ipairs(GIVEN) do
+		if tm.task_info[id] then
+			i = i + 1
+			if fail_every and i % fail_every == 0 then
+				guard("cancel " .. id, function() tm:set_task_cancelled(id) end)
+				W("INFO", "task cancelled: " .. id)
+			else
+				guard("complete " .. id, function() tm:set_task_completed(id) end)
+				W("INFO", "task completed: " .. id)
+			end
+		end
+	end
+end
+
+------------------------------------------------------------------------
+-- STEPS (autopilot)   each returns true when finished
+------------------------------------------------------------------------
+local STEP = {}
+
+STEP.audit = function() audit() return true end
+
+STEP.go = function(c, arg)
+	local target = lvl_of_key(arg)
+	if lvl_name() == target then return true end
+	if not c.jumped then
+		c.jumped = true
+		W("INFO", "JumpToLevel(" .. target .. ")")
+		local ok = guard("JumpToLevel", JumpToLevel, target)
+		if not ok then return true end
+	end
+	return false  -- the level change reloads scripts; the plan resumes after actor_on_first_update
+end
+
+STEP.scan = function() scan() return true end
+
+STEP.spawn = function(c, arg)
+	if not c.started then
+		c.started = true
+		spawn(lvl_name(), tonumber(arg) or 2, true)
+		if not ctx.spawn_active then return true end
+	end
+	return not ctx.spawn_active
+end
+
+STEP.wait = function(c, arg)
+	c.t = c.t or time_global()
+	return (time_global() - c.t) >= (tonumber(arg) or 10) * 1000
+end
+
+STEP.tour = function(c, arg)
+	local dwell = (tonumber(arg) or 6) * 1000
+	if not c.list then
+		c.list = smarts_on_level(lvl_name())
+		c.i = 0
+		c.t = 0
+		W("INFO", "tour over " .. #c.list .. " smarts")
+	end
+	if time_global() >= c.t then
+		c.i = c.i + 1
+		local s = c.list[c.i]
+		if not s then return true end
+		W("INFO", "tour -> " .. s:name())
+		guard("tour teleport", function()
+			TeleportObject(0, s.position, s.m_level_vertex_id, s.m_game_vertex_id)
+		end)
+		c.t = time_global() + dwell
+	end
+	return false
+end
+
+STEP.tasks = function(c)
+	if not c.phase then
+		c.phase = 1
+		c.t = time_global()
+		tasks_give_all()
+		return false
+	end
+	if time_global() < c.t then return false end
+	if c.phase <= 4 then
+		drive_stage(c.phase - 1)
+		c.phase = c.phase + 1
+		c.t = time_global() + 3000
+		return false
+	end
+	return true
+end
+
+STEP.limchain = function(c)
+	-- drives lttz_ms_contact_lost through every branch of task_status_functor
+	c.k = c.k or 0
+	c.t = c.t or 0
+	if time_global() < c.t then return false end
+	c.k = c.k + 1
+	local tm = task_manager.get_task_manager()
+	if c.k == 1 then
+		if not (task_manager.task_ini and task_manager.task_ini:section_exist("lttz_ms_contact_lost")) then
+			WARN("lttz_ms_contact_lost not found, limchain skipped")
+			return true
+		end
+		for _, f in ipairs(DATA.lim_chain_flags) do pcall(disable_info, f) end
+		give_task("lttz_ms_contact_lost", nil)
+	elseif c.k == 2 then
+		W("INFO", "limchain: lim_stalker_scout_dead -> spawns lim_bloodsucker_ambush_squad @ lim_smart_terrain_8")
+		pcall(give_info, "lim_stalker_scout_dead")
+	elseif c.k == 3 then
+		W("INFO", "limchain: ambush squad dead -> spawns lim_greh_patrol_squad @ lim_smart_terrain_7")
+		pcall(give_info, "lim_bloodsucker_ambush_squad_dead")
+	elseif c.k == 4 then
+		local t = tm.task_info["lttz_ms_contact_lost"]
+		W("INFO", "limchain: final stage = " .. tostring(t and t.stage))
+		return true
+	end
+	c.t = time_global() + 6000
+	return false
+end
+
+STEP.bridge = function(c)
+	if lvl_name() ~= LV.red then return true end
+	c.k = c.k or 0
+	c.t = c.t or 0
+	if time_global() < c.t then return false end
+	c.k = c.k + 1
+	if c.k == 1 then
+		W("INFO", "bridge: db.bridge_by_name.red_bridge present = " .. tostring(db.bridge_by_name and db.bridge_by_name["red_bridge"] ~= nil))
+		guard("bridge_down", xr_effects.bridge_down)
+		c.t = time_global() + 15000
+	elseif c.k == 2 then
+		guard("bridge_stop", xr_effects.bridge_stop)
+		c.t = time_global() + 2000
+	elseif c.k == 3 then
+		guard("bridge_up", xr_effects.bridge_up)
+		c.t = time_global() + 15000
+	else
+		check_bridge_stale()
+		return true
+	end
+	return false
+end
+
+STEP.complete = function(c)
+	if not c.t then
+		c.t = time_global() + 4000
+		tasks_complete(3)
+		return false
+	end
+	return time_global() >= c.t
+end
+
+STEP.igi = function(c)
+	if not igi_task_manager then WARN("WTF/IGI not installed - igi step skipped") return true end
+	local se = name_index()["red_greh_tech"]
+	if lvl_name() ~= LV.red or not se then W("INFO", "igi: red_greh_tech not on this level, npc test skipped") return true end
+	c.t0 = c.t0 or time_global()
+	local npc = level.object_by_id(se.id)
+	if not npc then
+		if not c.tp then
+			c.tp = true
+			guard("tp to red_greh_tech", function() TeleportObject(0, se.position, se.m_level_vertex_id, se.m_game_vertex_id) end)
+		end
+		if (time_global() - c.t0) > 25000 then WARN("igi: red_greh_tech never came online") return true end
+		return false
+	end
+	if not c.done then
+		c.done = true
+		guard("axr_task_manager.generate_available_tasks", axr_task_manager.generate_available_tasks, npc, false)
+		local ok, list = guard("igi get_valid_quests_for_npc", igi_task_manager.get_valid_quests_for_npc, npc)
+		if ok and type(list) == "table" then
+			W("INFO", "igi: valid quests for red_greh_tech = " .. count(list))
+			for _, qid in pairs(list) do give_task(qid, npc:id()) end
+		end
+		c.t = time_global() + 6000
+		return false
+	end
+	return time_global() >= c.t
+end
+
+STEP.igi_frames = function()
+	if not (igi_helper and igi_finder) then WARN("igi frames: framework not installed") return true end
+	local lvl = lvl_name()
+	local ok, ids = guard("igi_finder.get_smarts_by_lvl(" .. lvl .. ")", igi_finder.get_smarts_by_lvl, lvl)
+	if ok and type(ids) == "table" then
+		W("INFO", "igi frames: " .. #ids .. " usable smart ids on " .. lvl)
+		for _, id in ipairs(ids) do
+			if igi_description and igi_description.get_smart_name_by_id then
+				guard("igi_description.get_smart_name_by_id " .. id, igi_description.get_smart_name_by_id, id)
+			end
+			for _, sec in ipairs(DATA.igi_frame_sections) do
+				if sec_exists(sec) then
+					local o, sid = guard("igi_helper.spawn_squad " .. sec .. "@" .. id, igi_helper.spawn_squad, sec, id)
+					if o and sid then SPAWNED[#SPAWNED + 1] = sid; STATS.spawned = STATS.spawned + 1 end
+				end
+			end
+			for _, it in ipairs(DATA.igi_items) do
+				if sec_exists(it) then guard("igi_helper.create_on_smart " .. it .. "@" .. id, igi_helper.create_on_smart, it, id) end
+			end
+		end
+	end
+	guard("igi_finder.find_objects_in_world", igi_finder.find_objects_in_world, 0, 3, { gt_package_weapon = true })
+	guard("igi_finder.find_items_in_enemy", igi_finder.find_items_in_enemy, 0, 3, { wpn_ = true })
+	guard("igi_finder.get_smarts(0,2)", igi_finder.get_smarts, 0, 2)
+	return true
+end
+
+STEP.cleanup = function() cleanup() return true end
+STEP.report  = function() report() return true end
+STEP.god     = function(_, arg)
+	pcall(exec_console_cmd, "g_god " .. ((arg == "off") and "off" or "on"))
+	return true
+end
+
+local FULL_PLAN = {
+	"god:on", "audit",
+	-- Red Forest
+	"go:red", "wait:8", "scan", "spawn:2", "wait:10", "tour:6", "bridge", "tasks", "igi", "igi_frames", "wait:8", "complete", "wait:5", "scan", "cleanup",
+	-- Limansk
+	"go:lim", "wait:8", "scan", "spawn:2", "wait:10", "tour:6", "limchain", "tasks", "igi_frames", "wait:8", "complete", "wait:5", "scan", "cleanup",
+	"report", "god:off",
+}
+
+------------------------------------------------------------------------
+-- PLAN RUNNER
+------------------------------------------------------------------------
+local function plan_tick()
+	if not PLAN or PLAN.done then return end
+	local step = PLAN.steps[PLAN.idx]
+	if not step then
+		PLAN.done = true
+		W("INFO", "PLAN '" .. tostring(PLAN.name) .. "' finished")
+		hint("RFL diag: plan finished, see rfl_diag.log")
+		return
+	end
+	local name, arg = string.match(step, "^([%w_]+):?(.*)$")
+	if ctx.step_idx ~= PLAN.idx then
+		ctx.step_idx = PLAN.idx
+		ctx.step = {}
+		W("STEP", PLAN.idx .. "/" .. #PLAN.steps .. " " .. step)
+	end
+	local fn = STEP[name]
+	if not fn then
+		WARN("unknown step " .. tostring(step))
+		PLAN.idx = PLAN.idx + 1
+		return
+	end
+	local ok, done = guard("step " .. step, fn, ctx.step, arg)
+	if (not ok) or done then PLAN.idx = PLAN.idx + 1 end
+end
+
+local function spawn_tick()
+	if not ctx.spawn_active then return end
+	local item = ctx.spawn_list and ctx.spawn_list[ctx.spawn_i]
+	if not item then
+		ctx.spawn_active = false
+		W("INFO", "spawn finished, total test squads = " .. #SPAWNED)
+		return
+	end
+	ctx.spawn_i = ctx.spawn_i + 1
+	spawn_one(item[1], item[2], item[3])
+end
+
+------------------------------------------------------------------------
+-- PUBLIC API (console: run_string rfl_diag.xxx())
+------------------------------------------------------------------------
+function help()
+	local t = {
+		"rfl_diag v" .. VERSION,
+		"rfl_diag.full()            autopilot: audit + Red Forest + Limansk (survives level change)",
+		"rfl_diag.audit()           existence checks of smarts/sections/story ids/tasks",
+		"rfl_diag.scan('red'|'lim') scan level objects (bad sections, vertices, squads)",
+		"rfl_diag.go('red'|'lim')   jump to level",
+		"rfl_diag.spawn('red',3,true) squads on every smart (per_smart, force_online)",
+		"rfl_diag.tour()            teleport through every smart of the current level",
+		"rfl_diag.tasks()           give ALL related tasks;  rfl_diag.stage(n) drive stage;  rfl_diag.finish()",
+		"rfl_diag.limchain()        run lttz_ms_contact_lost chain",
+		"rfl_diag.igi()             WTF tasks of red_greh_tech + spawn frames",
+		"rfl_diag.cleanup()         remove test squads",
+		"rfl_diag.report() / rfl_diag.tail()  summary / last log lines",
+		"rfl_diag.stop()            stop autopilot",
+		"rfl_diag.off() / on()      recorder off / on",
+	}
+	for _, l in ipairs(t) do W("HELP", l) end
+	hint("RFL diag: commands printed to console + rfl_diag.log")
+end
+
+local function run_steps(name, steps)
+	PLAN = { name = name, steps = steps, idx = 1 }
+	ctx = {}
+end
+
+function full()
+	local steps = {}
+	for i, s in ipairs(FULL_PLAN) do steps[i] = s end
+	run_steps("full", steps)
+	W("INFO", "FULL PLAN started: " .. #steps .. " steps")
+	hint("RFL diag: full test started")
+end
+
+function go(k)       run_steps("go", { "go:" .. tostring(k or "red") }) end
+function tour()      run_steps("tour", { "tour:6" }) end
+function tasks()     tasks_give_all() end
+function stage(n)    drive_stage(tonumber(n) or 0) end
+function finish()    tasks_complete(3) end
+function limchain()  run_steps("limchain", { "limchain" }) end
+function igi()       run_steps("igi", { "igi", "igi_frames" }) end
+function stop()
+	if PLAN then PLAN.done = true end
+	ctx.spawn_active = false
+	W("INFO", "stopped")
+end
+function on()   ENABLED = true;  W("INFO", "recorder ON") end
+function off()  ENABLED = false; W("INFO", "recorder OFF") end
+
+function tail()
+	for i = math.max(1, #RING - 25), #RING do pcall(log, RING[i]) end
+end
+
+function report()
+	W("INFO", "================= REPORT =================")
+	W("INFO", string.format("OK=%d WARN=%d FAIL=%d LUA_ERRORS=%d spawned=%d tasks_given=%d breadcrumbs=%d",
+		STATS.ok, STATS.warn, STATS.fail, STATS.err, STATS.spawned, STATS.tasks, STATS.crumbs))
+	W("INFO", "log file: <appdata>/logs/rfl_diag.log")
+	hint(string.format("RFL: OK=%d WARN=%d FAIL=%d ERR=%d", STATS.ok, STATS.warn, STATS.fail, STATS.err))
+end
+
+------------------------------------------------------------------------
+-- CALLBACKS
+------------------------------------------------------------------------
+local function on_actor_update()
+	if not ENABLED then return end
+	local now = time_global()
+	if now - last_tick < 250 then return end
+	last_tick = now
+	if now - last_hb >= HEARTBEAT_SEC * 1000 then
+		last_hb = now
+		guard("heartbeat", heartbeat)
+	end
+	guard("spawn_tick", spawn_tick)
+	guard("plan_tick", plan_tick)
+end
+
+local function on_first_update()
+	last_hb = time_global()
+	W("INFO", "actor_on_first_update, level=" .. lvl_name() .. (PLAN and (" plan=" .. tostring(PLAN.name) .. " idx=" .. tostring(PLAN.idx)) or ""))
+	if INSTRUMENT then guard("install_recorder", install_recorder) end
+	ctx = {}
+end
+
+local function on_before_level_changing()
+	W("INFO", "before level change from " .. lvl_name())
+end
+
+local function on_net_destroy()
+	W("INFO", "actor_on_net_destroy (level unload) " .. lvl_name())
+end
+
+local function save_state_cb(m_data)
+	m_data.rfl_diag = { plan = PLAN, spawned = SPAWNED, given = GIVEN, stats = STATS }
+end
+
+local function load_state_cb(m_data)
+	local d = m_data.rfl_diag
+	if d then
+		PLAN = d.plan
+		SPAWNED = d.spawned or {}
+		GIVEN = d.given or {}
+		STATS = d.stats or STATS
+	end
+end
+
+function on_game_start()
+	if registered then return end
+	registered = true
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+	RegisterScriptCallback("actor_on_update", on_actor_update)
+	RegisterScriptCallback("on_before_level_changing", on_before_level_changing)
+	RegisterScriptCallback("actor_on_net_destroy", on_net_destroy)
+	RegisterScriptCallback("save_state", save_state_cb)
+	RegisterScriptCallback("load_state", load_state_cb)
+	W("INFO", "rfl_diag v" .. VERSION .. " loaded")
+end
