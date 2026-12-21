@@ -1,0 +1,398 @@
+--[[ =====================================================================
+  zzz_rfl_hotfix.script  v1.1.0
+  Runtime safety-net for crashes found on l10_red_forest / l10_limansk
+  (and the same bug classes on every other level).
+
+  Platform : STALKER Anomaly 1.5.x (X-Ray 1.6 / OpenXRay, LuaJIT 2.x)
+
+  IMPORTANT
+   * The script does NOT replace any other file. It monkey-patches functions
+     at on_game_start, so it works with ANY version of the target scripts
+     (vanilla / GAMMA / Reality GM ...). Missing modules are simply skipped.
+   * The "real" source patches (patch studio in the dashboard) fix the code
+     itself. This file is the second line of defence: if a source patch
+     is not applied (or a mod overwrites it), the hotfix still prevents the CTD.
+   * Every intervention is written to the game log with prefix [RFL-HOTFIX].
+
+  WHAT IS FIXED
+   H1  drx_da_main.script:3170  "attempt to index local 'actor' (a nil value)"
+       DRX Dynamic Anomalies wraps bind_anomaly_field.anomaly_field_binder.update
+       and calls  db.actor:position()  without a nil-check. When the level is
+       unloaded (actor_on_net_destroy) CCustomZone::shedule_Update still ticks
+       the anomaly binders -> db.actor == nil -> fatal error.
+       It is NOT related to quests: it fires on every level change /
+       load / teleport-to-level while DRX DA is installed.
+   H2  bind_red_forest_bridge + xr_effects.bridge_down/up/stop, anim_obj_*
+       (stale bridge binder / destroyed wheel -> nil index)
+   H3  xr_effects.create_squad / sim_board:create_squad (nil smart, missing
+       section, squad object without create_npc)
+   H4  task_functor.* target getters, tasks_chimera_scan.on_descr (nil smart)
+   H5  WTF/IGI finder + helper (invalid game vertex, removed owner)
+  ===================================================================== ]]
+
+VERSION = "1.1.0"
+
+local patched = {}      -- key -> true (never wrap twice)
+local stats = { wrapped = 0, caught = 0 }
+
+local function lg(msg)
+	pcall(log, "[RFL-HOTFIX] " .. tostring(msg))
+end
+
+local function get_mod(name)
+	-- touching the global triggers the X-Ray script auto-loader
+	local ok, m = pcall(function() return _G[name] end)
+	if ok and type(m) == "table" then return m end
+	return nil
+end
+
+-- LuaJIT-safe pack (keeps nil holes)
+local function pack(...) return { n = select("#", ...), ... } end
+
+local function safe_call(label, fn, ...)
+	local r = pack(pcall(fn, ...))
+	if r[1] then
+		return true, unpack(r, 2, r.n)
+	end
+	stats.caught = stats.caught + 1
+	lg(label .. " raised: " .. tostring(r[2]))
+	return false
+end
+
+-- replaces tbl[name] with make(orig); idempotent
+local function wrap(tbl, tname, name, make)
+	if type(tbl) ~= "table" and type(tbl) ~= "userdata" then return false end
+	local key = tname .. "." .. name
+	if patched[key] then return false end
+	local ok, orig = pcall(function() return tbl[name] end)
+	if not ok or type(orig) ~= "function" then return false end
+	local ok2 = pcall(function() tbl[name] = make(orig) end)
+	if ok2 then
+		patched[key] = true
+		stats.wrapped = stats.wrapped + 1
+		return true
+	end
+	return false
+end
+
+local function obj_online(b)
+	-- true when the binder is safe to use (unknown => assume usable)
+	if not b then return false end
+	local o = b.object or b.bridge
+	if not o then return true end
+	local ok, id = pcall(function() return o:id() end)
+	if not ok or not id then return false end
+	return level.object_by_id(id) ~= nil
+end
+
+------------------------------------------------------------------------
+-- H1  DRX Dynamic Anomalies  (drx_da_main.script:3170)
+------------------------------------------------------------------------
+local function patch_drx_da()
+	local baf = get_mod("bind_anomaly_field")
+	if not baf or not baf.anomaly_field_binder then return end
+	-- make sure drx_da_main installed ITS wrapper first, so ours is the outermost one
+	get_mod("drx_da_main")
+	local cls = baf.anomaly_field_binder
+
+	wrap(cls, "bind_anomaly_field.anomaly_field_binder", "update", function(orig)
+		return function(self, delta)
+			if not db.actor then return end              -- level (un)loading
+			if not self.object then return end
+			return orig(self, delta)
+		end
+	end)
+
+	wrap(cls, "bind_anomaly_field.anomaly_field_binder", "net_destroy", function(orig)
+		return function(self)
+			local ok, err = pcall(orig, self)
+			if not ok then
+				stats.caught = stats.caught + 1
+				lg("anomaly_field_binder.net_destroy raised: " .. tostring(err))
+				pcall(function() object_binder.net_destroy(self) end)
+			end
+		end
+	end)
+
+	local zone = get_mod("bind_anomaly_zone")
+	if zone and zone.anomaly_zone_binder then
+		wrap(zone.anomaly_zone_binder, "bind_anomaly_zone.anomaly_zone_binder", "update", function(orig)
+			return function(self, delta)
+				if not db.actor then return end
+				return orig(self, delta)
+			end
+		end)
+	end
+end
+
+------------------------------------------------------------------------
+-- H2  Red Forest bridge / animated objects
+------------------------------------------------------------------------
+local function patch_bridge()
+	local xe = get_mod("xr_effects")
+	if not xe then return end
+
+	local function bridge()
+		return db.bridge_by_name and db.bridge_by_name["red_bridge"]
+	end
+
+	if type(xe.bridge_down) == "function" and not patched["xr_effects.bridge_down"] then
+		patched["xr_effects.bridge_down"] = true
+		xe.bridge_down = function()
+			local b = bridge()
+			if obj_online(b) then
+				safe_call("bridge_down", function() b:anim_forward() end)
+			else
+				lg("bridge_down: red_bridge is offline, animation skipped")
+			end
+			if db.actor then db.actor:give_info_portion("red_bridge_down_done_2") end
+		end
+	end
+	if type(xe.bridge_up) == "function" and not patched["xr_effects.bridge_up"] then
+		patched["xr_effects.bridge_up"] = true
+		xe.bridge_up = function()
+			local b = bridge()
+			if obj_online(b) then
+				safe_call("bridge_up", function() b:anim_backward() end)
+			else
+				lg("bridge_up: red_bridge is offline, animation skipped")
+			end
+			if db.actor then
+				db.actor:disable_info_portion("red_bridge_down_done")
+				db.actor:disable_info_portion("red_bridge_down_done_2")
+			end
+		end
+	end
+	if type(xe.bridge_stop) == "function" and not patched["xr_effects.bridge_stop"] then
+		patched["xr_effects.bridge_stop"] = true
+		xe.bridge_stop = function()
+			local b = bridge()
+			if obj_online(b) then
+				safe_call("bridge_stop", function() b:anim_stop() end)
+			end
+		end
+	end
+
+	local function anim(method, all)
+		return function(actor, npc, p)
+			if type(p) ~= "table" then return end
+			local list = all and p or { p[1] }
+			for _, name in pairs(list) do
+				local b = name and db.anim_obj_by_name and db.anim_obj_by_name[name]
+				if b and obj_online(b) then
+					safe_call("anim_obj " .. tostring(name), function() b[method](b) end)
+				else
+					lg("anim_obj: '" .. tostring(name) .. "' is not online, " .. method .. " skipped")
+				end
+			end
+		end
+	end
+	local map = {
+		anim_obj_down     = anim("anim_forward", false),
+		anim_obj_up       = anim("anim_backward", false),
+		anim_obj_stop     = anim("anim_stop", false),
+		anim_obj_forward  = anim("anim_forward", true),
+		anim_obj_backward = anim("anim_backward", false),
+	}
+	for name, fn in pairs(map) do
+		if type(xe[name]) == "function" and not patched["xr_effects." .. name] then
+			patched["xr_effects." .. name] = true
+			xe[name] = fn
+		end
+	end
+
+	-- the binder itself: drop stale wheel + stale registration
+	local bb = get_mod("bind_red_forest_bridge")
+	if bb and bb.bridge_binder then
+		wrap(bb.bridge_binder, "bind_red_forest_bridge.bridge_binder", "update", function(orig)
+			return function(self, delta)
+				if self.koleso ~= nil then
+					local id = self.se_koleso_id
+					if not id or not db.storage[id] or not db.storage[id].object or not level.object_by_id(id) then
+						self.koleso = nil
+					end
+				end
+				return orig(self, delta)
+			end
+		end)
+		wrap(bb.bridge_binder, "bind_red_forest_bridge.bridge_binder", "net_destroy", function(orig)
+			return function(self)
+				self.koleso = nil
+				pcall(function() db.del_bridge(self.bridge) end)
+				for _, k in ipairs({ "idle_snd", "down_snd", "start_snd", "stop_snd" }) do
+					if self[k] == nil then
+						self[k] = { stop = function() end }   -- net_spawn may have failed
+					end
+				end
+				return orig(self)
+			end
+		end)
+		wrap(bb.bridge_binder, "bind_red_forest_bridge.bridge_binder", "animation_end_callback", function(orig)
+			return function(self, is_end)
+				if not db.actor then return end
+				return orig(self, is_end)
+			end
+		end)
+	end
+end
+
+------------------------------------------------------------------------
+-- H3  create_squad (effect + simulation board)
+------------------------------------------------------------------------
+local function patch_squads()
+	local xe = get_mod("xr_effects")
+	if xe then
+		wrap(xe, "xr_effects", "create_squad", function(orig)
+			return function(actor, obj, p)
+				if type(p) ~= "table" or not p[1] or not p[2] then
+					lg("xr_effects.create_squad: bad parameters"); return
+				end
+				if not ini_sys:section_exist(p[1]) then
+					lg("xr_effects.create_squad: squad section '" .. tostring(p[1]) .. "' does not exist"); return
+				end
+				if not (SIMBOARD and SIMBOARD.smarts_by_names and SIMBOARD.smarts_by_names[p[2]]) then
+					lg("xr_effects.create_squad: smart '" .. tostring(p[2]) .. "' does not exist"); return
+				end
+				safe_call("xr_effects.create_squad", orig, actor, obj, p)
+			end
+		end)
+	end
+
+	local sb = get_mod("sim_board")
+	if sb and sb.simulation_board then
+		wrap(sb.simulation_board, "sim_board.simulation_board", "create_squad", function(orig)
+			return function(self, spawn_smart, sq_id)
+				if not (spawn_smart and spawn_smart.id and spawn_smart.position) then
+					lg("simulation_board:create_squad: spawn_smart is nil/invalid (squad '" .. tostring(sq_id) .. "')")
+					return nil
+				end
+				if not sq_id or not ini_sys:section_exist(tostring(sq_id)) then
+					lg("simulation_board:create_squad: section '" .. tostring(sq_id) .. "' does not exist")
+					return nil
+				end
+				local ok, res = pcall(orig, self, spawn_smart, sq_id)
+				if ok then return res end
+				stats.caught = stats.caught + 1
+				local sname = spawn_smart.name and spawn_smart:name() or spawn_smart.id
+				lg("simulation_board:create_squad('" .. tostring(sq_id) .. "' @ " .. tostring(sname) .. "') raised: " .. tostring(res))
+				return nil
+			end
+		end)
+	end
+end
+
+------------------------------------------------------------------------
+-- H4  quest functors / chimera scan
+------------------------------------------------------------------------
+local function patch_task_scripts()
+	local tf = get_mod("task_functor")
+	if tf then
+		local names = {}
+		for k, v in pairs(tf) do
+			if type(v) == "function" and type(k) == "string" and string.find(k, "target", 1, true) then
+				names[#names + 1] = k
+			end
+		end
+		for _, name in ipairs(names) do
+			wrap(tf, "task_functor", name, function(orig)
+				return function(...)
+					local r = pack(pcall(orig, ...))
+					if r[1] then return unpack(r, 2, r.n) end
+					stats.caught = stats.caught + 1
+					lg("task_functor." .. name .. " raised: " .. tostring(r[2]))
+					return nil
+				end
+			end)
+		end
+	end
+
+	local cs = get_mod("tasks_chimera_scan")
+	if cs then
+		wrap(cs, "tasks_chimera_scan", "on_descr", function(orig)
+			return function(a, b, p)
+				safe_call("tasks_chimera_scan.on_descr", orig, a, b, p)
+			end
+		end)
+	end
+end
+
+------------------------------------------------------------------------
+-- H5  Weird Tasks Framework (IGI)
+------------------------------------------------------------------------
+local function patch_igi()
+	local ih = get_mod("igi_helper")
+	if ih then
+		wrap(ih, "igi_helper", "get_object_level_id", function(orig)
+			return function(se_obj)
+				if not se_obj then return nil end
+				local o = se_obj
+				if o.parent_id ~= 65535 then o = alife_object(o.parent_id) end
+				if not o then return nil end
+				local gg = game_graph()
+				local gv = o.m_game_vertex_id
+				if not (gv and gg:valid_vertex_id(gv)) then return nil end
+				return gg:vertex(gv):level_id()
+			end
+		end)
+		wrap(ih, "igi_helper", "spawn_squad", function(orig)
+			return function(section_name, smart_id)
+				local r = pack(pcall(orig, section_name, smart_id))
+				if r[1] then return unpack(r, 2, r.n) end
+				stats.caught = stats.caught + 1
+				lg("igi_helper.spawn_squad raised: " .. tostring(r[2]))
+				return nil
+			end
+		end)
+	end
+
+	local f = get_mod("igi_finder")
+	if f then
+		for _, name in ipairs({ "find_objects_in_world", "find_items_in_enemy", "get_stashes", "get_smarts", "get_smarts_by_lvl" }) do
+			wrap(f, "igi_finder", name, function(orig)
+				return function(...)
+					local r = pack(pcall(orig, ...))
+					if r[1] then return unpack(r, 2, r.n) end
+					stats.caught = stats.caught + 1
+					lg("igi_finder." .. name .. " raised: " .. tostring(r[2]))
+					return {}
+				end
+			end)
+		end
+		wrap(f, "igi_finder", "sort_smarts_by_level", function(orig)
+			return function(...) safe_call("igi_finder.sort_smarts_by_level", orig, ...) end
+		end)
+	end
+end
+
+------------------------------------------------------------------------
+-- BOOT
+------------------------------------------------------------------------
+local function apply_all()
+	local steps = {
+		{ "drx_da", patch_drx_da }, { "bridge", patch_bridge }, { "squads", patch_squads },
+		{ "tasks", patch_task_scripts }, { "igi", patch_igi },
+	}
+	for _, s in ipairs(steps) do
+		local ok, err = pcall(s[2])
+		if not ok then lg("patch '" .. s[1] .. "' failed to install: " .. tostring(err)) end
+	end
+	lg("v" .. VERSION .. " installed, wrapped " .. stats.wrapped .. " functions")
+end
+
+function status()
+	lg("wrapped=" .. stats.wrapped .. " errors_caught=" .. stats.caught)
+	for k in pairs(patched) do lg("  patched: " .. k) end
+end
+
+local applied_once = false
+function on_game_start()
+	if applied_once then return end
+	applied_once = true
+	apply_all()
+	-- late binding: some mods load their scripts lazily -> try once more after the first update
+	RegisterScriptCallback("actor_on_first_update", function()
+		local before = stats.wrapped
+		apply_all()
+		if stats.wrapped ~= before then lg("late patches installed: " .. (stats.wrapped - before)) end
+	end)
+end
