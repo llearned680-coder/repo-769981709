@@ -1,0 +1,74 @@
+-- ======================================================================================
+--  PRO HUD INDICATORS  (pih)  |  modxml_pih_hints.script  |  [PIH-FIX 6] campfire hint
+--
+--  The vanilla campfire hint ("Light the fire (F)" / "Extinguish (F)") is not an object tip text. It is a game
+--  tutorial: bind_campfire.actor_on_update starts tutorial_campfire_ignite / tutorial_campfire_extinguish when the
+--  actor stands next to a campfire, and the tutorial itself carries the "use" action that toggles the fire.
+--
+--  This DXML hook empties the visible windows (global_wnd / main_wnd) of those two tutorials. The <item> with the
+--  "use" action and the guard key is NOT touched, so the key keeps working exactly like in vanilla - only the
+--  vanilla picture / text is gone, pih_prompt.script draws the themed replacement.
+--
+--  The hook is evaluated every time the engine reads ui\game_tutorials.xml (every tutorial start), so it follows
+--  the MCM switches live: mod disabled / prompt off / "hide vanilla hints" off  ->  the vanilla hint stays.
+-- ======================================================================================
+
+local TUTORIALS = { "tutorial_campfire_ignite", "tutorial_campfire_extinguish" }
+
+-- node name of a DXML element (works for both {name = "tag"} and {el = "<tag"} flavours of the DOM)
+local function node_name(n)
+	if type(n) ~= "table" then return nil end
+	local nm = n.name
+	if type(nm) ~= "string" and type(n.el) == "string" then nm = n.el end
+	if type(nm) ~= "string" then return nil end
+	return (string.gsub(nm, "^[<#]", ""))
+end
+
+local function wipe(t)
+	if type(t) ~= "table" then return end
+	for i = #t, 1, -1 do
+		table.remove(t, i)
+	end
+end
+
+-- empties every <global_wnd> / <main_wnd> below the node (the <item> logic around them stays)
+local function empty_windows(n, depth)
+	if type(n) ~= "table" or type(n.kids) ~= "table" or depth > 8 then return end
+	for i = 1, #n.kids do
+		local k = n.kids[i]
+		local nm = node_name(k)
+		if nm == "main_wnd" or nm == "global_wnd" then
+			wipe(k.kids)
+			if type(k.el) == "table" then wipe(k.el) end
+		else
+			empty_windows(k, depth + 1)
+		end
+	end
+end
+
+local function wanted()
+	local ok, r = pcall(function()
+		return pih_mcm.get_config("enabled")
+			and pih_mcm.get_config("prompt_on")
+			and pih_mcm.get_config("hide_vanilla")
+			and pih_mcm.get_config("pr_use")
+	end)
+	return (ok and r) and true or false
+end
+
+function on_xml_read()
+	RegisterScriptCallback("on_xml_read", function(xml_file_name, xml_obj)
+		if xml_file_name ~= [[ui\game_tutorials.xml]] then return end
+		if not wanted() then return end
+		pcall(function()
+			for i = 1, #TUTORIALS do
+				local res = xml_obj:query(TUTORIALS[i])
+				if res then
+					for j = 1, #res do
+						empty_windows(res[j], 0)
+					end
+				end
+			end
+		end)
+	end)
+end
