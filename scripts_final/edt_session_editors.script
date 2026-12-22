@@ -1,0 +1,171 @@
+-- Task outcomes and an understandable two-mode logic/Lua editor.
+local C=edt_world_common.api
+local T=edt_task_tools.api
+local L=edt_logic_tools.api
+local active=nil
+local script_draft='print(actor.health)'
+class "EDTSessionEditor" (CUIScriptWnd)
+function EDTSessionEditor:__init(kind) super()
+    self.kind=kind;self.level_name=level.name();self.loading=true
+    self:SetWndRect(Frect():set(0,0,1024,768));self:AllowMovement(false)
+    local x=CScriptXmlInit();x:ParseFile('ui_edt_session_editors.xml');self.xml=x
+    self.panel=x:InitStatic('panel',self);x:InitStatic('panel:frame',self.panel)
+    self.title=x:InitTextWnd('panel:title',self.panel);self.info=x:InitTextWnd('panel:info',self.panel)
+    self.output=x:InitScrollView('panel:output',self.panel)
+    self.status=x:InitTextWnd('panel:output:status',nil);self.output:AddWindow(self.status,true)
+    self.mode=x:InitComboBox('panel:mode',self.panel);self.selector=x:InitComboBox('panel:selector',self.panel)
+    self.search=x:InitEditBox('panel:search',self.panel)
+    self.labels={};self.fields={}
+    for _,name in ipairs({'search','file','logic','section','code'}) do
+        self.labels[name]=x:InitTextWnd('panel:'..name..'_label',self.panel)
+        self.labels[name]:SetText(C.tr('edt_session_'..(name=='logic' and 'logic_label' or name),name))
+        if name=='section' then self.fields[name]=x:InitComboBox('panel:'..name,self.panel)
+        elseif name=='search' then self.fields[name]=self.search
+        else self.fields[name]=x:InitEditBox('panel:'..name,self.panel) end
+    end
+    self.buttons={}
+    for _,name in ipairs({'refresh','check','primary','secondary','example','guide','close'}) do
+        self.buttons[name]=x:Init3tButton('panel:'..name,self.panel)
+        self:Register(self.buttons[name],name);self:AddCallback(name,ui_events.BUTTON_CLICKED,function() self:Action(name) end,self)
+    end
+    self:Register(self.selector,'selector');self:AddCallback('selector',ui_events.LIST_ITEM_SELECT,self.Select,self)
+    self:Register(self.mode,'mode');self:AddCallback('mode',ui_events.LIST_ITEM_SELECT,self.Mode,self)
+    self:Register(self.search,'search');self:AddCallback('search',ui_events.EDIT_TEXT_COMMIT,self.Refresh,self)
+    local choices=kind=='tasks' and {'tasks_all','tasks_story'} or {'logic','lua'}
+    for i,key in ipairs(choices) do self.mode:AddItem(C.tr('edt_session_'..key,key),i-1) end
+    self.mode:SetCurrentIdx(0)
+    self.fields.code:SetText(script_draft)
+    self.loading=false;self:Mode();if kind~='tasks' then self:Refresh() end
+end
+function EDTSessionEditor:Submode() return self.kind=='tasks' and 'tasks' or self.mode:GetCurrentIdx()==1 and 'lua' or 'logic' end
+function EDTSessionEditor:Mode()
+    if self.loading then return end
+    local mode=self:Submode()
+    self.title:SetText(C.tr(mode=='tasks' and 'edt_session_tasks_title' or 'edt_session_logic_title',mode))
+    self.info:SetText(C.tr('edt_session_'..mode..'_help',mode))
+    for _,name in ipairs({'file','logic','section','code'}) do
+        local shown=mode=='logic' and name~='code' or mode=='lua' and name=='code'
+        self.fields[name]:Show(shown);self.labels[name]:Show(shown)
+    end
+    self.fields.search:Show(mode=='tasks');self.labels.search:Show(mode=='tasks')
+    local names={refresh='refresh',close='close',check=mode=='tasks' and 'refresh' or mode=='lua' and 'lua_check' or 'logic_check',
+        primary=mode=='tasks' and 'task_complete' or mode=='lua' and 'lua_run' or 'logic_apply',secondary=mode=='tasks' and 'task_fail' or 'logic_restore',example='example'}
+    for name,key in pairs(names) do self.buttons[name]:TextControl():SetText(C.tr('edt_session_'..key,key)) end
+    self.buttons.example:Show(mode=='lua');self.buttons.secondary:Show(mode~='lua')
+    self.buttons.guide:TextControl():SetText(C.tr('edt_guide_button','How to use'))
+    self:Guide()
+    if mode=='tasks' then self:Refresh() end
+end
+function EDTSessionEditor:Selected()
+    local row=self.items and self.items[self.selector:GetCurrentIdx()+1]
+    if not row then return nil end
+    if self.kind=='tasks' then return row end
+    local obj=C.resolve(row.id)
+    return obj and obj:name()==row.identity and L.current(obj) and obj or nil
+end
+function EDTSessionEditor:Refresh()
+    if self.loading then return end
+    local chosen=self.items and self.items[self.selector:GetCurrentIdx()+1]
+    self.loading=true;self.selector:ClearList();self.items={}
+    if self.kind=='tasks' then
+        self.items=T.list(self.search:GetText(),self.mode:GetCurrentIdx()==1)
+        for i,row in ipairs(self.items) do self.selector:AddItem((row.story and C.tr('edt_session_story','Story')..' | ' or '')..row.title..' ['..row.id..']',i-1) end
+    else
+        for _,id in ipairs(C.roster(false)) do local obj=C.resolve(id)
+            if L.current(obj) then self.items[#self.items+1]={id=id,identity=obj:name()};self.selector:AddItem(C.name(obj)..' # '..id,#self.items-1) end
+        end
+    end
+    local index=0;for i,row in ipairs(self.items) do if chosen and chosen.id==row.id then index=i-1 end end
+    self.selector:SetCurrentIdx(index);self.loading=false;self:Select()
+end
+function EDTSessionEditor:Select()
+    if self.loading then return end
+    local selected=self:Selected()
+    if self.kind=='tasks' then
+        self.info:SetText(C.tr('edt_session_tasks_help','Task outcome')..'\n'..(selected and (selected.id..' | '..selected.title) or C.tr('edt_session_no_tasks','No active tasks')))
+        return
+    end
+    local current=selected and L.current(selected)
+    self.fields.file:SetText(current and current.file or '');self.fields.logic:SetText(current and current.logic or '')
+    self:Sections(current and current.section)
+    self.info:SetText(C.tr('edt_session_'..self:Submode()..'_help','')..'\n'..(current and ('# '..selected:id()..' | '..current.scheme..' | '..current.gulag) or C.tr('edt_session_no_npc','No editable online human')))
+end
+function EDTSessionEditor:Sections(wanted)
+    self.fields.section:ClearList();self.sections={}
+    local obj=self:Selected();if not obj then return false,'logic_no_npc' end
+    local sections,why=L.sections(obj,self.fields.file:GetText());if not sections then return false,why end
+    self.sections=sections;local index=0
+    for i,name in ipairs(sections) do self.fields.section:AddItem(name,i-1);if name==wanted then index=i-1 end end
+    self.fields.section:SetCurrentIdx(index);return true
+end
+function EDTSessionEditor:Result(ok,why)
+    local reason=tostring(why);local key=reason:match('^([%w_]+)') or reason
+    local readable=C.tr('edt_world_err_'..key,reason)
+    if readable~=reason and reason~=key then readable=readable..' '..reason:sub(#key+1) end
+    local message=ok and C.tr(why or 'edt_world_applied',why or 'Applied') or C.tr('edt_world_invalid','Cannot apply: ')..readable
+    self.status:SetText(tostring(message):gsub('\n','\\n'))
+    self.status:AdjustHeightToText();self.output:SetScrollPos(0)
+end
+function EDTSessionEditor:Guide()
+    if not edt_editor_guide then return end
+    self.status:SetText(edt_editor_guide.api.page(self:Submode()):gsub('\n','\\n'))
+    self.status:AdjustHeightToText();self.output:SetScrollPos(0)
+end
+function EDTSessionEditor:Action(name)
+    if name=='close' then self:Close();return end
+    if self.level_name~=level.name() then self:Close();return end
+    if name=='refresh' then self:Refresh();return end
+    if name=='guide' then self:Guide();return end
+    local mode=self:Submode();local selected=self:Selected()
+    local guarded,ok,why=pcall(function()
+        if mode=='tasks' then
+            if name=='check' then self:Refresh();return true end
+            if not selected then return false,'task_not_active' end
+            local success,err=T.finish(selected.id,name=='secondary')
+            if success then self:Refresh() end
+            return success,success and (name=='secondary' and 'edt_session_failed' or 'edt_session_completed') or err
+        elseif mode=='lua' then
+            if name=='example' then
+                local examples=edt_editor_guide.api.examples()
+                self.example_index=(self.example_index or 0)%#examples+1
+                self.fields.code:SetText(examples[self.example_index].code)
+                return true,'edt_example_'..examples[self.example_index].key
+            end
+            return L.execute(self.fields.code:GetText(),selected,name=='primary')
+        elseif name=='secondary' then
+            local success,err=L.restore(selected);if success then self:Select() end;return success,err
+        elseif name=='check' then
+            local wanted=self.sections[self.fields.section:GetCurrentIdx()+1]
+            local success,err=self:Sections(wanted);if not success then return false,err end
+            local data,reason=L.check(selected,self.fields.file:GetText(),self.fields.logic:GetText(),self.sections[self.fields.section:GetCurrentIdx()+1])
+            return data~=nil,reason or 'edt_session_logic_valid'
+        else
+            return L.apply(selected,self.fields.file:GetText(),self.fields.logic:GetText(),self.sections[self.fields.section:GetCurrentIdx()+1])
+        end
+    end)
+    if not guarded then why=ok;ok=false end
+    self:Result(ok,why)
+end
+function EDTSessionEditor:Close()
+    if self.kind~='tasks' then script_draft=self.fields.code:GetText() end
+    self:HideDialog();self:Show(false);if Unregister_UI then Unregister_UI('EDTSessionEditor') end;active=nil;GUI=nil
+end
+function EDTSessionEditor:Update()
+    CUIScriptWnd.Update(self)
+    if self.level_name~=level.name() or not db.actor or not db.actor:alive() then self:Close() end
+end
+function EDTSessionEditor:OnKeyboard(key,event)
+    if event==ui_events.WINDOW_KEY_PRESSED and key==DIK_keys.DIK_ESCAPE then self:Close();return true end
+    return CUIScriptWnd.OnKeyboard(self,key,event)
+end
+function open(kind)
+    if active then active:Close() end
+    if hide_hud_inventory then hide_hud_inventory() end
+    active=EDTSessionEditor(kind);GUI=active;active:ShowDialog(true)
+    if Register_UI then Register_UI('EDTSessionEditor','edt_session_editors','GUI') end
+    return true
+end
+function on_game_start()
+    RegisterScriptCallback('on_before_load_input',function() if active then active:Close() end end)
+    RegisterScriptCallback('on_before_level_changing',function() if active then active:Close() end end)
+end

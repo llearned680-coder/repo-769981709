@@ -1,0 +1,1078 @@
+-- ======================================================================================
+--  PRO SQUAD HUD  (psq)  |  psq_hud.script  |  companion list renderer
+--  Replaces the vanilla UICompanionList of axr_companions.script (see patch notes).
+--  Virtual screen is 1024x768; horizontal sizes are multiplied by RX so squares stay square
+--  on wide monitors. Source is pure ASCII: strings live in configs/text/*/ui_st_psq.xml
+--
+--  Layouts:  chip  - one slim line per companion (name, distance, health underline)
+--            card  - portrait, name, weapon + ammo, state, segmented health bar
+--            strip - horizontal row of small portraits (bottom of the screen)
+--            auto  - chip while calm, the companion expands to a card in danger / when hurt
+-- ======================================================================================
+
+local floor, max, min, sin, abs = math.floor, math.max, math.min, math.sin, math.abs
+
+local SX, SY, RX = 1, 1, 0.75
+
+local function refresh_metrics()
+	local d = device()
+	if d and d.width and d.height and d.width > 0 and d.height > 0 then
+		SX = d.width / 1024
+		SY = d.height / 768
+		RX = (d.height / d.width) / 0.75
+	end
+end
+
+local function cfg(key)
+	return psq_config.get(key)
+end
+
+-- ----------------------------------------------------------------------------- math / colors
+local function clamp(v, a, b)
+	if v < a then return a end
+	if v > b then return b end
+	return v
+end
+
+local function argb(c, am)
+	local a = (c[4] or 255) * (am or 1)
+	if a < 0 then a = 0 elseif a > 255 then a = 255 end
+	return GetARGB(floor(a + 0.5), c[1], c[2], c[3])
+end
+
+local function lerp_c(c1, c2, t)
+	t = clamp(t, 0, 1)
+	return {
+		floor(c1[1] + (c2[1] - c1[1]) * t + 0.5),
+		floor(c1[2] + (c2[2] - c1[2]) * t + 0.5),
+		floor(c1[3] + (c2[3] - c1[3]) * t + 0.5),
+		floor((c1[4] or 255) + ((c2[4] or 255) - (c1[4] or 255)) * t + 0.5),
+	}
+end
+
+local C_BG      = { 9, 11, 13, 176 }
+local C_TEXT    = { 238, 240, 242, 255 }
+local C_SUB     = { 150, 158, 166, 255 }
+local C_SHADOW  = { 0, 0, 0, 210 }
+local C_RED     = { 238, 68, 58, 255 }
+local C_YEL     = { 240, 208, 80, 255 }
+local C_GRN     = { 108, 218, 118, 255 }
+local C_NEUTRAL = { 200, 205, 210, 255 }
+local C_DEAD    = { 120, 124, 128, 255 }
+local C_WHITE   = { 255, 255, 255, 255 }
+
+local COMM = {
+	def      = { 220, 222, 224 },
+	stalker  = { 224, 188, 92 },
+	bandit   = { 206, 106, 92 },
+	ecolog   = { 118, 204, 164 },
+	csky     = { 112, 182, 232 },
+	dolg     = { 232, 92, 82 },
+	freedom  = { 110, 214, 112 },
+	killer   = { 112, 132, 238 },
+	army     = { 138, 158, 124 },
+	monolith = { 176, 142, 232 },
+	zombied  = { 150, 172, 150 },
+	isg      = { 120, 170, 220 },
+	renegade = { 220, 150, 90 },
+}
+
+local STATE_COL = {
+	follow  = { 108, 218, 118 },
+	hold    = { 240, 184, 60 },
+	combat  = { 240, 70, 60 },
+	stealth = { 130, 160, 242 },
+	patrol  = { 80, 202, 212 },
+	cover   = { 200, 170, 110 },
+	far     = { 240, 150, 60 },
+	dead    = { 150, 150, 150 },
+}
+
+-- ----------------------------------------------------------------------------- strings
+local FALLBACK = {
+	psq_st_follow = "FOLLOW", psq_st_hold = "HOLD", psq_st_combat = "COMBAT", psq_st_stealth = "STEALTH",
+	psq_st_patrol = "PATROL", psq_st_cover = "COVER", psq_st_far = "LAGGING", psq_st_dead = "KIA",
+	psq_unit_m = "m",
+}
+local str_cache = {}
+
+local function tr(key)
+	local v = str_cache[key]
+	if v then return v end
+	v = game.translate_string(key)
+	if not v or v == key or v == "" then
+		v = FALLBACK[key] or key
+	end
+	str_cache[key] = v
+	return v
+end
+
+-- ----------------------------------------------------------------------------- fonts
+local FONT_FUNCS = {
+	s = { "GetFontLetterica16Russian", "GetFontSmall" },
+	m = { "GetFontLetterica18Russian", "GetFontMedium" },
+}
+local FONT_AVG = { s = 6.4, m = 7.2 }
+local font_cache = {}
+
+local function get_font(key)
+	local cached = font_cache[key]
+	if cached ~= nil then
+		return cached or nil
+	end
+	local list = FONT_FUNCS[key] or FONT_FUNCS.s
+	for i = 1, #list do
+		local fn = _G[list[i]]
+		if type(fn) == "function" then
+			local ok, f = pcall(fn)
+			if ok and f then
+				font_cache[key] = f
+				return f
+			end
+		end
+	end
+	font_cache[key] = false
+	return nil
+end
+
+local meas = nil
+local meas_cache = {}
+local meas_n = 0
+
+local function text_w(fontkey, s)
+	if not s or s == "" then return 0 end
+	local ck = fontkey .. "|" .. s
+	local v = meas_cache[ck]
+	if v then return v end
+	local w = #s * (FONT_AVG[fontkey] or 7)
+	local ok, res = pcall(function()
+		if not meas then
+			meas = CUITextWnd()
+			meas:SetAutoDelete(false)
+			meas:SetTextComplexMode(false)
+		end
+		local f = get_font(fontkey)
+		if f then meas:SetFont(f) end
+		meas:SetWndSize(vector2():set(1000, 40))
+		meas:SetText(s)
+		meas:AdjustWidthToText()
+		return meas:GetWidth()
+	end)
+	if ok and res and res > 1 and res < 950 then
+		w = res * 1.03
+	end
+	if meas_n > 400 then
+		meas_cache = {}
+		meas_n = 0
+	end
+	meas_cache[ck] = w
+	meas_n = meas_n + 1
+	return w
+end
+
+local function fit_text(fontkey, s, maxw)
+	if not s or s == "" then return s end
+	if text_w(fontkey, s) <= maxw then return s end
+	local n = #s
+	while n > 1 and text_w(fontkey, s:sub(1, n) .. "..") > maxw do
+		n = n - 1
+	end
+	return s:sub(1, n) .. ".."
+end
+
+-- ----------------------------------------------------------------------------- widgets
+local function new_part(parent, tex)
+	local st = CUIStatic()
+	st:SetAutoDelete(false)
+	st:InitTexture(tex)
+	st:SetStretchTexture(true)
+	st:Show(false)
+	parent:AttachChild(st)
+	return { w = st, tex = tex, vis = false, x1 = -1, y1 = -1, x2 = -1, y2 = -1, col = -1 }
+end
+
+local function part_tex(p, tex)
+	if p.tex ~= tex then
+		p.tex = tex
+		p.w:InitTexture(tex)
+		p.w:SetStretchTexture(true)
+	end
+end
+
+local function part_hide(p)
+	if p.vis then
+		p.vis = false
+		p.w:Show(false)
+	end
+end
+
+local function part_set(p, x1, y1, x2, y2, col)
+	if not col or (x2 - x1) <= 0.01 or (y2 - y1) <= 0.01 then
+		return part_hide(p)
+	end
+	local a = floor(x1 * SX + 0.5) / SX
+	local b = floor(y1 * SY + 0.5) / SY
+	local c = floor(x2 * SX + 0.5) / SX
+	local d = floor(y2 * SY + 0.5) / SY
+	if c <= a or d <= b then
+		return part_hide(p)
+	end
+	if p.x1 ~= a or p.y1 ~= b or p.x2 ~= c or p.y2 ~= d then
+		p.x1, p.y1, p.x2, p.y2 = a, b, c, d
+		p.w:SetWndPos(vector2():set(a, b))
+		p.w:SetWndSize(vector2():set(c - a, d - b))
+	end
+	if p.col ~= col then
+		p.col = col
+		p.w:SetTextureColor(col)
+	end
+	if not p.vis then
+		p.vis = true
+		p.w:Show(true)
+	end
+end
+
+-- rounded rectangle made of 7 parts
+local BOX_KEYS = { "c", "l", "r", "tl", "tr", "bl", "br" }
+
+local function new_box(parent)
+	return {
+		c  = new_part(parent, "psq_solid"),
+		l  = new_part(parent, "psq_solid"),
+		r  = new_part(parent, "psq_solid"),
+		tl = new_part(parent, "psq_qc_tl"),
+		tr = new_part(parent, "psq_qc_tr"),
+		bl = new_part(parent, "psq_qc_bl"),
+		br = new_part(parent, "psq_qc_br"),
+	}
+end
+
+local function box_hide(b)
+	for i = 1, #BOX_KEYS do
+		part_hide(b[BOX_KEYS[i]])
+	end
+end
+
+local function box_set(b, x1, y1, x2, y2, rad, col)
+	if not col then return box_hide(b) end
+	if rad and rad > 0.5 then
+		local w, h = x2 - x1, y2 - y1
+		local cw = min(rad * RX, w * 0.5)
+		local ch = min(rad, h * 0.5)
+		part_set(b.c, x1 + cw, y1, x2 - cw, y2, col)
+		part_set(b.l, x1, y1 + ch, x1 + cw, y2 - ch, col)
+		part_set(b.r, x2 - cw, y1 + ch, x2, y2 - ch, col)
+		part_set(b.tl, x1, y1, x1 + cw, y1 + ch, col)
+		part_set(b.tr, x2 - cw, y1, x2, y1 + ch, col)
+		part_set(b.bl, x1, y2 - ch, x1 + cw, y2, col)
+		part_set(b.br, x2 - cw, y2 - ch, x2, y2, col)
+	else
+		part_set(b.c, x1, y1, x2, y2, col)
+		part_hide(b.l) part_hide(b.r)
+		part_hide(b.tl) part_hide(b.tr) part_hide(b.bl) part_hide(b.br)
+	end
+end
+
+-- 1px frame
+local function new_frame(parent)
+	return {
+		t = new_part(parent, "psq_solid"),
+		b = new_part(parent, "psq_solid"),
+		l = new_part(parent, "psq_solid"),
+		r = new_part(parent, "psq_solid"),
+	}
+end
+
+local function frame_hide(f)
+	part_hide(f.t) part_hide(f.b) part_hide(f.l) part_hide(f.r)
+end
+
+local function frame_set(f, x1, y1, x2, y2, col)
+	if not col then return frame_hide(f) end
+	local ty, tx = 1 / SY, 1 / SX
+	part_set(f.t, x1, y1, x2, y1 + ty, col)
+	part_set(f.b, x1, y2 - ty, x2, y2, col)
+	part_set(f.l, x1, y1 + ty, x1 + tx, y2 - ty, col)
+	part_set(f.r, x2 - tx, y1 + ty, x2, y2 - ty, col)
+end
+
+-- text label
+local function new_label(parent)
+	local t = CUITextWnd()
+	t:SetAutoDelete(false)
+	t:SetTextComplexMode(false)
+	pcall(function() t:SetVTextAlignment(1) end)
+	pcall(function() t:SetEllipsis(false) end)
+	parent:AttachChild(t)
+	t:Show(false)
+	return { w = t, vis = false, txt = nil, col = -1, font = nil, al = nil, x1 = -1, y1 = -1, x2 = -1, y2 = -1 }
+end
+
+local function label_hide(l)
+	if l.vis then
+		l.vis = false
+		l.w:Show(false)
+	end
+end
+
+local AL = { left = 0, center = 2, right = 1 }
+local function align_value(a)
+	if CGameFont then
+		if a == "center" and CGameFont.alCenter then return CGameFont.alCenter end
+		if a == "right" and CGameFont.alRight then return CGameFont.alRight end
+		if a == "left" and CGameFont.alLeft then return CGameFont.alLeft end
+	end
+	return AL[a] or 0
+end
+
+local function label_set(l, s, x1, y1, x2, y2, fontkey, col, align)
+	if not s or s == "" or not col then
+		return label_hide(l)
+	end
+	local a = floor(x1 * SX + 0.5) / SX
+	local b = floor(y1 * SY + 0.5) / SY
+	local c = floor(x2 * SX + 0.5) / SX
+	local d = floor(y2 * SY + 0.5) / SY
+	if l.font ~= fontkey then
+		l.font = fontkey
+		local f = get_font(fontkey)
+		if f then l.w:SetFont(f) end
+	end
+	if l.al ~= align then
+		l.al = align
+		l.w:SetTextAlignment(align_value(align or "left"))
+	end
+	if l.x1 ~= a or l.y1 ~= b or l.x2 ~= c or l.y2 ~= d then
+		l.x1, l.y1, l.x2, l.y2 = a, b, c, d
+		l.w:SetWndPos(vector2():set(a, b))
+		l.w:SetWndSize(vector2():set(max(1, c - a), max(1, d - b)))
+	end
+	if l.txt ~= s then
+		l.txt = s
+		l.w:SetText(s)
+	end
+	if l.col ~= col then
+		l.col = col
+		l.w:SetTextColor(col)
+	end
+	if not l.vis then
+		l.vis = true
+		l.w:Show(true)
+	end
+end
+
+local function new_shadowed(parent)
+	return { sh = new_label(parent), tx = new_label(parent) }
+end
+
+local function shadowed_hide(p)
+	label_hide(p.sh)
+	label_hide(p.tx)
+end
+
+local function shadowed_set(p, s, x1, y1, x2, y2, fontkey, col, align, a)
+	local ox, oy = 1 / SX, 1 / SY
+	label_set(p.sh, s, x1 + ox, y1 + oy, x2 + ox, y2 + oy, fontkey, argb(C_SHADOW, a), align)
+	label_set(p.tx, s, x1, y1, x2, y2, fontkey, col, align)
+end
+
+-- ----------------------------------------------------------------------------- slot
+local function new_slot(parent)
+	local s = {}
+	s.glow     = new_part(parent, "psq_glow")
+	s.bg       = new_box(parent)
+	s.stripe   = new_part(parent, "psq_solid")
+	s.sheen    = new_part(parent, "psq_vgrad")
+	s.portrait = new_part(parent, "psq_solid")
+	s.pframe   = new_frame(parent)
+	s.hpback   = new_part(parent, "psq_solid")
+	s.hpghost  = new_part(parent, "psq_solid")
+	s.hpfill   = new_part(parent, "psq_solid")
+	s.ticks    = new_part(parent, "psq_ticks")
+	s.icon     = new_part(parent, "psq_circle")
+	s.dbg      = new_part(parent, "psq_solid")
+	s.name     = new_shadowed(parent)
+	s.dist     = new_shadowed(parent)
+	s.sub      = new_label(parent)
+	s.state    = new_shadowed(parent)
+	s.fit      = {}
+	return s
+end
+
+local function slot_hide(s)
+	part_hide(s.glow)
+	box_hide(s.bg)
+	part_hide(s.stripe)
+	part_hide(s.sheen)
+	part_hide(s.portrait)
+	frame_hide(s.pframe)
+	part_hide(s.hpback)
+	part_hide(s.hpghost)
+	part_hide(s.hpfill)
+	part_hide(s.ticks)
+	part_hide(s.icon)
+	part_hide(s.dbg)
+	shadowed_hide(s.name)
+	shadowed_hide(s.dist)
+	label_hide(s.sub)
+	shadowed_hide(s.state)
+end
+
+-- cached text fitting (fitting is expensive, redo only when something changes)
+local function fitted(s, slotkey, fontkey, str, maxw)
+	local key = fontkey .. "|" .. floor(maxw) .. "|" .. str
+	local f = s.fit[slotkey]
+	if f and f.key == key then
+		return f.val
+	end
+	local v = fit_text(fontkey, str, maxw)
+	s.fit[slotkey] = { key = key, val = v }
+	return v
+end
+
+-- ----------------------------------------------------------------------------- data helpers
+local function safe_call(fn)
+	local ok, r = pcall(fn)
+	if ok then return r end
+	return nil
+end
+
+local wname_cache = {}
+local function weapon_name(sec)
+	local n = wname_cache[sec]
+	if n then return n end
+	n = sec
+	if ini_sys and ini_sys:section_exist(sec) then
+		local key
+		if ini_sys:line_exist(sec, "inv_name_short") then
+			key = ini_sys:r_string_ex(sec, "inv_name_short")
+		elseif ini_sys:line_exist(sec, "inv_name") then
+			key = ini_sys:r_string_ex(sec, "inv_name")
+		end
+		if key and key ~= "" then
+			n = game.translate_string(key)
+		end
+	end
+	n = (string.gsub(n, '^%s*"(.*)"%s*$', "%1"))
+	wname_cache[sec] = n
+	return n
+end
+
+local function companion_state(npc, dist)
+	if not npc then return "follow" end
+	if npc:best_enemy() then return "combat" end
+	if npc:has_info("npcx_beh_wait") then return "hold" end
+	if npc:has_info("npcx_beh_hide_in_cover") then return "cover" end
+	if npc:has_info("npcx_beh_patrol_mode") then return "patrol" end
+	if npc:has_info("npcx_beh_substate_stealth") then return "stealth" end
+	if dist and dist > cfg("far_dist") then return "far" end
+	return "follow"
+end
+
+local function build_entry(se, ps)
+	local st = db.storage[se.id]
+	local npc = st and st.object
+	local e = { id = se.id }
+	local actor_pos = db.actor:position()
+	local pos = npc and npc:position() or se.position
+
+	e.icon = (npc and npc:character_icon()) or safe_call(function() return se:character_icon() end)
+	if not e.icon or e.icon == "" then
+		e.icon = "ui\\ui_noise"
+	end
+	e.name = (npc and npc:character_name()) or safe_call(function() return se:character_name() end) or se:name()
+	e.dist = pos:distance_to(actor_pos)
+	e.hp = npc and clamp(npc.health, 0, 1) or 1
+	e.comm = npc and npc:character_community() or nil
+
+	local squad = se.group_id and se.group_id ~= 65535 and alife_object(se.group_id)
+	e.leader = (squad and squad.commander_id and squad:commander_id() == se.id) and true or false
+	e.danger = npc and npc:best_enemy() and true or false
+	e.state = companion_state(npc, e.dist)
+
+	e.weapon, e.ammo = nil, nil
+	if npc then
+		local w = npc:active_item()
+		if w then
+			e.weapon = weapon_name(w:section())
+			e.ammo = safe_call(function() return w:cast_Weapon():GetAmmoElapsed() end)
+		end
+	end
+	return e
+end
+
+-- ----------------------------------------------------------------------------- layout metrics (design units)
+local STYLE = {
+	chip  = { w = 138, h = 22, gap = 4, rad = 5 },
+	card  = { w = 188, h = 46, gap = 5, rad = 6 },
+	strip = { w = 58,  h = 66, gap = 5, rad = 6 },
+}
+
+local MARGIN = 12
+
+-- ----------------------------------------------------------------------------- drawing of one slot
+local function hp_color(hp, scheme, fc)
+	if hp < 0.3 then
+		return C_RED
+	end
+	if scheme == "mono" then
+		return { 226, 231, 236, 255 }
+	elseif scheme == "faction" then
+		return fc
+	end
+	if hp > 0.55 then
+		return lerp_c(C_YEL, C_GRN, (hp - 0.55) / 0.45)
+	end
+	return lerp_c(C_RED, C_YEL, (hp - 0.3) / 0.25)
+end
+
+local function draw_bar(s, x1, y1, x2, y2, shown, ghost, col, A, o)
+	part_set(s.hpback, x1, y1, x2, y2, argb({ 255, 255, 255, 38 }, A))
+	if ghost > shown + 0.004 then
+		part_set(s.hpghost, x1, y1, x1 + (x2 - x1) * ghost, y2, argb({ 255, 255, 255, 120 }, A))
+	else
+		part_hide(s.hpghost)
+	end
+	if shown > 0.004 then
+		part_set(s.hpfill, x1, y1, x1 + (x2 - x1) * shown, y2, argb(col, A))
+	else
+		part_hide(s.hpfill)
+	end
+	if o.hp_ticks then
+		part_set(s.ticks, x1, y1, x2, y2, argb(C_WHITE, A))
+	else
+		part_hide(s.ticks)
+	end
+end
+
+local function draw_glow(s, e, x, y, W, H, kx, ky, A, tg, o)
+	if e.danger and o.danger_glow and not e.dead then
+		local pulse = 0.55 + 0.45 * sin(tg * 0.007)
+		part_set(s.glow, x - 9 * kx, y - 9 * ky, x + W + 9 * kx, y + H + 9 * ky, argb({ 255, 56, 44, 150 * pulse }, A))
+	else
+		part_hide(s.glow)
+	end
+end
+
+local function bg_color(e, o, tg)
+	if e.low and o.low_alert and not e.dead then
+		local k = 0.35 + 0.35 * sin(tg * 0.009)
+		return lerp_c(C_BG, { 140, 22, 18, 210 }, k)
+	end
+	return C_BG
+end
+
+local function draw_chip(s, e, ps, x, y, kx, ky, A, tg, o)
+	local st = STYLE.chip
+	local W, H = st.w * kx, st.h * ky
+	draw_glow(s, e, x, y, W, H, kx, ky, A, tg, o)
+	box_set(s.bg, x, y, x + W, y + H, st.rad, argb(bg_color(e, o, tg), A))
+	part_set(s.stripe, x + kx * 2.5, y + ky * 4, x + kx * 4.5, y + H - ky * 4, argb(e.fc, A))
+	part_hide(s.sheen) part_hide(s.portrait) frame_hide(s.pframe) part_hide(s.dbg)
+	shadowed_hide(s.state) label_hide(s.sub)
+
+	-- state / leader marker
+	local tex = (e.leader and o.show_leader) and "psq_diamond" or "psq_circle"
+	part_tex(s.icon, tex)
+	part_set(s.icon, x + kx * 9, y + H * 0.5 - ky * 4, x + kx * 17, y + H * 0.5 + ky * 4, argb(e.sc, A))
+
+	local right = x + W - kx * 8
+	if o.show_dist and e.dist_txt then
+		local dw = kx * 44
+		shadowed_set(s.dist, e.dist_txt, right - dw, y + ky * 1, right, y + H - ky * 5, "s", argb(C_SUB, A), "right", A)
+		right = right - dw - kx * 2
+	else
+		shadowed_hide(s.dist)
+	end
+	if o.show_name then
+		local x1 = x + kx * 22
+		local txt = fitted(s, "chip_name", "s", e.name_txt, max(10, right - x1))
+		shadowed_set(s.name, txt, x1, y + ky * 1, right, y + H - ky * 5, "s", argb(e.dead and C_SUB or C_TEXT, A), "left", A)
+	else
+		shadowed_hide(s.name)
+	end
+	draw_bar(s, x + kx * 9, y + H - ky * 5, x + W - kx * 8, y + H - ky * 3, ps.shown, ps.ghost, e.hpc, A, { hp_ticks = false })
+	return W, H
+end
+
+local function draw_card(s, e, ps, x, y, kx, ky, A, tg, o)
+	local st = STYLE.card
+	local W, H = st.w * kx, st.h * ky
+	draw_glow(s, e, x, y, W, H, kx, ky, A, tg, o)
+	box_set(s.bg, x, y, x + W, y + H, st.rad, argb(bg_color(e, o, tg), A))
+	part_set(s.sheen, x + kx * 2, y + ky * 2, x + W - kx * 2, y + ky * 14, argb({ 255, 255, 255, 14 }, A))
+	part_set(s.stripe, x + kx * 2.5, y + ky * 5, x + kx * 4.5, y + H - ky * 5, argb(e.fc, A))
+	part_hide(s.icon) part_hide(s.dbg)
+
+	local tx = x + kx * 10
+	if o.show_portrait then
+		local ps_ = 34
+		local px1, py1 = x + kx * 9, y + (H - ps_ * ky) * 0.5
+		part_tex(s.portrait, e.icon)
+		part_set(s.portrait, px1, py1, px1 + ps_ * kx, py1 + ps_ * ky, argb(e.dead and { 110, 110, 110, 255 } or C_WHITE, A))
+		local fcol = e.fc
+		if e.low and o.low_alert and not e.dead then
+			fcol = lerp_c(e.fc, C_RED, 0.5 + 0.5 * sin(tg * 0.009))
+		end
+		frame_set(s.pframe, px1, py1, px1 + ps_ * kx, py1 + ps_ * ky, argb(fcol, A * 0.9))
+		tx = px1 + ps_ * kx + kx * 7
+		if e.leader and o.show_leader then
+			part_tex(s.icon, "psq_diamond")
+			part_set(s.icon, px1 + ps_ * kx - kx * 8, py1 - ky * 2, px1 + ps_ * kx + kx * 2, py1 + ky * 8, argb(e.fc, A))
+		end
+	else
+		part_hide(s.portrait) frame_hide(s.pframe)
+	end
+
+	local right = x + W - kx * 8
+	if o.show_dist and e.dist_txt then
+		local dw = kx * 46
+		shadowed_set(s.dist, e.dist_txt, right - dw, y + ky * 3, right, y + ky * 17, "s", argb(C_SUB, A), "right", A)
+		right = right - dw - kx * 2
+	else
+		shadowed_hide(s.dist)
+	end
+	if o.show_name then
+		local txt = fitted(s, "card_name", "m", e.name_txt, max(10, right - tx))
+		shadowed_set(s.name, txt, tx, y + ky * 3, right, y + ky * 17, "m", argb(e.dead and C_SUB or C_TEXT, A), "left", A)
+	else
+		shadowed_hide(s.name)
+	end
+
+	-- second row: weapon (left) and state (right)
+	local row_y1, row_y2 = y + ky * 17, y + ky * 29
+	local rr = x + W - kx * 8
+	if o.show_state then
+		local sw = kx * 62
+		shadowed_set(s.state, e.state_txt, rr - sw, row_y1, rr, row_y2, "s", argb(e.sc, A), "right", A)
+		rr = rr - sw - kx * 2
+	else
+		shadowed_hide(s.state)
+	end
+	if o.show_weapon and e.weapon_txt and not e.dead then
+		local txt = fitted(s, "card_wpn", "s", e.weapon_txt, max(10, rr - tx))
+		label_set(s.sub, txt, tx, row_y1, rr, row_y2, "s", argb(C_SUB, A), "left")
+	else
+		label_hide(s.sub)
+	end
+
+	draw_bar(s, tx, y + H - ky * 12, x + W - kx * 8, y + H - ky * 7, ps.shown, ps.ghost, e.hpc, A, o)
+	return W, H
+end
+
+local function draw_strip(s, e, ps, x, y, kx, ky, A, tg, o)
+	local st = STYLE.strip
+	local W, H = st.w * kx, st.h * ky
+	draw_glow(s, e, x, y, W, H, kx, ky, A, tg, o)
+	box_set(s.bg, x, y, x + W, y + H, st.rad, argb(bg_color(e, o, tg), A))
+	part_hide(s.sheen) part_hide(s.sub) shadowed_hide(s.state)
+
+	local pw, ph = 42 * kx, 42 * ky
+	local px1, py1 = x + (W - pw) * 0.5, y + ky * 5
+	if o.show_portrait then
+		part_tex(s.portrait, e.icon)
+		part_set(s.portrait, px1, py1, px1 + pw, py1 + ph, argb(e.dead and { 110, 110, 110, 255 } or C_WHITE, A))
+		local fcol = e.fc
+		if e.low and o.low_alert and not e.dead then
+			fcol = lerp_c(e.fc, C_RED, 0.5 + 0.5 * sin(tg * 0.009))
+		end
+		frame_set(s.pframe, px1, py1, px1 + pw, py1 + ph, argb(fcol, A * 0.9))
+	else
+		part_hide(s.portrait) frame_hide(s.pframe)
+	end
+
+	-- distance badge (top-right of the portrait)
+	if o.show_dist and e.dist_txt then
+		local bw, bh = 24 * kx, 11 * ky
+		part_set(s.dbg, px1 + pw - bw, py1, px1 + pw, py1 + bh, argb({ 0, 0, 0, 175 }, A))
+		shadowed_set(s.dist, e.dist_txt, px1 + pw - bw, py1, px1 + pw, py1 + bh, "s", argb(C_TEXT, A), "center", A)
+	else
+		part_hide(s.dbg) shadowed_hide(s.dist)
+	end
+
+	-- state dot / leader marker (top-left)
+	local tex = (e.leader and o.show_leader) and "psq_diamond" or "psq_circle"
+	if o.show_state or (e.leader and o.show_leader) then
+		part_tex(s.icon, tex)
+		part_set(s.icon, px1 + kx * 2, py1 + ky * 2, px1 + kx * 10, py1 + ky * 10, argb(e.sc, A))
+	else
+		part_hide(s.icon)
+	end
+	part_hide(s.stripe)
+
+	draw_bar(s, px1, py1 + ph + ky * 3, px1 + pw, py1 + ph + ky * 6, ps.shown, ps.ghost, e.hpc, A, o)
+
+	if o.show_name then
+		local txt = fitted(s, "strip_name", "s", e.name_txt, W - kx * 4)
+		shadowed_set(s.name, txt, x + kx * 2, py1 + ph + ky * 6, x + W - kx * 2, y + H - ky * 1, "s", argb(e.dead and C_SUB or C_TEXT, A), "center", A)
+	else
+		shadowed_hide(s.name)
+	end
+	return W, H
+end
+
+local DRAW = { chip = draw_chip, card = draw_card, strip = draw_strip }
+
+-- ----------------------------------------------------------------------------- window
+class "UIProSquad" (CUIScriptWnd)
+
+function UIProSquad:__init() super()
+	self:SetWndRect(Frect():set(0, 0, 1024, 768))
+	refresh_metrics()
+	self.entries    = {}
+	self.ps         = {}      -- persistent per-companion state (smoothed health, trails, expand timers)
+	self.prev_ids   = {}
+	self.fallen     = {}
+	self.slots      = {}
+	self.o          = {}
+	self.alpha      = 0
+	self.target     = 1
+	self.hud_shown  = true
+	self.last_tg    = time_global()
+	self.event_tg   = self.last_tg
+	self.next_collect = 0
+	for i = 1, 8 do
+		self.slots[i] = new_slot(self)
+	end
+	self:read_cfg()
+end
+
+function UIProSquad:__finalize()
+end
+
+function UIProSquad:read_cfg()
+	local o = self.o
+	o.style         = cfg("style")
+	o.anchor        = cfg("anchor")
+	o.visibility    = cfg("visibility")
+	o.scale         = clamp((cfg("scale") or 100) / 100, 0.5, 2)
+	o.opacity       = clamp((cfg("opacity") or 100) / 100, 0.1, 1)
+	o.x_off         = cfg("x_off") or 0
+	o.y_off         = cfg("y_off") or 0
+	o.show_portrait = cfg("show_portrait")
+	o.show_name     = cfg("show_name")
+	o.show_dist     = cfg("show_dist")
+	o.show_state    = cfg("show_state")
+	o.show_weapon   = cfg("show_weapon")
+	o.show_leader   = cfg("show_leader")
+	o.faction_tint  = cfg("faction_tint")
+	o.hp_scheme     = cfg("hp_scheme")
+	o.hp_ticks      = cfg("hp_ticks")
+	o.smooth        = cfg("smooth")
+	o.danger_glow   = cfg("danger_glow")
+	o.low_alert     = cfg("low_alert")
+	o.show_fallen   = cfg("show_fallen")
+	o.far_dist      = cfg("far_dist")
+	refresh_metrics()
+end
+
+function UIProSquad:get_ps(id, hp, tg)
+	local ps = self.ps[id]
+	if not ps then
+		ps = { shown = hp, ghost = hp, last_hp = hp, hurt_tg = 0, card_until = 0, was_danger = false, last_state = nil }
+		self.ps[id] = ps
+	end
+	return ps
+end
+
+function UIProSquad:collect(tg)
+	self:read_cfg()
+	local o = self.o
+	self.hud_shown = main_hud_shown() and true or false
+
+	local list, seen = {}, {}
+	local ok, clist = pcall(axr_companions.list_actor_squad_by_id)
+	if ok and clist then
+		for i = 1, 8 do
+			local id = clist[i]
+			local se = id and alife_object(id)
+			if se and IsStalker(nil, se:clsid()) and se:alive() then
+				local ps = self.ps[id]
+				local ok2, e = pcall(build_entry, se, ps or { })
+				if ok2 and e then
+					ps = self:get_ps(id, e.hp, tg)
+					if e.hp < ps.last_hp - 0.01 then
+						ps.hurt_tg = tg
+						ps.ghost = max(ps.ghost, ps.last_hp)
+						self.event_tg = tg
+					end
+					ps.last_hp = e.hp
+					if e.danger and not ps.was_danger then self.event_tg = tg end
+					ps.was_danger = e.danger
+					if ps.last_state and ps.last_state ~= e.state then self.event_tg = tg end
+					ps.last_state = e.state
+					if e.dist > o.far_dist then self.event_tg = tg end
+
+					e.low = e.hp < 0.3
+					if e.danger or e.low or (tg - ps.hurt_tg) < 4500 then
+						ps.card_until = tg + 4500
+					end
+					e.expanded = ps.card_until > tg
+
+					local fcc = o.faction_tint and (COMM[e.comm or "def"] or COMM.def) or C_NEUTRAL
+					e.fc = { fcc[1], fcc[2], fcc[3], 255 }
+					e.sc = STATE_COL[e.state] or STATE_COL.follow
+					e.hpc = hp_color(e.hp, o.hp_scheme, e.fc)
+					e.name_txt = e.name or "?"
+					e.dist_txt = string.format("%d%s", floor(e.dist + 0.5), tr("psq_unit_m"))
+					e.state_txt = tr("psq_st_" .. e.state)
+					if e.weapon then
+						e.weapon_txt = e.ammo and (e.weapon .. "  " .. tostring(e.ammo)) or e.weapon
+					end
+					list[#list + 1] = e
+					seen[id] = e
+				end
+			end
+		end
+	end
+
+	-- companions that vanished: dead -> keep a "KIA" chip for a few seconds, dismissed -> forget
+	for id, prev in pairs(self.prev_ids) do
+		if not seen[id] then
+			local se = alife_object(id)
+			if (not se) or (not se:alive()) then
+				if o.show_fallen and not self.fallen[id] then
+					self.fallen[id] = { prev = prev, untl = tg + 8000 }
+					self.event_tg = tg
+				end
+			end
+			self.ps[id] = nil
+		end
+	end
+	for id, f in pairs(self.fallen) do
+		if f.untl < tg or seen[id] then
+			self.fallen[id] = nil
+		elseif #list < 8 then
+			local d = f.prev
+			local e = {
+				id = id, dead = true, name = d.name, icon = d.icon, comm = d.comm, hp = 0, dist = d.dist, leader = false, danger = false,
+				state = "dead", expanded = false, low = false, weapon = nil,
+			}
+			e.fc = C_DEAD
+			e.sc = STATE_COL.dead
+			e.hpc = C_RED
+			e.name_txt = d.name_txt
+			e.dist_txt = nil
+			e.state_txt = tr("psq_st_dead")
+			list[#list + 1] = e
+		end
+	end
+	self.prev_ids = seen
+	self.entries = list
+
+	-- visibility mode
+	local target = 1
+	if o.visibility == "auto" then
+		target = (tg - self.event_tg < 7000) and 1 or 0
+	elseif o.visibility == "combat" then
+		target = 0
+		for i = 1, #list do
+			local e = list[i]
+			if e.danger or e.low or e.dead then target = 1 end
+		end
+	end
+	if not self.hud_shown then target = 0 end
+	self.target = target
+end
+
+function UIProSquad:animate(dt, tg)
+	local o = self.o
+	if self.alpha < self.target then
+		self.alpha = min(self.target, self.alpha + dt / 220)
+	elseif self.alpha > self.target then
+		self.alpha = max(self.target, self.alpha - dt / 450)
+	end
+	for id, ps in pairs(self.ps) do
+		local hp = ps.last_hp
+		if o.smooth then
+			ps.shown = ps.shown + (hp - ps.shown) * min(1, dt / 110)
+			if abs(ps.shown - hp) < 0.002 then ps.shown = hp end
+		else
+			ps.shown = hp
+		end
+		if tg - ps.hurt_tg > 650 then
+			ps.ghost = max(hp, ps.ghost - dt * 0.0006)
+		end
+		if ps.ghost < ps.shown then ps.ghost = ps.shown end
+	end
+end
+
+local DEAD_PS = { shown = 0, ghost = 0 }
+
+function UIProSquad:draw(tg)
+	local o = self.o
+	local list = self.entries
+	local n = #list
+	local A = self.alpha * o.opacity
+	if n == 0 or A < 0.01 then
+		for i = 1, 8 do slot_hide(self.slots[i]) end
+		return
+	end
+
+	local kx, ky = o.scale * RX, o.scale
+	local flow_h = (o.style == "strip")
+
+	-- pass 1: styles + total size
+	local styles, tw, th = {}, 0, 0
+	for i = 1, n do
+		local e = list[i]
+		local sty = o.style
+		if sty == "auto" then
+			sty = (e.expanded and not e.dead) and "card" or "chip"
+		end
+		if e.dead and sty == "card" then sty = "chip" end
+		styles[i] = sty
+		local st = STYLE[sty]
+		if flow_h then
+			tw = tw + st.w * kx + (i > 1 and st.gap * kx or 0)
+			th = max(th, st.h * ky)
+		else
+			tw = max(tw, st.w * kx)
+			th = th + st.h * ky + (i > 1 and st.gap * ky or 0)
+		end
+	end
+
+	-- anchor
+	local a = o.anchor
+	if o.style == "strip" then a = "bottom_center" end
+	local x0, y0
+	if a == "bottom_center" then
+		x0 = (1024 - tw) * 0.5
+		y0 = 768 - 14 * ky - th
+	else
+		if a:sub(1, 5) == "right" then
+			x0 = 1024 - MARGIN * kx - tw
+		else
+			x0 = MARGIN * kx
+		end
+		if a:sub(-3) == "top" then
+			y0 = 56 * ky
+		elseif a:sub(-3) == "mid" then
+			y0 = (768 - th) * 0.5
+		else
+			y0 = 768 - 92 * ky - th
+		end
+	end
+	x0 = x0 + o.x_off * kx
+	y0 = y0 + o.y_off * ky
+
+	-- pass 2: draw
+	local cx, cy = x0, y0
+	for i = 1, 8 do
+		local s = self.slots[i]
+		local e = list[i]
+		if e then
+			local sty = styles[i]
+			local st = STYLE[sty]
+			local ps = self.ps[e.id] or DEAD_PS
+			-- right-anchored vertical lists keep their right edge aligned
+			local px = cx
+			if (not flow_h) and a:sub(1, 5) == "right" then
+				px = x0 + tw - st.w * kx
+			end
+			DRAW[sty](s, e, ps, px, cy, kx, ky, A, tg, o)
+			if flow_h then
+				cx = cx + st.w * kx + st.gap * kx
+			else
+				cy = cy + st.h * ky + st.gap * ky
+			end
+		else
+			slot_hide(s)
+		end
+	end
+end
+
+function UIProSquad:Update(force)
+	CUIScriptWnd.Update(self)
+	local tg = time_global()
+	local dt = clamp(tg - self.last_tg, 0, 120)
+	self.last_tg = tg
+	if force or tg >= self.next_collect then
+		self.next_collect = tg + 350
+		local ok, err = pcall(self.collect, self, tg)
+		if not ok and not self.err_logged then
+			self.err_logged = true
+			printf("[psq_hud] collect error: %s", tostring(err))
+		end
+	end
+	self:animate(dt, tg)
+	local ok, err = pcall(self.draw, self, tg)
+	if not ok and not self.draw_err_logged then
+		self.draw_err_logged = true
+		printf("[psq_hud] draw error: %s", tostring(err))
+	end
+end
+
+-- ----------------------------------------------------------------------------- public API + self-attach (PSQ-BOOTSTRAP v2, no MCM)
+-- The mod does NOT need any edit of axr_companions.script: on the first actor update it swaps the
+-- vanilla axr_companions.HUD (UICompanionList) for UIProSquad. Edit-free, reversible (enabled = false in
+-- configs/plugins/psq_hud.ltx brings the vanilla list back on the next load).
+local ours = nil
+
+function create_hud()
+	psq_config.reload()
+	if not cfg("enabled") then
+		return nil
+	end
+	local h = UIProSquad()
+	ours = h
+	return h
+end
+
+local function swap_hud()
+	local AC = _G.axr_companions
+	if not AC then
+		return true
+	end
+	local cur = AC.HUD
+	if cur == nil then
+		return false -- vanilla list is not created yet, try again
+	end
+	if ours ~= nil and cur == ours then
+		return true
+	end
+	local hud = create_hud()
+	if not hud then
+		printf("[psq_hud] disabled in configs/plugins/psq_hud.ltx -> vanilla companion list kept")
+		return true
+	end
+	pcall(function() get_hud():RemoveDialogToRender(cur) end)
+	AC.HUD = hud
+	get_hud():AddDialogToRender(hud)
+	hud:Update(true)
+	printf("[psq_hud] Pro Squad HUD attached (vanilla UICompanionList replaced)")
+	return true
+end
+
+local attach_tries = 0
+
+local function attach_event()
+	attach_tries = attach_tries + 1
+	local ok, done = pcall(swap_hud)
+	if not ok then
+		printf("[psq_hud] attach error: %s", tostring(done))
+		return true
+	end
+	if done then
+		return true
+	end
+	if attach_tries > 300 then
+		printf("[psq_hud] axr_companions.HUD never appeared (companions module disabled?)")
+		return true
+	end
+	return false
+end
+
+local function actor_on_first_update()
+	attach_tries = 0
+	CreateTimeEvent("psq_hud", "attach", 0.1, attach_event)
+end
+
+local function actor_on_net_destroy()
+	ours = nil
+end
+
+function on_game_start()
+	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+	RegisterScriptCallback("actor_on_net_destroy", actor_on_net_destroy)
+end

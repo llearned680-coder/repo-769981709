@@ -1,0 +1,399 @@
+--New flash grenade script
+--Used TheMrDemonized's code (from Better Smoke Grenades) to make "more realistic" grenades, I hope he won't get angry at me
+--Used bvcx's code (from New Controller Abilities) to make EFT-like grenades, I hope he won't get angry at me
+--Used Malandrinus's code (from 2008) to make dodge mechanic for grenades, I hope he won't get angry at me
+--VodoXleb
+--TODO: Shader based actor blinding
+
+-- OPTIONS --This is Demonized's
+-- Dont set this to 0
+-- Visibility will be reduce by this value each update
+visibility_reduce_coefficient = 0.08
+
+-- Visibility will start to reduce after this amount of updates
+-- Each update is 200ms
+visibility_reduce_tick_threshold = 6
+
+local killed_by = {}
+--Stores the blinded npcs
+blind_npc = {}
+
+local eft_like = false
+local can_dodge = 2
+local dodge_koeff = 0.5
+local actor_blind = false
+local actor_blind_start
+local dodged = false
+local actor_stun_time = 90
+local npc_stun_time = 90
+local gren_position
+local opac = 0
+local flash_hud_enabled = true
+local static_names_t = { "flash"}
+local static_effect = nil
+local opac_reverse = false
+local cust_stat_wind = "mp_tdm_buy"
+local statics_to_play = {}
+local rx, ry, rdp
+local actor_hit_by -- [FIX-H1] was an accidental global that never got reset
+
+function on_option_change()
+		actor_stun_time = flash_grenades_mcm.get_config("actor_stun_time")
+		npc_stun_time = flash_grenades_mcm.get_config("npc_stun_time")
+		can_dodge = flash_grenades_mcm.get_config("can_dodge")
+		dodge_koeff = flash_grenades_mcm.get_config("dodge_mult")
+		eft_like = flash_grenades_mcm.get_config("eft_like")
+end
+
+function actor_on_before_hit( hit, boneId, flags )
+	if not ( hit and hit.type and hit.power and boneId ) then return end
+	
+	actor_hit_by = nil -- [FIX-H1] do not keep the section of a previous hit
+	if hit.weapon_id then
+		local wpn_obj = get_object_by_id(hit.weapon_id)
+		if wpn_obj then -- [FIX-H1] object may already be released -> nil
+			gren_position = wpn_obj:position()
+			actor_hit_by = wpn_obj:section()
+		end
+	end
+	local ply = db.actor
+	if not ( ply and ply:alive() ) then return end
+	if gren_position then
+			rx,ry, rdp = point_projection(gren_position)
+		end
+	if ((actor_hit_by == "grenade_zarya2") or (actor_hit_by == "grenade_m84") or (actor_hit_by == "grenade_m-7290")) and not (actor_blind) then
+	if not (can_dodge == 2) or (rdp > 1.75) then
+			if eft_like then
+				level.add_pp_effector("black_infinite.ppe", 655920, true)
+			else
+				level.add_pp_effector("flasher.ppe", 655920, true)
+			end
+			if (rdp > 1.75) then
+				dodged = false
+			else
+				dodged = true
+			end
+			level.set_pp_effector_factor(655920, 0)
+			actor_blind_start = game.get_game_time()
+			actor_blind = true
+		end
+	end
+end
+
+function npc_on_before_hit(npc, s_hit, bone_id, flags)
+	local npc_id = npc:id()
+    if not (npc_id and IsStalker(npc)) then return end
+	if not killed_by[npc_id] then
+		killed_by[npc_id] = {}
+	end
+	if s_hit.weapon_id then
+		local wpn_obj = get_object_by_id(s_hit.weapon_id)
+		if wpn_obj then
+			killed_by[npc_id].weapon_sec = wpn_obj:section()
+			if (killed_by[npc_id].weapon_sec == "grenade_zarya2") or (killed_by[npc_id].weapon_sec == "grenade_m84") or (killed_by[npc_id].weapon_sec == "grenade_m-7290") then
+
+			--Blinded Animation init
+				blind_npc[npc_id] = {
+					time_blind = game.get_game_time()
+				}
+			end
+		end
+	end
+end
+
+function monster_on_before_hit(monster, s_hit, bone_index)
+    local monster_id = monster:id()
+    if not (monster_id) then return end
+	if not killed_by[monster_id] then
+		killed_by[monster_id] = {}
+	end
+	if s_hit.weapon_id then
+		local wpn_obj = get_object_by_id(s_hit.weapon_id)
+		if wpn_obj then
+			killed_by[monster_id].weapon_sec = wpn_obj:section()
+			if (killed_by[monster_id].weapon_sec == "grenade_zarya2") or (killed_by[monster_id].weapon_sec == "grenade_m84") or (killed_by[monster_id].weapon_sec == "grenade_m-7290") then
+
+			--Blinded Animation init
+				blind_npc[monster_id] = {
+					time_blind = game.get_game_time()
+				}
+			end
+		end
+	end
+end
+
+function actor_on_update()
+	local current_time = game.get_game_time()
+	for k, _ in pairs(blind_npc) do
+		--local current_time = game.get_game_time()
+        	local npc = level.object_by_id(k)
+		if npc then
+			local npc_id = npc:id()
+        	if not (current_time:diffSec(blind_npc[npc_id].time_blind) < npc_stun_time) then	
+				blind_npc[npc_id] = nil
+			end
+		end
+    	end
+	for j, _ in pairs(blind_npc) do
+        	local monster = level.object_by_id(j)
+		--local current_time = game.get_game_time()
+		if monster then
+			local monster_id = monster:id()
+            		if not (current_time:diffSec(blind_npc[monster_id].time_blind) < npc_stun_time) then
+				blind_npc[monster_id] = nil
+	    		end
+		end
+	end
+	if actor_blind then
+		local actor_stun_time2 = actor_stun_time
+		if dodged and (can_dodge ==  1) then
+			actor_stun_time2 = actor_stun_time * dodge_koeff
+		end
+		if not (current_time:diffSec(actor_blind_start) < actor_stun_time2) then
+			level.remove_pp_effector(655920)
+			actor_blind = false
+			dodged = false
+			opac_reverse = true
+			actor_blind_start = 0
+		else
+			level.remove_pp_effector(655920)
+			opac = 180
+			if eft_like then
+				flash_hud_update()
+			end
+			if eft_like then
+				level.add_pp_effector("black_infinite.ppe", 655920, true)
+			else
+				level.add_pp_effector("flasher.ppe", 655920, true)
+			end
+			level.set_pp_effector_factor(655920, 1, 0.1)
+		end
+	end
+	if eft_like then
+		play_static_effect()
+	end
+end
+
+function on_game_start()
+	RegisterScriptCallback("save_state",save_state)
+    RegisterScriptCallback("load_state",load_state)
+	RegisterScriptCallback( "actor_on_before_hit", actor_on_before_hit )
+	RegisterScriptCallback("npc_on_before_hit", npc_on_before_hit)
+	RegisterScriptCallback("monster_on_before_hit", monster_on_before_hit)
+	RegisterScriptCallback("actor_on_update", actor_on_update)
+	RegisterScriptCallback("on_option_change", on_option_change)
+	on_option_change()
+end
+
+-- [FIX-H3] store plain tables instead of CTime userdata
+local function ctime_to_table(ct)
+	if type(ct) ~= "userdata" then return ct end
+	local Y, M, D, h, m, s, ms = 0, 0, 0, 0, 0, 0, 0
+	Y, M, D, h, m, s, ms = ct:get(Y, M, D, h, m, s, ms)
+	return { Y = Y, M = M, D = D, h = h, m = m, s = s, ms = ms }
+end
+
+local function table_to_ctime(t)
+	if type(t) ~= "table" then return t end
+	local ct = game.CTime()
+	ct:set(t.Y, t.M, t.D, t.h, t.m, t.s, t.ms)
+	return ct
+end
+
+function save_state(m_data)
+	local saved_npc = {}
+	for id, data in pairs(blind_npc) do
+		if data and data.time_blind then
+			saved_npc[id] = { time_blind = ctime_to_table(data.time_blind) }
+		end
+	end
+	m_data.blind_npc = saved_npc
+	m_data.actor_blind_start = ctime_to_table(actor_blind_start)
+	m_data.actor_blind = actor_blind
+	m_data.dodged = dodged
+end
+
+function load_state(m_data)
+	blind_npc = {}
+	for id, data in pairs(m_data.blind_npc or {}) do
+		local t = data and table_to_ctime(data.time_blind)
+		if t then
+			blind_npc[id] = { time_blind = t }
+		end
+	end
+
+	local start = table_to_ctime(m_data.actor_blind_start)
+	if type(start) == "userdata" then
+		actor_blind_start = start
+		actor_blind = m_data.actor_blind or false
+		dodged = m_data.dodged or false
+	else
+		-- blind flag without a valid start time would crash diffSec() in actor_on_update
+		actor_blind_start = 0
+		actor_blind = false
+		dodged = false
+	end
+	opac = 0
+	opac_reverse = false
+	static_effect = nil
+end
+
+function IsValidMonster(o)
+    	local c = o:clsid()
+    	return c == clsid.burer
+    	or c == clsid.burer_s
+    	or c == clsid.controller
+    	or c == clsid.controller_s
+    	or c == clsid.chimera
+    	or c == clsid.chimera_s
+	or c == clsid.bloodsucker
+	or c == clsid.bloodsucker_s
+	or c == clsid.boar
+	or c == clsid.boar_s
+	or c == clsid.cat
+	or c == clsid.cat_s
+	or c == clsid.psy_dog
+	or c == clsid.psy_dog_s
+	or c == clsid.flesh
+	or c == clsid.flesh_s
+	or c == clsid.fracture
+	or c == clsid.fracture_s
+	or c == clsid.pseudo_gigant
+	or c == clsid.gigant_s
+	or c == clsid.snork
+	or c == clsid.snork_s
+	or c == clsid.dog_black
+	or c == clsid.pseudodog_s
+	or c == clsid.dog_red
+	or c == clsid.dog_s
+	or c == clsid.zombie
+	or c == clsid.zombie_s
+	or c == clsid.tushkano
+	or c == clsid.tushkano_s
+end
+
+--This is where TheMrDemonized's script is located
+local vis_decrease_ticks = {}
+get_visible_value = visual_memory_manager.get_visible_value
+visual_memory_manager.get_visible_value = function(npc,who,time_delta,time_quant,luminocity,velocity_factor,velocity,distance,object_distance,always_visible_distance)
+    local res = get_visible_value(npc,who,time_delta,time_quant,luminocity,velocity_factor,velocity,distance,object_distance,always_visible_distance)
+    if blind_npc ~= nil
+    and npc
+    and who
+    and (IsStalker(npc) or IsValidMonster(npc))
+    and (who:id() == AC_ID or IsStalker(who) or IsMonster(who))
+    then
+        local blind = false
+	local npc_id = npc:id()
+        if blind_npc[npc_id] ~= nil then
+                blind = true
+                -- Add an update threshold
+                local npc_name = npc:name()
+                local who_name = who:name()
+                vis_decrease_ticks[npc_name] = vis_decrease_ticks[npc_name] or {}
+                vis_decrease_ticks[npc_name][who_name] = (vis_decrease_ticks[npc_name][who_name] or 0) + 1
+                if vis_decrease_ticks[npc_name][who_name] >= visibility_reduce_tick_threshold then
+                    res = -visibility_reduce_coefficient
+                else
+                end
+        end
+        if not blind then
+            vis_decrease_ticks[npc:name()] = vis_decrease_ticks[npc:name()] or {}
+            vis_decrease_ticks[npc:name()][who:name()] = 0
+        end
+    elseif npc and who then
+        vis_decrease_ticks[npc:name()] = vis_decrease_ticks[npc:name()] or {}
+        vis_decrease_ticks[npc:name()][who:name()] = 0
+    end
+    return res
+end
+
+function point_projection(point) --point -> screen projection function not used yet
+    local dev = device()
+    local scr_w = dev.width
+    local scr_h = dev.height
+
+    local fov2 = (dev.fov/2) * (math.pi/180)
+    local scr_dist = 0.5 * scr_h / math.tan(fov2)
+
+    local ppp = vector():sub(point, dev.cam_pos)
+    local dp = dev.cam_dir:dotproduct(ppp)
+
+    local x = 512 + dev.cam_right:dotproduct(ppp) * scr_dist / dp * (1024/scr_w)
+    local y = 384 - dev.cam_top:dotproduct(ppp)   * scr_dist / dp * (768/scr_h)
+    return x, y, dp
+end
+
+--From New Controller Abilities by bvcx
+function flash_hud_update()
+	local hud = get_hud()
+	local cs = hud:GetCustomStatic(cust_stat_wind) 
+	if (cs == nil) then
+		hud:AddCustomStatic(cust_stat_wind, true)
+		local xml = CScriptXmlInit()
+		xml:ParseFile("ui_flash_effect.xml")
+		cs = hud:GetCustomStatic(cust_stat_wind)
+		if not cs then return end -- [FIX-H2] static is not registered in this build
+		local w = cs:wnd()
+
+		if is_empty(statics_to_play) then
+			statics_to_play = dup_table(static_names_t)
+		end
+
+		local cust_stat_num = math.random(1, #statics_to_play)
+		static_effect = xml:InitStatic(statics_to_play[cust_stat_num], w)
+		table.remove(statics_to_play, cust_stat_num)
+		if gren_position then
+			rx,ry, rdp = point_projection(gren_position)
+		end
+		local pos = w:GetWndPos()
+		if pos.x ~= 0 or pos.y ~= 0 then
+			if (rx and ry) then
+				pos.x = rx - (567 / 2)
+				pos.y = ry - (457 / 2)
+			else
+				pos.x = 0
+				pos.y = 0
+			end
+			w:SetWndPos(pos)
+		end
+	end
+	if not static_effect then return end -- [FIX-H2] also removed per-frame printf(rdp)
+	-- rdp is nil right after a save was loaded (grenade position is not saved): just show the flash
+	if (rdp == nil) or (rdp > 1.75) then
+		static_effect:Show(true)
+	else
+		static_effect:Show(false)
+	end
+	static_effect:SetTextureColor(GetARGB(opac, 255, 255, 255))
+
+end
+
+function play_static_effect()
+	if not flash_hud_enabled then return end
+
+	if opac > 180 then
+		opac_reverse = true
+	end
+
+	if opac_reverse then
+		opac = opac - 5
+	end
+	if opac <= 0 then
+		flash_cs_remove()
+		return
+	end
+
+	flash_hud_update()
+
+end
+
+function flash_cs_remove()
+	opac_reverse = false
+	static_effect = nil
+	local hud = get_hud()
+	local cs = hud and hud:GetCustomStatic(cust_stat_wind) 
+	if (cs) then
+		hud:RemoveCustomStatic(cust_stat_wind)
+	end
+end
