@@ -1,0 +1,982 @@
+--[[
+REALITY HUD Classic+
+(renamed from "M_N": every identifier and file now uses "reality_hud")
+11/01/2023
+Anomaly game scripts used as reference: ui_sidhud.script by RavenAscendant
+Anomaly game scripts used as reference: ui_sidhud.script by Bart
+
+REDESIGN "Classic+"  (bottom-right corner of the screen)
+  * white silhouette icons WITHOUT the baked-in bar (textures/ui/reality_hud/reality_hud_*.dds)
+  * 10-segment condition scale, colour depends on the condition
+  * flash + floating delta ("-3.5%") when the item takes damage
+  * wear trend arrow and ETA to breakage
+  * critical alert (blinking red icon, red "!" badge, optional sound)
+  * repair kit hint (wrench + "rem x2") when condition <= 75% and a kit is in the inventory
+  * weapon: jam chance ("jam 4%") and estimated shots left ("~1400 shots")
+
+NOTE: this file intentionally contains only ASCII characters. All Russian texts
+are loaded from configs/text/*/ui_st_reality_hud_hud.xml
+--]]
+
+
+local tg_update = 0
+local tg_update_step = 10 --[ms] lower hud is more snappy, higher it uses less cpu time.
+
+status_hud_x = 20
+status_hud_y = 0
+notify_icon_x = 13
+notify_icon_y = 620
+--[[notify_icon_y = 670--]]
+
+options = {
+disable_hud = false, -- MASTER SWITCH: true = the three indicators (armor / helmet / weapon) are hidden
+armortext = true,
+weaponshow = true,
+weapontext = true,
+weaponbarhide = true,
+helmettext = true,
+-- Classic+ options
+bars = true,        -- 10-segment scale
+delta = true,       -- flash + floating delta
+trend = true,       -- trend arrow
+eta = true,         -- ETA to breakage (armor / helmet)
+repairhint = true,  -- wrench + "rem xN"
+jamchance = true,   -- weapon jam chance
+shotsleft = true,   -- estimated shots left
+critalert = true,   -- blinking red icon + "!" badge
+critsound = true,  -- sound on critical condition
+}
+
+-- ============================================================================
+--  LAYOUT (design units = 1024x768 virtual screen, X is multiplied by kx)
+-- ============================================================================
+local LAY = {
+	margin_r  = 80,    -- gap to the right edge of the screen
+	row_y     = 716,   -- Y of the icon row (the block ends at the bottom edge)
+	col_w     = 74,    -- column width
+	col_gap   = 10,     -- gap between columns
+	col_h     = 62,
+	icon_w    = 20,
+	icon_h    = 20,
+	pct_dx    = 24,    -- percent text offset from the icon
+	bar_y     = 23,
+	segments  = 10,
+	cell_w    = 4.6,
+	cell_h    = 4,
+	cell_gap  = 1.1,
+	line_y    = 29,
+	line_h    = 11,
+	wrench_x  = 52,
+	wrench_y  = 5,
+	wrench_s  = 11,
+	arrow_x   = 60,
+	arrow_y   = 19,
+	arrow_w   = 9,
+	arrow_h   = 10,
+	badge_s   = 10,
+	delta_y   = -13,
+}
+
+-- ============================================================================
+--  CONSTANTS
+-- ============================================================================
+local TH_WHITE   = 0.75  -- >= white
+local TH_YELLOW  = 0.4  -- >= yellow
+local TH_ORANGE  = 0.2  -- >= orange, below = red
+local CRIT       = 0.2  -- critical alert threshold
+local CRIT_PCT   = 20   -- the same threshold in displayed percent
+local COND_EPS   = 0.0000005 -- smaller changes of the condition are float noise
+local REPAIR_MAX = 0.75  -- repair hint threshold
+local FLASH_MS   = 450
+local DELTA_MS   = 1800  -- floating delta lifetime / accumulation window
+local TREND_WINDOW = 120000 -- ms, wear history window for ETA
+local KIT_SCAN_MS  = 1500   -- how often the inventory is scanned for repair kits
+
+local STATE_COL = {
+	{240, 240, 240}, -- 1: >= 75%
+	{240, 214, 96},  -- 2: >= 40%
+	{240, 150, 50},  -- 3: >= 20%
+	{230, 64, 52},   -- 4: < 20%
+}
+local COL_EMPTY  = {72, 72, 72}
+local COL_FLASH  = {255, 120, 40}
+local COL_UP     = {110, 220, 120}
+local COL_DOWN   = {255, 140, 60}
+local COL_REPAIR = {140, 200, 255}
+local COL_ETA    = {255, 170, 80}
+local COL_SHOTS  = {205, 205, 205}
+local COL_JAM    = {255, 110, 90}
+
+-- ============================================================================
+--  HELPERS
+-- ============================================================================
+local floor = math.floor
+
+local function clamp(v, a, b)
+	if v < a then return a elseif v > b then return b end
+	return v
+end
+
+local function lerp(a, b, t)
+	return a + (b - a) * t
+end
+
+local function tr(id, fallback)
+	local ok, s = pcall(game.translate_string, id)
+	if ok and s and s ~= id then return s end
+	return fallback
+end
+
+local function argb(a, c)
+	return GetARGB(a, c[1], c[2], c[3])
+end
+
+-- How the inventory rounds the condition percent:
+--   "ceil"  - vanilla Anomaly (ui_item.script: math.ceil(obj:condition() * 100))
+--   "floor" / "round" - for builds where another addon changed the tooltip
+local COND_ROUND = "ceil"
+
+-- Condition percent EXACTLY as the inventory shows it (weapons, outfits, helmets).
+-- The HUD must use the very same rounding, otherwise it differs by 1%.
+local function cond_pct(c)
+	if COND_ROUND == "floor" then return math.floor(c * 100) end
+	if COND_ROUND == "round" then return math.floor(c * 100 + 0.5) end
+	return math.ceil(c * 100)
+end
+
+local function state_of(c)
+	if c >= TH_WHITE then return 1
+	elseif c >= TH_YELLOW then return 2
+	elseif c >= TH_ORANGE then return 3 end
+	return 4
+end
+
+local function calc_kx()
+	local ok, kx = pcall(function()
+		local d = device()
+		return (1024 * d.height) / (768 * d.width)
+	end)
+	if ok and kx then return clamp(kx, 0.4, 1.5) end
+	return 0.75
+end
+
+local function set_rect(w, x, y, wd, ht)
+	w:SetWndPos(vector2():set(x, y))
+	w:SetWndSize(vector2():set(wd, ht))
+end
+
+local U = nil -- localized units, loaded once
+local function load_units()
+	U = {
+		sec   = tr("reality_hud_u_sec", "s"),
+		min   = tr("reality_hud_u_min", "min"),
+		hr    = tr("reality_hud_u_hr", "h"),
+		shots = tr("reality_hud_u_shots", "shots"),
+		rep   = tr("reality_hud_u_rep", "rep"),
+		jam   = tr("reality_hud_u_jam", "jam"),
+	}
+end
+
+local function fmt_eta(sec)
+	if sec < 60 then
+		return "~" .. math.max(1, floor(sec)) .. U.sec
+	elseif sec < 3600 then
+		return "~" .. floor(sec / 60 + 0.5) .. U.min
+	elseif sec < 36000 then
+		return "~" .. string.format("%.1f", sec / 3600) .. U.hr
+	end
+	return ">10" .. U.hr
+end
+
+-- ----------------------------------------------------------------------------
+--  system ini helpers (no dependency on extended ini functions)
+-- ----------------------------------------------------------------------------
+local sysini = nil
+local function ini()
+	if not sysini then sysini = system_ini() end
+	return sysini
+end
+
+local function ini_float(sec, key, def)
+	local i = ini()
+	if sec and i:line_exist(sec, key) then return i:r_float(sec, key) end
+	return def
+end
+
+local function ini_string(sec, key, def)
+	local i = ini()
+	if sec and i:line_exist(sec, key) then return i:r_string(sec, key) end
+	return def
+end
+
+local function ini_list(sec, key)
+	local i = ini()
+	if not i:line_exist(sec, key) then return nil end
+	local s = i:r_string(sec, key)
+	if not s or s == "" then return nil end
+	local t, n = {}, 0
+	for w in string.gmatch(s, "[^,%s]+") do t[w] = true; n = n + 1 end
+	if n == 0 then return nil end
+	return t
+end
+
+-- ----------------------------------------------------------------------------
+--  weapon parameters (cached per section)
+-- ----------------------------------------------------------------------------
+local wpn_cache = {}
+local function wpn_params(sec)
+	local p = wpn_cache[sec]
+	if p then return p end
+	p = {
+		shot_dec  = ini_float(sec, "condition_shot_dec", 0),
+		start_c   = ini_float(sec, "misfire_start_condition", 0.6),
+		end_c     = ini_float(sec, "misfire_end_condition", 0.1),
+		start_p   = ini_float(sec, "misfire_start_prob", 0),
+		end_p     = ini_float(sec, "misfire_end_prob", 0),
+	}
+	wpn_cache[sec] = p
+	return p
+end
+
+-- same formula as CWeapon::GetConditionMisfireProbability
+local function jam_chance(sec, cond)
+	local p = wpn_params(sec)
+	if cond > p.start_c then return 0 end
+	if cond < p.end_c then return p.end_p end
+	local d = p.start_c - p.end_c
+	if d <= 0 then return p.end_p end
+	return p.start_p + (p.start_c - cond) * (p.end_p - p.start_p) / d
+end
+
+-- ----------------------------------------------------------------------------
+--  repair kits in the inventory
+-- ----------------------------------------------------------------------------
+local function count_kits(item)
+	local sec = item:section()
+	local main = ini_string(sec, "repair_type", sec)
+	local cond = item:condition()
+	local item_id = item:id()
+	local is_w = IsWeapon(item)
+	local is_o = IsOutfit(item) or IsHeadgear(item)
+	local total = 0
+
+	db.actor:iterate_inventory(function(owner, itm)
+		if itm:id() == item_id then return end
+		local ks = itm:section()
+		local i = ini()
+		if not (i:line_exist(ks, "repair_max_condition") and i:line_exist(ks, "repair_add_condition")) then return end
+
+		local ktype = ini_string(ks, "repair_type", "all")
+		local ok_type = (ktype == "weapon" and is_w)
+			or (ktype == "outfit" and is_o)
+			or (ktype == "all" and (is_w or is_o))
+		if not ok_type then return end
+
+		local only = ini_list(ks, "repair_only")
+		if only and not only[main] then return end
+		local refuse = ini_list(ks, "repair_refuse")
+		if refuse and refuse[main] then return end
+
+		local rmin = ini_float(ks, "repair_min_condition", 0)
+		local rmax = ini_float(ks, "repair_max_condition", 1)
+		if cond < rmin or cond > rmax then return end
+
+		local uses = 1
+		if itm.get_remaining_uses then
+			local u = itm:get_remaining_uses()
+			if u and u > 0 then uses = u end
+		end
+		total = total + uses
+	end, db.actor)
+
+	return total
+end
+
+-- ----------------------------------------------------------------------------
+--  critical sound
+-- ----------------------------------------------------------------------------
+local alert_snd = nil
+local function play_alert()
+	pcall(function()
+		if not alert_snd then alert_snd = sound_object("detectors\\contact_1") end
+		if alert_snd:playing() then return end
+		alert_snd:play(db.actor, 0, sound_object.s2d)
+	end)
+end
+
+
+-- ============================================================================
+--  SLOT = one column: icon + percent + segments + arrow + wrench + text lines
+-- ============================================================================
+local function new_slot(xml, parent, kind, icon_node, col, kx, x0)
+	local L = LAY
+	local s = { kind = kind, shown = false, n_lines = 3 }
+
+	s.wnd = xml:InitStatic("reality_hud:slot", parent)
+	set_rect(s.wnd, x0 + (col - 1) * (L.col_w + L.col_gap) * kx, L.row_y, L.col_w * kx, L.col_h)
+
+	s.icon = xml:InitStatic("reality_hud:" .. icon_node, s.wnd)
+	set_rect(s.icon, 0, 0, L.icon_w * kx, L.icon_h)
+
+	s.pct = xml:InitStatic("reality_hud:pct", s.wnd)
+	set_rect(s.pct, L.pct_dx * kx, 3, 34 * kx, 14)
+
+	s.cells = {}
+	for i = 1, L.segments do
+		local c = xml:InitStatic("reality_hud:cell", s.wnd)
+		set_rect(c, (i - 1) * (L.cell_w + L.cell_gap) * kx, L.bar_y, L.cell_w * kx, L.cell_h)
+		s.cells[i] = c
+	end
+
+	s.wrench = xml:InitStatic("reality_hud:wrench", s.wnd)
+	set_rect(s.wrench, L.wrench_x * kx, L.wrench_y, L.wrench_s * kx, L.wrench_s)
+	s.wrench:Show(false)
+
+	s.arrow_up = xml:InitStatic("reality_hud:arrow_up", s.wnd)
+	set_rect(s.arrow_up, L.arrow_x * kx, L.arrow_y, L.arrow_w * kx, L.arrow_h)
+	s.arrow_up:Show(false)
+	s.arrow_dn = xml:InitStatic("reality_hud:arrow_dn", s.wnd)
+	set_rect(s.arrow_dn, L.arrow_x * kx, L.arrow_y, L.arrow_w * kx, L.arrow_h)
+	s.arrow_dn:Show(false)
+
+	s.badge = xml:InitStatic("reality_hud:badge", s.wnd)
+	set_rect(s.badge, (L.icon_w - 4) * kx, -4, L.badge_s * kx, L.badge_s)
+	s.badge:Show(false)
+
+	s.delta = xml:InitStatic("reality_hud:delta", s.wnd)
+	set_rect(s.delta, 0, L.delta_y, L.col_w * kx, 12)
+	s.delta:Show(false)
+
+	s.lines = {}
+	s.line_txt = {}
+	s.line_col = {}
+	for i = 1, s.n_lines do
+		local t = xml:InitStatic("reality_hud:line", s.wnd)
+		set_rect(t, 0, L.line_y + (i - 1) * L.line_h, L.col_w * kx, L.line_h)
+		t:Show(false)
+		s.lines[i] = t
+	end
+
+	s.wnd:Show(false)
+	return s
+end
+
+local function slot_reset(s, obj, cond, tg)
+	s.id = obj:id()
+	s.cond = cond
+	s.hist = {}
+	s.shot_hist = {}
+	s.flash_t = -100000
+	s.delta_acc = 0
+	s.delta_base = cond
+	s.delta_t = -100000
+	s.last_drop = -100000
+	s.last_rise = -100000
+	s.crit = cond_pct(cond) <= CRIT_PCT
+	s.sound_armed = cond_pct(cond) > CRIT_PCT
+	s.k_pct, s.k_fill, s.k_state, s.k_icol = nil, nil, nil, nil
+	s.k_bars, s.k_delta_txt, s.k_delta_a = nil, nil, nil
+	s.kits, s.kits_t = 0, -100000
+	s.line_txt = {}
+	s.line_col = {}
+end
+
+local function slot_hide(s)
+	if s.shown then
+		s.wnd:Show(false)
+		s.shown = false
+	end
+	s.id = nil
+end
+
+local function set_line(s, i, text, col)
+	local w = s.lines[i]
+	if not text then
+		if s.line_txt[i] ~= false then
+			w:Show(false)
+			s.line_txt[i] = false
+		end
+		return
+	end
+	if s.line_txt[i] ~= text then
+		w:TextControl():SetText(text)
+		s.line_txt[i] = text
+		w:Show(true)
+	end
+	if s.line_col[i] ~= col then
+		w:TextControl():SetTextColor(argb(255, col))
+		s.line_col[i] = col
+	end
+end
+
+-- real wear per shot = median of the last observed drops (it already contains ammo impair,
+-- game difficulty, silencer and upgrades); the ini value is only the fallback
+local function weapon_wear_per_shot(s, fallback)
+	local sh = s.shot_hist
+	local n = sh and #sh or 0
+	if n < 3 then return fallback end
+	local t = {}
+	for i = 1, n do t[i] = sh[i] end
+	table.sort(t)
+	return t[floor((n + 1) / 2)]
+end
+
+local function slot_update(s, obj, tg, show_text)
+	local cond = obj:condition()
+	if s.id ~= obj:id() then
+		slot_reset(s, obj, cond, tg)
+	end
+	if not s.shown then
+		s.wnd:Show(true)
+		s.shown = true
+	end
+
+	-- ---------------------------------------------------------------- change
+	local d = cond - s.cond
+	if d < -COND_EPS then
+		-- a new window starts after a pause or after a change of direction
+		if s.delta_acc > 0 or (tg - s.delta_t) > DELTA_MS then s.delta_base = s.cond end
+		s.delta_t = tg
+		s.flash_t = tg
+		s.last_drop = tg
+		s.hist[#s.hist + 1] = { tg, -d }
+		if s.kind == "weapon" then
+			local sh = s.shot_hist
+			sh[#sh + 1] = -d
+			if #sh > 7 then table.remove(sh, 1) end
+		end
+		-- delta = "current - value at the start of the window": no dead zone, nothing is lost,
+		-- the shown shots always add up to the real change of the total
+		s.delta_acc = cond - s.delta_base
+	elseif d > COND_EPS then
+		if s.delta_acc < 0 or (tg - s.delta_t) > DELTA_MS then s.delta_base = s.cond end
+		s.delta_t = tg
+		s.last_rise = tg
+		s.hist = {}
+		s.delta_acc = cond - s.delta_base
+	end
+	s.cond = cond
+
+	-- prune wear history
+	while s.hist[1] and (tg - s.hist[1][1]) > TREND_WINDOW do
+		table.remove(s.hist, 1)
+	end
+
+	local pct = cond_pct(cond) -- the same number as in the inventory
+	local st = state_of(pct / 100)
+	local base = STATE_COL[st]
+
+	-- ----------------------------------------------------- critical handling
+	local is_crit = pct <= CRIT_PCT
+	if is_crit and not s.crit then
+		s.crit = true
+		if options.critalert and options.critsound and s.sound_armed then
+			play_alert()
+			s.sound_armed = false
+		end
+	elseif pct > CRIT_PCT + 5 then
+		s.crit = false
+		s.sound_armed = true
+	end
+	local blink = options.critalert and is_crit
+
+	-- ----------------------------------------------------------------- icon
+	local ia = 255
+	local ic = base
+	if blink then
+		ic = STATE_COL[4]
+		ia = floor(lerp(110, 255, (math.sin(tg / 170) + 1) * 0.5))
+	elseif options.delta and (tg - s.flash_t) < FLASH_MS then
+		local t = (tg - s.flash_t) / FLASH_MS
+		ic = { lerp(COL_FLASH[1], base[1], t), lerp(COL_FLASH[2], base[2], t), lerp(COL_FLASH[3], base[3], t) }
+	elseif options.delta and (tg - s.last_rise) < FLASH_MS then
+		local t = (tg - s.last_rise) / FLASH_MS
+		ic = { lerp(COL_UP[1], base[1], t), lerp(COL_UP[2], base[2], t), lerp(COL_UP[3], base[3], t) }
+	end
+	local icol = GetARGB(ia, floor(ic[1]), floor(ic[2]), floor(ic[3]))
+	if s.k_icol ~= icol then
+		s.icon:SetTextureColor(icol)
+		s.k_icol = icol
+	end
+
+	-- badge "!"
+	if blink then
+		s.badge:Show(true)
+		local ba = floor(lerp(120, 255, (math.sin(tg / 170) + 1) * 0.5))
+		s.badge:SetTextureColor(GetARGB(ba, 230, 40, 40))
+	else
+		s.badge:Show(false)
+	end
+
+	-- -------------------------------------------------------------- percent
+	local ptxt = ""
+	if show_text and pct > 0 then ptxt = pct .. "%" end
+	if s.k_pct ~= ptxt then
+		s.pct:TextControl():SetText(ptxt)
+		s.k_pct = ptxt
+	end
+	if s.k_state ~= st then
+		s.pct:TextControl():SetTextColor(argb(255, base))
+		s.k_state = st
+	end
+
+	-- ------------------------------------------------------------- segments
+	-- the same as the equipped-slot bar in the inventory: iCeil(cond * 10)
+	-- (the tiny tolerance emulates the float32 math of the engine)
+	local fill = math.ceil(cond * LAY.segments - 0.00001)
+	fill = clamp(fill, 0, LAY.segments)
+	local bars_on = options.bars
+	local key = fill * 10 + st
+	if s.k_bars ~= bars_on or s.k_fill ~= key then
+		for i = 1, LAY.segments do
+			local c = s.cells[i]
+			if bars_on then
+				c:Show(true)
+				if i <= fill then
+					c:SetTextureColor(argb(255, base))
+				else
+					c:SetTextureColor(argb(150, COL_EMPTY))
+				end
+			else
+				c:Show(false)
+			end
+		end
+		s.k_bars = bars_on
+		s.k_fill = key
+	end
+
+	-- ----------------------------------------------------- floating delta
+	local age = tg - s.delta_t
+	if options.delta and age < DELTA_MS and math.abs(s.delta_acc) * 100 >= 0.00501 then
+		local txt = string.format("%+.2f%%", s.delta_acc * 100)
+		if s.k_delta_txt ~= txt then
+			s.delta:TextControl():SetText(txt)
+			s.k_delta_txt = txt
+			s.k_delta_a = nil
+		end
+		local a = 255
+		if age > DELTA_MS - 600 then a = floor(255 * (DELTA_MS - age) / 600) end
+		a = clamp(a, 0, 255)
+		local pos_key = a * 1000 + (s.delta_acc > 0 and 1 or 0)
+		local dy = LAY.delta_y - 9 * clamp(age / DELTA_MS, 0, 1)
+		s.delta:SetWndPos(vector2():set(0, dy))
+		if s.k_delta_a ~= pos_key then
+			local col = s.delta_acc > 0 and COL_UP or COL_DOWN
+			s.delta:TextControl():SetTextColor(GetARGB(a, col[1], col[2], col[3]))
+			s.k_delta_a = pos_key
+		end
+		s.delta:Show(true)
+	else
+		s.delta:Show(false)
+		s.k_delta_txt = nil
+	end
+
+	-- --------------------------------------------------------------- trend
+	local rate = 0 -- condition units per second
+	if #s.hist > 0 then
+		local sum = 0
+		for i = 1, #s.hist do sum = sum + s.hist[i][2] end
+		local span = clamp((tg - s.hist[1][1]) / 1000, 30, TREND_WINDOW / 1000)
+		rate = sum / span
+	end
+	local show_dn = options.trend and (tg - s.last_drop) < 20000
+	local show_up = options.trend and not show_dn and (tg - s.last_rise) < 8000
+	s.arrow_dn:Show(show_dn)
+	s.arrow_up:Show(show_up)
+	if show_dn then s.arrow_dn:SetTextureColor(argb(255, COL_DOWN)) end
+	if show_up then s.arrow_up:SetTextureColor(argb(255, COL_UP)) end
+
+	-- ---------------------------------------------------------- repair kits
+	local kits = 0
+	if options.repairhint and cond <= REPAIR_MAX and cond > 0 then
+		if (tg - s.kits_t) > KIT_SCAN_MS then
+			local ok, n = pcall(count_kits, obj)
+			s.kits = ok and n or 0
+			s.kits_t = tg
+		end
+		kits = s.kits
+	end
+	s.wrench:Show(kits > 0)
+	if kits > 0 then s.wrench:SetTextureColor(argb(255, COL_REPAIR)) end
+
+	-- ------------------------------------------------------------ text lines
+	local l_rep, l_eta, l_shots, l_jam = nil, nil, nil, nil
+	if kits > 0 then l_rep = U.rep .. " x" .. kits end
+
+	if s.kind == "weapon" then
+		local sec = obj:section()
+		if options.shotsleft then
+			local p = wpn_params(sec)
+			local per_shot = weapon_wear_per_shot(s, p.shot_dec)
+			if per_shot > 0 and cond > 0 then
+				l_shots = "~" .. floor(cond / per_shot) .. U.shots
+			end
+		end
+		if options.jamchance then
+			local j = jam_chance(sec, cond) * 100
+			if j >= 0.5 then
+				l_jam = U.jam .. " " .. floor(j + 0.5) .. "%"
+			elseif j > 0.05 then
+				l_jam = U.jam .. " <1%"
+			end
+		end
+		set_line(s, 1, l_shots, COL_SHOTS)
+		set_line(s, 2, l_jam, COL_JAM)
+		set_line(s, 3, l_rep, COL_REPAIR)
+	else
+		if options.eta and rate > 0 and cond > 0 then
+			l_eta = fmt_eta(cond / rate)
+		end
+		set_line(s, 1, l_rep, COL_REPAIR)
+		set_line(s, 2, l_eta, COL_ETA)
+		set_line(s, 3, nil, COL_ETA)
+	end
+end
+
+
+function chargement_parametres()
+	local option_section = ui_mcm and "mcm" or "options"
+	local path = ui_mcm and "reality_hud/" or "video/hud/"
+
+	local function rv(key)
+		options[key] = axr_main.config:r_value(option_section, path .. key, 1, options[key])
+	end
+
+	rv("disable_hud")
+
+	rv("weaponshow")
+
+	--armor condition bar option(s)
+	rv("armortext")
+
+	--helmet condition bar option(s)
+	rv("helmettext")
+
+	--weapon condition bar options
+	rv("weapontext")
+	rv("weaponbarhide")
+
+	-- Classic+ options
+	rv("bars")
+	rv("delta")
+	rv("trend")
+	rv("eta")
+	rv("repairhint")
+	rv("jamchance")
+	rv("shotsleft")
+	rv("critalert")
+	rv("critsound")
+
+	if HUD ~= nil then
+		HUD:Rafraichir(true)
+	end
+
+end
+
+-- REALITY HUD Classic+
+
+HUD = nil
+function hud_on()
+	RegisterScriptCallback("actor_on_net_destroy",actor_on_net_destroy)
+	RegisterScriptCallback("on_console_execute",on_console_execute)
+	RegisterScriptCallback("GUI_on_show",hud_refresh)
+	RegisterScriptCallback("GUI_on_hide",hud_refresh)
+			
+	if HUD == nil then
+		HUD = UIRealityHud()
+		get_hud():AddDialogToRender(HUD)
+	end
+	HUD:Update(true)
+end
+
+function hud_off()
+	if HUD ~= nil then
+		get_hud():RemoveDialogToRender(HUD)
+		HUD = nil
+	end
+	
+	UnregisterScriptCallback("actor_on_net_destroy",actor_on_net_destroy)
+	UnregisterScriptCallback("on_console_execute",on_console_execute)
+	UnregisterScriptCallback("GUI_on_show",hud_refresh)
+	UnregisterScriptCallback("GUI_on_hide",hud_refresh)
+
+end
+
+function hud_refresh()
+	if HUD ~= nil then
+		HUD:Update(true)
+	end
+end
+
+function actor_on_net_destroy()
+	if HUD ~= nil then
+		get_hud():RemoveDialogToRender(HUD)
+		HUD = nil
+	end
+end
+
+function on_console_execute(name)
+	if name == "hud_draw" and HUD then
+		HUD:Update(true)
+	end
+end
+
+---
+class "UIRealityHud" (CUIScriptWnd)
+
+function UIRealityHud:__init() super()
+
+	self.ratio  = utils_xml.screen_ratio()
+	self._tmr   = time_global()
+	self.index  = 0
+	self.W      = 440
+	self.offset = 10
+
+
+	self:InitControls()
+end
+
+function UIRealityHud:__finalize()
+end
+
+function UIRealityHud:InitControls()
+	local xml  = CScriptXmlInit()
+	xml:ParseFile("ui_reality_hud_component.xml")
+
+	if not U then load_units() end
+
+	self.dialog = xml:InitStatic("reality_hud", self)
+	self.dialog:Show(false)
+
+	local kx = calc_kx()
+	local total_w = 3 * LAY.col_w + 2 * LAY.col_gap
+	local x0 = 1024 - (LAY.margin_r + total_w) * kx
+
+	-- armor, helmet and weapon condition slots (left to right)
+	self.armor  = new_slot(xml, self.dialog, "armor",  "icon_suit",   1, kx, x0)
+	self.helmet = new_slot(xml, self.dialog, "helmet", "icon_helmet", 2, kx, x0)
+	self.weapon = new_slot(xml, self.dialog, "weapon", "icon_weapon", 3, kx, x0)
+
+	self:Rafraichir()
+
+end
+
+
+function UIRealityHud:Clear()
+	self.dialog:Show(false)
+end
+
+
+-- hides the whole block: armor + helmet + weapon indicators (used by the disable_hud option)
+function UIRealityHud:HideAll()
+	if self.armor  then slot_hide(self.armor)  end
+	if self.helmet then slot_hide(self.helmet) end
+	if self.weapon then slot_hide(self.weapon) end
+	if self.dialog then self.dialog:Show(false) end
+end
+
+function UIRealityHud:Rafraichir()
+	if options.disable_hud then
+		self:HideAll()
+		self.hidden_by_option = true
+		return
+	end
+	-- force a redraw of the cached widgets
+	for _, s in ipairs({ self.armor, self.helmet, self.weapon }) do
+		if s then
+			s.id = nil
+		end
+	end
+	if not options.weaponshow and self.weapon then
+		slot_hide(self.weapon)
+	end
+end
+
+
+function UIRealityHud:Update(bourrin)
+	CUIScriptWnd.Update(self)
+
+	local tg = time_global()
+	if bourrin then
+		self._tmr = tg - 1
+	end
+	if self._tmr >= tg then
+		return
+	else
+		self._tmr = tg + tg_update_step
+	end
+	-- master switch: nothing is drawn and nothing is computed while the option is on
+	if options.disable_hud then
+		if not self.hidden_by_option then
+			self:HideAll()
+			self.hidden_by_option = true
+		end
+		return
+	end
+	self.hidden_by_option = false
+
+	local wpn = db.actor:active_item()
+
+	if (not main_hud_shown()) or ActorMenu.get_pda_menu():IsShown() or zoomed or (not db.actor:is_entity_alive()) or (db.actor.health<0.01) then
+		self.dialog:Show(false)
+		return
+	end
+
+	--Update the armor slot
+	local outfit = db.actor:item_in_slot(7)
+	if outfit then
+		slot_update(self.armor, outfit, tg, options.armortext)
+	else
+		slot_hide(self.armor)
+	end
+
+	--Update the helmet slot
+	local helmet = db.actor:item_in_slot(12)
+	if helmet then
+		slot_update(self.helmet, helmet, tg, options.helmettext)
+	else
+		slot_hide(self.helmet)
+	end
+
+	--Update the weapon slot
+	if options.weaponshow and wpn and IsWeapon(wpn) then
+		slot_update(self.weapon, wpn, tg, options.weapontext)
+	elseif options.weaponbarhide or not options.weaponshow then
+		slot_hide(self.weapon)
+	end
+
+	self.dialog:Show(true)
+
+end
+
+
+--	Callbacks
+
+local function actor_on_first_update()
+	hud_on()
+end
+
+local function actor_on_update()
+	local tg = time_global()
+	if tg < tg_update then
+		return
+	end
+	
+	tg_update = tg + tg_update_step
+	
+	local pos = actor_status.HUD and actor_status.HUD:GetWndPos()
+	if pos and  pos.x ~= status_hud_x then
+		pos.x = status_hud_x
+		pos.y = status_hud_y
+		actor_status.HUD:SetWndPos(pos)
+	end
+	
+	if HUD then 
+		HUD:Update(false) 
+	end
+end
+
+function hud_clear()
+	if HUD then 	
+		HUD:Clear()
+	end
+end
+
+function inject_options_UI()
+	if ui_mcm then return end
+	if (#ui_options.options == 0) then ui_options.init_opt_base() end
+
+	local id_1 = 0
+	local id_2 = 0
+	for i=1, #ui_options.options do
+		if ui_options.options[i].id == "video" then id_1 = i end
+	end
+	for i=1, #ui_options.options[id_1].gr do
+		if (ui_options.options[id_1].gr[i].id == "hud") then id_2 = i end
+	end
+	inject_options_to_table(ui_options.options[id_1].gr[id_2].gr)
+end
+
+function on_mcm_load()
+	local t = {}
+	inject_options_to_table(t)
+	local sh_options = { id = "reality_hud"      	,sh=true 	 ,gr=t}
+	return sh_options
+end
+
+-- MCM banner geometry (RHUD_BANNER_FIX)
+-- Source art (reality_hud_banner.dds) is 1024x256 => 4.00:1.
+-- Width is the usable width of the MCM option column: the "line" elements start at x=10
+-- and the visible scroll area ends at ~508 UI units, so 496 keeps the banner flush with
+-- the separators and never lets it be clipped by the scroll bar.
+-- Height is derived from the real screen aspect: the UI is laid out in 1024x768 units and
+-- stretched over the whole screen, so on 16:9 one unit is wider than it is tall.
+-- calc_kx() = (1024*H)/(768*W)  ->  1.0 on 4:3, 0.75 on 16:9, 0.5625 on 21:9.
+local BANNER_ART_W, BANNER_ART_H = 1024, 256
+local BANNER_W = 496
+
+local function get_banner_size()
+	local kx = calc_kx()
+	local h = math.floor((BANNER_W * BANNER_ART_H) / (BANNER_ART_W * kx) + 0.5)
+	return {BANNER_W, h}
+end
+
+function inject_options_to_table(t)
+	if ui_mcm then
+		-- banner at the top of the MCM tab. link = texture id from configs/ui/textures_descr/ui_reality_hud_icons.xml
+		-- "image" (not "slide"): no border lines drawn across the picture, x=10 like the separators, stretch=true fills the box
+		table.insert(t, {id = "banner", type = "image", link = "ui_reality_hud_banner", size = get_banner_size(), stretch = true})
+	else
+		table.insert(t, {id = "banner", type = "slide", link = "ui_options_slider_player", size = {512,50}, text = "ui_mm_video_hud_banner"})
+	end
+	table.insert(t, {id = "line", type = "line"})
+	table.insert(t, {id = "disable_hud", type = "check", val = 1, def = options.disable_hud, })
+	table.insert(t, {id = "line", type = "line"})
+	table.insert(t, {id = "armortext", type = "check", val = 1, def = options.armortext,})
+	table.insert(t, {id = "line", type = "line"})
+	table.insert(t, {id = "helmettext", type = "check", val = 1, def = options.helmettext,})
+	table.insert(t, {id = "line", type = "line"})
+	table.insert(t, {id = "weaponshow", type = "check", val = 1, def = options.weaponshow, })
+	table.insert(t, {id = "weapontext", type = "check", val = 1, def = options.weapontext, })
+	table.insert(t, {id = "weaponbarhide", type = "check", val = 1, def = options.weaponbarhide, })
+	table.insert(t, {id = "line", type = "line"})
+	table.insert(t, {id = "bars", type = "check", val = 1, def = options.bars, })
+	table.insert(t, {id = "delta", type = "check", val = 1, def = options.delta, })
+	table.insert(t, {id = "trend", type = "check", val = 1, def = options.trend, })
+	table.insert(t, {id = "eta", type = "check", val = 1, def = options.eta, })
+	table.insert(t, {id = "repairhint", type = "check", val = 1, def = options.repairhint, })
+	table.insert(t, {id = "jamchance", type = "check", val = 1, def = options.jamchance, })
+	table.insert(t, {id = "shotsleft", type = "check", val = 1, def = options.shotsleft, })
+	table.insert(t, {id = "critalert", type = "check", val = 1, def = options.critalert, })
+	table.insert(t, {id = "critsound", type = "check", val = 1, def = options.critsound, })
+	table.insert(t, {id = "line", type = "line"})
+end	
+
+function on_game_start()
+	inject_options_UI()
+	chargement_parametres()
+	RegisterScriptCallback("actor_on_first_update",actor_on_first_update)
+	RegisterScriptCallback("actor_on_update",actor_on_update)
+	RegisterScriptCallback("actor_on_before_death",hud_clear)
+	RegisterScriptCallback("on_option_change", chargement_parametres)
+end
+
+
+local monkey = actor_menu.set_notification
+
+local function monkey_notify(typ, texture, tm, snd)
+	monkey(typ, texture, tm, snd)
+	local hud = get_hud()
+	if(hud) then
+		local cs = hud:GetCustomStatic("notify_icon")
+		if cs then
+			local pos = cs:wnd():GetWndPos()
+			pos.x = notify_icon_x
+			pos.y = notify_icon_y
+			cs:wnd():SetWndPos(pos)
+		end
+	end
+end
+actor_menu.set_notification	= monkey_notify
+
+

@@ -1,0 +1,1227 @@
+-- ======================================================================
+-- VAsgen's Cozy Spots: Poppy Field
+--   1) зона-костёр у макового поля (разжигается спичками, как в баре);
+--   2) ванильная пара юго-западного перехода на Свалку убирается;
+--   3) возврат со Свалки выводит игрока в трубу;
+--   4) перенос наших переходов без окна подтверждения.
+--
+-- Сами переходы объявлены в items_extra_level_transitions_vasgen_poppy.ltx
+-- (каркас мода 159): он делает затемнение, метку на карте и перенос.
+--
+-- Почему именно удаление пары. level_changer создаётся движком на всю карту
+-- при загрузке уровня и не зависит от онлайн/офлайн-переключений alife —
+-- set_switch_online на него не действует, проверено. Перенос тоже не годится:
+-- у него большая коробка срабатывания и он ловит игрока за десяток метров.
+-- А если убрать только changer, остаётся рестриктор: затемнение без перехода
+-- и метка на карте (так вышло на КПП). Поэтому убираем оба объекта, и оба —
+-- через офлайн: release онлайнового объекта роняет игру.
+--
+-- ВАЖНО: printf в Anomaly подставляет только %s — все сообщения собираем
+-- string.format, иначе вызов падает и валит весь колбэк.
+-- ======================================================================
+
+-- Лог выключен: printf в этом файле молчит, пока LOG = false. Аварийные строки
+-- (начинаются с «!» или содержат «!!!») проходят всегда.
+local LOG = false
+local _printf = printf
+local function printf(fmt, ...)
+    if LOG or (type(fmt) == "string" and (string.sub(fmt, 1, 1) == "!" or string.find(fmt, "!!!", 1, true))) then
+        _printf(fmt, ...)
+    end
+end
+
+
+local LEVEL = "l01_escape"
+
+-- Земля под костровищем лежит на 6.515 (замер по level.cform), верх дровяной
+-- кучи — около 6.83. Зону ставим по образцу костра из Страшных сказок: земля
+-- плюс 0.35, то есть чуть выше дров. Ниже нельзя: пламя уходит внутрь кучи, а
+-- рейкаст видимости точки DotMarks утыкается в дрова и точки не видно.
+local GROUND    = 6.515
+local CAMPFIRE = {
+    section = "poppy_campfire",
+    pos     = vector():set(-113.6509, GROUND + 0.35, 523.0530),
+    radius  = 0.5,
+}
+
+-- Точка отдыха. Механика ванильная: bind_campfire держит таблицу
+-- db.campfire_table_by_smart_names, а схема xr_campfire_point (point job
+-- смарт-террейна) отправляет НПС к одному из костров своего смарта и сажает
+-- рядом. Приписанные к смарту костры НПС ещё и разжигают сами.
+-- Своего смарта у поля нет, поэтому приписываем к двум ближайшим: 5_4 у дороги
+-- (167 м) и 5_2 у северного блокпоста (195 м). Костров у них по два-три, так
+-- что наш выбирается не всегда — как раз «иногда заходят».
+-- Выключатель приписки к чужим смартам.
+--
+-- Оба смарта далеко: 5_4 в 167 м, 5_2 в 195 м, при ванильной норме около 20.
+-- Пока стоит false, к костру ходят только гости из spawn_guests (ключ
+-- GUEST_KEY), а НПС этих двух смартов костёр не видят.
+--
+-- Ставить true имеет смысл после проверки: часть странностей у костра шла от
+-- пустой таблицы приписки при загрузке, и это уже исправлено отдельно.
+-- Если после проверки НПС из 5_4 и 5_2 ведут себя нормально -- можно вернуть.
+local USE_REST_SMARTS = false
+local REST_SMARTS = { "esc_smart_terrain_5_4", "esc_smart_terrain_5_2" }
+if not USE_REST_SMARTS then REST_SMARTS = {} end
+
+-- ======================================================================
+-- Гости у костра
+-- ======================================================================
+-- Каждый заход на Кордон (включая новую игру) с шансом GUEST_CHANCE спавним
+-- 1..GUEST_MAX сталкеров прямо у костра. Канал — sim:create из SFT
+-- Optimization, но БЕЗ сквада: в игре сквады появляются не сразу или не
+-- появляются совсем (похоже на лимит сквадов у симуляции), а одиночки встают
+-- всегда. В SFT одиночки не выживали только потому, что там они были фракции
+-- greh, а её казнит «No Exos in the South»; наши гости — обычные сталкеры.
+--
+-- Сидение делает штатная схема campfire_point из custom_data гостя. Она ищет
+-- костёр в db.campfire_table_by_smart_names[smart], поэтому наш костёр лежит
+-- там ещё и под своим ключом GUEST_KEY: в этой записи он один, и гость идёт
+-- именно к нему, а не к костру смарта за 167 м.
+-- Шанс на заход. Симуляция сама к костру почти не приводит: за все проверки
+-- пришёл один ренегат, поэтому подсадка снова включена. Розыгрыш идёт
+-- при каждом заходе на Кордон и потом периодически, когда игрок отошёл
+-- от костра; если гости уже сидят -- их не трогают. 100 -- всегда.
+local GUEST_CHANCE = 20
+local GUEST_MAX    = 4
+-- У костра сидит компания ОДНОЙ группировки: сталкеры, экологи, Свобода или
+-- Чистое небо. Мешать их нельзя: отношения между этими четырьмя нейтральные,
+-- но случайный набор флагов у одного костра выглядит нелепо, а стоит одному
+-- отношению просесть — и компания перестреляется. Вес — как часто группировка
+-- попадается: сталкеры на Кордоне дома, остальные тут в гостях.
+local GUEST_FACTIONS = {
+    { name = "сталкеры",    w = 6,
+      secs = { "poppy_guest_1", "poppy_guest_2", "poppy_guest_3" } },
+    { name = "экологи",     w = 2,
+      secs = { "poppy_guest_eco_1", "poppy_guest_eco_2", "poppy_guest_eco_3" } },
+    { name = "Свобода",     w = 2,
+      secs = { "poppy_guest_free_1", "poppy_guest_free_2", "poppy_guest_free_3" } },
+    { name = "Чистое небо", w = 2,
+      secs = { "poppy_guest_csky_1", "poppy_guest_csky_2", "poppy_guest_csky_3" } },
+}
+-- Все секции гостей одним списком: по нему считаем, есть ли кто-то у костра.
+local GUEST_ALL = {}
+for _, f in ipairs(GUEST_FACTIONS) do
+    for _, s in ipairs(f.secs) do GUEST_ALL[s] = true end
+end
+local function pick_faction()
+    local total = 0
+    for _, f in ipairs(GUEST_FACTIONS) do total = total + f.w end
+    local r = math.random(total)
+    for _, f in ipairs(GUEST_FACTIONS) do
+        r = r - f.w
+        if r <= 0 then return f end
+    end
+    return GUEST_FACTIONS[1]
+end
+local GUEST_KEY    = "poppy_camp_fire"   -- ключ костра для схемы campfire_point
+-- Рестриктор-лагерь: внутри него схема camp раздаёт роли (байки, гитара,
+-- гармошка). Без лагеря гости сидят молча.
+-- Гости теперь сидят там, куда их посадил скрипт (1.4-2.6 м от огня), поэтому
+-- лагерю хватает 5 м: он должен накрывать сидящих, но не пол поля.
+local CAMP = { section = "poppy_camp", radius = 5.0 }
+local GUEST_R      = { 2.2, 3.0, 3.8 }   -- на каких радиусах ищем место посадки
+
+-- Ванильная пара юго-западного перехода: убираем оба объекта.
+local KILL_PAIR = {
+    "esc_level_changer_to_garbage_2",
+    "esc_space_restrictor_to_garbage_2",
+}
+
+-- Труба. Наш переход стоит на PIPE -- это узел 133377 посреди коридора,
+-- та же точка, что в items_extra_level_transitions_vasgen_poppy.ltx.
+--
+-- Труба тянется по Z и поднимается по X: устье на Кордон около Z 557,
+-- дальше коридор идёт на север до Z 571 с полом на 8.5-8.7. Поперёк него
+-- всего три узла (2.1 м), пол 8.2, потолок 11.55 -- замер по level.cform.
+--
+-- ВНИМАНИЕ: обе точки прежде указывали на СТАРОЕ место трубы (19.47 по высоте
+-- -- это дорога над ней). Из-за этого возврат со Свалки выводил игрока на холм,
+-- а не в трубу. 10.09.2026 перенесены к новому коридору.
+--
+-- RETURN_TO -- узел 132512 внутри трубы, в 2.2 м от перехода со стороны
+-- Кордона: игрок выходит из трубы наружу и по дороге не задевает переход
+-- (радиус 1.8 м), да и пауза GRACE_MS его всё равно держит.
+local PIPE      = vector():set(-123.9000, 8.5439, 560.7000)
+local RETURN_TO = vector():set(-124.6000, 8.5587, 558.6000)
+
+-- Пока действует эта пауза, наш переход в трубе не срабатывает — иначе на
+-- выходе из трубы игрока сразу уносило бы обратно на Свалку.
+local GRACE_MS = 12000
+
+-- Столько же, но на любом уровне после загрузки — от мгновенного отскока
+-- на встречном переходе.
+local ARRIVE_GRACE_MS = 9000
+
+-- Ванильный gar_level_changer_to_escape_2 приносит игрока сюда, на старое
+-- место перехода. Его цель лежит в all.spawn и на ходу не меняется.
+local RETURN_FROM_GARBAGE = vector():set(-162.19, -2.85, 329.86)
+local RETURN_R            = 25.0
+
+local CHECK_MS = 250
+
+local function say(fmt, ...)
+    printf("[poppy_spots] " .. string.format(fmt, ...))
+end
+
+local cur_level = nil
+local function here()
+    if cur_level == nil then cur_level = level.name() end
+    return cur_level == LEVEL
+end
+
+local camp_id       = nil
+local camp_zone_id  = nil     -- рестриктор-лагерь; ищется в том же разовом проходе
+local camp_lvid     = nil     -- годный узел рядом с костром (клетка костра пуста)
+local camp_zone_off = false    -- лагерь создать не удалось, больше не пытаемся
+local kill_ids    = {}
+local scanned     = false
+local last_check  = 0
+local grace_until = 0
+local pending     = {}      -- [id] = time_global постановки в очередь на удаление
+
+local WANT = {}
+for _, n in ipairs(KILL_PAIR) do WANT[n] = true end
+
+-- Безопасно спросить у серверного объекта секцию / имя: битый объект в alife (бывает в
+-- больших сборках) не должен ронять перебор -- его просто пропускаем (09.10.2026).
+local function sec_of(se) local ok, s = pcall(se.section_name, se) return ok and s or nil end
+local function name_of(se) local ok, s = pcall(se.name, se) return ok and s or nil end
+
+-- id костра и лагеря -- в сейве; «ванильная пара убрана» -- флаг в сейве. Тогда при
+-- загрузке полный перебор alife (заметная заминка) не нужен вовсе.
+local SAVE_CAMP, SAVE_ZONE, SAVE_PAIR = "vasgen_poppy_camp_id", "vasgen_poppy_camp_zone_id", "vasgen_poppy_pair_gone"
+local function saved_obj(sim, key, section)
+    local id = load_var(db.actor, key, nil)
+    local se = id and sim:object(id)
+    return se and sec_of(se) == section and se.id or nil
+end
+
+local function scan_once(sim)
+    if scanned then return end
+    scanned = true
+    camp_id = camp_id or saved_obj(sim, SAVE_CAMP, CAMPFIRE.section)
+    camp_zone_id = camp_zone_id or saved_obj(sim, SAVE_ZONE, CAMP.section)
+    if camp_id and camp_zone_id and load_var(db.actor, SAVE_PAIR, false) then
+        say("из сейва: костёр id=%s, лагерь id=%s, ванильная пара уже убрана",
+            tostring(camp_id), tostring(camp_zone_id))
+        return
+    end
+    local dubs = 0
+    for i = 1, 65534 do
+        local se = sim:object(i)
+        if se then
+            local sec = sec_of(se)
+            if sec == CAMPFIRE.section then
+                if camp_id == nil then camp_id = se.id elseif camp_id ~= se.id then dubs = dubs + 1 end
+            end
+            if sec == CAMP.section and camp_zone_id == nil then
+                camp_zone_id = se.id
+            end
+            local nm = name_of(se)
+            if nm and WANT[nm] then kill_ids[nm] = se.id end
+        end
+    end
+    if camp_id then save_var(db.actor, SAVE_CAMP, camp_id) end
+    if camp_zone_id then save_var(db.actor, SAVE_ZONE, camp_zone_id) end
+    if next(kill_ids) == nil then save_var(db.actor, SAVE_PAIR, true) end
+    local found = {}
+    for _, n in ipairs(KILL_PAIR) do
+        found[#found + 1] = string.format("%s=%s", n, tostring(kill_ids[n]))
+    end
+    say("проход по alife: костёр id=%s, дублей зоны %s, ванильная пара: %s",
+        tostring(camp_id), tostring(dubs), table.concat(found, ", "))
+end
+
+local function ensure_campfire(sim, gvid)
+    if camp_id and sim:object(camp_id) then return end
+    camp_id = nil
+    local lvid = level.vertex_id(CAMPFIRE.pos)
+    local ok, se = pcall(function()
+        return sim:create(CAMPFIRE.section, CAMPFIRE.pos, lvid, gvid)
+    end)
+    if not (ok and se) then
+        say("!!! зона костра не создалась: %s", tostring(se))
+        return
+    end
+    pcall(function()
+        local data = utils_stpk.get_anom_zone_data(se)
+        if data then
+            data.shapes = { { shtype = 0, offset = vector():set(0, 0, 0),
+                              center = vector():set(0, 0, 0), radius = CAMPFIRE.radius } }
+            utils_stpk.set_anom_zone_data(data, se)
+        end
+    end)
+    camp_id = se.id
+    save_var(db.actor, SAVE_CAMP, camp_id)
+    say("зона костра создана id=%s", tostring(se.id))
+end
+
+-- Убираем ванильную пару: сначала снимаем метку с карты, потом офлайн,
+-- release — когда объект действительно ушёл в офлайн.
+-- Приписка костра к смартам. Таблица собирается заново при каждой загрузке,
+-- поэтому проверяем наличие записи, а не разовый флаг.
+local rest_said = false
+-- Приписан ли костёр к таблице смартов.
+--
+-- xr_campfire_point читает db.campfire_table_by_smart_names ОДИН раз, в
+-- activate_scheme. При загрузке сейва это происходит раньше нашего первого
+-- обновления, а таблица в сейв не пишется и всегда стартует пустой. Опоздали --
+-- и схема уходит в запасную ветку: НПС встаёт в случайное укрытие в 5-15 м и
+-- смотрит в сторону смарта вместо посадки у костра.
+--
+-- Поэтому: пока не приписали, пробуем каждый кадр без задержки CHECK_MS, а тех,
+-- кто уже успел активироваться на пустой таблице, чиним отдельно.
+local rest_ready   = false
+local repair_at    = nil
+local function ensure_rest_point()
+    if not camp_id then return end
+    if not (db.campfire_table_by_smart_names and SIMBOARD and SIMBOARD.smarts_by_names) then
+        return
+    end
+    local binder = bind_campfire and bind_campfire.campfires_all
+                   and bind_campfire.campfires_all[camp_id]
+    if not binder then return end          -- костёр ещё не в онлайне
+    local added = {}
+    -- свой ключ: по нему гости находят именно наш костёр
+    local own = db.campfire_table_by_smart_names[GUEST_KEY]
+    if own == nil then
+        own = {}
+        db.campfire_table_by_smart_names[GUEST_KEY] = own
+    end
+    if own[camp_id] == nil then
+        own[camp_id] = binder
+        added[#added + 1] = GUEST_KEY
+    end
+    for _, nm in ipairs(REST_SMARTS) do
+        if SIMBOARD.smarts_by_names[nm] then
+            local t = db.campfire_table_by_smart_names[nm]
+            if t == nil then
+                t = {}
+                db.campfire_table_by_smart_names[nm] = t
+            end
+            if t[camp_id] == nil then
+                t[camp_id] = binder
+                added[#added + 1] = nm
+            end
+        end
+    end
+    if not rest_ready then
+        rest_ready = true
+        repair_at  = time_global() + 1000
+    end
+    if #added > 0 and not rest_said then
+        rest_said = true
+        say("костёр приписан как точка отдыха к: %s", table.concat(added, ", "))
+    end
+end
+
+-- На каком уровне живёт серверный объект.
+local function on_our_level(se)
+    local ok, nm = pcall(function()
+        return alife():level_name(game_graph():vertex(se.m_game_vertex_id):level_id())
+    end)
+    return ok and nm == LEVEL
+end
+
+-- Сколько наших гостей сейчас У КОСТРА. Считаем только тех, кто рядом и на
+-- Кордоне: гость, отсидевший свой срок и ушедший в симуляцию, живёт в мире
+-- дальше, и если считать всех подряд, то после первой же компании места у
+-- костра навсегда останутся «занятыми» и новых гостей не будет.
+local GUEST_NEAR = 20.0
+-- У огня уже сидит кто угодно -- свои гости или отряд из симуляции -- своих не зовём:
+-- мест 6, а раньше скрипт подсаживал до 4 гостей к двум отрядам (9 человек, 03.10.2026).
+local CAMP_BUSY_R = 8.0
+-- Перепись у огня одним проходом alife (было два): сколько живых наших гостей в
+-- GUEST_NEAR и сидит ли у огня кто-то ещё (отряд из симуляции). Проверка на жизнь
+-- обязательна: труп остаётся серверным объектом и иначе блокировал бы подсадку.
+-- Сначала дешёвое расстояние, имя уровня -- только у тех, кто рядом.
+-- 1 -- живой наш гость у огня, 2 -- кто-то другой сидит у огня; под pcall (битый объект)
+local function census_one(se, cp, busy)
+    if GUEST_ALL[se:section_name()] then
+        if se.position:distance_to(cp) < GUEST_NEAR and se:alive() and on_our_level(se) then return 1 end
+    elseif not busy and IsStalker(nil, se:clsid()) then
+        if se.position:distance_to(cp) < CAMP_BUSY_R and se:alive() and on_our_level(se) then return 2 end
+    end
+    return 0
+end
+local function fire_census(sim)
+    local n, busy = 0, false
+    local cp = CAMPFIRE.pos
+    for i = 1, 65534 do
+        local se = sim:object(i)
+        if se and se.id ~= 0 then                     -- игрок не в счёт
+            local ok, r = pcall(census_one, se, cp, busy)
+            if ok then
+                if r == 1 then n = n + 1 elseif r == 2 then busy = true end
+            end
+        end
+    end
+    return n, busy
+end
+
+-- Точки посадки: плотно опрашиваем сетку вокруг костра.
+--
+-- Почему не кольцо по радиусам, как было. level.vertex_id находит узел только
+-- если он лежит ровно в той клетке, куда попала точка. Клетка под самим
+-- костром пуста (узлы в соседних), поэтому проба по центру и по радиусам
+-- промахивалась и в лог шло «нет узла». Теперь шагаем сеткой 0.7 м (это шаг
+-- самой АИ-сетки) в квадрате 8x8 м и собираем всё, что движок признал узлом.
+local function guest_spots(want)
+    local step, reach = 0.7, 2.6   -- ближе к огню: дальние узлы поля нам не нужны
+    local seen, list, tried = {}, {}, 0
+    local y = CAMPFIRE.pos.y - 0.35        -- высота земли под костровищем
+    local dx = -reach
+    while dx <= reach do
+        local dz = -reach
+        while dz <= reach do
+            local d = math.sqrt(dx * dx + dz * dz)
+            if d >= 1.3 and d <= reach then          -- в самом огне не сидим
+                tried = tried + 1
+                local v = level.vertex_id(vector():set(CAMPFIRE.pos.x + dx, y,
+                                                       CAMPFIRE.pos.z + dz))
+                if v and v < 4294967295 and not seen[v] then
+                    seen[v] = true
+                    local vp = level.vertex_position(v)
+                    list[#list + 1] = { p = vector():set(vp.x, vp.y, vp.z), lvid = v,
+                                        d = math.sqrt((vp.x - CAMPFIRE.pos.x) ^ 2
+                                                      + (vp.z - CAMPFIRE.pos.z) ^ 2) }
+                end
+            end
+            dz = dz + step
+        end
+        dx = dx + step
+    end
+    table.sort(list, function(a, b) return a.d < b.d end)
+    if #list > 0 then camp_lvid = list[1].lvid end   -- пригодится лагерю
+    say("гости у костра: опрошено точек %s, узлов нашлось %s (ближайший в %s м)",
+        tostring(tried), tostring(#list),
+        #list > 0 and string.format("%.1f", list[1].d) or "-")
+    -- берём места вразброс, чтобы не сели в одну кучу
+    local out = {}
+    for k = 1, #list do
+        local ok = true
+        for _, s in ipairs(out) do
+            if s.p:distance_to(list[k].p) < 0.9 then ok = false; break end
+        end
+        if ok then
+            out[#out + 1] = list[k]
+            if #out >= want then break end
+        end
+    end
+    return out
+end
+-- ======================================================================
+-- Посадка вплотную к костру
+-- ======================================================================
+-- Схема campfire_point выбирает место сама: create_campfire_point строит точку
+-- в радиусе 8 м от костра (радиус в скрипте движка захардкожен) и уменьшает
+-- его только если узла там нет. Пока поле было без сетки, узлов в 8 м не
+-- находилось и гости садились у огня. После восстановления сетки они стали
+-- рассаживаться в 8 м — по кустам и у забора.
+--
+-- Поэтому подменяем у схемы ровно один метод — activate_scheme — и только для
+-- НАШЕГО костра (smart = poppy_camp_fire). Для всех прочих костров игры
+-- вызывается оригинал, ничего чужого не меняется. Всё остальное поведение
+-- схемы (анимации, взгляд на огонь, запись в лагерь, возврат после боя)
+-- остаётся штатным.
+-- Кольцо посадки: ближе 1.9 м гость садится буквально в костровище, дальше 3.2 м
+-- уже теряется смысл. SEAT_GAP — сколько держать между самими гостями: узлы
+-- сетки идут через 0.7 м, и «разные узлы» ещё не значит «не в обнимку».
+local SEAT_MIN, SEAT_MAX, SEAT_GAP = 1.9, 3.4, 2.0
+local seat_taken = {}      -- [узел] = id гостя
+local seat_pos   = {}      -- [узел] = точка этого узла, для проверки зазора
+local seat_of    = {}      -- [id гостя] = его узел: после боя вернётся на своё
+local seat_blocked = {}    -- [узел] = true: гость на нём застрял (unstick_guests), не выдавать
+local patched = false
+local patch_tries = 0
+
+-- Разовый перенос уже сидящих в таблицу мест. Нужен после загрузки сохранения:
+-- таблица живёт только в сеансе, а НПС у костра остаются. Без этого второй гость
+-- садился в первого. Опрашиваем мир ОДИН раз, дальше работает только резерв --
+-- иначе гости, стоящие кучей в ожидании места, блокируют кольцо друг другу.
+local seats_seeded = false
+local function seed_seats()
+    if seats_seeded then return end
+    seats_seeded = true
+    local n = 0
+    pcall(function()
+        level.iterate_nearest(CAMPFIRE.pos, 8.0, function(o)
+            if not o then return false end
+            local ok = false
+            pcall(function() ok = IsStalker(o) and o:alive() end)
+            if ok then
+                local v = o:level_vertex_id()
+                if v and v < 4294967295 and seat_taken[v] == nil then
+                    seat_taken[v] = o:id()
+                    seat_pos[v] = o:position()
+                    seat_of[o:id()] = v
+                    n = n + 1
+                end
+            end
+            return false
+        end)
+    end)
+    if n > 0 then say("места у костра: перенято занятых %s", tostring(n)) end
+end
+
+-- Кольцо вокруг костра, как в ванильной схеме: направления по кругу и радиус от
+-- ближнего к дальнему. Отличие от ванили одно -- она начинает с восьми метров, а
+-- нам нужно сидеть рядом с огнём. Занятость -- только по таблице резерва.
+-- Живые сталкеры у костра, кроме самого гостя: таблица брони знает не всех (кто
+-- сел по выбору ванильной схемы, кто стоит в ожидании), а садиться в них нельзя --
+-- физика растолкнёт, и одного подбросит в воздух (30.09.2026).
+local function live_too_close(owner, vp)
+    local hit = false
+    pcall(function()
+        level.iterate_nearest(CAMPFIRE.pos, SEAT_MAX + SEAT_GAP + 1.0, function(o)
+            if hit or not o then return hit end
+            local ok = false
+            pcall(function() ok = o:id() ~= owner and IsStalker(o) and o:alive() end)
+            if ok then
+                local p = o:position()
+                if (p.x - vp.x) ^ 2 + (p.z - vp.z) ^ 2 < SEAT_GAP * SEAT_GAP then hit = true end
+            end
+            return hit
+        end)
+    end)
+    return hit
+end
+
+local function seat_vertex(owner)
+    seed_seats()
+    local r = SEAT_MIN
+    while r <= SEAT_MAX do
+        for i = 0, 11 do
+            local a = i * math.pi / 6 + (owner % 12) * math.pi / 36
+            local x = CAMPFIRE.pos.x + math.cos(a) * r
+            local z = CAMPFIRE.pos.z + math.sin(a) * r
+            local v = level.vertex_id(vector():set(x, CAMPFIRE.pos.y - 0.35, z))
+            if v and v < 4294967295 and not seat_blocked[v]
+               and (seat_taken[v] == nil or seat_taken[v] == owner) then
+                local vp = level.vertex_position(v)
+                local room = true
+                for tv, tp in pairs(seat_pos) do
+                    if seat_taken[tv] ~= owner and tv ~= v
+                       and (tp.x - vp.x) ^ 2 + (tp.z - vp.z) ^ 2 < SEAT_GAP * SEAT_GAP then
+                        room = false
+                        break
+                    end
+                end
+                if room and live_too_close(owner, vp) then room = false end
+                if room then return v end
+            end
+        end
+        r = r + 0.35
+    end
+    return nil
+end
+
+local function patch_seating()
+    if patched then return end
+    -- Скрипты в Anomaly подгружаются лениво, по первому обращению к имени. Пока
+    -- схему campfire_point никто не использовал, класса action_point_campfire
+    -- не существует, и подмена молча не срабатывала — ровно это и было в
+    -- прошлом заходе (в логе нет строки о подмене). Обращение к модулю его
+    -- подгружает.
+    -- Класс лежит НЕ в глобальных: в Anomaly каждый скрипт — своё пространство
+    -- имён, поэтому искать надо xr_campfire_point.action_point_campfire.
+    -- Обращение к модулю по имени его же и подгружает.
+    local mod = xr_campfire_point
+    local cls = mod and (mod.action_point_campfire or rawget(_G, "action_point_campfire"))
+    if not (cls and cls.activate_scheme) then
+        patch_tries = patch_tries + 1
+        if patch_tries % 40 == 0 then
+            say("посадка: класс схемы campfire_point пока не загружен (попытка %s)",
+                tostring(patch_tries))
+        end
+        return
+    end
+    patched = true
+    local orig = cls.activate_scheme
+    cls.activate_scheme = function(self)
+        if not (self.st and self.st.smart == GUEST_KEY) then
+            return orig(self)          -- чужие костры не трогаем
+        end
+        local who = self.object:id()
+        local v = seat_of[who] or seat_vertex(who)
+        if not v then
+            say("посадка: свободного узла у костра нет, отдаю схеме её выбор")
+            local r = orig(self)
+            local cv = self.st and self.st.vid
+            if cv and cv < 4294967295 then          -- и её выбор -- в таблицу
+                seat_taken[cv] = who
+                seat_of[who] = cv
+                seat_pos[cv] = level.vertex_position(cv)
+            end
+            return r
+        end
+        seat_taken[v] = who
+        seat_of[who] = v
+        seat_pos[v] = level.vertex_position(v)
+        self.st.signals = {}
+        self.st.look_position = vector():set(CAMPFIRE.pos)   -- смотреть на огонь
+        -- Уже сидит на своём месте — не трогаем вовсе. Схема активируется не
+        -- только при выдаче работы, но и после боя, после разговора, после смены
+        -- секции, и прежняя версия каждый раз заново отправляла НПС идти:
+        -- он вставал, делал шаг и садился обратно.
+        if self.object:level_vertex_id() == v then
+            self.st.vid = v
+            return
+        end
+        self.st.vid = utils_obj.send_to_nearest_accessible_vertex(self.object, v)
+        -- сетка может отправить на соседний доступный узел -- бронь туда же
+        if self.st.vid and self.st.vid ~= v and self.st.vid < 4294967295 then
+            seat_taken[v], seat_pos[v] = nil, nil
+            seat_taken[self.st.vid] = who
+            seat_of[who] = self.st.vid
+            seat_pos[self.st.vid] = level.vertex_position(self.st.vid)
+        end
+        state_mgr.set_state(self.object, xr_logic.pick_section_from_condlist(
+            db.actor, self.object, self.st.reach_movement))
+        local vp = level.vertex_position(self.st.vid)
+        say("посадка гостя %s: узел %s в %s м от огня", tostring(self.object:id()),
+            tostring(self.st.vid),
+            string.format("%.1f", math.sqrt((vp.x - CAMPFIRE.pos.x) ^ 2
+                                            + (vp.z - CAMPFIRE.pos.z) ^ 2)))
+        return
+    end
+    -- Вторая подмена — позы. Ванильная get_camp_action выставляет self.__dtimer
+    -- один раз и после срабатывания его не обновляет, поэтому дальше поза
+    -- слушателя выбирается заново КАЖДЫЙ кадр: сидит, сидит с оружием, ест
+    -- хлеб, пьёт водку... Каждая смена позы — это подъём и новая посадка,
+    -- отсюда дёрганье и обрывы анимаций. У авторов схемы про это есть TODO в
+    -- шапке файла: «Fix use_camp. It spams animations».
+    --
+    -- Нам болтанка не нужна: возвращаем nil, и execute берёт постоянную позу
+    -- из поля anim в логике НПС (у каждого своя: сидит, сидит на земле, на
+    -- корточках). Роли, байки и гитару лагерь раздаёт как обычно — мы трогаем
+    -- только выбор анимации, и только у нашего костра.
+    -- Исключение — рассказчик с инструментом: ему анимация игры нужна, иначе
+    -- гитара будет звучать из воздуха.
+    local orig_camp = cls.get_camp_action
+    if orig_camp then
+        cls.get_camp_action = function(self)
+            if not (self.st and self.st.smart == GUEST_KEY) then
+                return orig_camp(self)
+            end
+            if not self.st.camp then return nil end
+            local ok, state, is_director = pcall(function()
+                return self.st.camp:get_camp_action(self.object:id())
+            end)
+            if not (ok and state and is_director) then return nil end
+            if state == "guitar" then
+                self.current_action = "play_guitar"
+            elseif state == "harmonica" then
+                self.current_action = "play_harmonica"
+            else
+                return nil
+            end
+            return self.current_action
+        end
+    end
+    say("посадка у костра: метод схемы подменён (только для %s), позы стабильные: %s",
+        GUEST_KEY, tostring(orig_camp ~= nil))
+end
+
+-- Лагерь у костра. Форму ставим как фаст-трэвел ставит свои зоны:
+-- utils_stpk.get_space_restrictor_data -> shapes -> set_space_restrictor_data.
+--
+-- Два момента, на которых я уже спотыкался:
+--   * существующий лагерь ищется в разовом проходе scan_once, а не здесь —
+--     перебор 65 534 объектов каждый тик давал рывки игры;
+--   * lvid берём не в клетке костра (она пуста), а у ближайшего найденного
+--     узла, иначе sim:create получает невалидный узел и молча не срабатывает;
+--   * секция наследуется от camp_zone (а не space_restrictor): у неё в
+--     system.ltx стоит script_binding = bind_camp.bind, и только с ним
+--     sr_camp.get_current_camp видит лагерь.
+local function ensure_camp_zone(sim, gvid)
+    if camp_zone_id or camp_zone_off then return end
+    if not camp_lvid then return end          -- узел появится после поиска мест
+    local ok, se = pcall(function()
+        return sim:create(CAMP.section, CAMPFIRE.pos, camp_lvid, gvid)
+    end)
+    if not (ok and se) then
+        camp_zone_off = true
+        say("!!! лагерь не создался: %s", tostring(se))
+        return
+    end
+    local shaped = false
+    pcall(function()
+        local data = utils_stpk.get_space_restrictor_data(se)
+        if data then
+            local r = CAMP.radius
+            data.shapes = { { shtype = 1,
+                              v1 = vector():set(r, 0, 0),
+                              v2 = vector():set(0, r * 0.5, 0),
+                              v3 = vector():set(0, 0, r),
+                              offset = vector():set(0, 0, 0) } }
+            utils_stpk.set_space_restrictor_data(data, se)
+            shaped = true
+        end
+    end)
+    camp_zone_id = se.id
+    save_var(db.actor, SAVE_ZONE, camp_zone_id)
+    say("лагерь у костра создан id=%s, коробка %s м, узел %s, форма задана: %s",
+        tostring(se.id), tostring(CAMP.radius), tostring(camp_lvid), tostring(shaped))
+end
+
+
+-- Освобождение мест: узел считаем свободным, если хозяина уже нет в мире или
+-- он отошёл от костра дальше 6 м.
+local function free_stale_seats(sim)
+    for v, who in pairs(seat_taken) do
+        local se = sim:object(who)
+        local pos = nil
+        if se then
+            local ok, p = pcall(function() return se.position end)
+            if ok then pos = p end
+        end
+        if (not se) or (pos and pos:distance_to(CAMPFIRE.pos) > 6.0) then
+            seat_taken[v] = nil
+            seat_pos[v]   = nil
+            seat_of[who]  = nil
+        end
+    end
+end
+
+local lit_done = false
+local function light_campfire()
+    if lit_done or not camp_id then return end
+    local binder = bind_campfire and bind_campfire.campfires_all
+                   and bind_campfire.campfires_all[camp_id]
+    -- костёр появляется в campfires_all только в онлайне; пока его нет, просто
+    -- выходим и пробуем на следующем тике
+    if not (binder and binder.campfire) then return end
+    lit_done = true
+    -- Дождь не учитываем: в игре НПС спокойно разжигают костёр и в дождь
+    -- (видно в Деревне Новичков), а с проверкой rain_pass наш огонь просто не
+    -- загорался. Костровище к тому же в железной ванне.
+    if binder.campfire:is_on() then return end
+    local ok = pcall(function() binder.campfire:turn_on() end)
+    say("костёр зажжён гостями: %s", tostring(ok))
+end
+
+-- Разовый скан вокруг костра: что там вообще лежит. Нужен, чтобы опознать
+-- болт с точкой «Поднять», который сам собой оказался рядом.
+-- Огонь для сидящих. light_campfire срабатывает один раз за заход, а НПС от
+-- смарт-террейна приходят и уходят весь день, поэтому проверяем отдельно:
+-- если у огня кто-то сидит, а огонь потух — зажигаем.
+local next_fire_check = 0
+local function light_for_sitters()
+    if not camp_id then return end
+    local tg = time_global()
+    if tg < next_fire_check then return end
+    next_fire_check = tg + 5000
+    local binder = bind_campfire and bind_campfire.campfires_all
+                   and bind_campfire.campfires_all[camp_id]
+    if not (binder and binder.campfire) then return end
+    local ok_on, on = pcall(function() return binder.campfire:is_on() end)
+    if not ok_on or on then return end
+    local me = db.actor:id()
+    for _, id in ipairs(db.OnlineStalkers or {}) do
+        if id ~= me then
+            local o = level.object_by_id(id)
+            -- ошибка luabind на каждом вызове (3671 раз за одну промотку, 27.09.2026)
+            if o and IsStalker(o) and o:alive() and o:position():distance_to(CAMPFIRE.pos) < 4.5 then
+                local ok = pcall(function() binder.campfire:turn_on() end)
+                say("у костра кто-то сидит, зажёг огонь: %s", tostring(ok))
+                return
+            end
+        end
+    end
+end
+
+-- Возврат к костру после выброса.
+--
+-- Пока идёт выброс, гостей забирает схема бегства НПС (мод 265) и держит в
+-- укрытии — так и надо, там они живы. Но её действие сильнее нашего, и штатный
+-- xr_campfire_point:execute в это время сам переписывает st.vid: он присваивает
+-- ему БЛИЖАЙШИЙ доступный узел, а ближайший к сидящему в доме гостю — узел у
+-- дома. После выброса гость считает своим местом его и остаётся в укрытии; из
+-- этого его выбивает только бой, потому что в бою схема бегства отключается.
+--
+-- Поэтому, когда события нет, возвращаем в схему запомненное место у огня.
+-- Дальше всё делает сама схема: увидит, что НПС не на своём узле, и доведёт.
+local next_seat_check = 0
+local function guests_back_to_fire()
+    local tg = time_global()
+    if tg < next_seat_check then return end
+    next_seat_check = tg + 5000
+    local busy = false
+    pcall(function() busy = xr_conditions.surge_started() end)
+    if busy then return end                 -- идёт выброс или пси-шторм
+    for who, seat in pairs(seat_of) do
+        local o = level.object_by_id(who)
+        if o and IsStalker(o) and o:alive() and o:position():distance_to(CAMPFIRE.pos) > 6.0 then
+            local st = db.storage[who] and db.storage[who].campfire_point
+            if st and st.smart == GUEST_KEY and st.vid ~= seat then
+                st.vid = seat
+                -- и снимаем назначенное схемой бегства укрытие: пока оно
+                -- висит, гость числится «сидящим в укрытии» и занимает там узел
+                if surge_rush_scheme_common and surge_rush_scheme_common.reset_cover_params then
+                    pcall(function() surge_rush_scheme_common.reset_cover_params(o) end)
+                end
+                say("гость %s застрял в стороне: место в схеме возвращено к огню",
+                    tostring(who))
+            end
+        end
+    end
+end
+
+-- Застрявший у места (02.10.2026, юзер: «стоит как дибил» рядом с сидящим). Ванильный
+-- execute, пока НПС не стоит РОВНО на назначенном узле, снова и снова отправляет его туда в
+-- походной позе. Если узел под телом соседа или недостижим, гость так и стоит столбом в шаге
+-- от места. Сторож: гость у огня не на своём узле и почти не сдвинулся за STUCK_MS --
+-- узел помечается негодным до конца сессии, гостю подбирается новое место; места нет --
+-- садится там, где стоит, если рядом никого.
+local STUCK_MS, STUCK_MOVE = 8000, 0.5
+local stuck = {}           -- [id] = { t = время, p = позиция }
+local next_unstick = 0
+-- Сидящего у огня подбросило (растолкали уходившие соседи, 03.10.2026) -- он так и висит в позе
+-- сидя: в анимации НПС сам не опускается. Висит выше земли под своим узлом на FLOAT_H два замера
+-- подряд -- ставим на землю.
+local FLOAT_R, FLOAT_H = 7.0, 0.35
+local floating = {}
+local next_unfloat = 0
+local function unfloat_sitters()
+    local tg = time_global()
+    if tg < next_unfloat then return end
+    next_unfloat = tg + 1000
+    local now = {}
+    pcall(function()
+        level.iterate_nearest(CAMPFIRE.pos, FLOAT_R, function(o)
+            local ok, alive = pcall(function() return o:id() ~= 0 and IsStalker(o) and o:alive() end)
+            if not (ok and alive) then return false end
+            local p = o:position()
+            local v = o:level_vertex_id()
+            if not v or v >= 4294967295 then return false end
+            local ground = level.vertex_position(v).y
+            if p.y - ground > FLOAT_H then
+                local id = o:id()
+                if floating[id] then
+                    pcall(function() o:set_npc_position(vector():set(p.x, ground, p.z)) end)
+                    say("сидящий %s висел на %s м -- опущен", tostring(id), string.format("%.2f", p.y - ground))
+                else
+                    now[id] = true
+                end
+            end
+            return false
+        end)
+    end)
+    floating = now
+end
+
+local function unstick_guests()
+    local tg = time_global()
+    if tg < next_unstick then return end
+    next_unstick = tg + 2000
+    for who, _ in pairs(seat_of) do
+        local o = level.object_by_id(who)
+        local st = o and db.storage[who] and db.storage[who].campfire_point
+        local ok_alive = false
+        pcall(function() ok_alive = o and o:alive() end)
+        if not (ok_alive and st and st.smart == GUEST_KEY and st.vid and st.vid < 4294967295)
+           or o:position():distance_to(CAMPFIRE.pos) > 6.0
+           or o:level_vertex_id() == st.vid then
+            stuck[who] = nil
+        else
+            local s = stuck[who]
+            local p = o:position()
+            if not s or p:distance_to(s.p) > STUCK_MOVE then
+                stuck[who] = { t = tg, p = p }
+            elseif tg - s.t >= STUCK_MS then
+                stuck[who] = nil
+                local old = st.vid
+                seat_blocked[old] = true
+                if seat_taken[old] == who then seat_taken[old], seat_pos[old] = nil, nil end
+                local v = seat_vertex(who)
+                if not v then
+                    local cur = o:level_vertex_id()
+                    if cur and cur < 4294967295 and not live_too_close(who, level.vertex_position(cur)) then
+                        v = cur
+                    end
+                end
+                if v then
+                    seat_taken[v] = who
+                    seat_of[who] = v
+                    seat_pos[v] = level.vertex_position(v)
+                    st.vid = v
+                    say("гость %s застрял у узла %s -- новое место %s", tostring(who), tostring(old), tostring(v))
+                else
+                    seat_of[who] = nil
+                    say("гость %s застрял у узла %s -- нового места нет, ждёт", tostring(who), tostring(old))
+                end
+            end
+        end
+    end
+end
+
+
+-- Гости спавнятся ОДИНОЧКАМИ, без сквада. По наблюдению в игре сквады на
+-- локации появляются не сразу или не появляются вовсе (похоже на лимит сквадов
+-- у симуляции), а одиночные НПС встают всегда. Канал тот же самый sim:create,
+-- только без create_squad и add_squad_member.
+--
+-- И спавним не в первый тик, а через GUEST_DELAY_MS: сразу после появления на
+-- уровне level.vertex_id не отвечает ни на одну точку — проверено пробой, где
+-- «нет узла» вернулось даже для ванильных узлов у КПП и на юге.
+local GUEST_DELAY_MS = 12000
+-- Кости бросаем не один раз за заход, а ещё и раз в GUEST_ROLL_MS, пока игрок
+-- на локации: так компания может собраться и посреди прогулки, а не только в
+-- момент входа на Кордон. Повторный спавн — только когда игрок дальше
+-- GUEST_FAR, чтобы НПС не возникали у него на глазах.
+local GUEST_ROLL_MS = 600000
+local GUEST_FAR     = 60.0
+local guest_ids = {}
+local roll_at    = nil
+local arrived_at = nil
+local function spawn_guests(sim, gvid)
+    if arrived_at == nil then arrived_at = time_global() end
+    if time_global() - arrived_at < GUEST_DELAY_MS then return end
+    if roll_at and time_global() < roll_at then return end
+    local first = (roll_at == nil)          -- первый бросок за этот заход
+    roll_at = time_global() + GUEST_ROLL_MS
+    -- Игрок рядом -- повторный бросок всё равно ничего бы не сделал: проверяем ДО
+    -- переписи (полный проход alife), а не после.
+    if not first and db.actor:position():distance_to(CAMPFIRE.pos) < GUEST_FAR then
+        return                              -- игрок рядом, подождём следующего раза
+    end
+    -- Если у костра кто-то есть — не добавляем и не убираем никого, пока гости
+    -- сами не отсидят своё и не уйдут в симуляцию.
+    local live, busy = fire_census(sim)
+    if live == 0 and busy then live = 1 end -- у огня отряд из симуляции
+    if live > 0 then
+        if first then guest_spots(1) end    -- нужен camp_lvid: лагерь ставим всегда
+        say("гости у костра: там уже %s, никого не трогаю", tostring(live))
+        return
+    end
+    if math.random(100) > GUEST_CHANCE then
+        say("гости у костра: не в этот раз (шанс %s%%)", tostring(GUEST_CHANCE))
+        if first then guest_spots(1) end
+        return
+    end
+    local fact = pick_faction()
+    local want = math.random(1, GUEST_MAX)
+    -- Освобождаем места за теми, кто ушёл: узел, занятый однажды, иначе
+    -- останется «занятым» до перезапуска игры. Места сидящих не трогаем —
+    -- к костру теперь приходят и НПС от смарт-террейна.
+    free_stale_seats(sim)
+    local spots = guest_spots(want)
+    if #spots == 0 then
+        say("!!! гости у костра: не нашёл ни одной точки на АИ-сетке")
+        return
+    end
+    local ids = {}
+    for i = 1, math.min(want, #spots) do
+        local sp = spots[i]
+        local sec = fact.secs[math.random(#fact.secs)]
+        local ok, se = pcall(function()
+            return sim:create(sec, sp.p, sp.lvid, gvid)
+        end)
+        if ok and se then
+            pcall(function()
+                local yaw = math.atan2(CAMPFIRE.pos.x - sp.p.x, CAMPFIRE.pos.z - sp.p.z)
+                se.angle = vector():set(0, yaw, 0)
+            end)
+            ids[#ids + 1] = se.id
+        else
+            say("!!! гость %s не создался: %s", sec, tostring(se))
+        end
+    end
+    guest_ids = ids
+    say("гости у костра: посажено %s, группировка %s (id: %s)",
+        tostring(#ids), fact.name, table.concat(ids, ","))
+    -- Болт из их снаряжения DotMarks помечает точкой «Поднять», а поднять его
+    -- нельзя — он в инвентаре НПС. Гостям болт не нужен, убираем.
+    local own = {}
+    for _, id in ipairs(ids) do own[id] = true end
+    local bolts = 0
+    for i = 1, 65534 do
+        local se = sim:object(i)
+        if se and own[se.parent_id or -1] then
+            if sec_of(se) == "bolt" then
+                if pcall(function() sim:release(se, true) end) then bolts = bolts + 1 end
+            end
+        end
+    end
+    if bolts > 0 then say("у гостей убрано болтов: %s", tostring(bolts)) end
+    if #ids > 0 then light_campfire() end
+end
+
+-- Переход в трубе должен стоять там, где сказано в конфиге.
+--
+-- Мод 159 сам переносит объект в actor_on_first_update, если тот стоит не там
+-- (lc_extra_transitions.script:85), но делает это через TeleportObject, а тот
+-- требует функций OpenXray. Если перенос не удался, объект остаётся на месте
+-- прежнего спавна -- у нас это старая точка на холме, и переход срабатывает
+-- там, а не в трубе. Проверяем сами и пишем в лог, где он оказался.
+local pipe_pinned = false
+local pipe_tries  = 0
+local function pin_pipe(sim)
+    if pipe_pinned then return end
+    local se = nil
+    pcall(function() se = get_story_se_item("lc_poppy_cordon_pipe_garbage") end)
+    if not se then
+        pipe_tries = pipe_tries + 1
+        if pipe_tries >= 20 then pipe_pinned = true end   -- перехода нет (мода 159 нет) -- бросаем
+        return
+    end
+    pipe_pinned = true
+    local d = nil
+    pcall(function() d = se.position:distance_to(PIPE) end)
+    if not d then return end
+    if d <= 0.5 then
+        say("переход в трубе на месте, промах %s м", string.format("%.2f", d))
+        return
+    end
+    say("!!! переход в трубе стоял в %s м от места: (%s, %s, %s) -- возвращаю",
+        string.format("%.1f", d), string.format("%.2f", se.position.x),
+        string.format("%.2f", se.position.y), string.format("%.2f", se.position.z))
+    local ok = pcall(function()
+        TeleportObject(se.id, PIPE, level.vertex_id(PIPE), se.m_game_vertex_id)
+    end)
+    if not ok then
+        say("!!! перенос перехода не удался -- в движке нет TeleportObject")
+    end
+end
+
+local function kill_pair(sim)
+    for _, nm in ipairs(KILL_PAIR) do
+        local id = kill_ids[nm]
+        if id and not pending[id] then
+            local se = sim:object(id)
+            if se then
+                pcall(function()
+                    if level.map_has_object_spot(id, "level_changer_up") ~= 0 then
+                        level.map_remove_object_spot(id, "level_changer_up") end
+                end)
+                for _, sp in ipairs({"level_changer_down", "level_changer_left",
+                                     "level_changer_right", "level_changer"}) do
+                    pcall(function()
+                        if level.map_has_object_spot(id, sp) ~= 0 then
+                            level.map_remove_object_spot(id, sp) end
+                    end)
+                end
+                pcall(function() sim:set_switch_online(id, false) end)
+                pcall(function() sim:set_switch_offline(id, true) end)
+                pending[id] = time_global()
+                kill_ids[nm] = nil               -- дальше ведёт pending; id мог бы достаться другому
+                say("%s (id=%s) поставлен в очередь на удаление", nm, tostring(id))
+            else
+                kill_ids[nm] = nil
+            end
+        end
+    end
+    for id, t0 in pairs(pending) do
+        local se = sim:object(id)
+        if not se then
+            pending[id] = nil
+        elseif (not se.online) or (time_global() - t0 > 15000) then
+            local ok = pcall(function() sim:release(se, true) end)
+            say("удалён id=%s: %s", tostring(id), tostring(ok))
+            pending[id] = nil
+            if next(pending) == nil and next(kill_ids) == nil then save_var(db.actor, SAVE_PAIR, true) end
+        end
+    end
+end
+
+local function fix_return()
+    local p = db.actor:position()
+    local d = p:distance_to(RETURN_FROM_GARBAGE)
+    if d > RETURN_R then return end
+    pcall(function() db.actor:set_actor_position(RETURN_TO) end)
+    grace_until = time_global() + GRACE_MS
+    say("возврат со Свалки: был в %s м от старой точки, вывел в трубу, пауза %s мс",
+        string.format("%.1f", d), tostring(GRACE_MS))
+end
+
+-- Перенос наших переходов без окна подтверждения.
+function lc_teleport(actor, obj)
+    if not obj then return end
+    if time_global() < grace_until then
+        say("переход %s пропущен: пауза после возврата", tostring(obj:section()))
+        return
+    end
+    if not (lc_extra_transitions and lc_extra_transitions.teleport_actor) then
+        say("!!! мод 159 (lc_extra_transitions) не найден — переход не сработает")
+        return
+    end
+    say("переход %s: переношу без подтверждения", tostring(obj:section()))
+    lc_extra_transitions.teleport_actor(actor or db.actor, obj)
+end
+
+-- Починка тех, кто активировал схему на пустой таблице.
+--
+-- Повлиять на уже активированное действие иначе нельзя: campfire_point выбирает
+-- место один раз, в activate_scheme. Единственный надёжный способ заставить его
+-- выбрать заново -- дать НПС уйти в офлайн и вернуться; ровно это и происходит,
+-- когда игрок отходит от костра и возвращается, и после этого посадка верная.
+-- Делаем это сами, один раз после загрузки, и только для тех, кто рядом.
+-- Разовое восстановление после моей неудачной починки.
+--
+-- utils_obj.switch_offline ставит ДВА постоянных флага: set_switch_online(false)
+-- и set_switch_offline(true). Первый навсегда запрещает объекту выходить в
+-- онлайн -- НПС не удалён, но появиться уже не может, а логика, которая его
+-- держит, спамит "coudnt find npc". Снимаем флаги обратно у всех, кто стоит
+-- рядом с костром.
+--
+-- Проход делается один раз за запуск и только в радиусе костра, чтобы не задеть
+-- тех, кого увели в офлайн намеренно другие моды.
+local unstick_done = false
+local function unstick_npcs()
+    if unstick_done then return end
+    local sim = alife()
+    if not sim then return end
+    unstick_done = true
+    if load_var(db.actor, "vasgen_poppy_unstick_done", false) then return end
+    save_var(db.actor, "vasgen_poppy_unstick_done", true)
+    local n = 0
+    for i = 1, 65534 do
+        local se = sim:object(i)
+        if se then
+            -- Только люди и только не те, кого аддон глушит намеренно:
+            -- kill_pair теми же флагами гасит два ванильных перехода перед
+            -- удалением, и снимать их там нельзя.
+            local human = false
+            pcall(function() human = IsStalker(se) end)
+            local ok, pos = pcall(function() return se.position end)
+            if human and ok and pos and not pending[se.id]
+               and pos:distance_to(CAMPFIRE.pos) < 30.0
+               and on_our_level(se) then
+                pcall(function()
+                    sim:set_switch_online(se.id, true)
+                    sim:set_switch_offline(se.id, false)
+                    n = n + 1
+                end)
+            end
+        end
+    end
+    if n > 0 then
+        say("снят запрет на онлайн у %s объектов рядом с костром", tostring(n))
+    end
+end
+
+-- Заставить НПС проиграть посадку заново.
+--
+-- xr_campfire_point выбирает место и состояние ОДИН раз, в activate_scheme.
+-- Переключиться в ту же секцию через xr_logic.switch_to_section нельзя -- она
+-- начинается с проверки "секция та же, ничего не делаю". Поэтому повторяем её
+-- тело без этой проверки: гасим текущую схему, чистим поля состояния и
+-- активируем секцию заново.
+--
+-- Флаги переключения онлайна тут НЕ трогаются. Прошлая попытка чинить через
+-- utils_obj.switch_offline навсегда запрещала НПС выходить в онлайн, и он
+-- пропадал совсем.
+--
+-- Место у костра при этом не теряется: action_point_campfire:finalize()
+-- освобождает used_vids[self.st.vid], так что при новой активации оно снова
+-- доступно.
+local function reactivate_scheme(npc)
+    local st = db.storage[npc:id()]
+    if not st then return false end
+    local sect   = st.active_section
+    local scheme = st.active_scheme
+    if not (sect and scheme and st.ini) then return false end
+
+    local sst = st[scheme]
+    if sst then xr_logic.issue_event(npc, sst, "deactivate", npc, sst) end
+    st.exit_from_smartcover_initialized = nil
+    st.active_section = nil
+    st.active_scheme  = nil
+    xr_logic.activate_by_section(npc, st.ini, sect, st.gulag_name, false)
+    return true
+end
+
+local function repair_sitters()
+    if repair_at == nil or time_global() < repair_at then return end
+    repair_at = nil
+    if not camp_id then return end
+    local sim = alife()
+    local fire = sim and sim:object(camp_id)
+    if not fire then return end
+
+    -- Сначала собираем список, потом обрабатываем: activate_by_section пишет в
+    -- db.storage, а менять таблицу во время обхода pairs нельзя.
+    local todo = {}
+    for id, st in pairs(db.storage) do
+        if st and st.active_scheme == "campfire_point" then
+            todo[#todo + 1] = id
+        end
+    end
+
+    local n = 0
+    for _, id in ipairs(todo) do
+        local npc = level.object_by_id(id)
+        if npc and npc:alive()
+           and npc:position():distance_to(fire.position) < 25.0 then
+            pcall(function()
+                if reactivate_scheme(npc) then n = n + 1 end
+            end)
+        end
+    end
+    if n > 0 then
+        say("после загрузки: посадка перезапущена у %s НПС", tostring(n))
+    end
+end
+
+local function on_update()
+    if not here() then return end
+    if not (db.actor and db.actor:alive()) then return end
+    local tg = time_global()
+
+    -- Приписка костра идёт вне задержки: каждый кадр, пока не удалась. Задержка
+    -- в 250 мс здесь стоила бы полутора десятков кадров, а схема у НПС
+    -- активируется в первые же из них.
+    if not rest_ready then
+        local s = alife()
+        if s then
+            scan_once(s)
+            ensure_rest_point()
+        end
+    end
+    unstick_npcs()
+    repair_sitters()
+
+    if tg < last_check + CHECK_MS then return end
+    last_check = tg
+    local sim = alife()
+    if not sim then return end
+    scan_once(sim)
+    pin_pipe(sim)
+    patch_seating()
+    ensure_campfire(sim, db.actor:game_vertex_id())
+    ensure_rest_point()
+    if camp_id then
+        spawn_guests(sim, db.actor:game_vertex_id())
+        ensure_camp_zone(sim, db.actor:game_vertex_id())
+        if #guest_ids > 0 then light_campfire() end   -- пока костёр в офлайне, вызов ничего не делает
+        light_for_sitters()                          -- и для гостей от смарт-террейна
+        guests_back_to_fire()                        -- после выброса вернуть к огню
+        unfloat_sitters()                            -- подброшенного -- на землю
+        unstick_guests()                             -- застрявший у места -- пересадить
+    end
+    kill_pair(sim)
+end
+
+local function on_first_update()
+    -- Пауза на любом уровне сразу после загрузки: иначе, приземлившись рядом
+    -- с обратным переходом, игрок улетает назад, не успев отойти.
+    grace_until = time_global() + ARRIVE_GRACE_MS
+    say("появление на уровне %s: наши переходы молчат %s мс",
+        tostring(level.name()), tostring(ARRIVE_GRACE_MS))
+    if not here() then return end
+    fix_return()
+end
+
+function on_game_start()
+    cur_level   = nil
+    camp_id     = nil
+    kill_ids    = {}
+    scanned     = false
+    last_check  = 0
+    grace_until = 0
+    pending     = {}
+    RegisterScriptCallback("actor_on_update",       on_update)
+    RegisterScriptCallback("actor_on_first_update", on_first_update)
+end
