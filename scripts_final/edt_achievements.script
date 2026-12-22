@@ -1,0 +1,460 @@
+edt_achievements = edt_achievements or {}
+local M = edt_achievements
+
+local registered = false
+local retry_at = 0
+local wnd_ref = nil
+
+local function tr(id, fallback)
+    if game and game.translate_string then
+        local ok, v = pcall(game.translate_string, id)
+        if ok and v and v ~= "" and v ~= id then return v end
+    end
+    return fallback or id
+end
+
+local function log(fmt, ...)
+    local ok, msg = pcall(string.format, tostring(fmt), ...)
+    printf("[EDT][ACHIEVEMENTS] %s", ok and msg or tostring(fmt))
+end
+
+local function output(msg)
+    if ui_debug_launcher and ui_debug_launcher.send_output then
+        pcall(ui_debug_launcher.send_output, "~[EDT] " .. tostring(msg))
+    end
+    log("%s", tostring(msg))
+end
+
+local function ini_string(sec, key, fallback)
+    if not (ini_sys and sec and key and ini_sys:section_exist(sec)) then return fallback end
+    local ok, v = pcall(function() return ini_sys:r_string_ex(sec, key, fallback or "") end)
+    if ok and v and v ~= "" then return tostring(v) end
+    return fallback
+end
+
+local function ini_bool(sec, key, fallback)
+    if not (ini_sys and sec and key and ini_sys:section_exist(sec)) then return fallback == true end
+    local ok, v = pcall(function() return ini_sys:r_bool_ex(sec, key, fallback == true) end)
+    if ok then return v == true end
+    return fallback == true
+end
+
+local function is_unlocked(sec)
+    if game_achievements and game_achievements.has_achievement then
+        local ok, v = pcall(game_achievements.has_achievement, sec)
+        if ok then return v == true end
+    end
+    if game_statistics and game_statistics.has_actor_achievement then
+        local ok, v = pcall(game_statistics.has_actor_achievement, sec)
+        if ok then return v == true end
+    end
+    return false
+end
+
+local function resolve_callable(path)
+    path = tostring(path or "")
+    local mod, fn = path:match("^([%w_]+)%.([%w_]+)$")
+    if not mod or not fn then return nil end
+    local t = _G[mod]
+    if type(t) == "table" and type(t[fn]) == "function" then return t[fn], mod, fn end
+    return nil
+end
+
+local function unlock_fallback(sec, name_id)
+    if not SendScriptCallback then return false, "callback_missing" end
+    local msg = (name_id and name_id ~= "") and name_id or sec
+    local ok, err = pcall(SendScriptCallback, "actor_on_achievement_earned", sec, msg)
+    if not ok then return false, tostring(err) end
+    return is_unlocked(sec), "callback"
+end
+
+local function force_unlock(sec)
+    if not (db and db.actor and db.actor.afterFirstUpdate) then return false, "actor_not_ready" end
+    if not (ini_sys and ini_sys:section_exist(sec)) then return false, "section_missing" end
+    if is_unlocked(sec) then return true, "already" end
+
+    local functor_path = ini_string(sec, "functor", "") or ""
+    local reward_path = functor_path:gsub("_functor$", "_rewards")
+    local reward = nil
+    if reward_path ~= functor_path then reward = resolve_callable(reward_path) end
+
+    if type(reward) == "function" then
+        local ok, err = pcall(reward)
+        if ok and is_unlocked(sec) then
+            log("unlock section=%s method=reward reward=%s", tostring(sec), tostring(reward_path))
+            return true, "reward"
+        end
+        log("reward fallback section=%s reward=%s ok=%s err=%s unlocked=%s", tostring(sec), tostring(reward_path), tostring(ok), tostring(err), tostring(is_unlocked(sec)))
+        if is_unlocked(sec) then return true, "reward_partial" end
+    end
+
+    local name_id = ini_string(sec, "name", sec)
+    local ok, method = unlock_fallback(sec, name_id)
+    log("unlock section=%s method=%s result=%s", tostring(sec), tostring(method), tostring(ok))
+    return ok, method
+end
+
+local function force_reset(sec)
+    if not sec or sec == "" then return false, "section_missing" end
+    if not (game_statistics and type(game_statistics.actor_achievements) == "table") then
+        return false, "statistics_table_missing"
+    end
+    local row = game_statistics.actor_achievements[sec]
+    if type(row) ~= "table" then
+        row = {}
+        game_statistics.actor_achievements[sec] = row
+    end
+    row.unlocked = false
+    local ok = not is_unlocked(sec)
+    log("reset section=%s result=%s rewards_rolled_back=false", tostring(sec), tostring(ok))
+    return ok, ok and "flag_reset" or "reset_failed"
+end
+
+local function mode_text(entry)
+    local parts = {}
+    if entry.story then table.insert(parts, tr("edt_ach_mode_story", "Story")) end
+    if entry.ironman then table.insert(parts, tr("edt_ach_mode_ironman", "Ironman")) end
+    if entry.warfare then table.insert(parts, tr("edt_ach_mode_warfare", "Warfare")) end
+    if entry.ignore then table.insert(parts, tr("edt_ach_mode_hidden", "Hidden")) end
+    if #parts == 0 then return tr("edt_ach_mode_any", "Any mode") end
+    return table.concat(parts, " / ")
+end
+
+local function get_entries()
+    local out = {}
+    if not (ini_sys and ini_sys:section_exist("achievements")) then return out end
+    local count = ini_sys:line_count("achievements") or 0
+    for i = 0, count - 1 do
+        -- Same contract used by vanilla game_achievements.script: the second
+        -- return value is the achievement section name.
+        local ok, a, b, c = pcall(function()
+            return ini_sys:r_line("achievements", i, "", "")
+        end)
+        local section = nil
+        if ok then
+            if type(b) == "string" and b ~= "" then section = b
+            elseif type(a) == "string" and a ~= "" then section = a
+            elseif type(c) == "string" and c ~= "" then section = c end
+        end
+        if section and ini_sys:section_exist(section) then
+            local name_id = ini_string(section, "name", section)
+            local desc_id = ini_string(section, "desc", "")
+            local hint_id = ini_string(section, "hint", "")
+            table.insert(out, {
+                section = section,
+                name_id = name_id,
+                desc_id = desc_id,
+                hint_id = hint_id,
+                name = tr(name_id, section),
+                desc = tr(desc_id, ""),
+                hint = tr(hint_id, ""),
+                icon = ini_string(section, "icon", ""),
+                functor = ini_string(section, "functor", ""),
+                story = ini_bool(section, "story", false),
+                ironman = ini_bool(section, "ironman", false),
+                warfare = ini_bool(section, "warfare", false),
+                ignore = ini_bool(section, "ignore", false),
+                unlocked = is_unlocked(section),
+            })
+        end
+    end
+    return out
+end
+
+local function force_unlock_all()
+    local entries = get_entries()
+    local done, failed = 0, 0
+    for _, entry in ipairs(entries) do
+        if not is_unlocked(entry.section) then
+            local ok = force_unlock(entry.section)
+            if ok then done = done + 1 else failed = failed + 1 end
+        end
+    end
+    log("grant_all total=%s granted=%s failed=%s", tostring(#entries), tostring(done), tostring(failed))
+    return failed == 0, done, failed
+end
+
+local function force_reset_all()
+    if not (game_statistics and type(game_statistics.actor_achievements) == "table") then
+        return false, 0, 0
+    end
+    local entries = get_entries()
+    local done, failed = 0, 0
+    local touched = {}
+    for _, entry in ipairs(entries) do
+        local ok = force_reset(entry.section)
+        touched[entry.section] = true
+        if ok then done = done + 1 else failed = failed + 1 end
+    end
+    for sec, row in pairs(game_statistics.actor_achievements) do
+        if not touched[sec] and type(row) == "table" and row.unlocked == true then
+            row.unlocked = false
+            done = done + 1
+        end
+    end
+    log("reset_all registered=%s reset=%s failed=%s rewards_rolled_back=false", tostring(#entries), tostring(done), tostring(failed))
+    return failed == 0, done, failed
+end
+
+class "EDTAchievementListItem" (CUIListBoxItem)
+function EDTAchievementListItem:__init(index, width, height, entry) super(index, width, height, 0, "", nil, false)
+    self.entry = entry
+    local t = self:GetTextItem()
+    t:SetWndRect(Frect():set(0, 0, width, height))
+    t:SetWndSize(vector2():set(width - 10, height))
+    t:SetWndPos(vector2():set(5, 0))
+    t:SetFont(GetFontLetterica16Russian())
+    t:SetEllipsis(true)
+    t:SetTextColor(entry.unlocked and GetARGB(255, 135, 220, 150) or GetARGB(255, 220, 220, 220))
+    t:SetText((entry.unlocked and "[+] " or "[-] ") .. tostring(entry.name or entry.section))
+end
+
+class "EDTAchievementManagerWnd" (CUIScriptWnd)
+function EDTAchievementManagerWnd:__init() super()
+    self.name = "EDTAchievementManagerWnd"
+    self.entries = {}
+    self.selected_section = nil
+    self:SetWndRect(Frect():set(0, 0, 1024, 768))
+    self:Enable(true)
+
+    self.xml = CScriptXmlInit()
+    self.xml:ParseFile("ui_edt_achievements.xml")
+    local xml = self.xml
+    self.dialog = xml:InitStatic("ach_main", self)
+    xml:InitStatic("ach_main:frame", self.dialog)
+    xml:InitStatic("ach_main:title", self.dialog)
+    xml:InitStatic("ach_main:help", self.dialog)
+    xml:InitStatic("ach_main:list_frame", self.dialog)
+    self.list = xml:InitListBox("ach_main:list", self.dialog)
+    self.list:ShowSelectedItem(true); self.list:Show(true); self:Register(self.list, "ach_list")
+
+    xml:InitStatic("ach_main:detail_frame", self.dialog)
+    self.icon_frame = xml:InitStatic("ach_main:icon_frame", self.dialog)
+    self.icon = xml:InitStatic("ach_main:icon", self.dialog)
+    self.name_text = xml:InitTextWnd("ach_main:name", self.dialog)
+    self.id_text = xml:InitTextWnd("ach_main:id", self.dialog)
+    self.mode_text = xml:InitTextWnd("ach_main:mode", self.dialog)
+    self.state_text = xml:InitTextWnd("ach_main:state", self.dialog)
+    self.desc_text = xml:InitTextWnd("ach_main:desc", self.dialog)
+    self.hint_text = xml:InitTextWnd("ach_main:hint", self.dialog)
+    self.counter = xml:InitTextWnd("ach_main:counter", self.dialog)
+    self.status = xml:InitTextWnd("ach_main:status", self.dialog)
+
+    self.btn_give = xml:Init3tButton("ach_main:btn_give", self.dialog); self:Register(self.btn_give, "ach_give")
+    self.btn_reset = xml:Init3tButton("ach_main:btn_reset", self.dialog); self:Register(self.btn_reset, "ach_reset")
+    self.btn_refresh = xml:Init3tButton("ach_main:btn_refresh", self.dialog); self:Register(self.btn_refresh, "ach_refresh")
+    self.btn_close = xml:Init3tButton("ach_main:btn_close", self.dialog); self:Register(self.btn_close, "ach_close")
+    self.btn_give_all = xml:Init3tButton("ach_main:btn_give_all", self.dialog); self:Register(self.btn_give_all, "ach_give_all")
+    self.btn_reset_all = xml:Init3tButton("ach_main:btn_reset_all", self.dialog); self:Register(self.btn_reset_all, "ach_reset_all")
+
+    self:AddCallback("ach_list", ui_events.LIST_ITEM_SELECT, self.OnSelect, self)
+    self:AddCallback("ach_list", ui_events.WINDOW_LBUTTON_DB_CLICK, self.OnToggle, self)
+    self:AddCallback("ach_give", ui_events.BUTTON_CLICKED, self.OnGive, self)
+    self:AddCallback("ach_reset", ui_events.BUTTON_CLICKED, self.OnReset, self)
+    self:AddCallback("ach_give_all", ui_events.BUTTON_CLICKED, self.OnGiveAll, self)
+    self:AddCallback("ach_reset_all", ui_events.BUTTON_CLICKED, self.OnResetAll, self)
+    self:AddCallback("ach_refresh", ui_events.BUTTON_CLICKED, self.OnRefresh, self)
+    self:AddCallback("ach_close", ui_events.BUTTON_CLICKED, self.OnClose, self)
+
+    self:Refresh()
+end
+
+function EDTAchievementManagerWnd:SetStatus(text)
+    if self.status then self.status:SetText(tostring(text or "")) end
+end
+
+function EDTAchievementManagerWnd:SetIcon(entry)
+    if self.icon then self.icon:Show(false) end
+    if not (self.icon and entry and entry.icon and entry.icon ~= "") then return end
+    local ok = pcall(function()
+        self.icon:InitTexture(tostring(entry.icon))
+        self.icon:SetStretchTexture(true)
+        self.icon:Show(true)
+    end)
+    if not ok then self.icon:Show(false) end
+end
+
+function EDTAchievementManagerWnd:ShowEntry(entry)
+    if not entry then
+        self.name_text:SetText(tr("edt_ach_none", "No achievement selected."))
+        self.id_text:SetText(""); self.mode_text:SetText(""); self.state_text:SetText("")
+        self.desc_text:SetText(""); self.hint_text:SetText(""); self:SetIcon(nil)
+        return
+    end
+    self.selected_section = entry.section
+    self.name_text:SetText(tostring(entry.name))
+    self.id_text:SetText(tr("edt_ach_id", "ID") .. ": " .. tostring(entry.section))
+    self.mode_text:SetText(tr("edt_ach_mode", "Mode") .. ": " .. mode_text(entry))
+    self.state_text:SetText(tr("edt_ach_state", "State") .. ": " .. (entry.unlocked and tr("edt_ach_unlocked", "Unlocked") or tr("edt_ach_locked", "Locked")))
+    self.desc_text:SetText(tostring(entry.desc or ""))
+    self.hint_text:SetText((entry.hint and entry.hint ~= "") and (tr("edt_ach_hint", "Hint") .. ": " .. entry.hint) or "")
+    self:SetIcon(entry)
+end
+
+function EDTAchievementManagerWnd:Refresh(keep_section)
+    keep_section = keep_section or self.selected_section
+    self.entries = get_entries()
+    self.list:RemoveAll()
+    local unlocked = 0
+    local select_index = 0
+    for i, entry in ipairs(self.entries) do
+        if entry.unlocked then unlocked = unlocked + 1 end
+        self.list:AddExistingItem(EDTAchievementListItem(i, self.list:GetWidth(), 24, entry))
+        if keep_section and entry.section == keep_section then select_index = i - 1 end
+    end
+    if #self.entries > 0 then
+        self.list:SetSelectedIndex(select_index)
+        local item = self.list:GetSelectedItem()
+        self:ShowEntry(item and item.entry or self.entries[1])
+    else
+        self:ShowEntry(nil)
+    end
+    self.counter:SetText(string.format("%s: %d / %d", tr("edt_ach_counter", "Unlocked"), unlocked, #self.entries))
+    self:SetStatus(tr("edt_ach_ready", "Select an achievement or use Grant All / Reset All."))
+    log("menu refresh total=%s unlocked=%s", tostring(#self.entries), tostring(unlocked))
+end
+
+function EDTAchievementManagerWnd:OnSelect()
+    local item = self.list:GetSelectedItem()
+    self:ShowEntry(item and item.entry or nil)
+end
+
+function EDTAchievementManagerWnd:OnToggle()
+    local item = self.list:GetSelectedItem()
+    local entry = item and item.entry or nil
+    if not entry then self:SetStatus(tr("edt_ach_none", "No achievement selected.")); return end
+    if is_unlocked(entry.section) then
+        local ok, method = force_reset(entry.section)
+        if ok then
+            self:Refresh(entry.section)
+            self:SetStatus(string.format("%s: %s", tr("edt_ach_reset_done", "Achievement reset"), tostring(entry.name)))
+            log("double_click toggle section=%s action=reset", tostring(entry.section))
+        else
+            self:SetStatus(string.format("%s (%s)", tr("edt_ach_reset_failed", "Could not reset achievement."), tostring(method or "unknown")))
+        end
+    else
+        local ok, method = force_unlock(entry.section)
+        if ok then
+            self:Refresh(entry.section)
+            self:SetStatus(string.format("%s: %s", tr("edt_ach_given", "Achievement granted"), tostring(entry.name)))
+            log("double_click toggle section=%s action=grant", tostring(entry.section))
+        else
+            self:SetStatus(string.format("%s (%s)", tr("edt_ach_failed", "Could not grant achievement. Check xray log."), tostring(method or "unknown")))
+        end
+    end
+end
+
+function EDTAchievementManagerWnd:OnGive()
+    local item = self.list:GetSelectedItem()
+    local entry = item and item.entry or nil
+    if not entry then self:SetStatus(tr("edt_ach_none", "No achievement selected.")); return end
+    if is_unlocked(entry.section) then
+        self:SetStatus(tr("edt_ach_already", "This achievement is already unlocked."))
+        return
+    end
+    local ok, method = force_unlock(entry.section)
+    if ok then
+        self:SetStatus(string.format("%s: %s", tr("edt_ach_given", "Achievement granted"), tostring(entry.name)))
+        self:Refresh(entry.section)
+        self:SetStatus(string.format("%s: %s", tr("edt_ach_given", "Achievement granted"), tostring(entry.name)))
+    else
+        self:SetStatus(string.format("%s (%s)", tr("edt_ach_failed", "Could not grant achievement. Check xray log."), tostring(method or "unknown")))
+    end
+end
+
+function EDTAchievementManagerWnd:OnReset()
+    local item = self.list:GetSelectedItem()
+    local entry = item and item.entry or nil
+    if not entry then self:SetStatus(tr("edt_ach_none", "No achievement selected.")); return end
+    if not is_unlocked(entry.section) then
+        self:SetStatus(tr("edt_ach_already_reset", "This achievement is already locked."))
+        return
+    end
+    local ok, method = force_reset(entry.section)
+    if ok then
+        self:Refresh(entry.section)
+        self:SetStatus(string.format("%s: %s", tr("edt_ach_reset_done", "Achievement reset"), tostring(entry.name)))
+    else
+        self:SetStatus(string.format("%s (%s)", tr("edt_ach_reset_failed", "Could not reset achievement."), tostring(method or "unknown")))
+    end
+end
+
+function EDTAchievementManagerWnd:OnGiveAll()
+    local ok, done, failed = force_unlock_all()
+    self:Refresh(self.selected_section)
+    if ok then
+        self:SetStatus(string.format("%s: %d", tr("edt_ach_all_given", "Achievements granted"), done))
+    else
+        self:SetStatus(string.format("%s: %d; %s: %d", tr("edt_ach_all_given", "Achievements granted"), done, tr("edt_ach_failed_count", "failed"), failed))
+    end
+end
+
+function EDTAchievementManagerWnd:OnResetAll()
+    local ok, done, failed = force_reset_all()
+    self:Refresh(self.selected_section)
+    if ok then
+        self:SetStatus(string.format("%s: %d", tr("edt_ach_all_reset", "Achievements reset"), done))
+    else
+        self:SetStatus(string.format("%s: %d; %s: %d", tr("edt_ach_all_reset", "Achievements reset"), done, tr("edt_ach_failed_count", "failed"), failed))
+    end
+end
+
+function EDTAchievementManagerWnd:OnRefresh() self:Refresh(self.selected_section) end
+function EDTAchievementManagerWnd:OnClose() self:HideDialog(); self:Show(false); wnd_ref = nil end
+
+function EDTAchievementManagerWnd:OnKeyboard(dik, keyboard_action)
+    local res = CUIScriptWnd.OnKeyboard(self, dik, keyboard_action)
+    if res == false and keyboard_action == ui_events.WINDOW_KEY_PRESSED then
+        if DIK_keys and dik == DIK_keys.DIK_ESCAPE then self:OnClose(); return true end
+        if DIK_keys and dik == DIK_keys.DIK_F5 then self:OnRefresh(); return true end
+    end
+    return res
+end
+
+local function open_manager()
+    if not (db and db.actor) then output(tr("edt_ach_actor_missing", "Player is not ready.")); return end
+    if wnd_ref and wnd_ref:IsShown() then wnd_ref:HideDialog(); wnd_ref:Show(false) end
+    wnd_ref = EDTAchievementManagerWnd()
+    wnd_ref:ShowDialog(true)
+    log("opened")
+end
+
+function M.open() open_manager() end
+function M.force_unlock(section) return force_unlock(section) end
+function M.force_reset(section) return force_reset(section) end
+function M.force_unlock_all() return force_unlock_all() end
+function M.force_reset_all() return force_reset_all() end
+function M.get_entries() return get_entries() end
+
+local function register_row()
+    if registered then return true end
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return false end
+    if not ui_debug_launcher.content.action and ui_debug_launcher.prepare then pcall(ui_debug_launcher.prepare) end
+    if not ui_debug_launcher.content.action then return false end
+
+    local row = {name=tr("edt_ach_open", "Achievements: grant..."), functor={open_manager}, hide_ui=1, _edt_ext_id="achievement_manager"}
+    local exists = false
+    for _, e in ipairs(ui_debug_launcher.content.action) do
+        if e and e._edt_ext_id == "achievement_manager" then
+            e.name = row.name; e.functor = {open_manager}; e.func = nil; e.hide_ui = 1
+            exists = true; break
+        end
+    end
+    if not exists then table.insert(ui_debug_launcher.content.action, row) end
+    registered = true
+    if edt_debug_tools and edt_debug_tools.rebuild_unified_menu then pcall(edt_debug_tools.rebuild_unified_menu) end
+    log("row injected dynamic=true reward_aware=true grant_all=true reset=true reset_all=true double_click_toggle=true")
+    return true
+end
+
+function on_game_start()
+    registered = false; retry_at = 0
+    RegisterScriptCallback("actor_on_update", function()
+        if registered then return end
+        local now = time_global and time_global() or 0
+        if now < retry_at then return end
+        retry_at = now + 1000
+        register_row()
+    end)
+    log("initialized")
+end

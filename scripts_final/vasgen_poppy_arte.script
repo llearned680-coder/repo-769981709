@@ -1,0 +1,1077 @@
+-- ======================================================================
+-- VAsgen's Cozy Spots: «Странный цветок» -- артефакт макового поля
+-- ======================================================================
+-- Артефакт один на весь мир. Пока его не подобрали, он появляется на случайной
+-- точке поля, стоит SHOW_MS и переходит на другую -- отсюда и сложность поиска:
+-- детектор его не видит (в перечнях af_class_* его нет), а сам он не ждёт.
+--
+-- Устройство свойства. Выносливость даёт НЕ конфиг, а этот скрипт, потому что
+-- она зависит от заряда, а поле power_restore_speed постоянно. Заряд от 0 до 1
+-- множит прибавку: при полном это +40% от потолка max_power_restore_speed (0.020
+-- в actor.ltx), то есть 0.008 в секунду -- сильнее лучшего в сборке (af_ice,
+-- 0.00639) и вдвое сильнее лучшего ванильного (af_dummy_spring, 0.00375).
+--
+-- Считаем в ИГРОВЫХ часах: в сборке time_factor = 6, то есть игровой час идёт за
+-- десять реальных минут. Это же само решает вопрос со сном -- сон просто быстро
+-- прокручивает игровое время, и отдельного правила ему не нужно.
+--
+--     бег и спринт   -- пустеет за RUN_H игровых часов
+--     быстрый шаг    -- за WALK_H
+--     обычный шаг    -- не меняется
+--     покой и сон    -- полнеет за REST_H
+--
+-- Работает только с ПОЯСА: в рюкзаке молчит, как все артефакты в этой игре.
+--
+-- Точки появления -- свои, 163 штуки, с теми же запретами, что у
+-- переброса игрока аномалией: только проходимое пешком, ничего под перекрытием и
+-- ничего в запрещённых постройках. Высота у каждой точки взята ЛУЧОМ по коллизии
+-- уровня, а не из коробок слотов травы: те завышают землю в среднем на 83 см, и
+-- растущий цветок висел бы в воздухе. Плюс отступ 10 м от любого слота без мака:
+-- так цветок не встанет ни у тропы к Свалке, идущей через поле, ни на кромке.
+-- И вырезана просматриваемая насквозь часть поля -- от костра и со смотровой
+-- точки у радио цветок нашёлся бы сам, без поиска. Плюс круги 40 м вокруг
+-- самого костра и самого радио: контур их не покрывал, и цветок вставал в
+-- четырнадцати метрах от костра. И последнее: материал коллизии под точкой
+-- обязан быть землёй -- так отсеялись крыши, настилы, кирпич и стволы деревьев.
+--
+-- Наружу выставлены функции для будущих квестов: taken, charge, where, spawn_now,
+-- reset. Смотри низ файла.
+-- ======================================================================
+
+-- В поле стоит САМ артефакт, как Сердце Оазиса: подходишь и подбираешь
+-- обычной кнопкой, никаких объектов-посредников. Почему цветок раньше пинался
+-- и не стоял на месте -- дело было не в конфиге, а в модели: в чанке IK у обеих
+-- костей стоял тип сустава «ползун», и движок строил подвижное тело. Заменено
+-- на «жёсткий» прямо в OGF. При новом экспорте из Блендера проверь у костей
+-- Joint type: должно быть Rigid, иначе ползун вернётся.
+-- Лог выключен: printf в этом файле молчит, пока LOG = false. Аварийные строки
+-- (начинаются с «!» или содержат «!!!») проходят всегда.
+local LOG = false
+local _printf = printf
+local function printf(fmt, ...)
+    if LOG or (type(fmt) == "string" and (string.sub(fmt, 1, 1) == "!" or string.find(fmt, "!!!", 1, true))) then
+        _printf(fmt, ...)
+    end
+end
+
+
+local LEVEL     = "l01_escape"
+local SECTION   = "af_weird_flower"
+local SHOW_MS   = 30000        -- сколько стоит на одной точке
+local CHECK_MS  = 500          -- шаг опроса, пока цветок ждёт игрока
+local SAVE_FIELD = "vasgen_weird_field_id"    -- id цветка, лежащего в поле (сейв)
+local SAVE_ITEM  = "vasgen_weird_item_id"     -- id подобранного цветка (сейв)
+local item_id, lost_check = nil, 0
+-- Переезд именно ДАЛЕКО, в этом весь смысл механики. По нашим 280 точкам поле
+-- 176 на 114 м, самая дальняя пара -- 180 м. При пороге 80 м у самой неудобной
+-- точки остаётся 20 вариантов, в среднем 95; при 100 м у некоторых не остаётся
+-- ни одного. Поэтому 80.
+local MIN_MOVE  = 80.0
+
+-- Заряд и выносливость
+local BONUS     = 0.008        -- при полном заряде: +40% от потолка 0.020
+local RUN_H     = 3.0          -- игровых часов бега до нуля
+local WALK_H    = 9.0          -- то же для быстрого шага
+local REST_H    = 6.0          -- игровых часов покоя до полного
+local START_FULL = true        -- при первой находке заряд полный
+local FIX_BONE  = "root"         -- кость, за которую цветок прибивается к месту
+-- У strange_flower.ogf корень root вставлен в готовую модель (ogf_add_root.py):
+-- блендеровский корень stem_0 повёрнут в покое, и прибитый цветок стоял наклонно.
+local AWAY_ANOM = 8.0          -- на столько метров держимся от гравитационных аномалий
+
+-- Цена. В ванили её берут прямо из поля cost, и там 10000 -- это и есть 10000.
+-- G.A.M.M.A. же пропускает цену через свой пересчёт: множит на состояние предмета
+-- и на понижающий торговый коэффициент, отчего при cost = 50000 и износе 29%
+-- подсказка показывала 1262. Чтобы цветок стоил около десяти тысяч в ОБЕИХ
+-- сборках, перехватываем расчёт: движок шлёт скриптам on_get_item_cost и берёт
+-- ret.new_cost, если тот задан. Так число одно и то же везде и не зависит ни от
+-- износа, ни от экономики сборки.
+local COST      = 10000
+
+local DEBUG = false
+
+local SPOTS = {
+    { -158.00, 6.52, 442.00 },
+    { -130.00, 6.52, 442.00 },
+    { -152.00, 6.52, 446.00 },
+    { -146.00, 6.52, 446.00 },
+    { -140.00, 6.52, 446.00 },
+    { -160.00, 6.52, 448.00 },
+    { -134.00, 6.52, 448.00 },
+    { -128.00, 6.52, 452.00 },
+    { -122.00, 6.52, 454.00 },
+    { -116.00, 6.52, 458.00 },
+    { -128.00, 6.52, 460.00 },
+    { -110.00, 6.52, 462.00 },
+    { -120.00, 6.52, 464.00 },
+    { -112.00, 6.52, 468.00 },
+    { -106.00, 6.52, 468.00 },
+    { -122.00, 6.52, 470.00 },
+    { -266.00, 11.24, 472.00 },
+    { -254.00, 7.91, 474.00 },
+    { -248.00, 6.03, 474.00 },
+    { -242.00, 4.49, 474.00 },
+    { -226.00, 8.47, 474.00 },
+    { -202.00, 6.93, 474.00 },
+    { -190.00, 2.08, 474.00 },
+    { -184.00, 3.25, 474.00 },
+    { -220.00, 9.74, 476.00 },
+    { -264.00, 10.94, 478.00 },
+    { -236.00, 5.33, 478.00 },
+    { -214.00, 9.48, 478.00 },
+    { -208.00, 8.38, 478.00 },
+    { -196.00, 4.70, 478.00 },
+    { -258.00, 9.30, 480.00 },
+    { -252.00, 8.21, 480.00 },
+    { -246.00, 6.15, 480.00 },
+    { -230.00, 7.37, 480.00 },
+    { -202.00, 6.68, 480.00 },
+    { -190.00, 3.34, 480.00 },
+    { -184.00, 4.20, 480.00 },
+    { -224.00, 9.08, 482.00 },
+    { -264.00, 10.22, 484.00 },
+    { -240.00, 5.56, 484.00 },
+    { -218.00, 9.17, 484.00 },
+    { -212.00, 7.84, 484.00 },
+    { -196.00, 4.91, 484.00 },
+    { -258.00, 8.37, 486.00 },
+    { -252.00, 7.33, 486.00 },
+    { -246.00, 6.04, 486.00 },
+    { -234.00, 6.46, 486.00 },
+    { -206.00, 6.85, 486.00 },
+    { -190.00, 3.67, 486.00 },
+    { -184.00, 4.74, 486.00 },
+    { -228.00, 7.66, 488.00 },
+    { -266.00, 10.25, 490.00 },
+    { -240.00, 6.41, 490.00 },
+    { -222.00, 8.91, 490.00 },
+    { -214.00, 8.77, 490.00 },
+    { -200.00, 5.53, 490.00 },
+    { -178.00, 5.87, 490.00 },
+    { -260.00, 7.83, 492.00 },
+    { -246.00, 6.33, 492.00 },
+    { -234.00, 7.24, 492.00 },
+    { -208.00, 6.66, 492.00 },
+    { -194.00, 4.63, 492.00 },
+    { -188.00, 4.20, 492.00 },
+    { -254.00, 5.77, 494.00 },
+    { -228.00, 8.31, 494.00 },
+    { -266.00, 9.08, 496.00 },
+    { -240.00, 6.64, 496.00 },
+    { -222.00, 7.97, 496.00 },
+    { -216.00, 8.47, 496.00 },
+    { -202.00, 5.44, 496.00 },
+    { -182.00, 4.73, 496.00 },
+    { -248.00, 5.65, 498.00 },
+    { -234.00, 7.75, 498.00 },
+    { -210.00, 6.63, 498.00 },
+    { -196.00, 5.50, 498.00 },
+    { -190.00, 4.68, 498.00 },
+    { -176.00, 6.70, 498.00 },
+    { -260.00, 6.80, 500.00 },
+    { -242.00, 6.75, 502.00 },
+    { -222.00, 7.54, 502.00 },
+    { -216.00, 7.18, 502.00 },
+    { -204.00, 6.20, 502.00 },
+    { -184.00, 4.56, 502.00 },
+    { -170.00, 6.60, 502.00 },
+    { -252.00, 6.62, 504.00 },
+    { -236.00, 8.13, 504.00 },
+    { -210.00, 6.50, 504.00 },
+    { -198.00, 5.80, 504.00 },
+    { -192.00, 5.60, 504.00 },
+    { -178.00, 5.86, 504.00 },
+    { -260.00, 8.41, 506.00 },
+    { -230.00, 9.00, 506.00 },
+    { -246.00, 8.00, 508.00 },
+    { -218.00, 7.01, 508.00 },
+    { -204.00, 6.93, 508.00 },
+    { -186.00, 5.70, 508.00 },
+    { -172.00, 6.69, 508.00 },
+    { -166.00, 6.98, 508.00 },
+    { -254.00, 8.57, 510.00 },
+    { -240.00, 8.83, 510.00 },
+    { -212.00, 6.88, 510.00 },
+    { -198.00, 6.01, 510.00 },
+    { -192.00, 6.47, 510.00 },
+    { -180.00, 5.28, 510.00 },
+    { -260.00, 10.35, 512.00 },
+    { -234.00, 10.10, 512.00 },
+    { -160.00, 6.70, 512.00 },
+    { -248.00, 10.11, 514.00 },
+    { -228.00, 10.21, 514.00 },
+    { -222.00, 8.71, 514.00 },
+    { -206.00, 7.69, 514.00 },
+    { -186.00, 6.79, 514.00 },
+    { -174.00, 5.51, 514.00 },
+    { -168.00, 6.96, 514.00 },
+    { -272.00, 13.68, 516.00 },
+    { -254.00, 11.38, 516.00 },
+    { -242.00, 10.65, 516.00 },
+    { -216.00, 7.88, 516.00 },
+    { -200.00, 7.02, 516.00 },
+    { -194.00, 7.94, 516.00 },
+    { -180.00, 5.88, 516.00 },
+    { -266.00, 13.34, 518.00 },
+    { -260.00, 12.63, 518.00 },
+    { -236.00, 11.06, 518.00 },
+    { -248.00, 12.18, 520.00 },
+    { -230.00, 10.80, 520.00 },
+    { -224.00, 10.33, 520.00 },
+    { -210.00, 9.09, 520.00 },
+    { -188.00, 9.30, 520.00 },
+    { -174.00, 5.79, 520.00 },
+    { -168.00, 6.98, 520.00 },
+    { -272.00, 14.58, 522.00 },
+    { -254.00, 13.21, 522.00 },
+    { -218.00, 9.51, 522.00 },
+    { -204.00, 9.62, 522.00 },
+    { -198.00, 9.99, 522.00 },
+    { -182.00, 8.02, 522.00 },
+    { -156.00, 6.52, 524.00 },
+    { -150.00, 6.52, 524.00 },
+    { -262.00, 14.13, 526.00 },
+    { -232.00, 12.03, 526.00 },
+    { -226.00, 11.94, 526.00 },
+    { -212.00, 11.16, 526.00 },
+    { -192.00, 12.18, 526.00 },
+    { -270.00, 14.78, 528.00 },
+    { -256.00, 13.87, 528.00 },
+    { -206.00, 12.33, 528.00 },
+    { -200.00, 12.91, 528.00 },
+    { -186.00, 12.39, 528.00 },
+    { -164.00, 8.36, 530.00 },
+    { -152.00, 6.52, 530.00 },
+    { -180.00, 12.08, 532.00 },
+    { -174.00, 8.36, 532.00 },
+    { -188.00, 16.38, 534.00 },
+    { -168.00, 8.80, 536.00 },
+    { -162.00, 8.52, 536.00 },
+    { -156.00, 8.12, 536.00 },
+    { -150.00, 6.52, 536.00 },
+    { -174.00, 11.88, 538.00 },
+    { -144.00, 6.52, 538.00 },
+    { -162.00, 9.05, 542.00 },
+    { -156.00, 9.02, 542.00 },
+    { -150.00, 7.41, 542.00 },
+}
+
+local cur_level, last_check = nil, 0
+local id                      -- серверный id лежащего цветка
+local placed_at = 0            -- когда поставили
+local spot = 0                 -- номер занятой точки
+local prev_spot = 0            -- где стоял до этого: для отчёта о дальности
+local charge = 1.0
+local taken = false
+local cond_set, tries = false, 0   -- состояние лежащего цветка выправлено
+local fixed = false                -- физика лежащего цветка прибита
+local prev_gt                  -- игровое время прошлого шага
+
+local function say(fmt, ...)
+    if DEBUG or string.sub(fmt, 1, 3) == "!!!" then printf("[weird_flower] " .. string.format(fmt, ...)) end
+end
+
+local function here()
+    if cur_level == nil then cur_level = level.name() end
+    return cur_level == LEVEL
+end
+
+-- Узел АИ-сетки нужен объекту только для учёта в alife: положение задаётся
+-- отдельно. Ищем и по высоте -- земля под точкой известна точно, но сетка может
+-- лежать чуть выше или ниже.
+local DYS = { 0, -1.0, 1.0, -2.0, 2.0, -4.0, 4.0 }
+
+local function find_node(x, y, z)
+    for j = 1, #DYS do
+        local dx = -3.0
+        while dx <= 3.0 do
+            local dz = -3.0
+            while dz <= 3.0 do
+                local v = level.vertex_id(vector():set(x + dx, y + DYS[j], z + dz))
+                if v and v < 4294967295 then return v end
+                dz = dz + 0.7
+            end
+            dx = dx + 0.7
+        end
+    end
+    return nil
+end
+
+-- Аура над бутоном (_dev\\poppy_artifact\\make_aura.py): голубые пылинки кружат
+-- непрерывно, а волна искажения бьёт на каждом подёргивании цветка. Ставит всё
+-- скрипт, а не движок: через поле particles артефакта частицы садились на низ
+-- стебля, даже с [particle_bones] в модели. Цветок прибит и стоит на точке,
+-- так что бутон всегда в BUD_H над ней.
+--
+-- Синхронизация: движок запускает у лежащего артефакта движение idle, когда
+-- тот появляется в игре. Этот момент (online_at) ловит покадровая доводка в
+-- on_update; от него и отсчитываются подёргивания TWITCH_S из rig_poppy.py.
+local RIPPLE   = "vasgen\\strange_flower_motes"     -- пылинки, играют всё время
+local PULSE    = "vasgen\\strange_flower_pulse"     -- волна на подёргивании
+local BUD_H    = 0.43
+local TWITCH_S = { 5.63, 15.13 }   -- подёргивания в движении цветка (кадры 170, 455), с
+local LOOP_S   = 20.03             -- длина движения (601 кадр)
+local ripple, bud_pos = nil, nil
+local beats, online_at, next_beat = {}, nil, nil
+
+-- Каждая волна -- свой объект частиц; держим ссылку, пока он играет, иначе
+-- сборщик мусора погасит волну на середине.
+local function beat_fire(name, pos)
+    local ok, o = pcall(function()
+        local p = particles_object(name)
+        p:play_at_pos(pos)
+        return p
+    end)
+    if ok and o then beats[#beats + 1] = o end
+    for i = #beats, 1, -1 do
+        local alive = false
+        pcall(function() alive = beats[i]:playing() end)
+        if not alive then table.remove(beats, i) end
+    end
+end
+
+-- Ближайшее подёргивание после now при движении, начатом в t0 (всё в мс).
+local function next_twitch(t0, now)
+    local loop = LOOP_S * 1000
+    local k = math.floor((now - t0) / loop)
+    for c = k, k + 1 do
+        for _, s in ipairs(TWITCH_S) do
+            local at = t0 + c * loop + s * 1000
+            if at > now then return at end
+        end
+    end
+    return now + loop
+end
+
+local function beat_tick(tg)
+    if not online_at then return end
+    next_beat = next_beat or next_twitch(online_at, tg)
+    if tg >= next_beat then
+        beat_fire(PULSE, bud_pos)
+        next_beat = next_twitch(online_at, tg)
+    end
+end
+
+-- Гул цветка (sounds\vasgen\strange_flower_hum.ogg, _dev\poppy_artifact\make_hum.py):
+-- бесшовная петля, звучит из точки бутона, пока цветок стоит в поле. Слышно
+-- на HUM_MAX метров, до HUM_MIN -- в полную силу; громкость HUM_VOL от файла и
+-- плавно нарастает за HUM_FADE. Цветок переезжает -- гул гаснет на старой
+-- точке (ripple_stop) и начинается на новой; подобрали -- гул стихает.
+local HUM      = "vasgen\\strange_flower_hum"
+local HUM_MIN  = 1.5
+local HUM_MAX  = 8.0
+local HUM_VOL  = 0.7
+local HUM_FADE = 1500      -- мс
+local hum, hum_t0 = nil, 0
+local hum_full = false                       -- гул уже набрал громкость
+
+local function hum_start(o)
+    if hum or not bud_pos then return end
+    local ok = pcall(function()
+        hum = sound_object(HUM)
+        hum:play_at_pos(o, bud_pos, 0, sound_object.s3d + sound_object.looped)
+        hum.min_distance = HUM_MIN
+        hum.max_distance = HUM_MAX
+        hum.volume = 0
+    end)
+    if not ok then hum = nil end
+    hum_t0, hum_full = time_global(), false
+end
+
+local function hum_set(v) hum.volume = v end
+local function hum_tick(tg)
+    if hum_full then return end
+    local k = math.min(1, (tg - hum_t0) / HUM_FADE)
+    pcall(hum_set, HUM_VOL * k)
+    hum_full = k >= 1
+end
+
+local function hum_stop()
+    if not hum then return end
+    pcall(function() if hum:playing() then hum:stop() end end)
+    hum = nil
+end
+
+local function ripple_stop()
+    hum_stop()
+    if not ripple then return end
+    pcall(function() if ripple:playing() then ripple:stop() end end)
+    ripple = nil
+end
+
+local function remove_now()
+    ripple_stop()
+    if not id then return end
+    local sim = alife()
+    local se = sim and sim:object(id)
+    if se then pcall(function() sim:release(se, true) end) end
+    id = nil
+end
+
+-- Поставить цветок вертикально и прибить (03.10.2026). Между снятием фиксации и новой
+-- фиксацией на следующем такте физика роняла его под 45-80 градусов. Нулевой поворот --
+-- поза модели (корень root без поворота) = стоит ровно.
+local function upright(o, el)
+    if not (o and el) then return end
+    if el:is_fixed() then el:release_fixed() end
+    pcall(function() o:force_set_rotation(vector():set(0, 0, 0), true) end)
+    el:fix()
+end
+
+local function place()
+    local sim = alife()
+    if not sim then return end
+    -- выбираем точку подальше от прежней, чтобы переезд был заметен
+    local far = {}
+    local cx, cz = 0, 0
+    if spot > 0 then cx, cz = SPOTS[spot][1], SPOTS[spot][3] end
+    for i = 1, #SPOTS do
+        local s = SPOTS[i]
+        if spot == 0 or (s[1] - cx) ^ 2 + (s[3] - cz) ^ 2 >= MIN_MOVE * MIN_MOVE then
+            far[#far + 1] = i
+        end
+    end
+    -- Точки, занятые гравитационными аномалиями, обходим стороной: иначе цветок
+    -- встаёт прямо в воронке, и его оттуда выбрасывает. Список отдаёт скрипт
+    -- аномалий; если его в сборке нет, просто пропускаем проверку.
+    local busy = nil
+    pcall(function() busy = vasgen_poppy_gravi.busy_points() end)
+    if busy and #busy > 0 then
+        local ok_far = {}
+        for i = 1, #far do
+            local s2 = SPOTS[far[i]]
+            local bad = false
+            for j = 1, #busy do
+                local b = busy[j]
+                if (s2[1] - b[1]) ^ 2 + (s2[3] - b[3]) ^ 2 < AWAY_ANOM * AWAY_ANOM then
+                    bad = true
+                    break
+                end
+            end
+            if not bad then ok_far[#ok_far + 1] = far[i] end
+        end
+        if #ok_far > 0 then far = ok_far end
+    end
+
+    if #far == 0 then
+        -- Такого при пороге 80 м не бывает, но если порог поднимут -- берём
+        -- самую дальнюю из всех, а не случайную: смысл механики в дальности.
+        local bd = -1
+        for i = 1, #SPOTS do
+            local d = (SPOTS[i][1] - cx) ^ 2 + (SPOTS[i][3] - cz) ^ 2
+            if d > bd then bd, far = d, { i } end
+        end
+    end
+    prev_spot = spot
+    spot = far[math.random(#far)]
+    local s = SPOTS[spot]
+    -- Высоту точки уточняем лучом по коллизии: таблица снята давно, а земля
+    -- с тех пор менялась. Цветок, поставленный в воздух или под землю, падает
+    -- (выталкивает физика) раньше, чем его успевают прибить. Луч идёт сверху
+    -- вниз только по статике, с запасом 3 м над точкой.
+    local y = s[2]
+    pcall(function()
+        local rq = ray_pick()
+        rq:set_position(vector():set(s[1], s[2] + 3.0, s[3]))
+        rq:set_direction(vector():set(0, -1, 0))
+        rq:set_range(8.0)
+        rq:set_flags(2)
+        if rq:query() then y = s[2] + 3.0 - rq:get_distance() end
+    end)
+    -- дальше 1.5 м от таблицы -- луч попал во что-то постороннее, не верим
+    if math.abs(y - s[2]) > 1.5 then y = s[2] end
+    if math.abs(y - s[2]) > 0.02 then
+        say("точка %s: земля %s м от таблицы", tostring(spot), string.format("%+.2f", y - s[2]))
+    end
+    s = { s[1], y, s[3] }
+    -- Узел АИ-сетки объекту нужен только как номер для учёта в alife: положение
+    -- задаётся координатами точки, а цветок всё время онлайн и прибит. Сетки в
+    -- поле почти нет (мак -- не место для прохода НПС), поэтому узел берём у
+    -- ближайшей гейм-вершины: у неё он есть всегда. Поиск под самой точкой
+    -- остался первым вариантом -- если узел там есть, он точнее.
+    -- (узел и вершина графа считаются ниже, только при создании: переезду они не нужны)
+    -- Переезд -- тем же объектом, а не удалением и созданием нового. Раньше
+    -- каждые SHOW_MS шли release + create: сотни пересозданий за игру, и на
+    -- MT-сборке движка однажды клиент заспаунил цветок дважды («Object with ID
+    -- already exists»), после чего поток обновлений разъехался и игра упала
+    -- с «Beer from the creator of 'AI_CROW'» на соседнем объекте (27.09.2026).
+    -- Теперь: снять фиксацию физики, переставить, прибить заново (это делает
+    -- on_update по fixed = false). Создание -- только если цветка ещё нет.
+    local moved = false
+    local o = id and level.object_by_id(id)
+    if o then
+        moved = pcall(function()
+            local sh = o:get_physics_shell()
+            local el = sh and sh:get_element_by_bone_name(FIX_BONE)
+            if el and el:is_fixed() then el:release_fixed() end
+            o:force_set_position(vector():set(s[1], s[2], s[3]), true)
+            upright(o, el)
+        end)
+    end
+    if moved then
+        ripple_stop()
+        placed_at = time_global()
+        next_beat = nil
+        bud_pos = vector():set(s[1], s[2] + BUD_H, s[3])
+        fixed, tries = false, 0
+    else
+        local gv = nil
+        pcall(function() gv = vasgen_poppy_smart.nearest_gvid(vector():set(s[1], s[2], s[3])) end)
+        gv = gv or db.actor:game_vertex_id()
+        local v = find_node(s[1], s[2], s[3])
+        if not v then
+            pcall(function() v = game_graph():vertex(gv):level_vertex_id() end)
+        end
+        if not v or v >= 4294967295 then
+            v = db.actor:level_vertex_id()
+        end
+        remove_now()
+        local ok, se = pcall(function()
+            return sim:create(SECTION, vector():set(s[1], s[2], s[3]), v, gv)
+        end)
+        if not (ok and se) then
+            say("!!! не создался: %s", tostring(se))
+            return
+        end
+        id = se.id
+        save_var(db.actor, SAVE_FIELD, id)     -- при загрузке убираем ровно его, без перебора alife
+        placed_at = time_global()
+        online_at, next_beat = nil, nil
+        bud_pos = vector():set(s[1], s[2] + BUD_H, s[3])
+        cond_set, fixed, tries = false, false, 0
+        -- Состояние правим и на серверном объекте: у части предметов оно живёт там и
+        -- читается ещё до выхода в онлайн, то есть подсказка над лежащим цветком
+        -- успела бы показать заводской износ.
+        pcall(function() se.condition = 1.0 end)
+        pcall(function() sim:set_switch_offline(id, false) end)
+        pcall(function() sim:set_switch_online(id, true) end)
+    end
+    say("вырос на точке %s из %s: %s, до прошлой %s м", tostring(spot), tostring(#SPOTS),
+        string.format("%.1f %.1f %.1f", s[1], s[2], s[3]),
+        prev_spot > 0 and string.format("%.0f", math.sqrt(
+            (s[1] - SPOTS[prev_spot][1]) ^ 2 + (s[3] - SPOTS[prev_spot][3]) ^ 2)) or "-")
+end
+
+-- Состояние цветка всегда 100%, без исключений. В G.A.M.M.A. у артефактов есть
+-- износ: предмет появляется с случайным состоянием и теряет его, поглощая урон
+-- на поясе. Нашему это не положено -- он один на весь мир и не расходник.
+-- Держим единицу принудительно, где бы предмет ни лежал: на поясе, в рюкзаке,
+-- в ящике. В ванили износа у артефактов нет, вызов там просто ничего не меняет,
+-- поэтому развилки на сборку не нужно.
+local cond_tick, cond_log = 0, 0
+local function keep_full(obj)
+    if not obj then return end
+    local c = nil
+    pcall(function() c = obj:condition() end)
+    if not c or c >= 0.999 then return end
+    pcall(function() obj:set_condition(1.0) end)
+    -- Читаем обратно СРАЗУ после установки. Если тут единица, а в подсказке
+    -- по-прежнему меньше -- значит подсказка берёт число не из condition(). Если
+    -- же и здесь остаётся старое, значит установку кто-то отменяет. Пишем не чаще
+    -- раза в пять секунд, чтобы не топить лог.
+    local after = nil
+    pcall(function() after = obj:condition() end)
+    local tg = time_global()
+    if tg >= cond_log + 5000 then
+        cond_log = tg
+        say("состояние: было %s, поставили 1.0, читаем %s",
+            string.format("%.0f%%", c * 100),
+            after and string.format("%.0f%%", after * 100) or "?")
+    end
+end
+
+-- Проверка идёт на КАЖДОМ шаге, а не только когда скрипт считает цветок
+-- подобранным: предмет мог попасть в инвентарь мимо нашего учёта -- из старого
+-- сохранения, обменом, из ящика.
+--
+-- Ищем ТРЕМЯ способами, и это не перестраховка. db.actor:object(секция) не видит
+-- предметы на поясе -- пояс в этом движке отдельный контейнер. Именно поэтому
+-- прошлая правка молчала: цветок висел на поясе, и проверка его не находила.
+local held_id, held_belt = nil, false   -- id цветка у игрока и висит ли он на поясе
+local function belt_it(owner, obj)
+    if obj and obj:section() == SECTION then
+        held_belt = true
+        held_id = held_id or obj:id()
+        keep_full(obj)
+    end
+end
+local function inv_it(owner, obj)
+    if obj and obj:section() == SECTION then
+        held_id = held_id or obj:id()
+        keep_full(obj)
+    end
+end
+local FAR_CHECK_MS = 5000
+local function enforce_condition(tg)
+    local step = (taken or here()) and CHECK_MS or FAR_CHECK_MS
+    if tg < cond_tick + step then return end
+    cond_tick = tg
+    if not db.actor then return end
+    held_id, held_belt = nil, false
+    pcall(db.actor.iterate_belt, db.actor, belt_it)
+    pcall(db.actor.iterate_inventory, db.actor, inv_it, db.actor)
+    if not held_id then
+        local o = nil
+        pcall(function() o = db.actor:object(SECTION) end)
+        if o then held_id = o:id() end
+        keep_full(o)
+    end
+end
+
+-- Цветок на поясе? В рюкзаке артефакты не работают, и это правило родное.
+local on_belt = false
+local function check_belt()
+    on_belt = held_belt                    -- считает enforce_condition, второй проход не нужен
+end
+
+-- Тот же подвох, что и с состоянием: db.actor:object не видит пояс. Поэтому
+-- сначала спрашиваем пояс, а уже потом рюкзак.
+local function in_inventory()
+    return held_id ~= nil                  -- считает enforce_condition
+end
+
+-- Заряд: тратится от бега, восполняется в покое. Всё в игровых часах, поэтому
+-- сон, который прокручивает время, восполняет его сам собой.
+local function update_charge()
+    local gt = game.get_game_time()
+    if prev_gt == nil then prev_gt = gt return end
+    local sec = gt:diffSec(prev_gt)
+    prev_gt = gt
+    if sec <= 0 or sec > 24 * 3600 then return end     -- загрузка или скачок
+    local hours = sec / 3600.0
+    local d = 0
+    if IsMoveState("mcSprint") then
+        d = -hours / RUN_H
+    elseif IsMoveState("mcAccel") and IsMoveState("mcAnyMove") then
+        d = -hours / WALK_H
+    elseif IsMoveState("mcAnyMove") then
+        d = 0                                          -- шагом: не тратит и не копит
+    else
+        d = hours / REST_H
+    end
+    if d ~= 0 then
+        local was = charge
+        charge = charge + d
+        if charge < 0 then charge = 0 elseif charge > 1 then charge = 1 end
+        if math.floor(was * 4) ~= math.floor(charge * 4) then
+            say("заряд %s", string.format("%.0f%%", charge * 100))
+            save_var(db.actor, "vasgen_weird_charge", charge)
+        end
+    end
+end
+
+-- Прибавка зависит только от нашего заряда. Состояние предмета в расчёт не
+-- берём намеренно: оно у цветка всегда единица, за этим следит keep_full.
+local function apply_bonus(dt)
+    if not (on_belt and charge > 0.01 and dt > 0) then return end
+    pcall(function() db.actor:change_power(BONUS * charge * dt / 1000.0) end)
+end
+
+-- Каждые полсекунды: волны на месте, цветок прибит (если движок снял
+-- фиксацию -- прибиваем снова), а первые 10 секунд после посадки -- замеры в
+-- лог: где объект и его кости относительно точки. По ним видно, валится
+-- цветок до прибивания, после него или вовсе появляется уже лёжа.
+local function watch_flower(tg)
+    if not id then
+        ripple_stop()
+        return
+    end
+    local o = level.object_by_id(id)
+    if not o then return end
+    if not ripple and bud_pos then
+        local ok, err = pcall(function()
+            ripple = particles_object(RIPPLE)
+            ripple:play_at_pos(bud_pos)
+        end)
+        say("аура: %s", ok and ("запущены, играют " .. tostring(ripple and ripple:playing()))
+            or ("!!! ошибка " .. tostring(err)))
+    end
+    if not hum then hum_start(o) end
+    local st = "?"
+    pcall(function()
+        local sh = o:get_physics_shell()
+        if not sh then st = "нет оболочки" return end
+        local el = sh:get_element_by_bone_name(FIX_BONE)
+        if not el then st = "нет элемента" return end
+        if el:is_fixed() then
+            st = "прибит"
+        else
+            el:fix()
+            st = "был не прибит -- прибит заново"
+        end
+    end)
+    if LOG and tg - placed_at <= 10000 and bud_pos then
+        local p = o:position()
+        local function rel(bone)
+            local s = "?"
+            pcall(function()
+                local b = o:bone_position(bone)
+                s = string.format("%.2f %.2f %.2f", b.x - p.x, b.y - p.y, b.z - p.z)
+            end)
+            return s
+        end
+        say("наблюдение %.1f с: объект от точки %s; %s %s; head %s; физика: %s",
+            (tg - placed_at) / 1000.0,
+            string.format("%.2f %.2f %.2f", p.x - bud_pos.x, p.y - bud_pos.y + BUD_H, p.z - bud_pos.z),
+            FIX_BONE, rel(FIX_BONE), rel("head"), st)
+    end
+end
+
+-- Цветок на поясе отпугивает зверьё: собак, псевдособак (но не пси-собак --
+-- у тех свой класс), котов вместе с Баюном, тушканов, кабанов, плотей и
+-- кикимор. Кикимора (lurker) по классу SM_CHIMS -- та же, что химера, поэтому
+-- её узнаём по имени секции (FEAR_SECT), иначе побежали бы и химеры.
+--
+-- Как. У монстров движка есть порог паники panic_threshold -- доля здоровья, ниже
+-- которой зверь удирает от врага (у плоти в конфиге 0.45, у собаки 0.085).
+-- Порог 1.0 выше любого здоровья: зверь в панике всегда, когда у него есть враг,
+-- а к игроку эти звери враждебны всегда. Порог ставится тем, кто ближе FEAR_R,
+-- и снимается (set_default_panic_threshold, родной из конфига), когда зверь ушёл
+-- дальше FEAR_R_OUT, погиб или цветок сняли с пояса. Опрос раз в FEAR_MS.
+--
+-- db.storage хранит не только живность: сначала IsMonster, потом всё прочее
+-- (иначе luabind-ошибка на каждом ящике, см. память о db.storage).
+local FEAR_R, FEAR_R_OUT = 20.0, 25.0
+local FEAR_MS = 500
+local FEAR_CLS = {}
+for _, n in ipairs({ "dog_s", "pseudodog_s", "cat_s", "tushkano_s", "boar_s", "flesh_s" }) do
+    if clsid[n] then FEAR_CLS[clsid[n]] = true end
+end
+local FEAR_SECT = { "lurker" }
+local scared, fear_last = {}, 0
+
+local function fear_kind(o)
+    if FEAR_CLS[o:clsid()] then return true end
+    local s = o:section()
+    for _, p in ipairs(FEAR_SECT) do
+        if string.find(s, p, 1, true) then return true end
+    end
+    return false
+end
+
+local function fear_release(id)
+    local o = level.object_by_id(id)
+    if o then pcall(function() o:set_default_panic_threshold() end) end
+    scared[id] = nil
+end
+
+local function fear_tick(tg, active)
+    if tg < fear_last + FEAR_MS then return end
+    fear_last = tg
+    if not active then
+        for id in pairs(scared) do fear_release(id) end
+        return
+    end
+    local me = db.actor:position()
+    local n_new = 0
+    for id, st in pairs(db.storage) do
+        local o = st.object
+        if o and IsMonster(o) and fear_kind(o) then
+            local alive = o:alive()
+            local d = o:position():distance_to(me)
+            if alive and d <= FEAR_R then
+                if not scared[id] and pcall(function() o:set_custom_panic_threshold(1.0) end) then
+                    scared[id] = true
+                    n_new = n_new + 1
+                end
+            elseif scared[id] and (not alive or d > FEAR_R_OUT) then
+                fear_release(id)
+            end
+        end
+    end
+    for id in pairs(scared) do
+        if not level.object_by_id(id) then scared[id] = nil end
+    end
+    if n_new > 0 then say("страх: напуганы ещё %s", tostring(n_new)) end
+end
+
+-- ПУР-1 (vasgen_pur1.script) на поясе отпугивает тех же, что и цветок.
+local function pur1_fear() return vasgen_pur1.fear_active() end
+local function device_fear()
+    local ok, on = pcall(pur1_fear)
+    return ok and on or false
+end
+
+local prev_t
+local function on_update()
+    -- Цветок на поясе работает на ЛЮБОМ уровне: заряд, выносливость, состояние,
+    -- страх зверья. На Кордон завязано только поле: появление, переезды, аура,
+    -- гул -- проверка here() стоит ниже, перед ними. Раньше она стояла первой
+    -- строкой, и за пределами Кордона цветок не делал ничего.
+    if not (db.actor and db.actor:alive()) then return end
+    local tg = time_global()
+    local dt = prev_t and (tg - prev_t) or 0
+    prev_t = tg
+    if dt < 0 or dt > 1000 then dt = 0 end
+    enforce_condition(tg)
+
+    if taken then
+        update_charge()
+        apply_bonus(dt)
+        if tg >= last_check + CHECK_MS then
+            last_check = tg
+            check_belt()
+            -- Подобранный цветок пропал из мира совсем (продан и списан торговцем,
+            -- переплавлен) и заказчику не отдан -- иначе задания не закрыть: пусть
+            -- растёт снова. Отданный засаде лежит у бойца -- объект есть, сюда не попадёт.
+            if held_id then
+                if held_id ~= item_id then
+                    item_id = held_id
+                    save_var(db.actor, SAVE_ITEM, item_id)
+                end
+            elseif item_id and tg >= lost_check then
+                lost_check = tg + 5000
+                local sim = alife()
+                local ise = sim and sim:object(item_id)
+                if sim and not (ise and ise:section_name() == SECTION) and not db.actor:has_info("vasgen_flower_gone") then
+                    printf("! [poppy_arte] цветок пропал из мира -- снова растёт в поле")
+                    item_id = nil
+                    save_var(db.actor, SAVE_ITEM, nil)
+                    reset()
+                    return
+                end
+            end
+        end
+        fear_tick(tg, on_belt or device_fear())
+        return
+    end
+    fear_tick(tg, device_fear())
+    if not here() then return end
+
+    -- Доводка лежащего цветка: состояние и физика. Ждём появления клиентского
+    -- объекта -- серверный создаётся раньше на кадр-другой.
+    --
+    -- Про физику. Правка типа сустава в модели («ползун» -> «жёсткий») убрала
+    -- заваливание набок, но тело всё равно осталось подвижным, и его толкает
+    -- всё, что рядом: игрок, НПС, а с появлением гравитационных аномалий -- и
+    -- они. Поэтому прибиваем элемент физшелла прямо в игре: у оболочки берём
+    -- элемент по имени корневой кости и говорим ему fix(). Это движковый вызов,
+    -- а не мод: работает и в ванили, и в G.A.M.M.A.
+    if id and (not cond_set or not fixed) and tries < 60 then
+        tries = tries + 1
+        local o = level.object_by_id(id)
+        if o then
+            if not online_at then online_at = time_global() end   -- тут движок пустил idle
+            if not cond_set then
+                local c = nil
+                pcall(function() c = o:condition() end)
+                if c then
+                    if c < 0.999 then pcall(function() o:set_condition(1.0) end) end
+                    cond_set = true
+                    say("состояние лежащего цветка: было %s, стало %s (с попытки %s)",
+                        string.format("%.0f%%", c * 100),
+                        string.format("%.0f%%", (o:condition() or 1) * 100), tostring(tries))
+                end
+            end
+            if not fixed then
+                pcall(function()
+                    local sh = o:get_physics_shell()
+                    if sh then
+                        local el = sh:get_element_by_bone_name(FIX_BONE)
+                        if el then
+                            upright(o, el)
+                            fixed = true
+                            say("цветок прибит на месте по кости %s (с попытки %s)",
+                                FIX_BONE, tostring(tries))
+                        end
+                    end
+                end)
+            end
+        end
+    end
+
+    if id and bud_pos and ripple then beat_tick(tg) end
+    if hum then hum_tick(tg) end
+
+    if tg < last_check + CHECK_MS then return end
+    last_check = tg
+    watch_flower(tg)
+    if in_inventory() then
+        ripple_stop()
+        taken = true
+        id = nil
+        charge = START_FULL and 1.0 or 0.0
+        save_var(db.actor, "vasgen_weird_taken", true)
+        save_var(db.actor, "vasgen_weird_charge", charge)
+        item_id = held_id                    -- за этим предметом следит проверка пропажи
+        save_var(db.actor, SAVE_ITEM, item_id)
+        save_var(db.actor, SAVE_FIELD, nil)  -- он больше не «цветок поля»
+        say("оказался в инвентаре, заряд %s", string.format("%.0f%%", charge * 100))
+        return
+    end
+    local sim = alife()
+    if not sim then return end
+    if id and not sim:object(id) then id = nil; ripple_stop() end     -- подобрали или сняли
+    if not id then
+        place()
+    elseif time_global() - placed_at >= SHOW_MS then
+        place()
+    end
+end
+
+local function on_first_update()
+    cur_level = nil
+    prev_gt = nil
+    scared, fear_last = {}, 0
+    prev_t = nil
+    cond_tick, cond_log = 0, 0
+    fixed = false
+    taken = load_var(db.actor, "vasgen_weird_taken", false) and true or false
+    item_id, lost_check = load_var(db.actor, SAVE_ITEM, nil), 0
+    charge = load_var(db.actor, "vasgen_weird_charge", 1.0) or 1.0
+    -- Мутатор af_bat из мода перков умеет превращать один артефакт в другой, а
+    -- квестовый предмет так терять нельзя. Дописываемся в его же список
+    -- неприкасаемых -- чужой файл при этом не правим.
+    pcall(function()
+        perk_based_artefacts.artefact_props.af_bat.ignore_artefacts[SECTION] = true
+    end)
+    -- Разовая уборка. В сохранениях, сделанных до перехода на видимую копию, в
+    -- поле могли остаться настоящие артефакты: движок их прятал, и игрок о них
+    -- не знает, а лежать они будут вечно. Убираем те, что лежат в мире (у вещи
+    -- в инвентаре есть владелец, и её мы не трогаем). Проход по alife один раз
+    -- за загрузку -- ровно как в скрипте облаков.
+    --
+    -- 08.10.2026: подобранный цветок, выброшенный игроком на землю, НЕ трогаем --
+    -- раньше уборка удаляла и его, а поле при taken = true больше не растит новый,
+    -- и все задания на цветок становились невыполнимыми. Полный проход по alife --
+    -- один раз на сейв (старые сохранения); дальше убирается только цветок поля
+    -- прошлой сессии, его id лежит в сейве.
+    local sim = alife()
+    if sim and not taken then
+        local function lying_raw(se)
+            return se:section_name() == SECTION and (se.parent_id == nil or se.parent_id >= 65535)
+        end
+        local function lying(se)              -- битый объект в alife не роняет уборку (09.10.2026)
+            if not se then return false end
+            local ok, r = pcall(lying_raw, se)
+            return ok and r
+        end
+        local dropped = 0
+        if not load_var(db.actor, "vasgen_weird_swept", false) then
+            for i = 1, 65534 do
+                local se = sim:object(i)
+                if lying(se) then
+                    pcall(function() sim:release(se, true) end)
+                    dropped = dropped + 1
+                end
+            end
+            save_var(db.actor, "vasgen_weird_swept", true)
+        else
+            local fid = load_var(db.actor, SAVE_FIELD, nil)
+            local se = fid and sim:object(fid)
+            if lying(se) then
+                pcall(function() sim:release(se, true) end)
+                dropped = 1
+            end
+        end
+        save_var(db.actor, SAVE_FIELD, nil)
+        if dropped > 0 then
+            say("убрано лежавших в мире цветков поля: %s", tostring(dropped))
+        end
+    end
+    say("загрузка: подобран %s, заряд %s, точек %s",
+        tostring(taken), string.format("%.0f%%", charge * 100), tostring(#SPOTS))
+end
+
+-- Цена одна и та же в ванили и в G.A.M.M.A. Движок зовёт этот обработчик при
+-- каждом показе цены и берёт ret.new_cost, если он задан. Всё, что сборка обычно
+-- накручивает сверху -- износ, коэффициенты торговца, скидки, -- нашего цветка не
+-- касается. Чужие предметы не трогаем: выходим сразу, если секция не наша.
+local function on_get_item_cost(kind, obj, profile, cost, ret)
+    if not (obj and ret) then return end
+    local ok, sec = pcall(obj.section, obj)
+    if ok and sec == SECTION then
+        ret.new_cost = COST
+    end
+end
+
+-- ------------------------------------------------- для будущих квестов
+function is_taken()
+    return taken
+end
+
+function get_charge()
+    return charge
+end
+
+function where()
+    if taken or spot == 0 then return nil end
+    local s = SPOTS[spot]
+    return vector():set(s[1], s[2], s[3]), id
+end
+
+function spawn_now()
+    taken = false
+    save_var(db.actor, "vasgen_weird_taken", false)
+    place()
+    return id
+end
+
+function reset()
+    remove_now()
+    item_id = nil
+    save_var(db.actor, SAVE_ITEM, nil)
+    taken, spot, charge = false, 0, 1.0
+    save_var(db.actor, "vasgen_weird_taken", false)
+    save_var(db.actor, "vasgen_weird_charge", 1.0)
+end
+
+-- Цветок растёт только в маковом поле. Динамические аномалии (drx_da_main из
+-- Arrival, в G.A.M.M.A. его дёргает grok_artefacts_random_spawner) при загрузке
+-- собирают allowed_artefacts из ВСЕХ секций с kind = i_arty -- туда попадал и наш,
+-- и сборка сажала его в чужие аномалии по всей карте, где он катался без
+-- прибитой физики. Вычёркиваем его из готового списка. Чужой файл не правим:
+-- список -- обычная таблица модуля, и правка живёт до конца сеанса. kind не
+-- меняем -- от него зависят разделы инвентаря, пояс и подсказки.
+local function keep_out_of_spawners()
+    local removed = 0
+    pcall(function()
+        local t = drx_da_main_artefacts.allowed_artefacts
+        for i = #t, 1, -1 do
+            if t[i] == SECTION then
+                table.remove(t, i)
+                removed = removed + 1
+            end
+        end
+    end)
+    say("вычеркнут из спавна динамических аномалий: %s", tostring(removed))
+end
+
+-- Заряд в подсказке предмета: первой строкой, в том же виде, что у ванили
+-- «Остаток заряда» батареек (ui_item.build_desc_header). Подсказку собирает
+-- ui_item.item_description, а шапку она берёт из build_desc_header своего же
+-- модуля -- подмена в таблице модуля подхватывается сразу. Подсказка
+-- кешируется до нажатия клавиши, так что цифра обновляется при каждом
+-- открытии инвентаря. Цвет значения -- как у состояния: меньше -- краснее.
+local function charge_line()
+    local pct = math.floor(charge * 100 + 0.5)
+    local clr = utils_xml.get_color_con(pct)
+    local gray = utils_xml.get_color("ui_gray_1")
+    return clr .. " \149 " .. gray .. game.translate_string("st_af_weird_flower_charge") .. ": "
+        .. clr .. tostring(pct) .. "%" .. "\\n \\n" .. gray
+end
+
+local function hook_tooltip()
+    if not (ui_item and ui_item.build_desc_header) then return end
+    local orig = ui_item.build_desc_header
+    ui_item.build_desc_header = function(obj, sec, str)
+        local s = orig(obj, sec, str)
+        if sec == SECTION then
+            local ok, line = pcall(charge_line)
+            if ok and line then s = line .. (s or "") end
+        end
+        return s
+    end
+end
+
+function on_game_start()
+    keep_out_of_spawners()
+    hook_tooltip()
+    cur_level, last_check, id, placed_at, spot = nil, 0, nil, 0, 0
+    charge, taken, prev_gt, prev_t = 1.0, false, nil, nil
+    on_belt = false
+    RegisterScriptCallback("actor_on_update", on_update)
+    RegisterScriptCallback("actor_on_first_update", on_first_update)
+    RegisterScriptCallback("actor_on_net_destroy", remove_now)
+    RegisterScriptCallback("on_get_item_cost", on_get_item_cost)
+end
