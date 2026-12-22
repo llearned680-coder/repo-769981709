@@ -1,0 +1,1565 @@
+--[[
+	ZL Corpse Loot  |  S.T.A.L.K.E.R. Anomaly 1.5.x  (X-Ray 1.6, LuaJIT)
+	-------------------------------------------------------------------
+	Ядро мода: перехват обыска трупа NPC, категории предметов, сбор данных, утилиты.
+	  * zl_corpse_loot.script          - (этот файл) перехват, категории, утилиты, передача предметов
+	  * zl_corpse_dossier.script       - как погиб NPC, архив дел, засекреченная цепочка, досье
+	  * zl_corpse_loot_ui.script       - полноэкранное окно: обыск, карточки категорий, окно предметов
+
+	Как это работает (без правки движка и без правки чужих скриптов):
+	  1. Движок (CUIGameSP::StartCarBody) перед открытием ванильного окна вызывает
+	     actor_menu_inventory.CUIActorMenu_OnMode_DeadBodySearch -> callback "ActorMenu_on_before_init_mode".
+	     Мы ставим flags.ret = true -> ванильное окно не открывается, открывается наше.
+	  2. Если в сборке включён ui_inventory.script (замена инвентаря), его start() тоже перехватывается
+	     (monkey patch на actor_on_first_update), чтобы окна не открывались одновременно.
+	  3. Контейнеры (inventory_box), мутанты и живые NPC НЕ затрагиваются - только трупы сталкеров.
+
+	Файлы скриптов в UTF-8. Все русские литералы проходят через u8() -> CP1251 прямо во время игры.
+]]
+
+-- ------------------------------------------------------------------------------------------
+-- Настройки (при желании выносятся в MCM)
+-- ------------------------------------------------------------------------------------------
+CFG = {
+	enabled         = true,   -- false = вернуть ванильный обыск
+	search_base     = 2.00,   -- [ZLP17:timing] базовое время анимации обыска (сек)
+	search_per_cat  = 0.30,   -- + на каждую непустую категорию
+	search_per_item = 0.05,   -- + на каждый предмет
+	search_min      = 3.0,    -- [ZLP17] НИЖНИЙ предел анимации обыска (сек)
+	search_max      = 6.5,    -- [ZLP17] ЖЁСТКИЙ верхний предел (в него входит и подготовка трупа)
+	allow_skip      = true,   -- пропуск анимации кликом / Пробелом
+	bg_texture      = "ui\\ui_zl_bg_2",  -- ZLPATCH2: единственный фон (выбор убран)
+	panel_alpha     = 0.78,   -- ZLPATCH2: прозрачность панелей (1 = непрозрачные)
+	reward_enabled  = true,   -- награда за полностью раскрытое дело
+	reward_base     = 1500,   -- RU за раскрытое дело (умножается на ранг NPC)
+	tip_icon        = "ico_wpn_kit",
+	-- [ZLP6] новые настройки
+	ambient_enabled = true,   -- мрачный эмбиент при открытии окна трупа
+	ambient_volume  = 1.0,    -- громкость эмбиента (0..1) [ZLP9: было 0.85, сам ogg усилен]
+	portrait_mono   = 0.74,   -- [ZLP3] насколько портрет мёртвого NPC «обесцвечен» (0 = цветной, 1 = почти ЧБ)
+	portrait_shader = nil,    -- [ZLP3] имя UI-шейдера градаций серого (если у вас есть такой), напр. "hud\\gray"; nil = программное ЧБ
+	view3d_enabled  = true,   -- [ZLP6] 3D-просмотр предмета (нужен движок с add_attachment)
+	-- [ZLP15] ZLP15:cfg
+	auto_strip      = false,  -- [ZLP21] false = НЕ разбирать оружие на трупе: стволы берутся ЦЕЛИКОМ (магазин, патроны и обвесы остаются на оружии)
+	-- [ZLP20] false (по умолчанию) = обвесы (прицел / глушитель / подствольник) ОСТАЮТСЯ НА ОРУЖИИ и берутся вместе с ним;
+	--         полная комплектация показывается в описании оружия. true = снимать обвесы отдельными предметами (старое поведение).
+	--         Магазины по-прежнему разряжаются / снимаются при auto_strip = true.
+	strip_addons    = false,
+	-- [ZLP21] true = разряжать / снимать магазины и разряжать стволы (работает ТОЛЬКО вместе с auto_strip = true). По умолчанию выкл.
+	strip_mags      = false,
+	-- [ZLP21] true = после передачи оружия игроку сверять обвесы / магазин с тем, что было на трупе, и возвращать потерянное
+	verify_kit      = true,
+	kit_log         = true,   -- [ZLP22] писать в консоль ход проверки комплектации оружия ([zl_corpse_loot:kit])
+	kit_recheck     = 1.5,    -- [ZLP22] через сколько секунд после прихода оружия сверить комплектацию ещё раз (0 = выкл)
+	prep_gap = 0.15,   -- [ZLP16:cfg] пауза между проходами подготовки (сек)
+	prep_quiet = 3,      -- [ZLP17] сколько «тихих» проходов ждать после снятия обвесов / магазинов (было 4)
+	prep_max        = 4.2,    -- [ZLP17] верхний предел подготовки (сек), было 9.0; итог всё равно <= search_max
+	prep_grace      = 1.2,    -- [ZLP17] сколько ждать предметы, которые сервер создал, а клиент ещё нет
+}
+
+-- ------------------------------------------------------------------------------------------
+-- [ZLP12] «Тело уже обыскано»: повторный вход в то же тело не проигрывает анимацию обыска.
+-- Хранится в сейве: m_data.zl_searched (порядок id трупов; набор восстанавливается при загрузке).
+-- ------------------------------------------------------------------------------------------
+SEARCHED = {}
+SEARCHED_ORDER = {}
+local MAX_SEARCHED = 1200
+
+function is_searched(id)
+	return id ~= nil and SEARCHED[id] == true
+end
+
+function mark_searched(id)
+	if id == nil or SEARCHED[id] then return end
+	SEARCHED[id] = true
+	SEARCHED_ORDER[#SEARCHED_ORDER + 1] = id
+	while #SEARCHED_ORDER > MAX_SEARCHED do
+		local old = table.remove(SEARCHED_ORDER, 1)
+		SEARCHED[old] = nil
+	end
+end
+
+local function searched_save(m_data)
+	m_data.zl_searched = { order = SEARCHED_ORDER }
+end
+
+local function searched_load(m_data)
+	SEARCHED, SEARCHED_ORDER = {}, {}
+	local s = m_data.zl_searched
+	if s and type(s.order) == "table" then
+		for _, id in ipairs(s.order) do
+			SEARCHED[id] = true
+			SEARCHED_ORDER[#SEARCHED_ORDER + 1] = id
+		end
+	end
+end
+
+-- ------------------------------------------------------------------------------------------
+-- UTF-8 -> CP1251 (скрипты хранятся в UTF-8, шрифты игры - CP1251)
+-- ------------------------------------------------------------------------------------------
+local U8C = {}
+function u8(s)
+	if not s then return "" end
+	local cached = U8C[s]
+	if cached then return cached end
+	if not s:find("[\194-\244]") then
+		U8C[s] = s
+		return s
+	end
+	local out, i, n = {}, 1, #s
+	while i <= n do
+		local b = s:byte(i)
+		local c2 = s:byte(i + 1)
+		if b < 128 then
+			out[#out + 1] = string.char(b)
+			i = i + 1
+		elseif b == 208 and c2 then
+			if c2 == 129 then out[#out + 1] = "\168"
+			elseif c2 >= 144 and c2 <= 191 then out[#out + 1] = string.char(c2 + 48)
+			else out[#out + 1] = "?" end
+			i = i + 2
+		elseif b == 209 and c2 then
+			if c2 >= 128 and c2 <= 143 then out[#out + 1] = string.char(c2 + 112)
+			elseif c2 == 145 then out[#out + 1] = "\184"
+			else out[#out + 1] = "?" end
+			i = i + 2
+		elseif b == 194 and c2 then
+			if c2 == 171 or c2 == 187 or c2 == 183 or c2 == 176 then out[#out + 1] = string.char(c2)
+			elseif c2 == 160 then out[#out + 1] = " "
+			else out[#out + 1] = "?" end
+			i = i + 2
+		elseif b == 195 and c2 then
+			out[#out + 1] = (c2 == 151) and "x" or "?"
+			i = i + 2
+		elseif b == 226 and c2 and s:byte(i + 2) then
+			local c3 = s:byte(i + 2)
+			if c2 == 128 and (c3 == 147 or c3 == 148 or c3 == 145) then out[#out + 1] = "-"
+			elseif c2 == 128 and c3 == 162 then out[#out + 1] = "\149"
+			elseif c2 == 128 and c3 == 166 then out[#out + 1] = "..."
+			elseif c2 == 128 and (c3 == 156 or c3 == 157) then out[#out + 1] = "\""
+			elseif c2 == 128 and (c3 == 152 or c3 == 153) then out[#out + 1] = "'"
+			elseif c2 == 128 and c3 == 186 then out[#out + 1] = ">"
+			elseif c2 == 132 and c3 == 150 then out[#out + 1] = "\185"
+			elseif c2 == 137 and c3 == 136 then out[#out + 1] = "~"
+			elseif c2 == 134 and c3 == 146 then out[#out + 1] = ">"
+			elseif c2 == 134 and c3 == 144 then out[#out + 1] = "<"
+			elseif c2 == 150 then out[#out + 1] = "#"
+			elseif c2 == 156 and c3 == 147 then out[#out + 1] = "+"
+			else out[#out + 1] = "?" end
+			i = i + 3
+		else
+			out[#out + 1] = "?"
+			i = i + 1
+		end
+	end
+	local res = table.concat(out)
+	U8C[s] = res
+	return res
+end
+
+-- верхний регистр для CP1251
+function up(s)
+	local r = s:upper():gsub("[\224-\255\184]", function(c)
+		local b = c:byte()
+		return string.char(b == 184 and 168 or b - 32)
+	end)
+	-- FIX: upper() превращает спецификаторы формата (%d, %s, %.1f) в %D, %S и т.п.,
+	-- из-за чего string.format падал: invalid option '%D' to 'format'. Возвращаем их в нижний регистр.
+	r = r:gsub("%%([%-%+#0]*%d*%.?%d*)([A-Z])", function(flags, c)
+		return "%" .. flags .. c:lower()
+	end)
+	return r
+end
+
+function money_str(v)
+	local n = math.floor((v or 0) + 0.5)
+	local s = tostring(math.abs(n))
+	local out = s:reverse():gsub("(%d%d%d)", "%1 "):reverse():gsub("^%s+", "")
+	return (n < 0 and "-" or "") .. out .. " RU"
+end
+
+function seeded(id, salt)
+	-- детерминированный псевдослучайный генератор по id NPC: каждый труп всегда "помнит" одно и то же
+	local x = ((id or 1) * 73856093 + (salt or 0) * 19349663 + 83492791) % 2147483647
+	x = (x * 1103515245 + 12345) % 2147483647
+	return function(a, b)
+		x = (x * 1103515245 + 12345) % 2147483647
+		local r = (x % 100000) / 100000
+		if a and b then return a + math.floor(r * (b - a + 1)) end
+		if a then return 1 + math.floor(r * a) end
+		return r
+	end
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Категории (девять карточек)
+-- ------------------------------------------------------------------------------------------
+CATS = {
+	{ id = "weapon", n = "01", title = "Оружие",          sub = "СТВОЛЫ, КЛИНКИ, ОБВЕСЫ",
+	  desc = "Всё, что стреляет, режет или крепится к стволу. Осмотри состояние перед тем как брать.", accent = { 232, 124, 28 } },
+	{ id = "ammo",   n = "02", title = "Боезапас",        sub = "ПАТРОНЫ, МАГАЗИНЫ, ГРАНАТЫ",   -- [ZLP2]
+	  desc = "Коробки патронов, магазины к оружию, гранаты, взрывчатка и болты. Чужой калибр тоже пригодится на продажу.", accent = { 232, 124, 28 } },
+	{ id = "gear",   n = "03", title = "Броня и рюкзаки", sub = "ЗАЩИТА И СНАРЯЖЕНИЕ",
+	  desc = "Комбинезоны, шлемы, рюкзаки и пояса. Износ определяет цену и защиту.", accent = { 232, 124, 28 } },
+	{ id = "meds",   n = "04", title = "Медицина",        sub = "АПТЕЧКИ И ПРЕПАРАТЫ",
+	  desc = "Аптечки, бинты, антирады и стимуляторы. Чужая аптечка иногда спасает жизнь.", accent = { 232, 124, 28 } },
+	{ id = "food",   n = "05", title = "Провиант",        sub = "ЕДА И НАПИТКИ",
+	  desc = "Тушёнка, хлеб, водка, энергетики. В Зоне голодный сталкер - мёртвый сталкер.", accent = { 232, 124, 28 } },
+	{ id = "art",    n = "06", title = "Артефакты",       sub = "ДОБЫЧА ИЗ АНОМАЛИЙ",
+	  desc = "Контейнеры и артефакты. Проверь радиацию до того как прятать в рюкзак.", accent = { 232, 124, 28 } },
+	{ id = "tools",  n = "07", title = "Приборы", sub = "ДЕТЕКТОРЫ, НАБОРЫ, ЗАПЧАСТИ",
+	  desc = "Детекторы, ремкомплекты, инструменты и детали для мастеров.", accent = { 232, 124, 28 } },
+	{ id = "docs",   n = "08", title = "Документы и связь", sub = "КПК, ЗАПИСКИ, ДЕНЬГИ",
+	  desc = "Бумаги, рецепты, карты, КПК и наличные. Именно здесь лежат ключи к досье.", accent = { 232, 124, 28 } },
+	{ id = "misc",   n = "09", title = "Прочее",          sub = "ХЛАМ И ТРОФЕИ",
+	  desc = "Всё остальное: мутантные части, мелочёвка и то, что не поддаётся классификации.", accent = { 232, 124, 28 } },
+}
+CAT_INDEX = {}
+for i, c in ipairs(CATS) do CAT_INDEX[c.id] = i end
+
+local function sys_str(sec, key)
+	if not ini_sys:section_exist(sec) then return nil end
+	if not ini_sys:line_exist(sec, key) then return nil end
+	return ini_sys:r_string(sec, key)
+end
+
+local function in_itm(typ, sec)
+	local ok, v = pcall(function() return IsItem(typ, sec) end)
+	return ok and v or false
+end
+
+local KIND_CAT = {
+	i_medical = "meds",
+	i_food = "food", i_drink = "food", i_mutant_cooked = "food",
+	i_arty = "art", i_arty_junk = "art", i_arty_cont = "art",
+	i_backpack = "gear", i_mutant_belt = "gear",
+	i_attach = "weapon",
+	i_mag = "ammo", w_mag = "ammo", i_magazine = "ammo",   -- [ZLP2] магазины к оружию (Magazines Redux)
+	i_device = "tools", i_tool = "tools", i_kit = "tools", i_repair = "tools", i_part = "tools", i_upgrade = "tools",
+	i_letter = "docs", i_quest = "docs",
+}
+
+-- [ZLP2] Магазин к оружию (Anomaly Magazines Redux и аналоги) -> категория «Боезапас», а не «Прочее».
+-- Признаки: is_mag = true в секции, magazine_binder.is_magazine(obj), либо имя секции mag_*.
+function is_magazine(obj, sec)
+	sec = sec or obj:section()
+	local f = sys_str(sec, "is_mag")
+	if f == "true" or f == "1" then return true end
+	local mb = rawget(_G, "magazine_binder")
+	if mb and type(mb.is_magazine) == "function" then
+		local ok, v = pcall(mb.is_magazine, obj)
+		if ok and v then return true end
+	end
+	return sec:find("^mag_") ~= nil
+end
+
+function categorize(obj)
+	local sec = obj:section()
+	local cls = obj:clsid()
+	local kind = sys_str(sec, "kind") or ""
+	if is_magazine(obj, sec) then return "ammo" end   -- [ZLP2] магазины - в «Боезапас» (проверка ДО оружия/прочего)
+
+	if IsWeapon(nil, cls) then return "weapon" end
+	if IsAmmo(nil, cls) or IsGrenade(nil, cls) or IsExplosive(nil, cls) or IsBolt(nil, cls) or in_itm("ammo", sec) then return "ammo" end
+	if IsOutfit(nil, cls) or IsHeadgear(nil, cls) or in_itm("backpack", sec) or in_itm("outfit", sec) or in_itm("helmet", sec) then return "gear" end
+	if IsArtefact(nil, cls) then return "art" end
+	if in_itm("sil", sec) or in_itm("scope", sec) or in_itm("gl", sec) then return "weapon" end
+	if in_itm("money", sec) or in_itm("letter", sec) or in_itm("recipe", sec) or in_itm("map", sec) or sec:find("pda") or sec:find("^document") or sec:find("^notebook") then
+		return "docs"
+	end
+	local c = KIND_CAT[kind]
+	if c then return c end
+	if in_itm("eatable", sec) then return "food" end
+	if in_itm("device", sec) or in_itm("repair", sec) or in_itm("craft", sec) or in_itm("disassemble", sec) or in_itm("cook", sec) then return "tools" end
+	return "misc"
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Информация о предмете и иконки
+-- ------------------------------------------------------------------------------------------
+local ICON_CACHE = {}
+function icon_rect(sec)
+	local cached = ICON_CACHE[sec]
+	if cached ~= nil then return cached end
+	if not ini_sys:section_exist(sec) then
+		ICON_CACHE[sec] = false
+		return false
+	end
+	local texture = sys_str(sec, "icons_texture")
+	local gx, gy = ini_sys:r_float_ex(sec, "inv_grid_x"), ini_sys:r_float_ex(sec, "inv_grid_y")
+	local gw, gh = ini_sys:r_float_ex(sec, "inv_grid_width") or 1, ini_sys:r_float_ex(sec, "inv_grid_height") or 1
+	if not (gx and gy) then
+		local parent = sys_str(sec, "parent_section")
+		if parent and ini_sys:section_exist(parent) then
+			texture = texture or sys_str(parent, "icons_texture")
+			gx, gy = ini_sys:r_float_ex(parent, "inv_grid_x"), ini_sys:r_float_ex(parent, "inv_grid_y")
+			gw, gh = ini_sys:r_float_ex(parent, "inv_grid_width") or gw, ini_sys:r_float_ex(parent, "inv_grid_height") or gh
+		end
+	end
+	if not (gx and gy) then
+		ICON_CACHE[sec] = false
+		return false
+	end
+	texture = (texture or "ui\\ui_icon_equipment"):gsub("%.dds$", "")
+	local r = { tex = texture, x = gx * 50, y = gy * 50, w = gw * 50, h = gh * 50 }
+	ICON_CACHE[sec] = r
+	return r
+end
+
+local function safe(fn, default)
+	local ok, v = pcall(fn)
+	if ok and v ~= nil then return v end
+	return default
+end
+
+-- [ZLP18] квестовый предмет: quest_item = true в ltx либо kind = i_quest. Показывается первым в своей категории.
+function is_quest_item(obj, sec)
+	sec = sec or obj:section()
+	local q = sys_str(sec, "quest_item")
+	if q == "true" or q == "1" then return true end
+	return (sys_str(sec, "kind") or "") == "i_quest"
+end
+
+function item_info(obj, cat)
+	local sec = obj:section()
+	local nm = sys_str(sec, "inv_name")
+	local name = nm and game.translate_string(nm) or sec
+	local cond = safe(function() return obj:condition() end, 1)
+	local weight = safe(function() return obj:weight() end, 0)
+	local cost = safe(function() return obj:cost() end, 0)
+	local cnt, loaded
+	local is_mag = (cat == "ammo") and is_magazine(obj, sec)
+	if is_mag then
+		-- [ZLP2] число патронов, заряженных в магазин (Magazines Redux)
+		local mb = rawget(_G, "magazine_binder")
+		if mb then
+			local okm, data = pcall(function()
+				if mb.get_mag_loaded then return mb.get_mag_loaded(obj:id()) end
+				return mb.get_data(obj:id())
+			end)
+			-- [ZLP11] БАГ «0 шт»: раньше сюда писалось число патронов (у разряженного магазина = 0), и колонка «кол-во» показывала 0.
+			-- Количество самого магазина всегда 1 (cnt = nil), а заряд хранится отдельно в loaded.
+			if okm and type(data) == "table" and type(data.loaded) == "table" then loaded = #data.loaded end
+		end
+	elseif cat == "ammo" and IsAmmo(obj) then
+		cnt = safe(function() return obj:ammo_get_count() end, nil)
+	else
+		local uses = safe(function() return obj:get_remaining_uses() end, nil)
+		local max_uses = safe(function() return obj.get_max_uses and obj:get_max_uses() end, nil)
+		if uses and max_uses and max_uses > 1 then cnt = uses end
+	end
+	-- [ZLP9] полоска состояния - только у предметов, у которых оно реально есть
+	local worn = false
+	local cls = safe(function() return obj:clsid() end, nil)
+	if cat == "weapon" then
+		worn = (cls and safe(function() return IsWeapon(nil, cls) end, false)) and true or false
+	elseif cat == "gear" then
+		worn = ((cls and safe(function() return IsOutfit(nil, cls) or IsHeadgear(nil, cls) end, false)) or in_itm("backpack", sec)) and true or false
+	end
+	if (not worn) and (cat == "weapon" or cat == "gear" or cat == "tools") and cond < 0.995 then worn = true end
+	local value = cost
+	if worn and cond < 1 then value = cost * (0.35 + 0.65 * cond) end
+	return {
+		obj = obj, id = obj:id(), sec = sec, name = name, cat = cat, cond = cond, weight = weight,
+		cost = cost, value = value, count = cnt, loaded = loaded, worn = worn, icon = icon_rect(sec), is_mag = is_mag,
+		quest = (pcall(is_quest_item, obj, sec) and is_quest_item(obj, sec)) or false,   -- [ZLP18]
+	}
+end
+
+-- ZLFIX2:collect_safe  один «битый» предмет больше не обрывает обыск и не пропадает из списка
+local function category_of(obj)
+	local ok, cat = pcall(categorize, obj)
+	if ok and CAT_INDEX[cat] then return cat end
+	return "misc"
+end
+
+local function fallback_info(obj, cat)
+	local sec = "?"
+	pcall(function() sec = obj:section() end)
+	return {
+		obj = obj, id = obj:id(), sec = sec, name = sec, cat = cat, cond = 1, weight = 0, cost = 0,
+		value = 0, count = nil, worn = false, icon = false, is_mag = false,
+	}
+end
+
+-- стабильная сортировка (последний ключ - id) - table.sort не падает на равных элементах
+function sort_list(list)
+	table.sort(list, function(a, c)
+		local qa, qc = (a.quest and true or false), (c.quest and true or false)   -- [ZLP18]
+		if qa ~= qc then return qa end
+		if a.value ~= c.value then return a.value > c.value end
+		if a.name ~= c.name then return a.name < c.name end
+		return a.id < c.id
+	end)
+end
+
+-- [ZLP16:stacks] ------------------------------------------------------------------------
+-- Стаки одинаковых предметов. Строка списка - «группа»: таблица-обёртка с полем head (головной предмет),
+-- members (все предметы группы), qty (сколько ещё не взято), weight/value (суммы по не взятым), dcount (число в колонке «кол-во»).
+-- Недостающие поля обёртка читает из head через __index, поэтому остальной код окна работает без изменений.
+-- Реальные предметы по-прежнему лежат поштучно в S.items (очередь передачи, rescan и «Взять всё» работают по ним).
+local GROUP_MT = { __index = function(t, k) return rawget(t, "head")[k] end }
+
+-- [ZLP17:raw] ПОЛНЫЙ список предметов трупа. Объединяются несколько источников (раньше был только iterate_inventory):
+--   1) iterate_inventory (весь m_all: рюкзак + пояс + слоты);
+--   2) слоты 1..12, текущая броня, активный предмет (страховка, если m_all предмет не отдал);
+--   3) серверные «дети» трупа (alife():get_children) - предметы, уже созданные сервером.
+-- Возвращает: list, pending, где pending - число предметов, которые сервер уже создал, а на клиенте их ещё нет
+-- (спавн асинхронный). Каждый источник в pcall: сбой одного не отнимает предметы у остальных.
+function raw_items(npc)
+	local npc_id = npc:id()
+	local list, seen = {}, {}
+	local function add(obj)
+		if not obj then return false end
+		local ok, id = pcall(function() return obj:id() end)
+		if not ok or not id or id == npc_id or seen[id] then return false end
+		seen[id] = true
+		list[#list + 1] = obj
+		return true
+	end
+	pcall(function()
+		npc:iterate_inventory(function(owner, obj)
+			add(obj)
+			return false
+		end, npc)
+	end)
+	for slot = 1, 12 do
+		pcall(function() add(npc:item_in_slot(slot)) end)
+	end
+	pcall(function() add(npc:get_current_outfit()) end)
+	pcall(function() add(npc:active_item()) end)
+	local pending = 0
+	pcall(function()
+		-- серверные дети трупа: безопасный итератор движка alife():get_children(se_obj) (значение - id ребёнка)
+		local se = alife_object(npc_id)
+		local sim = alife and alife()
+		if not (se and sim and sim.get_children) then return end
+		local uniq = {}
+		for cid in sim:get_children(se) do
+			if type(cid) == "number" and not uniq[cid] and not seen[cid] then
+				uniq[cid] = true
+				local o = level.object_by_id(cid)
+				if o then
+					local par = o:parent()
+					if par and par:id() == npc_id then add(o)
+					elseif not par then pending = pending + 1 end   -- [ZLP18] объект есть, владелец ещё не назначен
+				else
+					pending = pending + 1
+				end
+			end
+		end
+	end)
+	return list, pending
+end
+
+-- дешёвый подсчёт предметов на трупе (без чтения ini, иконок и цен)
+function count_items(npc)
+	local list = raw_items(npc)
+	return #list
+end
+
+-- сколько предметов сервер создал, а клиент ещё не видит
+function pending_children(npc)
+	local _, pending = raw_items(npc)
+	return pending or 0
+end
+
+-- есть ли на трупе предмет, которого нет в known (таблица id -> true)
+function has_unknown(npc, known)
+	local list = raw_items(npc)
+	for _, obj in ipairs(list) do
+		local ok, id = pcall(function() return obj:id() end)
+		if ok and id and not known[id] then return true end
+	end
+	return false
+end
+
+-- ------------------------------------------------------------------------------------------
+-- [ZLP19:addons] СЛОЙ ОБВЕСОВ: прицел / глушитель / подствольник.
+-- БАГ: «обвесы не падают с трупа - на 3D-модели есть, а при обыске их нет».
+-- ПРИЧИНА: подготовка трупа вызывала utils_item.has_attached_scope / has_attached_silencer / has_attached_gl и
+--          utils_item.detach_addon - таких функций в Anomaly НЕТ (есть utils_item.addon_attached(obj, "sc"|"sl"|"gl")).
+--          Вызов шёл через pcall, поэтому сбой был тихим: обвесы считались «не установленными», ни один не снимался
+--          и отдельным предметом на трупе не появлялся.
+-- РЕШЕНИЕ: определяем обвес по настоящему API, снимаем его сами и ГАРАНТИРОВАННО создаём предмет-обвес ВНУТРИ трупа
+--          (alife_create_item(sec, npc)), чтобы он попал в «Оружие» и забирался как обычный предмет.
+-- ------------------------------------------------------------------------------------------
+local ADDON = {
+	scope = { code = "sc", key = "scope_name",            legacy = "has_attached_scope",    label = "scope" },
+	sil   = { code = "sl", key = "silencer_name",         legacy = "has_attached_silencer", label = "silencer" },
+	gl    = { code = "gl", key = "grenade_launcher_name", legacy = "has_attached_gl",       label = "gl" },
+}
+local ADDON_ORDER = { "sil", "gl", "scope" }   -- прицел последним: его снятие может пересоздать оружие (новый id)
+
+-- установлен ли обвес на оружии (реальный API Anomaly -> старые имена -> false)
+-- [ZLP22:detect] Определение «обвес установлен» через ТРИ независимых источника (достаточно любого):
+--   1) utils_item.addon_attached(obj, "sc"|"sl"|"gl")  - флаги оружия (ванильный API Anomaly 1.5.x)
+--   2) прямой вызов движка weapon_is_scope / weapon_is_silencer / weapon_is_grenadelauncher
+--   3) utils_item.has_attached_scope / has_attached_silencer / has_attached_gl (статус == 2 или «запечённый» прицел)
+-- Раньше любой сбой первого пути молча превращался в «обвеса нет» -> снимок комплектации получался пустым и
+-- потеря обвеса при передаче оружия игроку не обнаруживалась вообще.
+local ENGINE_FLAG = { scope = "weapon_is_scope", sil = "weapon_is_silencer", gl = "weapon_is_grenadelauncher" }
+
+local function engine_flag(obj, kind)
+	local m = ENGINE_FLAG[kind]
+	if not (obj and m) then return nil end
+	local ok, v = pcall(function() return obj[m](obj) end)
+	if ok and v ~= nil then return v and true or false end
+	return nil
+end
+
+-- [ZLP23:baked] Прицел, «запечённый» в секцию оружия: wpn_<база>_<прицел> (parent_section + список scopes).
+-- Возвращает секцию предмета-прицела или nil. Не зависит от паттерн-списка addons_table.
+local BAKED_CACHE = {}
+function baked_scope(wsec)
+	if type(wsec) ~= "string" then return nil end
+	local cached = BAKED_CACHE[wsec]
+	if cached ~= nil then return cached or nil end
+	local found
+	local parent = sys_str(wsec, "parent_section")
+	if parent and parent ~= wsec and ini_sys:section_exist(parent) then
+		local function is_scope(s) return s ~= nil and ini_sys:section_exist(s) and in_itm("scope", s) end
+		-- 1) имя секции = <родитель>_<прицел>
+		if wsec:sub(1, #parent + 1) == parent .. "_" then
+			local cand = wsec:sub(#parent + 2)
+			if is_scope(cand) then found = cand end
+		end
+		local list = sys_str(wsec, "scopes") or sys_str(parent, "scopes") or ""
+		-- 2) самый длинный прицел из scopes, которым оканчивается имя секции
+		if not found then
+			local best
+			for s in string.gmatch(list, "[^,%s]+") do
+				if wsec:sub(-(#s + 1)) == "_" .. s and is_scope(s) and (not best or #s > #best) then best = s end
+			end
+			found = best
+		end
+		-- 3) вариант, чей прицел не описан отдельной секцией (susat / vortexuh1): берём scope_name самого оружия
+		if not found then
+			local nm = sys_str(wsec, "scope_name")
+			if is_scope(nm) then
+				for s in string.gmatch(list, "[^,%s]+") do
+					if wsec:sub(-(#s + 1)) == "_" .. s then found = nm break end
+				end
+			end
+		end
+	end
+	BAKED_CACHE[wsec] = found or false
+	return found
+end
+
+function addon_attached(obj, kind)
+	-- [ZLP22:detect]
+	local k = ADDON[kind]
+	if not (obj and k) then return false end
+	if kind == "scope" then   -- [ZLP23:baked] прицел внутри секции оружия
+		local okb, bs = pcall(function() return baked_scope(obj:section()) end)
+		if okb and bs then return true end
+	end
+	local ok, v = pcall(function() return utils_item.addon_attached(obj, k.code) end)
+	if ok and v == true then return true end
+	if engine_flag(obj, kind) == true then return true end
+	ok, v = pcall(function() return utils_item[k.legacy](obj) end)
+	return ok and v and true or false
+end
+
+-- секция предмета-обвеса, который сейчас стоит на оружии (nil - не удалось определить)
+local function addon_section(obj, kind)
+	-- [ZLP22:section] Секция предмета-обвеса, который СЕЙЧАС стоит на оружии.
+	-- Порядок: 1) то, что сообщает движок (utils_item.get_attached_*), 2) запечённый прицел (utils_item.has_scope),
+	-- 3) параметры секции оружия, 4) параметры parent_section. Раньше для глушителя / подствольника у «дочерних» секций
+	-- оружия (wpn_xxx_<scope>) ключ не находился -> секция обвеса = nil -> восстановить потерянный обвес было нечем.
+	local k = ADDON[kind]
+	local wsec = obj:section()
+	local function valid(s) return type(s) == "string" and s ~= "" and ini_sys:section_exist(s) end
+
+	if kind == "scope" then   -- [ZLP23:baked-sec]
+		local bs = baked_scope(wsec)
+		if bs and valid(bs) then return bs end
+	end
+
+	local getter = ({ scope = "get_attached_scope", sil = "get_attached_silencer", gl = "get_attached_gl" })[kind]
+	if getter then
+		local okg, val = pcall(function() return utils_item[getter](obj) end)
+		if okg and valid(val) then return val end
+	end
+
+	local found
+	local parent = sys_str(wsec, "parent_section")
+	if kind == "scope" then
+		local ok, sc = pcall(function() return utils_item.has_scope(wsec) end)
+		if ok and valid(sc) then found = sc end
+		if not found then
+			for _, sec in ipairs({ wsec, parent }) do
+				if sec and not found then
+					local sect = sys_str(sec, "scopes_sect")
+					local nm = sect and sys_str(sect, k.key)
+					if valid(nm) then found = nm end
+				end
+			end
+		end
+	else
+		for _, sec in ipairs({ wsec, parent }) do
+			if sec and not found then
+				local nm = sys_str(sec, k.key)
+				if valid(nm) then found = nm end
+			end
+		end
+	end
+	return found
+end
+
+-- id всех предметов секции sec у владельца (для поиска «приблудившихся» обвесов)
+local function ids_in(owner, sec)
+	local set = {}
+	if not (owner and sec) then return set end
+	pcall(function()
+		owner:iterate_inventory(function(_, it)
+			if it:section() == sec then set[it:id()] = true end
+			return false
+		end, owner)
+	end)
+	return set
+end
+
+-- ванильный скрипт мог положить обвес игроку: переносим новые обвесы обратно в труп (ждём, пока предмет станет онлайн)
+local function relocate_to_corpse(npc_id, sec, before, tag)
+	if not (sec and rawget(_G, "CreateTimeEvent")) then return end
+	local left = 20
+	CreateTimeEvent("zl_addon_reloc", tag, 0.1, function()
+		left = left - 1
+		local npc = level.object_by_id(npc_id)
+		if not (npc and db.actor) then return true end
+		local moved = false
+		local now = ids_in(db.actor, sec)
+		for id in pairs(now) do
+			if not before[id] then
+				local it = level.object_by_id(id)
+				if it then
+					pcall(function() db.actor:transfer_item(it, npc) end)
+					moved = true
+				end
+			end
+		end
+		return moved or left <= 0
+	end)
+end
+
+local reloc_n = 0
+local function find_fn(mod, names)
+	for _, n in ipairs(names) do
+		local ok, f = pcall(function() return mod[n] end)
+		if ok and type(f) == "function" then return f end
+	end
+	return nil
+end
+
+-- снять обвес и положить его ПРЕДМЕТОМ в инвентарь трупа. Возвращает true, если действие выполнено.
+-- Бросает error(...) при неудаче - подготовка трупа учтёт попытку и покажет причину в логе.
+function detach_addon(npc, obj, kind)
+	local k = ADDON[kind]
+	if not (npc and obj and k) then error("detach_addon: bad args") end
+	if not addon_attached(obj, kind) then return false end
+	local wid, wsec = obj:id(), obj:section()
+	local asec = addon_section(obj, kind)
+	if not asec then error("не найдена секция обвеса (" .. kind .. ") у " .. tostring(wsec)) end
+
+	-- 1) прицел «запечён» в секцию оружия (wpn_xxx_<scope>): пересоздаём оружие в базовой секции (владелец - труп)
+	if kind == "scope" then
+		local base
+		local s, e = wsec:find("_" .. asec, 1, true)
+		if s then base = wsec:sub(1, s - 1) .. wsec:sub(e + 1) end
+		local se = alife_object(wid)
+		local clone = rawget(_G, "alife_clone_weapon") or alife_clone_weapon
+		if base and base ~= wsec and se and type(clone) == "function" and ini_sys:section_exist(base) then
+			local nw = clone(se, base, npc:id())
+			if nw then
+				alife_create_item(asec, npc)
+				return true
+			end
+		end
+	else
+		-- 2) глушитель / подствольник - флаг оружия: снимаем БЕЗ автоспавна (он кладёт предмет не туда) и создаём предмет сами
+		local ok = pcall(function() obj:weapon_addon_detach(asec, false) end)
+		if ok and not addon_attached(obj, kind) then
+			alife_create_item(asec, npc)
+			return true
+		end
+	end
+
+	-- 3) запасной путь: ванильные скрипты (item_weapon.detach_*); предмет, оказавшийся у игрока, переносим в труп
+	local okw, iw = pcall(function() return item_weapon end)
+	local fn = okw and iw and ({
+		scope = find_fn(iw, { "detach_scope", "detach_scope_or" }),
+		sil   = find_fn(iw, { "detach_silencer" }),
+		gl    = find_fn(iw, { "detach_grenadelauncher", "detach_gl" }),
+	})[kind] or nil
+	if fn then
+		local before = ids_in(db.actor, asec)
+		local ok, err = pcall(fn, obj)
+		if not ok then error(tostring(err)) end
+		reloc_n = reloc_n + 1
+		relocate_to_corpse(npc:id(), asec, before, tostring(wid) .. ":" .. kind .. ":" .. reloc_n)
+		return true
+	end
+	error("нет способа снять обвес " .. kind .. " с " .. tostring(wsec))
+end
+
+-- [ZLP20] КОМПЛЕКТАЦИЯ: что реально установлено на оружии. Возвращает список { kind, label, name } в порядке
+-- прицел -> глушитель -> подствольник (пустой список, если обвесов нет). Названия - уже в CP1251.
+local KIT_LABEL = { scope = "Прицел", sil = "Глушитель", gl = "Подствольник" }
+local KIT_ORDER = { "scope", "sil", "gl" }
+
+-- [ZLP21:kit] ------------------------------------------------------------------------------------
+-- Состояние заряда оружия: возвращает (патронов в стволе, есть ли отдельный магазин Magazines Redux, патронов в магазине).
+local function mag_state(obj)
+	local okm, cnt = pcall(function() return obj:get_ammo_in_magazine() end)
+	local elapsed = (okm and tonumber(cnt)) or 0
+	local has_mag, loaded = false, 0
+	local mb = rawget(_G, "magazine_binder")
+	if mb then
+		local ok, d = pcall(function()
+			if mb.get_mag_loaded then return mb.get_mag_loaded(obj:id()) end
+			return mb.get_data(obj:id())
+		end)
+		if ok and d ~= nil and d ~= false then
+			has_mag = true
+			if type(d) == "table" and type(d.loaded) == "table" then loaded = #d.loaded end
+		end
+	end
+	return elapsed, has_mag, loaded
+end
+
+-- Снимок комплектации оружия: { addons = { scope = "секция"|true, sil = ..., gl = ... }, elapsed, has_mag, loaded }
+local function weapon_snapshot(obj)
+	local snap = { addons = {}, elapsed = 0, has_mag = false, loaded = 0 }
+	if not obj then return snap end
+	local okw, isw = pcall(function() return IsWeapon(nil, obj:clsid()) end)
+	if not (okw and isw) then return snap end
+	for _, kind in ipairs(KIT_ORDER) do
+		if addon_attached(obj, kind) then
+			local ok, asec = pcall(addon_section, obj, kind)
+			snap.addons[kind] = (ok and asec) or true
+		end
+	end
+	snap.elapsed, snap.has_mag, snap.loaded = mag_state(obj)
+	return snap
+end
+-- [/ZLP21:kit] -----------------------------------------------------------------------------------
+function addon_kit(obj)
+	local kit = {}
+	if not obj then return kit end
+	for _, kind in ipairs(KIT_ORDER) do
+		if addon_attached(obj, kind) then
+			local name
+			local ok, asec = pcall(addon_section, obj, kind)
+			if ok and asec then
+				local nm = sys_str(asec, "inv_name")
+				name = nm and game.translate_string(nm) or asec
+			end
+			kit[#kit + 1] = { kind = kind, label = u8(KIT_LABEL[kind]), name = name or u8("установлен") }
+		end
+	end
+	-- [ZLP21] строка «Магазин»: то, что реально стоит в оружии
+	local okm, elapsed, has_mag, loaded = pcall(mag_state, obj)
+	if okm then
+		local txt
+		if has_mag then txt = u8("установлен, патронов: ") .. tostring(loaded)
+		elseif elapsed > 0 then txt = u8("заряжено патронов: ") .. tostring(elapsed)
+		else txt = u8("пусто") end
+		kit[#kit + 1] = { kind = "mag", label = u8("Магазин"), name = txt }
+	end
+	return kit
+end
+
+local function weapon_sig(obj)   -- [ZLP21] ключ включает СЕКЦИИ обвесов, магазин и тип патрона
+	local parts = {}
+	for _, kind in ipairs(KIT_ORDER) do
+		if addon_attached(obj, kind) then
+			local ok, asec = pcall(addon_section, obj, kind)
+			parts[#parts + 1] = kind .. "=" .. tostring((ok and asec) or "?")
+		else
+			parts[#parts + 1] = kind .. "=0"
+		end
+	end
+	local elapsed, has_mag, loaded = mag_state(obj)
+	parts[#parts + 1] = "m=" .. tostring(elapsed) .. ":" .. (has_mag and "1" or "0") .. ":" .. tostring(loaded)
+	local okt, at = pcall(function() return obj:get_ammo_type() end)
+	parts[#parts + 1] = "t=" .. tostring(okt and at or "-")
+	return table.concat(parts, ";")
+end
+
+-- ключ стака: что должно совпасть, чтобы предметы считались «абсолютно одинаковыми»
+function stack_key(info)
+	local cond = math.floor((info.cond or 1) * 100 + 0.5)
+	local is_box = (info.cat == "ammo") and (not info.is_mag) and info.count ~= nil
+	local cnt = is_box and "*" or tostring(info.count)   -- пачки патронов складываются независимо от числа патронов
+	local extra = ""
+	if info.cat == "weapon" and info.worn and info.obj then extra = weapon_sig(info.obj) end
+	return table.concat({ tostring(info.cat), tostring(info.sec), cond, cnt, tostring(info.loaded), extra }, "|")
+end
+
+-- пересчитать суммарные поля группы по состоянию её членов
+function refresh_group(gr)
+	local live, lw, lv, lc, aw, av = 0, 0, 0, 0, 0, 0
+	local last_t, first_live
+	for _, m in ipairs(gr.members) do
+		local w, v = m.weight or 0, m.value or 0
+		aw, av = aw + w, av + v
+		if not m.taken then
+			live = live + 1
+			lw, lv, lc = lw + w, lv + v, lc + (m.count or 0)
+			first_live = first_live or m
+		elseif m.taken_at and (not last_t or m.taken_at > last_t) then
+			last_t = m.taken_at
+		end
+	end
+	if live > 0 then
+		if rawget(gr, "head").taken then gr.head = first_live end
+		gr.taken, gr.taken_at, gr.qty, gr.weight, gr.value = false, false, live, lw, lv
+		if gr.is_box then gr.dcount = lc
+		elseif live > 1 then gr.dcount = live
+		else gr.dcount = first_live.count or 1 end
+	else
+		gr.taken, gr.taken_at, gr.qty, gr.weight, gr.value = true, last_t or false, #gr.members, aw, av
+		gr.dcount = gr.dcount or 1
+	end
+end
+
+-- members (плоский список предметов одной категории) -> отсортированный список групп.
+-- reuse - прежний список групп: обёртки с тем же ключом переиспользуются (выбранная строка не «слетает»)
+function group_members(members, reuse)
+	local old = {}
+	if reuse then
+		for _, gr in ipairs(reuse) do
+			local k = rawget(gr, "skey")
+			if k then old[k] = gr end
+		end
+	end
+	local by_key, out = {}, {}
+	for _, m in ipairs(members) do
+		local key = m.skey or ("id:" .. tostring(m.id))
+		local gr = by_key[key]
+		if not gr then
+			gr = old[key]
+			if gr then
+				gr.head, gr.members = m, {}
+			else
+				gr = setmetatable({ head = m, members = {}, skey = key }, GROUP_MT)
+			end
+			gr.is_box = (m.cat == "ammo") and (not m.is_mag) and (m.count ~= nil)
+			by_key[key] = gr
+			out[#out + 1] = gr
+		end
+		gr.members[#gr.members + 1] = m
+	end
+	for _, gr in ipairs(out) do refresh_group(gr) end
+	sort_list(out)
+	return out
+end
+
+-- Собирает всё содержимое трупа и раскладывает по категориям.
+function collect(npc)
+	local items, by_cat = {}, {}
+	for _, c in ipairs(CATS) do
+		by_cat[c.id] = { id = c.id, list = {}, count = 0, weight = 0, value = 0 }
+	end
+	local npc_id = npc:id()
+	local raw = raw_items(npc)   -- [ZLP17:raw] объединённый список
+	local seen = {}
+	for _, obj in ipairs(raw) do
+		local ok_id, id = pcall(function() return obj:id() end)
+		if ok_id and id and id ~= npc_id and not seen[id] then
+			seen[id] = true
+			local cat = category_of(obj)
+			local ok, info = pcall(item_info, obj, cat)
+			if not ok or type(info) ~= "table" then
+				info = fallback_info(obj, cat)
+			end
+			items[#items + 1] = info
+			if cat == "weapon" and info.worn then   -- [ZLP21:kit] запоминаем комплектацию ДО любых действий
+				local oks, snap = pcall(weapon_snapshot, obj)
+				if oks and type(snap) == "table" then info.kit_snap = snap end
+			end
+			local b = by_cat[cat]
+			local oks, sk = pcall(stack_key, info) -- [ZLP16:skey]
+			info.skey = oks and sk or ("id:" .. tostring(info.id))
+			b.count = b.count + 1
+			b.weight = b.weight + (info.weight or 0)
+			b.value = b.value + (info.value or 0)
+		end
+	end
+	-- [ZLP16:group_lists] списки категорий строятся из групп одинаковых предметов
+	for _, c in ipairs(CATS) do
+		local members = {}
+		for _, it in ipairs(items) do
+			if it.cat == c.id then members[#members + 1] = it end
+		end
+		by_cat[c.id].list = group_members(members)
+	end
+	return items, by_cat
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Передача предмета игроку
+-- ------------------------------------------------------------------------------------------
+-- ZLFIX2:transfer_queue
+-- npc:transfer_item() в движке асинхронный: он лишь шлёт события GE_TRADE_SELL / GE_TRADE_BUY.
+-- Раньше предмет помечался «забранным» сразу и никогда не перепроверялся - при сбое он терялся.
+-- Теперь: очередь + проверка владельца (obj:parent()) + повторные попытки двумя способами
+-- (transfer_item / take_item) + бюджет отправок за кадр. Очередь живёт и после закрытия окна.
+local snd_take = nil
+local last_snd_ms = 0
+local function play_take()
+	local t = time_global()
+	if t - last_snd_ms < 90 then return end   -- не более одного звука за пачку
+	last_snd_ms = t
+	pcall(function()
+		snd_take = snd_take or sound_object([[interface\inv_ruck]])
+		snd_take:play(db.actor, 0, sound_object.s2d)
+		snd_take.volume = 1
+	end)
+end
+
+-- ZLPATCH2:queue
+-- Очередь передачи предметов v3.
+-- Причина «не всё в рюкзаке»: движок (CActor::OnEvent GE_OWNERSHIP_TAKE) вызывает inventory().Take(obj, false, strict_placement = true).
+-- Предмет из слота / с пояса NPC занимает слот / пояс игрока (оружие, броня, артефакты), SelectBestWeapon берёт ствол в руки,
+-- а предметы, которые движок отклонил (CanTakeItem), падают на землю. Теперь:
+--   1) передача идёт через transfer_item (или take_item, если NPC недоступен) с повторами;
+--   2) после появления предмета у игрока ВСЕГДА вызывается actor:move_to_ruck(item) (3 прохода - повтор безопасен: если предмет уже в рюкзаке, движок ничего не делает);
+--   3) предмет, упавший на землю, подбирается через actor:take_item().
+local QUEUE = {}
+STATS = { queued = 0, ok = 0, failed = 0, lost = 0, retries = 0, ruck = 0 }
+local SEND_BUDGET, RETRY_MS, MAX_TRIES = 8, 700, 10
+local RUCK_PASSES, RUCK_GAP_MS = 3, 250
+local warn_left = 10
+local function warn(fmt, ...)
+	if warn_left <= 0 then return end   -- защита от спама в консоль
+	warn_left = warn_left - 1
+	printf("[zl_corpse_loot] " .. fmt, ...)
+end
+
+function reset_queue()
+	QUEUE = {}
+end
+
+function pending_count()
+	return #QUEUE
+end
+
+-- где сейчас предмет: "actor" | "npc" | "free" | "other" | "gone"
+function item_location(id, npc_id)
+	local o = level.object_by_id(id)
+	if not o then return "gone", nil end
+	local p = o:parent()
+	if not p then return "free", o end
+	local pid = p:id()
+	if db.actor and pid == db.actor:id() then return "actor", o end
+	if pid == npc_id then return "npc", o end
+	return "other", o
+end
+
+local function send_transfer(q, o, loc)
+	local actor = db.actor
+	if not actor then return end
+	if loc == "free" then
+		pcall(function() actor:take_item(o) end)
+		return
+	end
+	local npc = level.object_by_id(q.npc_id)
+	if npc then
+		local ok, err = pcall(function() npc:transfer_item(o, actor) end)
+		if not ok then warn("transfer_item: %s", tostring(err)) end
+	else
+		local ok, err = pcall(function() actor:take_item(o) end)
+		if not ok then warn("take_item: %s", tostring(err)) end
+	end
+end
+
+-- принудительно в рюкзак (no-op, если предмет уже там)
+local function to_ruck(o)
+	local actor = db.actor
+	if not (actor and o) then return end
+	local ok, err = pcall(function() actor:move_to_ruck(o) end)
+	if not ok then warn("move_to_ruck: %s", tostring(err)) end
+end
+
+-- [ZLP21:verify] ------------------------------------------------------------------------------------
+-- Проверка оружия сразу после того, как оно оказалось у игрока. Сообщения для тоста складываются в NOTES (pop_note()).
+local NOTES = {}
+function pop_note()
+	return table.remove(NOTES, 1)
+end
+
+local function note(text)
+	if #NOTES < 8 then NOTES[#NOTES + 1] = text end
+end
+
+local function addon_title(sec)
+	local nm = sys_str(sec, "inv_name")
+	return nm and game.translate_string(nm) or sec
+end
+
+-- [ZLP22:verify] ------------------------------------------------------------------------------------
+-- ГАРАНТИЯ КОМПЛЕКТАЦИИ. Что было на трупе (снимок kit_snap), то должно оказаться у игрока:
+--   * обвес остался на оружии  -> ничего не делаем;
+--   * обвес потерян / подменён -> создаём предмет-обвес в рюкзаке игрока и (когда он появится онлайн) сами
+--     вешаем его обратно на оружие через utils_item.attach_addon; если не вышло - обвес остаётся в рюкзаке.
+-- Проверка идёт дважды: сразу после прихода оружия и ещё раз через CFG.kit_recheck секунд (другие скрипты могут
+-- «перестроить» оружие позже). Каждый шаг пишется в консоль с префиксом [zl_corpse_loot:kit] - ошибки больше не молчат.
+local function kit_log(fmt, ...)
+	if CFG.kit_log == false then return end
+	local args = { ... }
+	for i = 1, select("#", ...) do args[i] = tostring(args[i]) end
+	local ok, msg = pcall(string.format, fmt, unpack(args, 1, select("#", ...)))
+	printf("[zl_corpse_loot:kit] %s", ok and msg or tostring(fmt))
+end
+
+-- объединение снимков: обвес считается «был», если его заметил хотя бы один из снимков
+local function merge_snap(a, b)
+	if not a then return b end
+	if not b then return a end
+	a.addons = a.addons or {}
+	for kind, v in pairs(b.addons or {}) do
+		local cur = a.addons[kind]
+		if (not cur) or (cur == true and v ~= true) then a.addons[kind] = v end
+	end
+	if (b.elapsed or 0) > (a.elapsed or 0) then a.elapsed = b.elapsed end
+	return a
+end
+
+local RESTORED = {}
+local restore_n, recheck_n = 0, 0
+
+-- создать обвес в рюкзаке игрока и повесить его на оружие wid
+local function restore_addon(wid, kind, asec)
+	local actor = db.actor
+	if not (actor and type(asec) == "string" and ini_sys:section_exist(asec)) then return false end
+	local before = ids_in(actor, asec)
+	local okc, errc = pcall(function() alife_create_item(asec, actor) end)
+	if not okc then
+		kit_log("alife_create_item(%s) failed: %s", asec, errc)
+		return false
+	end
+	if not rawget(_G, "CreateTimeEvent") then return true end
+	restore_n = restore_n + 1
+	local left = 60
+	CreateTimeEvent("zl_addon_restore", tostring(wid) .. ":" .. kind .. ":" .. restore_n, 0.1, function()
+		left = left - 1
+		local a = db.actor
+		if not a then return true end
+		local new_id
+		for id in pairs(ids_in(a, asec)) do
+			if not before[id] then new_id = id break end
+		end
+		local it = new_id and level.object_by_id(new_id)
+		local w = level.object_by_id(wid)
+		if not (it and w) then return left <= 0 end
+		if addon_attached(w, kind) then
+			kit_log("%s already on weapon #%s - spare addon stays in the backpack", kind, wid)
+			return true
+		end
+		local ok, err = pcall(function() utils_item.attach_addon(w, it, kind, true) end)
+		kit_log("re-attach %s (%s) to #%s: %s", kind, asec, wid, ok and "sent" or err)
+		return true
+	end)
+	return true
+end
+
+-- сверка текущего состояния оружия (id = wid) со снимком
+local function check_kit(snap, wid, sec0, stage)
+	local actor = db.actor
+	local o = level.object_by_id(wid)
+	if not (snap and o and actor) then return false end
+	local nsec = o:section()
+	if nsec ~= sec0 then kit_log("%s #%s: weapon section changed %s -> %s", stage, wid, sec0, nsec) end
+	for _, kind in ipairs(ADDON_ORDER) do
+		local want = snap.addons[kind]
+		local key = tostring(wid) .. ":" .. kind
+		if want and not RESTORED[key] then
+			local now_on = addon_attached(o, kind)
+			local now_sec
+			if now_on then
+				local ok, s = pcall(addon_section, o, kind)
+				now_sec = ok and s or nil
+			end
+			local lost = (not now_on) or (type(want) == "string" and now_sec ~= nil and now_sec ~= want)
+			kit_log("%s #%s %s: was=%s now=%s -> %s", stage, wid, kind, want, now_on and (now_sec or "yes") or "none", lost and "LOST" or "ok")
+			if lost then
+				STATS.kit_lost = (STATS.kit_lost or 0) + 1
+				if type(want) == "string" and ini_sys:section_exist(want) then
+					RESTORED[key] = true
+					if restore_addon(wid, kind, want) then
+						STATS.kit_fixed = (STATS.kit_fixed or 0) + 1
+						note(u8("Обвес не удержался на оружии - он в рюкзаке (повешу обратно): ") .. addon_title(want))
+					end
+				else
+					kit_log("%s #%s %s: addon section unknown, nothing to restore", stage, wid, kind)
+				end
+			end
+		end
+	end
+	return true
+end
+
+local function verify_kit(q, o)
+	-- [ZLP22:verify]
+	if CFG.verify_kit == false then return end
+	local snap = q.info and q.info.kit_snap
+	local actor = db.actor
+	if not (snap and o and actor) then
+		kit_log("no kit snapshot for %s - nothing to verify", q.info and q.info.sec)
+		return
+	end
+	local wid, sec0 = o:id(), q.info.sec
+
+	-- 1) обвесы: сразу и повторно
+	local okc, errc = pcall(check_kit, snap, wid, sec0, "arrive")
+	if not okc then kit_log("check_kit error: %s", errc) end
+	local delay = tonumber(CFG.kit_recheck) or 1.5
+	if delay > 0 and rawget(_G, "CreateTimeEvent") then
+		recheck_n = recheck_n + 1
+		CreateTimeEvent("zl_kit_recheck", tostring(wid) .. ":" .. recheck_n, delay, function()
+			local ok, err = pcall(check_kit, snap, wid, sec0, "recheck")
+			if not ok then kit_log("recheck error: %s", err) end
+			return true
+		end)
+	end
+
+	-- 2) заряд: ствол без отдельного магазина (Magazines Redux сам управляет магазинами - там только предупреждение)
+	local elapsed, has_mag, loaded = mag_state(o)
+	if snap.elapsed > 0 and elapsed == 0 and not (has_mag and loaded > 0) then
+		local mb = rawget(_G, "magazine_binder")
+		local supported = false
+		if mb and type(mb.is_supported_weapon) == "function" then
+			local ok, v = pcall(mb.is_supported_weapon, o)
+			supported = ok and v and true or false
+		end
+		warn("оружие %s пришло без заряда (на трупе было %d патр.)", tostring(q.info and q.info.sec), snap.elapsed)
+		if not supported then
+			local okr = pcall(function() o:set_ammo_elapsed(snap.elapsed) end)
+			if okr then STATS.kit_fixed = (STATS.kit_fixed or 0) + 1 end
+		end
+	end
+end
+-- [/ZLP21:verify] -----------------------------------------------------------------------------------
+
+-- вызывается каждый кадр (actor_on_update и из окна)
+function pump()
+	if #QUEUE == 0 or not db.actor then return end
+	local now = time_global()
+	local sent = 0
+	local i = 1
+	while i <= #QUEUE do
+		local q = QUEUE[i]
+		local info = q.info
+		local loc, o = item_location(q.id, q.npc_id)
+		local finished = false
+		if loc == "actor" then
+			if not q.arrived then
+				q.arrived = true
+				q.ruck_n, q.ruck_t = 0, 0
+				info.state = "done"
+				STATS.ok = STATS.ok + 1
+			end
+			if q.ruck_n < RUCK_PASSES then
+				if q.ruck_n == 0 or (now - q.ruck_t) >= RUCK_GAP_MS then
+					to_ruck(o)
+					q.ruck_n = q.ruck_n + 1
+					q.ruck_t = now
+					STATS.ruck = STATS.ruck + 1
+				end
+			else
+				if not q.verified then   -- [ZLP21] сверяем комплектацию оружия с трупом
+					q.verified = true
+					pcall(verify_kit, q, o)
+				end
+				finished = true
+			end
+		elseif q.arrived then
+			finished = true   -- предмет уже был у игрока (потом его использовали / выбросили) - дело сделано
+		elseif loc == "gone" then
+			info.state = "lost"
+			STATS.lost = STATS.lost + 1
+			warn("предмет id=%s (%s) исчез при передаче (удалён квестом/скриптом?)", tostring(q.id), tostring(info.sec))   -- [ZLP18]
+			finished = true
+		elseif loc == "other" then
+			info.state = "failed"
+			STATS.failed = STATS.failed + 1
+			finished = true
+		elseif q.tries == 0 or (now - q.t) >= RETRY_MS then
+			if q.tries >= MAX_TRIES then
+				info.state = "failed"
+				STATS.failed = STATS.failed + 1
+				warn("не удалось забрать id=%s (%s) за %d попыток", tostring(q.id), tostring(info.sec), q.tries)
+				finished = true
+			elseif sent < SEND_BUDGET then
+				send_transfer(q, o, loc)
+				if q.tries > 0 then STATS.retries = STATS.retries + 1 end
+				q.tries = q.tries + 1
+				q.t = now
+				sent = sent + 1
+			end
+		end
+		if finished then table.remove(QUEUE, i) else i = i + 1 end
+	end
+end
+
+-- true - предмет поставлен в очередь на передачу
+function take_item(npc, info)
+	-- [ZLP22:snapshot] true - предмет поставлен в очередь на передачу
+	if not (npc and info) then return false end
+	if info.state == "queued" or info.state == "done" then return false end
+	local id = info.id
+	if not id and info.obj then
+		local ok, v = pcall(function() return info.obj:id() end)
+		id = ok and v or nil
+	end
+	if not id then return false end
+
+	-- [ZLP22:snapshot] комплектация оружия фиксируется ещё раз НЕПОСРЕДСТВЕННО перед передачей и объединяется
+	-- со снимком, сделанным при открытии окна (флаги обвесов могли дочитаться клиентом позже)
+	if info.cat == "weapon" and info.worn and info.obj then
+		local oks, snap = pcall(weapon_snapshot, info.obj)
+		if oks and type(snap) == "table" then
+			info.kit_snap = merge_snap(info.kit_snap, snap)
+			local n = 0
+			for _ in pairs(info.kit_snap.addons or {}) do n = n + 1 end
+			kit_log("take #%s %s: %s addon(s) recorded before transfer", id, tostring(info.sec), n)
+		elseif not oks then
+			kit_log("snapshot error: %s", snap)
+		end
+	end
+
+	info.state = "queued"
+	STATS.queued = STATS.queued + 1
+	QUEUE[#QUEUE + 1] = { id = id, npc_id = npc:id(), info = info, tries = 0, t = 0 }
+	play_take()
+	pump()
+	return true
+end
+
+-- Перенос "known_info" мёртвого NPC игроку (как в оригинальном ui_inventory)
+function transfer_known_info(npc)
+	pcall(function()
+		local custom_data = sys_str(npc:section(), "custom_data")
+		local char_ini = custom_data and ini_file(custom_data)
+		local known_info = char_ini and char_ini:r_string_ex("logic", "known_info")
+		if known_info and char_ini:section_exist(known_info) then
+			local n = char_ini:line_count(known_info)
+			for i = 0, n - 1 do
+				local _, id = char_ini:r_line(known_info, i, "", "")
+				if id and npc:has_info(id) then
+					npc:disable_info_portion(id)
+					give_info(id)
+				end
+			end
+		end
+	end)
+end
+
+-- ------------------------------------------------------------------------------------------
+-- [ZLP7] Взаимодействие с предметами трупа как в ванильном инвентаре (ПКМ):
+--   оружие: снять/разрядить магазин, снять прицел / глушитель / подствольник;
+--   магазин (Magazines Redux): разрядить патроны из магазина.
+-- Появившиеся предметы (патроны, обвесы, магазин) возникают на трупе асинхронно - окно делает повторный осмотр.
+-- ------------------------------------------------------------------------------------------
+local function mags_api() return rawget(_G, "magazine_binder"), rawget(_G, "magazines") end
+
+local function wpn_supported(obj)
+	local mb = mags_api()
+	if not (mb and type(mb.is_supported_weapon) == "function") then return false end
+	local ok, v = pcall(mb.is_supported_weapon, obj)
+	return ok and v and true or false
+end
+
+local function wpn_has_mag(obj)
+	local mb = mags_api()
+	if not mb then return false end
+	local ok, d = pcall(function()
+		if mb.get_mag_loaded then return mb.get_mag_loaded(obj:id()) end
+		return mb.get_data(obj:id())
+	end)
+	return ok and d ~= nil and d ~= false
+end
+
+local function has_addon(kind, obj)   -- [ZLP19:addons]
+	return addon_attached(obj, kind)
+end
+
+-- [ZLP10] ПКМ-действия (разрядка / снятие обвесов) УБРАНЫ: труп подготавливается автоматически (prepare_step),
+-- остаётся единственное действие - «Взять».
+function item_actions(info)
+	local list = {}
+	if info and info.obj and not info.taken then list[1] = { id = "take", label = u8("Взять") } end
+	return list
+end
+
+-- обновить «живые» поля (состояние, патроны в магазине, вес) после действия
+function refresh_info(info)
+	local obj = info and info.obj
+	if not obj then return end
+	pcall(function()
+		info.cond = obj:condition()
+		info.weight = obj:weight()
+		if info.is_mag then
+			local mb = rawget(_G, "magazine_binder")
+			local d = mb and (mb.get_mag_loaded and mb.get_mag_loaded(obj:id()) or mb.get_data(obj:id()))
+			if type(d) == "table" and type(d.loaded) == "table" then info.loaded = #d.loaded end   -- [ZLP11] не трогаем count
+		end
+	end)
+end
+
+local function manual_unload_mag(obj)
+	local mb = mags_api()
+	local d = mb and (mb.get_mag_loaded and mb.get_mag_loaded(obj:id()) or mb.get_data(obj:id()))
+	if type(d) ~= "table" or type(d.loaded) ~= "table" or #d.loaded == 0 then return false end
+	local owner = obj:parent() or db.actor
+	local counts = {}
+	while #d.loaded > 0 do
+		local r = d.loaded[#d.loaded]
+		d.loaded[#d.loaded] = nil
+		counts[r] = (counts[r] or 0) + 1
+	end
+	pcall(function() mb.set_data(obj:id(), d) end)
+	for sec, n in pairs(counts) do
+		pcall(function() alife_create_item(sec, owner, { count = n }) end)
+	end
+	return true
+end
+
+-- ------------------------------------------------------------------------------------------
+-- [ZLP10] Автоматическая подготовка трупа: оружие разряжено, магазины сняты и опустошены, обвесы сняты.
+-- Магазины, патроны и обвесы становятся отдельными предметами (по своим категориям) ДО того, как окно покажет итог -
+-- категории больше не «прыгают» после кликов. Возвращает число выполненных действий за проход;
+-- окно повторяет проход, пока труп не «успокоится».
+-- ------------------------------------------------------------------------------------------
+
+function prepare_step(npc, st)
+	if CFG.auto_strip ~= true then return 0 end   -- [ZLP21] разборка только при явном auto_strip = true   -- ZLP15:auto_strip
+	st = st or {}
+	st.tries = st.tries or {}
+	local n = 0
+	local list = raw_items(npc)   -- [ZLP17:raw]
+	local function try(id, key, fn)
+		local k = tostring(id) .. ":" .. key
+		if (st.tries[k] or 0) >= 2 then return end
+		st.tries[k] = (st.tries[k] or 0) + 1
+		local ok, err = pcall(fn)
+		if ok then n = n + 1 else warn("prepare %s: %s", key, tostring(err)) end
+	end
+	for _, obj in ipairs(list) do
+		pcall(function()
+			local id, sec = obj:id(), obj:section()
+			if id == npc:id() then return end
+			if is_magazine(obj, sec) then
+				local mb = rawget(_G, "magazine_binder")
+				local d = mb and (mb.get_mag_loaded and mb.get_mag_loaded(id) or mb.get_data(id))
+				if CFG.strip_mags and type(d) == "table" and type(d.loaded) == "table" and #d.loaded > 0 then   -- [ZLP21]
+					try(id, "unload_mag", function()
+						local _, mg = mags_api()
+						if mg and type(mg.fast_unload_magazine) == "function" then mg.fast_unload_magazine(obj)
+						elseif not manual_unload_mag(obj) then error("магазин пуст") end
+					end)
+				end
+			elseif IsWeapon(nil, obj:clsid()) then
+				-- [ZLP19:addons] сначала глушитель и подствольник, прицел последним (после него оружие может получить новый id)
+				-- [ZLP20] при strip_addons = false обвесы не трогаем: они идут вместе с оружием
+				local reborn = false
+				for _, kind in ipairs(ADDON_ORDER) do
+					if CFG.strip_addons and not reborn and has_addon(kind, obj) then
+						try(id, "detach_" .. kind, function()
+							detach_addon(npc, obj, kind)
+							if kind == "scope" then reborn = true end
+						end)
+					end
+				end
+				if not CFG.strip_mags then return end   -- [ZLP21] магазин и патроны остаются в оружии
+				if reborn then return end   -- оружие пересоздано: магазин снимет следующий проход
+				local grenade = false
+				pcall(function() grenade = obj:weapon_in_grenade_mode() end)
+				if wpn_supported(obj) and wpn_has_mag(obj) and not grenade then
+					try(id, "eject", function()
+						local _, mg = mags_api()
+						if mg and mg.eject_magazine then mg.eject_magazine(obj) else obj:force_unload_magazine(true) end
+					end)
+				else
+					local okn, cnt = pcall(function() return obj:get_ammo_in_magazine() end)
+					if okn and cnt and cnt > 0 and not IsItem("fake_ammo_wpn", sec) then
+						try(id, "unload", function() obj:force_unload_magazine(true) end)
+					end
+				end
+			end
+		end)
+	end
+	return n
+end
+
+-- [ZLP18] самопроверка: что лежит на трупе, но не показано в окне. Возвращает список { id, sec, quest } и число ожидаемых.
+function leftovers(npc, items)
+	local known = {}
+	for _, it in ipairs(items or {}) do known[it.id] = true end
+	local list, pending = raw_items(npc)
+	local out = {}
+	for _, obj in ipairs(list) do
+		local ok, id = pcall(function() return obj:id() end)
+		if ok and id and not known[id] then
+			local sec = "?"
+			pcall(function() sec = obj:section() end)
+			local q = false
+			pcall(function() q = is_quest_item(obj, sec) end)
+			out[#out + 1] = { id = id, sec = sec, quest = q }
+		end
+	end
+	return out, pending or 0
+end
+
+-- [ZLP18] отчёт по трупу в лог: zl_corpse_loot.diagnose() - труп под прицелом, либо diagnose(npc)
+function diagnose(npc)
+	if not npc then
+		local okt, t = pcall(function() return level.get_target_obj() end)
+		npc = okt and t or nil
+	end
+	if not npc then printf("[zl_corpse_loot:diag] нет цели - наведите прицел на труп"); return nil end
+	local list, pending = raw_items(npc)
+	local nsec = "?"
+	pcall(function() nsec = npc:section() end)
+	printf("[zl_corpse_loot:diag] труп id=%s (%s): предметов на трупе %d, ожидается от сервера %d", tostring(npc:id()), tostring(nsec), #list, pending or 0)
+	for _, obj in ipairs(list) do
+		local sec = "?"
+		pcall(function() sec = obj:section() end)
+		local q = false
+		pcall(function() q = is_quest_item(obj, sec) end)
+		printf("[zl_corpse_loot:diag]   id=%s sec=%s cat=%s quest=%s", tostring(obj:id()), tostring(sec), tostring(category_of(obj)), tostring(q))
+		if pcall(function() return IsWeapon(nil, obj:clsid()) end) and IsWeapon(nil, obj:clsid()) then   -- [ZLP19:addons]
+			printf("[zl_corpse_loot:diag]      addons: scope=%s (%s) sil=%s (%s) gl=%s (%s)",
+				tostring(addon_attached(obj, "scope")), tostring(pcall(addon_section, obj, "scope") and addon_section(obj, "scope")),
+				tostring(addon_attached(obj, "sil")), tostring(pcall(addon_section, obj, "sil") and addon_section(obj, "sil")),
+				tostring(addon_attached(obj, "gl")), tostring(pcall(addon_section, obj, "gl") and addon_section(obj, "gl")))
+		end
+	end
+	return list
+end
+
+-- возвращает ok, текст_уведомления
+function run_action(npc, info, id)
+	local obj = info and info.obj
+	if not obj then return false, nil end
+	if id == "take" then
+		return take_item(npc, info), nil
+	end
+	local ok, err = pcall(function()
+		if id == "unload" then
+			obj:force_unload_magazine(true)
+		elseif id == "eject" then
+			local _, mg = mags_api()
+			if mg and mg.eject_magazine then mg.eject_magazine(obj) else obj:force_unload_magazine(true) end
+		elseif id == "detach_scope" then detach_addon(npc, obj, "scope")
+		elseif id == "detach_sil" then detach_addon(npc, obj, "sil")
+		elseif id == "detach_gl" then detach_addon(npc, obj, "gl")
+		elseif id == "unload_mag" then
+			local _, mg = mags_api()
+			if mg and type(mg.fast_unload_magazine) == "function" then mg.fast_unload_magazine(obj)
+			elseif not manual_unload_mag(obj) then error("магазин пуст") end
+		else
+			error("неизвестное действие " .. tostring(id))
+		end
+	end)
+	if not ok then
+		printf("[zl_corpse_loot] action %s: %s", tostring(id), tostring(err))
+		return false, u8("Не удалось выполнить действие")
+	end
+	local msgs = { unload = "Оружие разряжено", eject = "Магазин снят", detach_scope = "Прицел снят",
+		detach_sil = "Глушитель снят", detach_gl = "Подствольник снят", unload_mag = "Магазин разряжен" }
+	return true, u8(msgs[id] or "Готово")
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Перехват обыска
+-- ------------------------------------------------------------------------------------------
+function should_handle(obj)
+	if not CFG.enabled then return false end
+	if not (obj and db.actor and db.actor:alive()) then return false end
+	if IsInvbox(obj) then return false end
+	if not IsStalker(obj) then return false end
+	if obj:id() == 0 then return false end
+	if obj:alive() then return false end
+	return true
+end
+
+-- ZLFIX2:open_fallback  если наше окно не открылось - сразу открывается ванильное (труп не «блокируется»)
+function open_for(obj)
+	if not should_handle(obj) then return false end
+	local ok, res = pcall(function() return zl_corpse_loot_ui.open(obj) end)
+	if not ok then
+		printf("[zl_corpse_loot] ERROR open: %s", tostring(res))
+		pcall(function() zl_corpse_loot_ui.reset() end)
+		return false
+	end
+	return res and true or false
+end
+
+local function on_before_init_mode(mode, flags, obj)
+	if mode ~= "loot" then return end
+	if not should_handle(obj) then return end
+	if open_for(obj) then flags.ret = true end
+end
+
+local patched = false
+local function patch_ui_inventory()
+	if patched then return end
+	local ui_inv = rawget(_G, "ui_inventory")
+	if not (ui_inv and type(ui_inv.start) == "function") then return end
+	patched = true
+	local original = ui_inv.start
+	ui_inv.start = function(mode, obj, ...)
+		if mode == "loot" and should_handle(obj) and open_for(obj) then
+			return
+		end
+		return original(mode, obj, ...)
+	end
+end
+
+local function on_first_update()
+	patch_ui_inventory()
+	reset_queue()
+	pcall(function() zl_corpse_extra.warmup() end) -- [ZLP16:warm_call]
+end
+
+-- ------------------------------------------------------------------------------------------
+-- ZLFIX2:wheel  Колесо мыши: движок вызывает _G.COnMouseWheel (MOUSE_INPUT_CALLBACKS).
+-- Возврат false = ввод поглощён (колесо не переключает оружие). Никаких AddScriptCallback /
+-- RegisterScriptCallback("on_mouse_wheel") - в axr_main такого перехвата нет, и каждый вызов
+-- печатал в консоль "![axr_main ...] callback on_mouse_wheel doesn't exist" + callstack.
+local function install_wheel()
+	if rawget(_G, "ZL_WHEEL_HOOK") then return end
+	rawset(_G, "ZL_WHEEL_HOOK", true)
+	local prev = rawget(_G, "COnMouseWheel")
+	rawset(_G, "COnMouseWheel", function(dir)
+		local ok, opened = pcall(function() return zl_corpse_loot_ui.is_open() end)
+		if ok and opened then
+			pcall(function() zl_corpse_loot_ui.on_wheel(dir) end)
+			return false
+		end
+		if prev then
+			local ok2, res = pcall(prev, dir)
+			if ok2 and res == false then return false end
+		end
+		return true
+	end)
+end
+
+local function on_actor_update()
+	pump()
+end
+
+-- ------------------------------------------------------------------------------------------
+function on_game_start()
+	install_wheel()
+	RegisterScriptCallback("ActorMenu_on_before_init_mode", on_before_init_mode)
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+	RegisterScriptCallback("actor_on_update", on_actor_update)
+	RegisterScriptCallback("save_state", searched_save)   -- [ZLP12]
+	RegisterScriptCallback("load_state", searched_load)   -- [ZLP12]
+	-- zl_corpse_dossier.script и zl_corpse_loot_ui.script регистрируют свои callback'и в собственных on_game_start
+end

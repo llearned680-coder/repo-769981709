@@ -1,0 +1,483 @@
+--[[
+	zzz_af_box_anim.script  -- Animated Lead Box (patched, v2)
+
+	Root causes of "animation is skipped and the HUD freezes" in the previous revision
+	  1. The fake item "tch_lead_box_*_hud" has `slot = 13` in the ltx -> ENGINE slot 14 (ltx slot + 1), but the
+	     script activated slot 13. The animation only played when the hands were empty, because the inventory
+	     auto-activates a freshly slotted item in that case. With a weapon / device in the hands
+	     db.actor:activate_slot(13) is a silent no-op, `actor_on_hud_animation_end` never fires and
+	     game.only_allow_movekeys(true) stayed on forever -> player cannot draw anything any more.
+	  2. No timeouts / no error handling: any failed step left the lock set.
+	  3. A second drag&drop or a leftover fake item broke the next sessions (state overwritten, item leaked in
+	     the rucksack where nobody cleaned it).
+	  4. `itms_manager.use_arty_container` swallowed the "open container" action when the animation could not
+	     start (the container could not be opened any more).
+
+	This revision: state machine + watchdogs, slot is read from the ltx, hands are cleared first
+	(weapon / device), every failure path unlocks the HUD and performs the original container action.
+]]
+
+---------------------------------------------------------------------------------------------------
+-- vanilla effect suppression (we play our own animation)
+---------------------------------------------------------------------------------------------------
+local original_play_item_fx = actor_effects.play_item_fx
+function actor_effects.play_item_fx(item)
+	if item == "container_tool_lead_box_dummy" or item == "lead_box_dummy" then
+		return
+	end
+	if original_play_item_fx then
+		return original_play_item_fx(item)
+	end
+end
+
+---------------------------------------------------------------------------------------------------
+-- tuning
+---------------------------------------------------------------------------------------------------
+local ANIM_PREFIX      = "tch_lead_box_"
+local DEFAULT_SLOT     = 14        -- engine slot id = ltx "slot" + 1 (ltx: slot = 13)
+local SPAWN_TIMEOUT    = 4000
+local SLOTTED_TIMEOUT  = 1500
+local ACTIVATE_TIMEOUT = 6000
+local PLAY_TIMEOUT     = 20000     -- longest possible anm_show, afterwards we continue anyway
+local HIDE_TIMEOUT     = 2500
+local RESTORE_TIMEOUT  = 4000
+
+local banned_af = {
+	["af_monolith"] = true
+}
+
+---------------------------------------------------------------------------------------------------
+-- state
+---------------------------------------------------------------------------------------------------
+local session = nil      -- running animation
+local queued  = nil      -- request that starts on the next frame (never inside a UI callback)
+local locked  = false    -- we own game.only_allow_movekeys(true)
+
+local function log(fmt, ...)
+	if printf then
+		printf("[af_box_anim] " .. fmt, ...)
+	end
+end
+
+local function now()
+	return time_global()
+end
+
+function is_busy()
+	return session ~= nil or queued ~= nil
+end
+
+local function lock_keys()
+	game.only_allow_movekeys(true)
+	locked = true
+end
+
+local function unlock_keys()
+	game.only_allow_movekeys(false)
+	locked = false
+end
+
+---------------------------------------------------------------------------------------------------
+-- helpers
+---------------------------------------------------------------------------------------------------
+local function get_anim_slot(sec)
+	if ini_sys:line_exist(sec, "slot") then
+		local v = ini_sys:r_float(sec, "slot")
+		if v and v >= 0 and v < 30 then
+			return math.floor(v) + 1
+		end
+	end
+	return DEFAULT_SLOT
+end
+
+local function pick_anim_section(af)
+	local sec = ANIM_PREFIX .. af .. "_hud"
+	if ini_sys:section_exist(sec) then
+		return sec
+	end
+	if string.find(af, "holst_", 1, true) then
+		sec = ANIM_PREFIX .. "holst_af_compass_hud"
+	else
+		sec = ANIM_PREFIX .. "af_compass_hud"
+	end
+	if ini_sys:section_exist(sec) then
+		return sec
+	end
+	return nil
+end
+
+local function purge_fake_items()
+	if not (db.actor and alife()) then return end
+	local ids = {}
+	db.actor:iterate_inventory(function(owner, itm)
+		if itm and string.find(itm:section(), "^tch_lead_box_") then
+			ids[#ids + 1] = itm:id()
+		end
+		return false
+	end, db.actor)
+	for i = 1, #ids do
+		local se_obj = alife():object(ids[i])
+		if se_obj then
+			alife():release(se_obj, true)
+		end
+	end
+end
+
+local function active_detector()
+	local ok, det = pcall(function() return db.actor:active_detector() end)
+	if ok then return det end
+	return nil
+end
+
+local function other_mod_busy()
+	if af_inspect and af_inspect.is_inspecting then
+		return true
+	end
+	return false
+end
+
+local originalItms = itms_manager.use_arty_container
+
+-- opens a lead box exactly like vanilla does (used after / instead of the animation)
+local function run_vanilla_unpack(container_id)
+	if not container_id or not originalItms then return end
+	local obj = level.object_by_id(container_id)
+	if obj then
+		local ok, err = pcall(originalItms, obj)
+		if not ok then log("vanilla unpack error: %s", tostring(err)) end
+	end
+end
+
+---------------------------------------------------------------------------------------------------
+-- session life-cycle
+---------------------------------------------------------------------------------------------------
+local function finalize(s, restore_ok)
+	local ok, err = pcall(function()
+		purge_fake_items()
+
+		if restore_ok and s and s.det_id and db.actor and db.actor:alive() then
+			local det = level.object_by_id(s.det_id)
+			if det and not db.actor:active_detector() then
+				db.actor:show_detector(true)
+			end
+		end
+	end)
+	if not ok then log("finalize error: %s", tostring(err)) end
+
+	unlock_keys()
+	session = nil
+
+	-- the container must always be opened, even if the animation failed
+	if s and s.kind == "unpack" then
+		run_vanilla_unpack(s.container_id)
+	end
+end
+
+local function release_anim_item(s)
+	if s.released then return end
+	s.released = true
+	local id = s.anim_id
+	if not id then
+		local obj = db.actor:object(s.anim_sec)
+		id = obj and obj:id() or nil
+	end
+	if id then
+		local se_obj = alife():object(id)
+		if se_obj then
+			alife():release(se_obj, true)
+		end
+	end
+end
+
+-- brings the previous slot back (falls back to "nothing in the hands" when the old item is gone)
+local function goto_restore(s)
+	local target = s.prev_slot
+	if not (target and target ~= 0 and db.actor:item_in_slot(target)) then
+		target = 0
+	end
+	s.target = target
+	s.phase = "restore"
+	s.tp = now()
+	db.actor:activate_slot(target)
+end
+
+-- animation finished (or failed): release the fake item, holster, bring the previous slot back
+local function begin_restore(s)
+	if s.phase == "hide" or s.phase == "restore" then return end
+	s.tp = now()
+	release_anim_item(s)
+	if s.was_active then
+		s.phase = "hide"
+		db.actor:activate_slot(0)         -- fake item is in the hands: holster first, then restore
+	else
+		goto_restore(s)                   -- animation never started: hands were not touched
+	end
+end
+
+local function step_session()
+	local s = session
+	if not s then return end
+
+	if not (db.actor and db.actor:alive()) then
+		finalize(s, false)
+		return
+	end
+
+	local t = now()
+
+	if s.phase == "spawn" then
+		local obj = db.actor:object(s.anim_sec)
+		if obj then
+			s.anim_id = obj:id()
+			local in_slot = db.actor:item_in_slot(s.slot)
+			if in_slot and in_slot:id() == s.anim_id then
+				s.phase = "activate"
+				s.tp = t
+				s.last_try = 0
+			elseif t - s.tp > SLOTTED_TIMEOUT then
+				log("fake item is not in slot %d, abort", s.slot)
+				begin_restore(s)
+			end
+		elseif t - s.tp > SPAWN_TIMEOUT then
+			log("fake item did not spawn, abort")
+			begin_restore(s)
+		end
+
+	elseif s.phase == "activate" then
+		if db.actor:active_slot() == s.slot then
+			s.phase = "play"
+			s.was_active = true
+			s.tp = t
+			s.lost_since = nil
+		else
+			if t - s.tp > 400 and t - s.last_try > 600 then
+				db.actor:activate_slot(s.slot)
+				s.last_try = t
+			end
+			if t - s.tp > ACTIVATE_TIMEOUT then
+				log("slot %d was not activated, abort", s.slot)
+				begin_restore(s)
+			end
+		end
+
+	elseif s.phase == "play" then
+		if s.anim_done then
+			begin_restore(s)
+		elseif db.actor:active_slot() ~= s.slot then
+			-- somebody switched the slot while the animation was running
+			s.lost_since = s.lost_since or t
+			if t - s.lost_since > 1000 then
+				begin_restore(s)
+			end
+		else
+			s.lost_since = nil
+			if t - s.tp > PLAY_TIMEOUT then
+				log("animation did not report its end, continue")
+				begin_restore(s)
+			end
+		end
+
+	elseif s.phase == "hide" then
+		if db.actor:active_slot() == 0 or t - s.tp > HIDE_TIMEOUT then
+			goto_restore(s)
+		end
+
+	elseif s.phase == "restore" then
+		local reached = (db.actor:active_slot() == s.target)
+		if reached or t - s.tp > RESTORE_TIMEOUT then
+			finalize(s, reached)
+		end
+	end
+end
+
+local function begin_session()
+	local q = queued
+	queued = nil
+	if not q then return end
+
+	if not (db.actor and db.actor:alive()) then
+		unlock_keys()
+		if q.kind == "unpack" then run_vanilla_unpack(q.container_id) end
+		return
+	end
+
+	local prev_slot = nil
+	local det = nil
+
+	-- Patch for FDDA Backpack Animations
+	if zzz_ea_addon_backpack then
+		if zzz_ea_addon_backpack.actor_on_item_use then
+			pcall(zzz_ea_addon_backpack.actor_on_item_use, db.actor)
+		end
+		if zzz_ea_addon_backpack.anim_enabled then
+			det = zzz_ea_addon_backpack.det_active
+			zzz_ea_addon_backpack.det_active = nil
+			prev_slot = zzz_ea_addon_backpack.active_slot
+		end
+	end
+	if prev_slot == nil then
+		prev_slot = db.actor:active_slot()
+	end
+	if not det then
+		det = active_detector()
+	end
+
+	session = {
+		kind         = q.kind,
+		af           = q.af,
+		anim_sec     = q.anim_sec,
+		container_id = q.container_id,
+		slot         = get_anim_slot(q.anim_sec),
+		prev_slot    = prev_slot,
+		det_id       = det and det:id() or nil,
+		phase        = "spawn",
+		t0           = now(),
+		tp           = now()
+	}
+
+	local hud = get_hud()
+	if hud then hud:HideActorMenu() end
+
+	-- weapon / device in the hands: the fake item must be activated explicitly (and the device put away)
+	if session.det_id then
+		pcall(function() db.actor:hide_detector(true) end)
+	end
+
+	purge_fake_items()
+	alife_create_item(q.anim_sec, db.actor)
+end
+
+---------------------------------------------------------------------------------------------------
+-- requests
+---------------------------------------------------------------------------------------------------
+-- kind: "pack" (artefact dropped onto the box) | "unpack" (container used from the inventory)
+local function request(kind, af, container_id)
+	if session or queued then return false end
+	if other_mod_busy() then return false end
+	if not (db.actor and db.actor:alive()) then return false end
+
+	local anim_sec = pick_anim_section(af)
+	if not anim_sec then return false end
+
+	queued = { kind = kind, af = af, anim_sec = anim_sec, container_id = container_id, t = now() }
+	lock_keys()
+	return true
+end
+
+function itms_manager.use_arty_container(obj)
+	if not obj then
+		return
+	end
+	local sec = obj:section()
+	if string.find(sec, "(lead.-_box)", 3) then
+		local break_arty = string.gsub(sec, "_lead_box", "")
+		if request("unpack", "holst_" .. break_arty, obj:id()) then
+			return
+		end
+	end
+	if originalItms then
+		originalItms(obj)
+	end
+end
+
+function ActorMenu_on_item_drag_drop(obj_1, obj_2, slot_from, slot_to)
+	if not (obj_1 and obj_2) then
+		return
+	end
+	local sec_1 = obj_1:section()
+	local sec_2 = obj_2:section()
+
+	if sec_2 ~= "lead_box" or banned_af[sec_1] then
+		return
+	end
+	if ini_sys:r_string_ex(sec_1, "kind") ~= "i_arty" then
+		return
+	end
+	local cls = ini_sys:r_string_ex(sec_1, "class")
+	if cls ~= "ARTEFACT" and cls ~= "SCRPTART" then
+		return
+	end
+	-- vanilla packs only artefacts that have a "<af>_lead_box" variant; no packing -> no animation
+	if not ini_sys:section_exist(sec_1 .. "_lead_box") then
+		return
+	end
+
+	request("pack", sec_1, nil)
+end
+
+function actor_on_hud_animation_end(item, section, motion, state, slot)
+	local s = session
+	if not s or motion ~= "anm_show" or not item then
+		return
+	end
+	if item:section() == s.anim_sec then
+		s.anim_done = true
+	end
+end
+
+---------------------------------------------------------------------------------------------------
+-- update / load
+---------------------------------------------------------------------------------------------------
+function actor_on_update()
+	if not (queued or session) then return end
+
+	local ok, err = pcall(function()
+		if queued then
+			begin_session()
+		end
+		step_session()
+	end)
+
+	if not ok then
+		log("update error: %s", tostring(err))
+		local s = session
+		local q = queued
+		queued = nil
+		if s then
+			finalize(s, false)
+		else
+			unlock_keys()
+			if q and q.kind == "unpack" then run_vanilla_unpack(q.container_id) end
+		end
+	end
+end
+
+function actor_on_first_update()
+	if not db.actor then return end
+
+	session = nil
+	queued  = nil
+	unlock_keys()                          -- a stuck lock must never survive a load
+	pcall(purge_fake_items)
+end
+
+function on_level_leave()
+	if session then
+		pcall(finalize, session, false)
+	end
+	session = nil
+	queued  = nil
+	unlock_keys()
+end
+
+function on_game_start()
+	RegisterScriptCallback("actor_on_hud_animation_end", actor_on_hud_animation_end)
+	RegisterScriptCallback("ActorMenu_on_item_drag_drop", ActorMenu_on_item_drag_drop)
+	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+	RegisterScriptCallback("actor_on_update", actor_on_update)
+	RegisterScriptCallback("on_before_level_changing", on_level_leave)
+	RegisterScriptCallback("actor_on_net_destroy", on_level_leave)
+end
+
+---------------------------------------------------------------------------------------------------
+-- Quick Action Wheel compatibility
+---------------------------------------------------------------------------------------------------
+if haru_quick_action_wheel_mcm and haru_quick_action_wheel_mcm.open_radial_menu then
+	local originalQuickWheel = haru_quick_action_wheel_mcm.open_radial_menu
+	function haru_quick_action_wheel_mcm.open_radial_menu(temp_tab)
+		if session ~= nil or queued ~= nil then
+			return
+		end
+		originalQuickWheel(temp_tab)
+	end
+end

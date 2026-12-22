@@ -1,0 +1,569 @@
+--[[
+	ZL Corpse View  |  S.T.A.L.K.E.R. Anomaly 1.5.x (monolith engine, LuaJIT)
+	-------------------------------------------------------------------------
+	[ZLP6] 3D-просмотр предмета в окне обыска. Идея и техника - из мода «Field Store» (field_store_view.script),
+	но это самостоятельный, сильно упрощённый и независимый модуль (другие имена вложений, без зависимостей от FS):
+
+	  * модель - камерный attachment игрока (db.actor:add_attachment + script_attachment_type.CamAttached);
+	  * за моделью - «стена» (backdrop): плоский ящик с тёмной текстурой закрывает мир за окном просмотра;
+	  * габариты модели берутся из заголовка OGF (кэш в таблице BOXES), запасной вариант - размер по сетке инвентаря;
+	  * мышь: тянуть ЛКМ - вращение, колесо - масштаб, у оружия поза «профиль», у остального медленное вращение;
+	  * если движок не поддерживает add_attachment / нет модели - available()/show() вернут false,
+	    а окно обыска нарисует иконку предмета.
+
+	Прямоугольник окна задаётся в виртуальных координатах 1024x768: set_rect({ x, y, w, h }).
+]]
+
+local NAME, BD_NAME = "zl_preview", "zl_backdrop"
+local BD_MODELS = { [[dynamics\box\box_wood_01]], [[dynamics\box\box_metall_01]] }
+local BD_TEX = [[zl\zl_bd_dark]]
+local FILL_WEAPON, FILL_ITEM = 0.78, 0.70
+
+local V = { att = nil, model = nil, sec = nil, cur = nil, goal = nil, geo = nil, fit = nil, rect = { x = 500, y = 100, w = 400, h = 300 },
+	k11 = nil, k22 = nil, spin = 0, last_t = nil, dragging = false, weapon = false }
+local BD = { att = nil, w = 0.3, h = 0.3, failed = false }
+local BOXES = {}
+local HIDDEN = nil
+local light = nil
+local warned = 0
+
+local function warn(msg)
+	if warned >= 6 then return end
+	warned = warned + 1
+	printf("[zl_corpse_view] %s", tostring(msg))
+end
+
+function available()
+	return db.actor ~= nil and type(db.actor.add_attachment) == "function" and rawget(_G, "script_attachment_type") ~= nil
+end
+
+local function mesh(m)
+	if not m or m == "" then return nil end
+	m = m:gsub("%.ogf$", "")
+	local ok, yes = pcall(function() return getFS():exist("$game_meshes$", m .. ".ogf") end)
+	if ok and yes then return m end
+	return nil
+end
+
+local function model_of(sec)
+	local ok, v = pcall(function() return ini_sys:r_string_ex(sec, "visual") end)
+	return ok and mesh(v) or nil
+end
+
+-- габарит модели из заголовка OGF (читается один раз на модель)
+local function ogf_box(m)
+	local c = BOXES[m]
+	if c ~= nil then return c or nil end
+	BOXES[m] = false
+	local ok, box = pcall(function()
+		local fs = getFS()
+		if not fs.r_open then return nil end
+		local r = fs:r_open("$game_meshes$", m .. ".ogf")
+		if not r then return nil end
+		local id, size = r:r_u32(), r:r_u32()
+		if not (id == 1 and size >= 44) then return nil end
+		local ver = r:r_u8()
+		r:r_u8(); r:r_u16()
+		if ver ~= 4 then return nil end
+		local v = {}
+		for i = 1, 6 do v[i] = r:r_float() end
+		local b = { x0 = v[1], y0 = v[2], z0 = v[3], x1 = v[4], y1 = v[5], z1 = v[6] }
+		if b.x1 > b.x0 and b.y1 > b.y0 and b.z1 > b.z0 and b.z1 - b.z0 < 4 then return b end
+		return nil
+	end)
+	if ok and box then BOXES[m] = box end
+	return BOXES[m] or nil
+end
+
+local function measure()
+	local d = device()
+	local asp = d.aspect_ratio
+	if not (asp and asp > 0) then asp = d.height / d.width end
+	V.k22 = 1 / math.tan(math.rad(83) / 2)
+	V.k11 = asp * V.k22
+end
+
+local function geometry(sec, is_weapon)
+	local gw = ini_sys:r_float_ex(sec, "inv_grid_width") or 1
+	local gh = ini_sys:r_float_ex(sec, "inv_grid_height") or 1
+	local box = ogf_box(V.model)
+	local c = { x = 0, y = 0, z = 0 }
+	if box then
+		c = { x = (box.x0 + box.x1) / 2, y = (box.y0 + box.y1) / 2, z = (box.z0 + box.z1) / 2 }
+	else
+		pcall(function() local v = V.att:get_center(); c = { x = v.x, y = v.y, z = v.z } end)
+	end
+	local g = { c = c, weapon = is_weapon, fill = is_weapon and FILL_WEAPON or FILL_ITEM }
+	if box then
+		g.len, g.hgt, g.wid = box.z1 - box.z0, box.y1 - box.y0, box.x1 - box.x0
+	elseif is_weapon then
+		g.len = 0.9; g.hgt = math.max(0.1, math.min(0.6, 0.9 * gh / gw * 0.8)); g.wid = 0.06
+	else
+		local s = math.max(gw, gh) * 0.07 + 0.06
+		g.len, g.hgt, g.wid = s, s * gh / math.max(gw, gh), s * 0.6
+	end
+	g.ex = { x0 = c.x - g.wid / 2, x1 = c.x + g.wid / 2, y0 = c.y - g.hgt / 2, y1 = c.y + g.hgt / 2, z0 = c.z - g.len / 2, z1 = c.z + g.len / 2 }
+	return g
+end
+
+-- точка модели -> камера -> экран 1024x768
+local function to_cam(st, v)
+	local g = V.geo
+	local dx, dy, dz = v.x - g.c.x, v.y - g.c.y, v.z - g.c.z
+	local h, p = math.rad(st.h + st.yaw + (g.weapon and 0 or V.spin)), math.rad(st.p + st.pitch)
+	local sh, ch, sp, cp = math.sin(h), math.cos(h), math.sin(p), math.cos(p)
+	local px = (st.sx / 512 - 1) * st.z / V.k11
+	local py = (1 - st.sy / 384) * st.z / V.k22
+	return dx * ch + dy * sp * sh + dz * -cp * sh + px,
+		dy * cp + dz * sp + py,
+		dx * sh + dy * -sp * ch + dz * cp * ch + st.z
+end
+
+local function to_ui(st, v)
+	local x, y, z = to_cam(st, v)
+	if z < 0.02 then z = 0.02 end
+	return 512 * (1 + V.k11 * x / z), 384 * (1 - V.k22 * y / z)
+end
+
+local function screen_box(st)
+	local e = V.geo.ex
+	local x1, y1, x2, y2 = 1e9, 1e9, -1e9, -1e9
+	for _, ax in ipairs({ e.x0, e.x1 }) do
+		for _, ay in ipairs({ e.y0, e.y1 }) do
+			for _, az in ipairs({ e.z0, e.z1 }) do
+				local x, y = to_ui(st, { x = ax, y = ay, z = az })
+				x1, x2, y1, y2 = math.min(x1, x), math.max(x2, x), math.min(y1, y), math.max(y2, y)
+			end
+		end
+	end
+	return { x1 = x1, y1 = y1, x2 = x2, y2 = y2 }
+end
+
+local function fit_state()
+	local r = V.rect
+	local st = { z = 1, sx = r.x + r.w / 2, sy = r.y + r.h / 2, h = V.weapon and 90 or 200, p = V.weapon and 0 or 12, yaw = 0, pitch = 0 }
+	for _ = 1, 4 do
+		local b = screen_box(st)
+		local f = math.max((b.x2 - b.x1) / (r.w * V.geo.fill), (b.y2 - b.y1) / (r.h * V.geo.fill))
+		if f > 0.01 and f < 100 then st.z = math.max(0.12, math.min(8, st.z * f)) end
+		b = screen_box(st)
+		st.sx = st.sx + (r.x + r.w / 2) - (b.x1 + b.x2) / 2
+		st.sy = st.sy + (r.y + r.h / 2) - (b.y1 + b.y2) / 2
+	end
+	return st
+end
+
+local function copy(st) return { z = st.z, sx = st.sx, sy = st.sy, h = st.h, p = st.p, yaw = st.yaw, pitch = st.pitch } end
+
+-- ---------- тёмная «стена» за моделью ----------
+local function bd_place()
+	local a = BD.att
+	if not (a and V.k11) then return end
+	local d = math.max(4, ((V.cur and V.cur.z) or 1) + 2.5)
+	local r = V.rect
+	local px = ((r.x + r.w / 2) / 512 - 1) * d / V.k11
+	local py = (1 - (r.y + r.h / 2) / 384) * d / V.k22
+	a:set_position(px, py, d)
+	a:set_scale((r.w / 512 * d / V.k11 * 1.04) / BD.w, (r.h / 384 * d / V.k22 * 1.06) / BD.h, 0.002)
+	a:set_rotation(0, 0, 0)
+end
+
+local function backdrop(on)
+	if not on then
+		if BD.att then pcall(function() db.actor:remove_attachment(BD_NAME) end) end
+		BD.att = nil
+		return
+	end
+	if BD.att or BD.failed then return end
+	local ok, err = pcall(function()
+		local m
+		for _, name in ipairs(BD_MODELS) do if mesh(name) then m = name; break end end
+		if not m then error("нет модели стены") end
+		BD.att = db.actor:add_attachment(BD_NAME, m)
+		BD.att:set_type(script_attachment_type.CamAttached)
+		local b = ogf_box(m)
+		if b then
+			BD.w, BD.h = b.x1 - b.x0, b.y1 - b.y0
+			BD.att:set_origin(vector():set((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2, (b.z0 + b.z1) / 2))
+		else
+			BD.w, BD.h = 0.2, 0.2
+			BD.att:set_origin(BD.att:get_center())
+		end
+		local sh = "models\\selflight"
+		local okf, has = pcall(function()
+			for _, dir in ipairs({ "r2", "r3", "r4", "gl" }) do
+				if getFS():exist("$game_shaders$", dir .. "\\models_selflight_det.s") then return true end
+			end
+			return false
+		end)
+		if okf and has then sh = "models\\selflight_det" end
+		BD.att:set_shader(0, sh, BD_TEX)
+	end)
+	if not ok then
+		warn("backdrop: " .. tostring(err))
+		BD.failed = true
+		BD.att = nil
+	end
+end
+
+-- чужие камерные вложения (3D-маски) закрывают модель - на время просмотра делаем их крошечными
+local function others_hide()
+	if HIDDEN or not db.actor then return end
+	HIDDEN = {}
+	pcall(db.actor.iterate_attachments, db.actor, function(name, att)
+		if type(name) == "string" and not name:find("^zl_") and not name:find("^fs_") then
+			pcall(function()
+				if att:get_type() == 2 then
+					local sc = att:get_scale()
+					HIDDEN[name] = { x = sc.x, y = sc.y, z = sc.z }
+					att:set_scale(0.0001)
+				end
+			end)
+		end
+	end)
+end
+
+local function others_show()
+	if not HIDDEN then return end
+	for name, sc in pairs(HIDDEN) do
+		pcall(function()
+			local att = db.actor and db.actor:get_attachment(name)
+			if att then att:set_scale(vector():set(sc.x, sc.y, sc.z)) end
+		end)
+	end
+	HIDDEN = nil
+end
+
+local function light_on()
+	if light then return end
+	pcall(function()
+		local l = script_light()
+		l.type = 1; l.range = 4
+		l.color = fcolor():set(1, 0.95, 0.86, 1)
+		l.shadow = false; l.hud_mode = true; l.enabled = true
+		light = l
+	end)
+end
+
+local function light_update()
+	if not light then return end
+	local d = device()
+	local p, r, t, dir = d.cam_pos, d.cam_right, d.cam_top, d.cam_dir
+	pcall(function()
+		light:set_position(vector():set(p.x - r.x * 0.6 + t.x * 0.7 + dir.x * 0.2, p.y - r.y * 0.6 + t.y * 0.7 + dir.y * 0.2,
+			p.z - r.z * 0.6 + t.z * 0.7 + dir.z * 0.2))
+		light:update()
+	end)
+end
+
+local function apply()
+	local a, st = V.att, V.cur
+	if not (a and st) then return end
+	local x = (st.sx / 512 - 1) * st.z / V.k11
+	local y = (1 - st.sy / 384) * st.z / V.k22
+	a:set_position(x, y, st.z)
+	a:set_rotation(st.h + st.yaw + (V.geo.weapon and 0 or V.spin), st.p + st.pitch, 0)
+	if BD.att then bd_place() end
+end
+
+-- ------------------------------------------------------------------------------------------
+-- [ZLP12] ИЗОЛЯЦИЯ ОКНА ПРЕДМЕТА: на время окна обыска внешний мир не должен влиять на 3D-модель.
+--   * руки и оружие игрока убираются (hide_weapon со счётчиком vanilla actor_effects.use_weapon) - раньше они
+--     рисовались в HUD-проходе ПОВЕРХ камерного вложения и «мелькали» (в т.ч. анимация убирания/доставания);
+--   * студийные настройки рендера: без солнца, объёмного света, капель дождя на экране и мокрых поверхностей
+--     (камерные вложения освещаются и «мокнут» как окружающий мир) - значения запоминаются и возвращаются.
+-- isolate(true) вызывается при открытии окна обыска (чтобы анимация убирания оружия закончилась ДО осмотра),
+-- release() - при закрытии окна.
+-- ------------------------------------------------------------------------------------------
+local ISO = nil
+local WPN_HIDDEN = false
+-- { команда, тип, значение }: bool - вкл/выкл, int - число, vec - индекс -> значение
+local STUDIO_SET = {
+	{ "r2_sun", "bool", false },
+	{ "r2_volumetric_lights", "bool", false },
+	{ "ssfx_is_underground", "int", 1 },
+	{ "ssfx_hud_drops_1", "vec", { [2] = 0 } },
+	{ "ssfx_wetsurfaces_1", "vec", { [4] = 0.01 } },
+	{ "ssfx_wetsurfaces_2", "vec", { [4] = 0.01 } },
+}
+
+local function vec_of(v)
+	local n = {}
+	for x in (v or ""):gmatch("[%-%d%.e%+]+") do n[#n + 1] = tonumber(x) end
+	return #n == 4 and n or nil
+end
+
+-- (старое значение, новое значение строкой, уже совпадает?)
+local function studio_value(con, e)
+	local k, kind, want = e[1], e[2], e[3]
+	if kind == "bool" then
+		local ok, v = pcall(con.get_bool, con, k)
+		if not ok then return end
+		return v, want and "on" or "off", (v == want)
+	elseif kind == "int" then
+		local ok, v = pcall(con.get_string, con, k)
+		if not (ok and v) then return end
+		return v, tostring(want), tonumber(v) == want
+	else
+		local ok, v = pcall(con.get_string, con, k)
+		local n = ok and vec_of(v)
+		if not n then return end
+		local same = true
+		for i, x in pairs(want) do
+			if math.abs(n[i] - x) > 1e-4 then same = false end
+			n[i] = x
+		end
+		return v, string.format("(%.6f,%.6f,%.6f,%.6f)", n[1], n[2], n[3], n[4]), same
+	end
+end
+
+local function studio_apply(con, keep)
+	for _, e in ipairs(STUDIO_SET) do
+		local cur, set, same = studio_value(con, e)
+		if cur ~= nil then
+			if keep and ISO.old[e[1]] == nil then ISO.old[e[1]] = cur end
+			if not same then pcall(con.execute, con, e[1] .. " " .. set) end
+		end
+	end
+end
+
+local function studio(on)
+	local okc, con = pcall(get_console)
+	if not (okc and con) then return end
+	if on then
+		studio_apply(con, true)
+	else
+		for _, e in ipairs(STUDIO_SET) do
+			local v = ISO.old[e[1]]
+			if v ~= nil then
+				if e[2] == "bool" then v = v and "on" or "off" end
+				pcall(con.execute, con, e[1] .. " " .. v)
+			end
+		end
+	end
+end
+
+local function weapon_hide()
+	if WPN_HIDDEN or not db.actor then return end
+	WPN_HIDDEN = true
+	pcall(function()
+		local oka, ae = pcall(function() return actor_effects end)
+		if oka and ae and type(ae.use_weapon) == "function" then ae.use_weapon(1) else db.actor:hide_weapon() end
+	end)
+	pcall(function() level.show_weapon(false) end)
+end
+
+local function weapon_restore()
+	if not WPN_HIDDEN then return end
+	WPN_HIDDEN = false
+	pcall(function() level.show_weapon(true) end)
+	pcall(function()
+		local oka, ae = pcall(function() return actor_effects end)
+		if oka and ae and type(ae.use_weapon) == "function" then ae.use_weapon(0) elseif db.actor then db.actor:restore_weapon() end
+	end)
+end
+
+function isolate(on)
+	if not on then release(); return end
+	if ISO or not db.actor then return end
+	ISO = { t = time_global(), old = {} }
+	weapon_hide()
+	pcall(studio, true)
+end
+
+function release()
+	if not ISO then return end
+	pcall(studio, false)
+	weapon_restore()
+	ISO = nil
+end
+
+-- раз в секунду перепроверяем студийные настройки (погода / другие моды могли их вернуть)
+function isolate_tick()
+	if not ISO then return end
+	local now = time_global()
+	if now - ISO.t < 1000 then return end
+	ISO.t = now
+	pcall(function()
+		local okc, con = pcall(get_console)
+		if okc and con then studio_apply(con, false) end
+	end)
+end
+
+-- [ZLP23:view-fn] Видимость костей обвесов по РЕАЛЬНОЙ комплектации оружия (obj) - правила движка CWeapon::UpdateAddonsVisibility:
+--   status 0 (нет) -> кость скрыта, 1 (всегда) -> показана, 2 (съёмный) -> показана, только если обвес установлен.
+local ADDON_BONES = {
+	{ kind = "scope", bone = "wpn_scope",    status = "scope_status" },
+	{ kind = "sil",   bone = "wpn_silencer", status = "silencer_status" },
+	{ kind = "gl",    bone = "wpn_launcher", status = "grenade_launcher_status" },
+}
+
+local function set_bone(name, on)
+	local a = V.att
+	if not a then return end
+	local ok, id = pcall(a.bone_id, a, name)
+	if ok and id and id < 65535 then pcall(a.set_bone_visible, a, id, on and true or false, true) end
+end
+
+local function addon_fitted(obj, kind)
+	if not obj then return nil end
+	local ok, v = pcall(function() return zl_corpse_loot.addon_attached(obj, kind) end)
+	if ok then return v and true or false end
+	return nil
+end
+
+function apply_addons(sec, is_weapon, obj)
+	if not (is_weapon and V.att) then return end
+	for _, r in ipairs(ADDON_BONES) do
+		local st = ini_sys:r_float_ex(sec, r.status) or 0
+		local visible
+		if st >= 2 then
+			visible = (addon_fitted(obj, r.kind) == true)
+		elseif st >= 1 then
+			visible = true
+		else
+			visible = false
+			-- прицел, «запечённый» в секцию оружия (status 0): его кость не трогаем - он часть модели
+			if r.kind == "scope" then
+				local okb, bs = pcall(function() return zl_corpse_loot.baked_scope(sec) end)
+				if okb and bs then visible = true end
+			end
+		end
+		set_bone(r.bone, visible)
+	end
+end
+
+-- ---------- API ----------
+-- показать модель предмета; sec - секция, is_weapon - поза «профиль», obj - сам предмет (для обвесов оружия)
+function show(sec, is_weapon, obj)
+	if not available() then return false end
+	local m = model_of(sec)
+	if not m then hide(); return false end
+	local ok, err = pcall(function()
+		isolate(true)   -- [ZLP12]
+		others_hide()
+		if not V.k11 then measure() end
+		backdrop(true)
+		local new_model = false
+		if not V.att then
+			V.att = db.actor:add_attachment(NAME, m)
+			V.att:set_type(script_attachment_type.CamAttached)
+			V.model, new_model = m, true
+		elseif V.model ~= m then
+			V.att:set_model(m, false)
+			V.model, new_model = m, true
+		end
+		if new_model or V.sec ~= sec then
+			V.sec, V.weapon, V.spin = sec, is_weapon and true or false, 0
+			V.att:set_origin(V.att:get_center())
+			V.geo = geometry(sec, V.weapon)
+			local gc = V.geo.c
+			V.att:set_origin(vector():set(gc.x, gc.y, gc.z))
+			V.fit = fit_state()
+			V.cur = copy(V.fit)
+			V.cur.z = V.fit.z * 1.5   -- «подплывает» к камере
+			V.goal = copy(V.fit)
+		end
+		pcall(apply_addons, sec, is_weapon, obj)   -- [ZLP23:view-call]
+		light_on()
+		apply()
+	end)
+	if not ok then
+		warn("show: " .. tostring(err))
+		hide()
+		return false
+	end
+	return true
+end
+
+function hide()
+	others_show()
+	backdrop(false)
+	if V.att then pcall(function() db.actor:remove_attachment(NAME) end) end
+	V.att, V.model, V.sec, V.cur, V.goal, V.geo, V.fit = nil, nil, nil, nil, nil, nil, nil
+	if light then pcall(function() light.enabled = false end) end
+	light = nil
+	V.dragging = false
+end
+
+function is_shown() return V.att ~= nil end
+
+function set_rect(r)
+	if r.x == V.rect.x and r.y == V.rect.y and r.w == V.rect.w and r.h == V.rect.h then return end
+	V.rect = { x = r.x, y = r.y, w = r.w, h = r.h }
+	if V.att and V.geo then
+		pcall(function()
+			V.fit = fit_state()
+			V.goal = copy(V.fit)
+			if V.cur then V.goal.yaw, V.goal.pitch = V.cur.yaw, V.cur.pitch end
+			if BD.att then bd_place() end
+		end)
+	end
+end
+
+function update()
+	if not V.att then return end
+	local now = time_global()
+	local dt = math.min(0.1, (now - (V.last_t or now)) / 1000)
+	V.last_t = now
+	local ok, err = pcall(function()
+		local g = V.goal
+		if g and V.cur then
+			local k = 1 - math.exp(-dt * 7)
+			local c, done = V.cur, true
+			for _, f in ipairs({ "z", "sx", "sy", "h", "p", "yaw", "pitch" }) do
+				c[f] = c[f] + (g[f] - c[f]) * k
+				if math.abs(g[f] - c[f]) > (f == "z" and 0.001 or 0.05) then done = false end
+			end
+			if done then V.cur, V.goal = copy(g), nil end
+			apply()
+		elseif V.geo and not V.geo.weapon and not V.dragging then
+			V.spin = (V.spin + dt * 18) % 360
+			apply()
+		end
+		light_update()
+		isolate_tick()   -- [ZLP12]
+	end)
+	if not ok then warn("update: " .. tostring(err)) end
+end
+
+function rotate(dx, dy)
+	if not V.cur then return end
+	V.goal = nil
+	V.cur.yaw = (V.cur.yaw - dx * 0.45) % 360
+	if V.cur.yaw > 180 then V.cur.yaw = V.cur.yaw - 360 end
+	V.cur.pitch = math.max(-70, math.min(70, V.cur.pitch + dy * 0.35))
+	pcall(apply)
+end
+
+function zoom(dir)
+	if not (V.cur and V.fit) then return end
+	V.goal = nil
+	local z = math.max(0.12, math.min(8, V.cur.z * (dir > 0 and 0.9 or 1.11)))
+	if z > V.fit.z * 2.2 or z < V.fit.z * 0.35 then return end
+	V.cur.z = z
+	pcall(apply)
+end
+
+function reset()
+	if not (V.att and V.fit) then return end
+	V.goal = copy(V.fit)
+end
+
+function set_dragging(on) V.dragging = on and true or false end
+function is_dragging() return V.dragging end
+
+function on_game_start()
+	-- безопасность: при загрузке сейва убрать возможные вложения-«призраки»
+	RegisterScriptCallback("actor_on_first_update", function()
+		pcall(function()
+			if db.actor and db.actor.remove_attachment then
+				db.actor:remove_attachment(NAME)
+				db.actor:remove_attachment(BD_NAME)
+			end
+		end)
+		V.att, BD.att = nil, nil
+	end)
+	-- [ZLP12] страховка: если окно было открыто при выгрузке актёра - вернуть консольные значения и оружие
+	RegisterScriptCallback("actor_on_net_destroy", function() pcall(release) end)
+end
