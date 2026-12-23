@@ -1,0 +1,513 @@
+-- Owned local encounters: plan -> asynchronous staging -> countdown -> result.
+-- No faction-wide relation changes; server identities survive reload for cleanup.
+api={}
+local A=api
+local C=edt_world_common.api
+local K=edt_battle_catalog.api
+local S=edt_battle_storage.api
+local G=edt_battle_gear.api
+local D=edt_battle_defense.api
+local OWNER='edt_battle_owner_v112'
+local session=nil
+local draft=nil
+local placing=nil
+local input_hook=nil
+local next_tick=0
+local reopen=false
+local last_message=nil
+local function tr(key) return C.tr('edt_battle_'..key,key) end
+local function notify(key)
+ last_message=key;C.say(tr(key))
+end
+local function now() return time_global() end
+local function integer(v,low,high) return C.finite(v) and v==math.floor(v) and v>=low and v<=high end
+local function same(se,r)
+ return se and se.id==r.id and se:name()==r.name and se:section_name()==r.section
+  and (r.tagged==false or se_load_var(r.id,r.name,OWNER)==session.token)
+end
+local function live(r)
+ local obj=level.object_by_id(r.id)
+ return obj and obj:name()==r.name and obj:section()==r.section
+  and (r.tagged==false or se_load_var(r.id,r.name,OWNER)==session.token) and obj or nil
+end
+local function row_for(obj)
+ if not obj or not session then return nil end
+ local r=session.by_id and session.by_id[obj:id()]
+ if r and r.name==obj:name() and obj:section()==r.section
+  and (r.tagged==false or se_load_var(r.id,r.name,OWNER)==session.token) then return r end
+end
+function A.validate(p,positions)
+ if type(p)~='table' or type(p.groups)~='table' or #p.groups<2 or #p.groups>8 then return false,'groups_required' end
+ if type(p.name)~='string' or #p.name>64 or p.name:match('^%s*$') or p.name:find('[\t\r\n]') then return false,'name_required' end
+ if type(p.level)~='string' or not integer(p.player,0,2) or not integer(p.limit,0,1800) then return false,'bad_settings' end
+ if p.mode and p.mode~='battle' and p.mode~='defense' then return false,'bad_settings' end
+ local sides,kinds,total={0,0},{},0
+ for _,g in ipairs(p.groups) do
+  if not integer(g.side,1,2) or not integer(g.count,1,8) or not integer(g.health,1,100)
+   or not C.finite(g.spread) or g.spread<2 or g.spread>15 or not integer(g.ammo,0,600)
+   or not K.weapon(g.weapon) then return false,'bad_settings' end
+  local unit=K.find(g.unit);if not unit then return false,'unit_missing' end
+  if unit.kind=='human' and not G.find(g.unit,g.armor or '') then return false,'armor_missing' end
+  if unit.kind=='monster' and (g.armor or '')~='' then return false,'monster_armor' end
+  if kinds[g.side] and kinds[g.side]~=unit.kind then return false,'mixed_side' end
+  if unit.kind=='monster' and g.weapon~='' then return false,'monster_weapon' end
+  kinds[g.side]=unit.kind;sides[g.side]=sides[g.side]+1;total=total+g.count
+  if sides[g.side]>4 or total>32 then return false,'limit_units' end
+  if g.point then
+   local pt=g.point
+   if not (C.finite(pt.x) and C.finite(pt.y) and C.finite(pt.z) and math.abs(pt.x)<1000000 and math.abs(pt.y)<1000000 and math.abs(pt.z)<1000000 and integer(pt.lvid,0,4294967294)
+    and integer(pt.gvid,0,65534) and type(pt.level)=='string') then return false,'bad_point' end
+  end
+  if positions and not D.active(p) and (not g.point or g.point.level~=level.name() or p.level~=level.name()) then return false,'place_groups' end
+ end
+ if sides[1]==0 or sides[2]==0 then return false,'groups_required' end
+ if kinds[1]=='monster' and kinds[2]=='monster' then return false,'monster_sides' end
+ if p.player~=0 and kinds[p.player]~='human' then return false,'player_human' end
+ return D.validate(p,positions)
+end
+function A.plan()
+ if not draft then local stored=S.draft();draft=stored and A.validate(stored,false) and stored or K.default() end
+ return S.copy(draft)
+end
+function A.busy() return session~=nil end
+function A.scene_plan()
+ local p=S.copy(session and session.plan or A.plan())
+ if session then local seen={}
+  for _,job in ipairs(session.queue or {}) do if not seen[job.group] then p.groups[job.group].point=S.copy(job.point);seen[job.group]=true end end
+ end
+ return p
+end
+function A.set_plan(p)
+ if session then return false,'busy' end
+ local ok,why=A.validate(p,false);if not ok then return false,why end
+ if not S.draft(p) then return false,'storage' end
+ draft=S.copy(p);return true
+end
+function A.save(p)
+ local ok,why=A.validate(p,false);if not ok then return false,why end
+ return S.save(p)
+end
+function A.load(index)
+ if session then return false,'busy' end
+ local row=S.book()[index];if not row then return false,'select_save' end
+ return A.set_plan(row.plan)
+end
+function A.snap(pos)
+ if not pos or not (C.finite(pos.x) and C.finite(pos.y) and C.finite(pos.z)) or math.abs(pos.x)>=1000000 or math.abs(pos.y)>=1000000 or math.abs(pos.z)>=1000000 then return nil,'bad_point' end
+ local ok,lv=pcall(level.vertex_id,pos)
+ if not ok or not integer(lv,0,4294967294) then return nil,'bad_point' end
+ local got,p=pcall(level.vertex_position,lv)
+ if not got or not p or not (C.finite(p.x) and C.finite(p.y) and C.finite(p.z)) then return nil,'bad_point' end
+ if p:distance_to_sqr(pos)>16 or math.abs(p.y-pos.y)>3 then return nil,'bad_point' end
+ return {x=p.x,y=p.y,z=p.z,lvid=lv,gvid=db.actor:game_vertex_id(),level=level.name()}
+end
+function A.here() return A.snap(db.actor:position()) end
+function A.aim()
+ local d=device();local distance=level.get_target_dist and level.get_target_dist()
+ if not C.finite(distance) or distance<2 or distance>120 then return nil,'aim_ground' end
+ return A.snap(vector():set(d.cam_pos):add(vector():set(d.cam_dir):mul(distance)))
+end
+function A.mark(index,point)
+ if session then return false,'busy' end
+ local p=A.plan();if not p.groups[index] then return false,'select_group' end
+ if not point then return false,'bad_point' end
+ p.groups[index].point=S.copy(point);p.level=level.name()
+ return A.set_plan(p)
+end
+function A.example()
+ if session then return false,'busy' end
+ local p=K.default();local origin=db.actor:position();local forward=vector():set(device().cam_dir)
+ local length=math.sqrt(forward.x^2+forward.z^2)
+ if length<.01 then return false,'aim_ground' end
+ forward.x=forward.x/length;forward.z=forward.z/length;forward.y=0
+ for i,g in ipairs(p.groups) do
+  local side=i==1 and -12 or 12
+  local at=vector():set(origin):add(vector():set(forward):mul(28))
+  at.x=at.x+forward.z*side;at.z=at.z-forward.x*side
+  local pt=A.snap(at);g.point=pt
+ end
+ return A.set_plan(p)
+end
+local function point_for(g,index)
+ local base=g.point
+ local angle=(index-1)*2.399963229728653;local radius=g.count==1 and 0 or g.spread*math.sqrt((index-.5)/g.count)
+ local p=vector():set(base.x+math.cos(angle)*radius,base.y,base.z+math.sin(angle)*radius)
+ return A.snap(p)
+end
+local function enemy(npc,target)
+ if not session or session.phase~='running' or not npc or not target or not target:alive() then return false end
+ local a,b=row_for(npc),row_for(target)
+ if not a then return false end
+ if b then return a.side~=b.side end
+ return target:id()==db.actor:id() and session.plan.player~=0 and a.side~=session.plan.player
+end
+local function freeze(obj,on)
+ local F=edt_target_freeze.api
+ if F.active(obj)~=on then
+  local ok=F.toggle(obj);if not ok then return false end
+ end
+ return F.active(obj)==on
+end
+local function relations(refresh_only)
+ local function assign(obj,target,hostile)
+  if not obj.force_set_goodwill then error('control_missing') end
+  -- SetRelation adds faction/rank/reputation offsets after the requested value.
+  -- ForceSetGoodwill cancels faction offsets for this individual pair only.
+  obj:force_set_goodwill(hostile and -30000 or 30000,target)
+  if obj.relation and obj:relation(target)~=(hostile and game_object.enemy or game_object.friend) then error('relation_failed') end
+ end
+ for _,r in ipairs(session.rows) do
+  local obj=live(r)
+  if obj and obj:alive() then
+   obj:set_enemy_callback(enemy)
+   if r.kind=='human' and not refresh_only then
+    assign(obj,db.actor,session.phase=='running' and session.plan.player~=0 and r.side~=session.plan.player)
+    for _,other in ipairs(session.rows) do if other.id~=r.id and other.kind=='human' then
+     local target=live(other)
+     if target and target:alive() then
+      assign(obj,target,session.phase=='running' and r.side~=other.side)
+     end
+    end end
+   end
+  end
+ end
+end
+local function stop_running(key)
+ if not session then return end
+ session.phase='finished';session.result=key;session.ended=now();notify(key)
+ for _,r in ipairs(session.rows) do local obj=live(r);if obj and obj:alive() then
+  pcall(obj.set_enemy_callback,obj,enemy);pcall(freeze,obj,true)
+ end end
+ pcall(relations)
+end
+function A.cleanup()
+ placing=nil
+ if not session then return true end
+ session.phase='cleaning';session.queue={};session.cleanup_at=0
+ for _,r in ipairs(session.rows) do local obj=live(r)
+  if obj and obj:alive() then pcall(obj.set_enemy_callback,obj,enemy);pcall(freeze,obj,true) end
+ end
+ return true
+end
+local function cleanup_step(wave_only)
+ local remaining={};local operations=0
+ for _,r in ipairs(session.rows) do
+  if wave_only and r.side==1 then remaining[#remaining+1]=r
+  else
+  local se=alife_object(r.id)
+  if same(se,r) then
+   remaining[#remaining+1]=r
+   if operations<4 and (not r.sent or now()-r.sent>500) then
+    local obj=live(r);if obj then pcall(function() if edt_target_freeze.api.active(obj) then edt_target_freeze.api.toggle(obj) end end) end
+    -- Request the normal A-Life transition; do not call unexported server
+    -- switch_offline methods. Corpses refuse that transition by design, so
+    -- use the native deferred destroy event for them (and stalled transitions).
+    local ok=pcall(function()
+     alife():set_switch_online(r.id,false);alife():set_switch_offline(r.id,true)
+     if se.online==true then
+      r.switch_requested=r.switch_requested or now()
+      if obj and not obj:alive() or now()-r.switch_requested>2000 then
+       r.release_requested=true;alife():release(se,true)
+      end
+     elseif not level.object_by_id(r.id) and not (db.storage[r.id] and db.storage[r.id].object) then
+      r.release_requested=true;alife():release(se,true)
+     end
+    end)
+    if ok then r.sent=now();operations=operations+1 end
+   end
+  elseif not se then
+   local obj=level.object_by_id(r.id);local st=db.storage[r.id];local bound=st and st.object
+   -- Online release sends an event; wait for both client and binder teardown
+   -- before clearing ownership or allowing the next encounter to reuse IDs.
+   if obj and obj:name()==r.name or bound and bound:name()==r.name then remaining[#remaining+1]=r
+   elseif r.release_requested and type(alife_record)=='function' then pcall(alife_record,nil,false) end
+  end
+  end
+ end
+ session.rows=remaining
+ if wave_only then
+  local attackers=0;for _,r in ipairs(remaining) do if r.side==2 then attackers=attackers+1 end end
+  if attackers==0 then
+   if not S.journal(session) then error('storage') end
+   session.phase='intermission'
+  end
+  return
+ end
+ if #remaining==0 then
+  if not S.clear_journal() then session.result='storage';return end
+  local repeat_plan=session.repeat_plan;session=nil;notify('cleaned')
+  if repeat_plan then A.prepare(repeat_plan) end
+ end
+end
+function A.prepare(p)
+ if session then return false,'busy' end
+ p=S.copy(p or A.plan());local ok,why=A.validate(p,true);if not ok then return false,why end
+ local queue={};local used={};local defense_queues
+ if D.active(p) then
+  local queues,err,points=D.queues(p,A.snap);if not queues then return false,err end
+  defense_queues=queues;queue=queues[1]
+  for i,pt in pairs(points) do p.groups[i].point=pt end
+ else
+ for group,g in ipairs(p.groups) do for n=1,g.count do
+  local pt,err=point_for(g,n);if not pt then return false,err end
+  if vector():set(pt.x,pt.y,pt.z):distance_to_sqr(db.actor:position())>120^2 then return false,'too_far' end
+  if used[pt.lvid] then return false,'points_overlap' end;used[pt.lvid]=true
+  queue[#queue+1]={group=group,side=g.side,point=pt,unit=K.find(g.unit),settings=g}
+ end end
+ end
+ if not S.draft(p) then return false,'storage' end
+ draft=S.copy(p)
+ local serial=tonumber(S.read('edt_battle_serial_v112')) or 0
+ if not S.write('edt_battle_serial_v112',tostring(serial+1)) then return false,'storage' end
+ local s={phase='preparing',token=tostring(serial+1)..':'..tostring(now()),level=level.name(),plan=p,rows={},by_id={},queue=queue,at=1,created=now(),last_spawn=0}
+ if defense_queues then s.defense_queues=defense_queues;s.wave=1;s.capture_progress=0 end
+ if not S.journal(s) then return false,'storage' end
+ session=s;notify('preparing');return true
+end
+local function initialize(obj)
+ local r=row_for(obj)
+ if not r or r.ready or not obj:alive() or session.phase~='preparing' and session.phase~='wave_preparing' then return end
+ if r.kind=='human' and not IsStalker(obj) or r.kind=='monster' and not IsMonster(obj) then error('unit_missing') end
+ if not (obj.set_enemy_callback and obj.movement_enabled) then error('control_missing') end
+ if r.armor_visual and not G.matches(obj,r.armor_visual) then error('armor_apply') end
+ if D.active(session.plan) and r.side==2 then D.prepare_attacker(obj,r.kind) end
+ obj:set_enemy_callback(enemy)
+ if not freeze(obj,true) then error('freeze_failed') end
+ if obj.set_health_ex then obj:set_health_ex(r.health/100) else obj.health=r.health/100-obj.health end
+ r.ready=true
+end
+local begin
+local function spawn_step()
+ if session.at<=#session.queue and now()-session.last_spawn>=100 then
+  session.last_spawn=now();local job=session.queue[session.at];local g,pt=job.settings,job.point
+  local se=alife_create(job.unit.key,vector():set(pt.x,pt.y,pt.z),pt.lvid,pt.gvid)
+  if not se then error('spawn_failed') end
+  local row={id=se.id,name=se:name(),section=se:section_name(),side=job.side,kind=job.unit.kind,health=g.health,tagged=false}
+  session.rows[#session.rows+1]=row
+  session.by_id[row.id]=row
+  -- The live journal exists before the first spawn. Tag the object as well,
+  -- so recovery can discover a creation whose subsequent journal write failed.
+  local tagged=pcall(se_save_var,row.id,row.name,OWNER,session.token)
+  local tag=se_load_var(row.id,row.name,OWNER)
+  row.tagged=tagged and tag==session.token
+  local journal_ok=S.journal(session)
+  if not tagged or tag~=session.token or not journal_ok then error('storage') end
+  if job.unit.kind=='human' then
+   local dressed,value=G.apply(se,g.unit,g.armor or '');if not dressed then error(value or 'armor_apply') end
+   row.armor_visual=value
+  end
+  if job.unit.kind=='human' and g.weapon~='' then
+   local ok=zzzzzzzzz_edt_advanced_spawner.battle_loadout(se,g.weapon,g.ammo)
+   if not ok then error('loadout_failed') end
+  end
+  alife():set_switch_offline(row.id,false);alife():set_switch_online(row.id,true)
+  session.at=session.at+1;initialize(level.object_by_id(row.id))
+ end
+ local ready=0
+ for _,r in ipairs(session.rows) do
+  local obj=live(r)
+  if obj and not obj:alive() and not (D.active(session.plan) and r.side==1 and r.ready and session.started) then error('participant_lost') end
+  if obj then initialize(obj) end
+  if r.ready then ready=ready+1 end
+ end
+ if session.at>#session.queue and ready==#session.rows then
+  if session.phase=='wave_preparing' then begin() else relations();session.phase='ready';notify('ready') end
+ elseif now()-session.created>30000 then error('online_timeout') end
+end
+function A.start()
+ if not session or session.phase~='ready' then return false,'not_ready' end
+ for _,r in ipairs(session.rows) do local obj=live(r);if not obj or not obj:alive() then return false,'participant_lost' end end
+ session.phase='countdown';session.start_at=now()+3000;return true
+end
+function A.repeat_battle()
+ if not session then return A.prepare(A.plan()) end
+ session.repeat_plan=S.copy(session.plan);return A.cleanup()
+end
+begin=function()
+ for _,r in ipairs(session.rows) do local obj=live(r)
+  if (not obj or not obj:alive()) and not (D.active(session.plan) and r.side==1 and r.ready and session.started) then error('participant_lost') end
+ end
+ session.phase='running';session.started=session.started or now();session.next_relations=0;session.last_defense_tick=now()
+ relations()
+ for _,r in ipairs(session.rows) do
+  local obj=live(r);if obj and obj:alive() then
+  if not freeze(obj,false) then error('freeze_failed') end
+  if D.active(session.plan) and r.side==1 then D.hold_guard(obj) end
+  if r.kind=='human' and obj.make_enemy_visible then
+   local nearest,distance
+   for _,other in ipairs(session.rows) do if r.side~=other.side then
+    local target=live(other);local d=target and target:alive() and obj:position():distance_to_sqr(target:position())
+    if d and (not distance or d<distance) then nearest=target;distance=d end
+   end end
+   if nearest then obj:make_enemy_visible(nearest) end
+  end
+ end end
+ relations(true) -- releasing a monster script can reset its enemy callback
+ notify(D.active(session.plan) and 'wave_started' or 'running')
+end
+local function hold_ready()
+ for _,r in ipairs(session.rows) do
+  local obj=live(r)
+  if not obj or not obj:alive() then error('participant_lost') end
+  if not freeze(obj,true) then error('freeze_failed') end
+ end
+end
+function A.status()
+ local out={phase=session and session.phase or 'idle',alive={0,0},total={0,0},ready=0,elapsed=0,message=last_message}
+ if session then
+  out.result=session.result;out.countdown=session.start_at and math.max(0,math.ceil((session.start_at-now())/1000)) or nil
+  out.elapsed=session.started and math.max(0,math.floor(((session.ended or now())-session.started)/1000)) or 0
+  for _,r in ipairs(session.rows) do
+   if r.side==1 or r.side==2 then out.total[r.side]=out.total[r.side]+1
+    local obj=live(r);if obj and obj:alive() then out.alive[r.side]=out.alive[r.side]+1 end
+   end
+   if r.ready then out.ready=out.ready+1 end
+  end
+  out.count=#session.rows;out.expected=#session.rows+math.max(0,session.queue and #session.queue-session.at+1 or 0)
+  if D.active(session.plan) then
+   local d=session.plan.defense;out.defense=true;out.wave=session.wave;out.waves=d.waves
+   out.capture=math.floor(session.capture_progress or 0);out.capture_limit=d.capture
+   out.next_wave=session.next_wave_at and math.max(0,math.ceil((session.next_wave_at-now())/1000)) or 0
+  end
+ end
+ return out
+end
+function A.update()
+ if reopen then reopen=false;if edt_battle_ui then edt_battle_ui.open() end end
+ if not session or now()<next_tick then return end;next_tick=now()+100
+ if session.phase=='cleaning' then cleanup_step(false);return end
+ if not db.actor or not db.actor:alive() or session.level~=level.name() then A.cleanup();return end
+ if session.phase=='preparing' or session.phase=='wave_preparing' then spawn_step()
+ elseif session.phase=='wave_cleanup' then cleanup_step(true)
+ elseif session.phase=='intermission' then
+  if now()>=session.next_wave_at then
+   session.wave=session.wave+1;session.queue=session.defense_queues[session.wave];session.at=1
+   session.created=now();session.last_spawn=0;session.capture_progress=0;session.phase='wave_preparing'
+  end
+ elseif session.phase=='ready' then hold_ready()
+ elseif session.phase=='countdown' then hold_ready();if now()>=session.start_at then begin() end
+ elseif session.phase=='running' then
+  if now()>=session.next_relations then relations(true);session.next_relations=now()+1000 end
+  local st=A.status()
+  if D.active(session.plan) then
+   local elapsed=(now()-(session.last_defense_tick or now()))/1000;session.last_defense_tick=now()
+   session.capture_progress=D.pressure(session.plan,session.rows,live,elapsed,session.capture_progress)
+   if session.capture_progress>=session.plan.defense.capture then stop_running('point_lost')
+   elseif st.alive[1]==0 and session.plan.player~=1 then stop_running('defenders_lost')
+   elseif st.alive[2]==0 then
+    if session.wave>=session.plan.defense.waves then stop_running('defense_won')
+    else session.phase='wave_cleanup';session.next_wave_at=now()+session.plan.defense.interval*1000;notify('wave_cleared') end
+   elseif session.plan.limit>0 and st.elapsed>=session.plan.limit then stop_running('time_over')
+   elseif now()>=(session.next_tactics or 0) then
+    session.next_tactics=now()+1000
+    for _,r in ipairs(session.rows) do local obj=live(r);if obj and obj:alive() then
+     if r.side==1 then D.hold_guard(obj) else D.advance(obj,r.kind,session.plan.defense.center) end
+    end end
+   end
+  elseif st.alive[1]==0 and st.alive[2]==0 then stop_running('draw')
+  elseif st.alive[1]==0 then stop_running('win_b')
+  elseif st.alive[2]==0 then stop_running('win_a')
+  elseif session.plan.limit>0 and st.elapsed>=session.plan.limit then stop_running('time_over') end
+ end
+end
+local function recover()
+ draft=nil;placing=nil;reopen=false;next_tick=0;G.reset();session=S.journal()
+ if not session then return end
+ session.phase='cleaning';session.result='recovering';session.by_id={}
+ local seen={};for _,r in ipairs(session.rows) do seen[r.id]=true end
+ -- Only a saved, owned encounter triggers this single recovery scan.
+ alife():iterate_objects(function(se)
+  if not seen[se.id] and (IsStalker(se) or IsMonster(se)) and se_load_var(se.id,se:name(),OWNER)==session.token then
+   session.rows[#session.rows+1]={id=se.id,name=se:name(),section=se:section_name(),side=0,kind=IsStalker(se) and 'human' or 'monster'}
+  end
+  return false
+ end)
+ for _,r in ipairs(session.rows) do session.by_id[r.id]=r end
+ notify('recovering')
+end
+local function guarded_update()
+ local ok,why=pcall(A.update)
+ if not ok then
+  printf('[EDT][BATTLE] stopped: %s',tostring(why));last_message=tostring(why):match('([%w_]+)$') or 'spawn_failed'
+  if session then session.result=last_message;A.cleanup() end
+  C.say(tr(last_message))
+ end
+end
+local function before_hit(target,hit_data,_,flags)
+ if not flags or not session or not hit_data then return end
+ local readable,source=pcall(function() return hit_data.draftsman end)
+ if not readable then return end
+ local a,b=row_for(source),row_for(target)
+ if not a and not b then return end
+ if session.phase~='running' then flags.ret_value=false;return end
+ if a then
+  if b then if a.side==b.side then flags.ret_value=false end
+  elseif not (target and target:id()==db.actor:id() and session.plan.player~=0 and a.side~=session.plan.player) then flags.ret_value=false end
+ elseif source then
+  if not (source:id()==db.actor:id() and session.plan.player~=0 and b.side~=session.plan.player) then flags.ret_value=false end
+ end
+end
+local function is_accept(key,bind)
+ if key_bindings and key_bindings.kUSE and bind~=nil then return bind==key_bindings.kUSE end
+ return key==((DIK_keys and DIK_keys.DIK_F) or 33)
+end
+local function install_input()
+ if type(level_input)~='table' then return false end
+ if input_hook and level_input.on_key_press==input_hook then return true end
+ local prior=level_input.on_key_press
+ input_hook=function(key,bind,disabled,...)
+  if placing and not disabled then
+   if key==((DIK_keys and DIK_keys.DIK_ESCAPE) or 1) then placing=nil;reopen=true;return true end
+   if is_accept(key,bind) then
+    local index=placing;local pt,why=A.aim()
+    if pt then local ok;ok,why=A.mark(index,pt);if ok then placing=nil;reopen=true;return true end end
+    notify(why or 'bad_point');return true
+   end
+  end
+  if prior then return prior(key,bind,disabled,...) end
+  return false
+ end
+ level_input.on_key_press=input_hook;return true
+end
+function A.place(index)
+ if session then return false,'busy' end
+ if not A.plan().groups[index] then return false,'select_group' end
+ if not install_input() then return false,'placement_unavailable' end
+ placing=index;notify('placement_help');return true
+end
+function A.placing() return placing end
+function A.cancel_place() placing=nil end
+function A.install()
+ return C.row('editor','battle_builder',tr('title'),function() return edt_battle_ui.open() end,2)
+end
+function on_game_start()
+ session=nil;draft=nil;placing=nil;next_tick=0
+ RegisterScriptCallback('actor_on_first_update',function()
+  local ok,why=pcall(recover);if not ok then printf('[EDT][BATTLE] recovery failed: %s',tostring(why)) end
+  A.install();install_input()
+ end)
+ RegisterScriptCallback('actor_on_update',guarded_update)
+ local function on_spawn(obj)
+  if not row_for(obj) then return end
+  local ok,why=pcall(initialize,obj)
+  if not ok then printf('[EDT][BATTLE] online setup failed: %s',tostring(why));notify('freeze_failed');A.cleanup() end
+ end
+ RegisterScriptCallback('npc_on_net_spawn',on_spawn)
+ RegisterScriptCallback('monster_on_net_spawn',on_spawn)
+ for _,event in ipairs({'npc_on_before_hit','monster_on_before_hit'}) do RegisterScriptCallback(event,before_hit) end
+ -- Stock _g sends SHit,bone,flags for the actor (despite the callback catalog
+ -- comment). Also accept engines/addons that supply actor,SHit,bone,flags.
+ RegisterScriptCallback('actor_on_before_hit',function(a,b,c,d)
+  if d then before_hit(a,b,c,d) else before_hit(db.actor,a,b,c) end
+ end)
+ RegisterScriptCallback('on_enemy_eval',function(obj,target,flags)
+  if row_for(obj) then flags.override=true;flags.result=enemy(obj,target) end
+ end)
+ RegisterScriptCallback('on_before_save_input',function(flags)
+  if session and (session.phase=='preparing' or session.phase=='wave_preparing' or session.phase=='wave_cleanup' or session.phase=='cleaning' or session.phase=='countdown') then flags.ret=true end
+ end)
+ RegisterScriptCallback('on_before_level_changing',A.cleanup)
+ RegisterScriptCallback('actor_on_net_destroy',function() placing=nil end)
+ A.install();install_input()
+ printf('[EDT][BATTLE] v1.13.0-rc1 initialized owned_encounters=true max_groups=8 max_actors=32 defense_waves=true armor=true')
+end

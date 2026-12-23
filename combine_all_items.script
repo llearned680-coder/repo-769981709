@@ -1,0 +1,128 @@
+local add_functor = custom_functor_autoinject.add_functor
+local remove_functor = custom_functor_autoinject.remove_functor
+
+function register_combine_items()
+
+	local combiner_func = {
+		check = function(obj, bag, mode)
+			local modes = {
+				["inventory"] = true,
+				["loot"] = true,
+			}
+			local bags = {
+				["actor_bag"] = true,
+				["npc_bag"] = true,
+			}
+			return IsItem("multiuse", obj:section()) and modes[mode] and bags[bag]
+		end,
+		str = function(obj, bag, mode)
+			return "st_cai_combine_all"
+		end,
+		func = function(obj, bag, mode)
+			local actor = obj:parent()
+			if not actor then return end -- [PATCH-2] item may have no parent (stale callback)
+			local sec = obj:section()
+			local total_uses = 0
+			local item_table = {}
+
+			local function iterate(npc, item)
+				local current_sec = item:section()
+				if not (current_sec == sec) then return end
+				local uses = item:get_remaining_uses()
+				total_uses = total_uses + uses
+				if uses == item:get_max_uses() then return end
+
+				local id = item:id()
+				item_table[id] = {
+					item = item,
+					sec = current_sec,
+					id = id,
+					uses = item:get_remaining_uses(),
+					max_uses = item:get_max_uses()
+				}
+			end
+
+			if IsStalker(actor) then
+				actor:iterate_ruck(iterate, actor)
+			elseif IsInvbox(actor) then
+				actor:iterate_inventory_box(iterate, actor)
+			else
+				printf("item parent is undefined %s, %s", actor:name(), actor:section())
+				return
+			end
+
+			if is_empty(item_table) then
+				printf("Combiner, all items are filled")
+				return
+			end
+
+			-- [PATCH-1] crash-safe consolidation (no nested spairs, no t[key] lookups in comparators)
+			local pool = {}
+			for _, rec in pairs(item_table) do pool[#pool + 1] = rec end
+			table.sort(pool, function(a, b)
+				if a.uses ~= b.uses then return a.uses > b.uses end
+				return a.id < b.id
+			end)
+
+			local last_item
+			local lo, hi = 1, #pool
+			while lo < hi do
+				local acceptor, donor = pool[lo], pool[hi]
+				local free = acceptor.max_uses - acceptor.uses
+				if free <= 0 then
+					lo = lo + 1
+				else
+					local moved = math.min(free, donor.uses)
+					acceptor.uses = acceptor.uses + moved
+					donor.uses = donor.uses - moved
+					acceptor.item:set_remaining_uses(acceptor.uses)
+					last_item = acceptor.item
+					if donor.uses <= 0 then
+						alife_release(donor.item)
+						item_table[donor.id] = nil
+						hi = hi - 1
+					else
+						donor.item:set_remaining_uses(donor.uses)
+					end
+				end
+			end
+
+			if last_item then itms_manager.play_item_sound(last_item) end -- play sound
+
+			-- Sanity check new uses
+			local function sanity_check()
+				local old_total_uses = total_uses
+				total_uses = 0
+				empty_table(item_table)
+				if IsStalker(actor) then
+					actor:iterate_ruck(iterate, actor)
+				elseif IsInvbox(actor) then
+					actor:iterate_inventory_box(iterate, actor)
+				else
+					printf("item parent is undefined %s, %s", actor:name(), actor:section())
+					return
+				end
+				printf("old uses %s, new uses %s, diff %s", old_total_uses, total_uses, total_uses - old_total_uses)
+				empty_table(item_table)
+			end
+
+			CreateTimeEvent("cai_combine_all_check", "cai_combine_all_check", 0.2, function()
+				-- [PATCH-3] diagnostics must never be able to crash the game
+				local ok, err = pcall(sanity_check)
+				if not ok then printf("Combiner: sanity check failed: %s", tostring(err)) end
+				if bag == "npc_bag" and ui_inventory.GUI then
+					ui_inventory.GUI:UpdateInfo(true)
+				end
+				return true
+			end)
+			
+		end
+	}
+
+	add_functor("cai_combine_all", combiner_func.check, combiner_func.str, nil, combiner_func.func, true)
+
+end
+
+function on_game_start()
+	register_combine_items()
+end

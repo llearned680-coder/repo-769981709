@@ -1,0 +1,364 @@
+-- ======================================================================
+-- СЮЖЕТНЫЙ МОД: ТЕМНАЯ ЛОЩИНА (НОВИКОВ + ЗАСАДА + FIX ЛУТА И МУЗЫКИ)
+-- ======================================================================
+
+local ambush_active = false 
+local dialog_preparing = false
+local last_dialog_time = 0 
+
+local NOVIKOV_POS = vector():set(429.0, -2.1, -371.2)
+local REACTION_POS = vector():set(427.3688, -1.8094, -364.1724)
+local reaction_done = false
+local ambush_lock_pos = nil
+
+-- Звуковые переменные
+local ambient_snd = nil
+local is_music_playing = false
+local music_stopped_forever = false
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_first_update", check_and_spawn_ds_scene)
+    RegisterScriptCallback("actor_on_item_take", actor_on_item_take)
+    RegisterScriptCallback("physic_object_on_net_spawn", on_object_load)
+    RegisterScriptCallback("npc_on_net_spawn", on_object_load)
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("on_before_key_press", on_before_key_press)
+    RegisterScriptCallback("on_before_key_hold", on_before_key_hold)
+end
+
+local function block_movement_keys(dik, bind, dis, flags)
+    if ambush_active and ambush_lock_pos and not has_alife_info("my_story_ds_csky_attack") then
+        if bind == key_bindings.kFWD 
+           or bind == key_bindings.kBACK 
+           or bind == key_bindings.kL_STRAFE 
+           or bind == key_bindings.kR_STRAFE 
+           or bind == key_bindings.kJUMP 
+           or bind == key_bindings.kSPRINT_TOGGLE then
+            flags.ret_value = false
+            return true
+        end
+    end
+end
+
+function on_before_key_press(dik, bind, dis, flags)
+    return block_movement_keys(dik, bind, dis, flags)
+end
+
+function on_before_key_hold(dik, bind, dis, flags)
+    return block_movement_keys(dik, bind, dis, flags)
+end
+
+function actor_on_update()
+    if not db.actor then return end
+    local tg = time_global()
+    local is_ds = (level.name() == "k01_darkscape")
+
+    -- 1. ЭМБИЕНТ
+    if is_ds and not music_stopped_forever then
+        local dist_to_novikov = db.actor:position():distance_to(NOVIKOV_POS)
+        
+        if dist_to_novikov <= 150 and not is_music_playing then
+            start_horror_ambient()
+        elseif dist_to_novikov > 160 and is_music_playing then
+            stop_horror_ambient()
+        end
+    end
+
+    -- 2. ЖЕСТКАЯ ФИКСАЦИЯ НОСИЛОК И НОВИКОВА
+    if is_ds and has_alife_info("my_story_ds_scene_spawned") then
+        local dist_prop = db.actor:position():distance_to(NOVIKOV_POS)
+        if dist_prop < 25 then
+            local str_id = load_var(db.actor, "ms_ds_stretcher_id")
+            local str_obj = str_id and level.object_by_id(str_id)
+            if str_obj then
+                local ps = str_obj:get_physics_shell()
+                if ps then ps:freeze() end
+            end
+
+            local nov_id = load_var(db.actor, "ms_ds_novikov_prop_id")
+            local nov_obj = nov_id and level.object_by_id(nov_id)
+            if nov_obj then
+                local ps = nov_obj:get_physics_shell()
+                if ps then ps:freeze() end
+            end
+        end
+    end
+
+    -- 3. РЕАКЦИЯ ГГ НА УЖАС
+    if not reaction_done and is_ds and has_alife_info("my_story_ds_scene_spawned") then
+        if db.actor:position():distance_to(REACTION_POS) < 3 then
+            reaction_done = true
+            play_short_horror_reaction()
+        end
+    end
+
+    -- 4. РЕЗЕРВНЫЙ БАРЬЕР (БЕЗ ДЕРГАНИЯ КАМЕРЫ)
+    -- Клавиши шага уже заблокированы коллбеком, эта проверка страхует от инерции
+    if ambush_active and ambush_lock_pos and not has_alife_info("my_story_ds_csky_attack") then
+        local cur_pos = db.actor:position()
+        if cur_pos:distance_to_xz(ambush_lock_pos) > 0.4 then
+            db.actor:set_actor_position(vector():set(ambush_lock_pos.x, cur_pos.y, ambush_lock_pos.z))
+        end
+    end
+
+    -- 5. ЛОГИКА ЗАСАДЫ (С ЗАЩИТОЙ ОТ АНИМАЦИИ ОБЫСКА РЮКЗАКА)
+    if not ambush_active or has_alife_info("my_story_ds_csky_attack") then
+        return
+    end
+
+    if tg < last_dialog_time then return end
+    local leader = get_story_object("my_story_csky_ambush_1")
+
+    if leader and leader:alive() and leader:relation(db.actor) ~= game_object.enemy then
+        local dist = db.actor:position():distance_to(leader:position())
+        
+        -- Срабатывает только если лидер подошел и игрок НЕ занят анимацией/меню
+        if dist < 6.0 and not leader:is_talking() then
+            local hud_free = (actor_menu == nil or actor_menu.is_hud_free == nil) or actor_menu.is_hud_free()
+            
+            if hud_free then
+                last_dialog_time = tg + 4000
+                
+                -- Закрываем любые случайные окна инвентаря
+                if get_hud() then get_hud():HideActorMenu() end
+                
+                -- Наведение лидера на игрока
+                local act_head = db.actor:position():add(vector():set(0, 1.6, 0))
+                leader:set_sight(look.fire_point, act_head)
+                state_mgr.set_state(leader, "threat", nil, nil, {look_object = db.actor}, {fast_set = true})
+                
+                -- Плавный поворот камеры на лидера только один раз при старте диалога
+                local dir_to_leader = leader:position():sub(db.actor:position()):getH()
+                db.actor:set_actor_direction(-dir_to_leader)
+                
+                leader:enable_talk()
+                leader:set_start_dialog("my_story_ds_ambush_dialog")
+                db.actor:run_talk_dialog(leader, false)
+            end
+        end
+    end
+end
+
+function start_horror_ambient()
+    if not ambient_snd then
+        ambient_snd = sound_object([[music\ms_ds_horror_ambient]])
+    end
+    
+    if ambient_snd and not ambient_snd:playing() then
+        ambient_snd:play(db.actor, 0, sound_object.s2d + sound_object.looped)
+        ambient_snd.volume = 0.7
+        is_music_playing = true
+    end
+end
+
+function stop_horror_ambient()
+    if ambient_snd and ambient_snd:playing() then
+        ambient_snd:stop()
+        is_music_playing = false
+    end
+end
+
+-- ======================================================================
+-- СПАВН И ФИКС ЛУТА
+-- ======================================================================
+
+function spawn_final_ds_scene()
+    local gvid, table_lvid = 1404, 916665
+    local table_pos = vector():set(429.0, -2.1, -371.2)
+    clear_nearby_entities(table_pos, 35)
+    
+    local stretcher = alife():create("my_story_stretcher_fixed", table_pos, table_lvid, gvid)
+    if stretcher then 
+        stretcher.angle = vector():set(0, 3.14, 0) 
+        save_var(db.actor, "ms_ds_stretcher_id", stretcher.id)
+    end
+
+    local nov_pos = vector():set(table_pos.x - 0.04, -2.1 + 1.06, table_pos.z - 0.45)
+    local novikov = alife():create("my_story_novikov_dead_prop", nov_pos, table_lvid, gvid)
+    if novikov then
+        save_var(db.actor, "ms_ds_novikov_prop_id", novikov.id)
+    end
+    
+    local mil1 = alife():create("my_story_dead_military_1", vector():set(427.5956, -1.5, -368.6521), 915557, gvid)
+    if mil1 then
+        story_objects.register(mil1.id, "my_story_dead_mil_1")
+        save_var(db.actor, "ms_ds_mil1_id", mil1.id)
+    end
+
+    local mil2 = alife():create("my_story_dead_military_2", vector():set(430.0010, -1.5, -366.9874), 918937, gvid)
+    if mil2 then
+        story_objects.register(mil2.id, "my_story_dead_mil_2")
+        save_var(db.actor, "ms_ds_mil2_id", mil2.id)
+    end
+
+    alife():create("novikov_pda_ds", vector():set(427.5106, -1.8126, -371.7164), 915553, gvid)
+end
+
+-- ======================================================================
+-- ОСТАЛЬНАЯ ЛОГИКА
+-- ======================================================================
+
+function actor_on_item_take(item)
+    if item:section() == "novikov_pda_ds" then
+        stop_horror_ambient()
+        music_stopped_forever = true
+
+        if not has_alife_info("my_story_ds_ambush_triggered") then
+            db.actor:give_info_portion("my_story_ds_ambush_triggered")
+            
+            -- Блокируем движение игрока сразу при подборе
+            ambush_lock_pos = vector():set(db.actor:position())
+            
+            start_csky_ambush() 
+        end
+    end
+end
+
+function play_short_horror_reaction()
+    local snd = sound_object("scripts\\my_story\\actor_short_shock")
+    if snd then snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 0.8, 1.0) end
+    if my_story_after_td_logic then
+        my_story_after_td_logic.update_subtitle("st_ms_ds_short_reaction")
+        CreateTimeEvent("ms_ds_short_text", "clear", 4, function()
+            my_story_after_td_logic.clear_subtitle()
+            return true
+        end)
+    end
+end
+
+function on_object_load(obj)
+    if not obj then return end
+    local sec = obj:section()
+
+    if sec == "my_story_stretcher_fixed" or sec == "my_story_novikov_dead_prop" then
+        local shell = obj:get_physics_shell()
+        if shell then 
+            shell:freeze() 
+        end
+    end
+
+    if sec == "my_story_dead_military_1" or sec == "my_story_dead_military_2" then
+        if obj:alive() then
+            obj:kill(obj)
+        end
+        obj:set_nonscript_usable(true)
+    end
+end
+
+function check_and_spawn_ds_scene()
+    if level.name() ~= "k01_darkscape" then return end
+    if has_alife_info("my_story_blueprint_viewed") and not has_alife_info("my_story_ds_scene_spawned") then
+        spawn_final_ds_scene()
+        db.actor:give_info_portion("my_story_ds_scene_spawned")
+    end
+end
+
+function start_csky_ambush()
+    if db.actor then
+        ambush_lock_pos = vector():set(db.actor:position())
+    end
+
+    local gvid = 1404
+    local pos_leader = vector():set(423.5, -1.8, -362.5) 
+    local lvid_leader = level.vertex_id(pos_leader)
+    if lvid_leader == -1 or lvid_leader == 4294967295 then lvid_leader = 916674 end
+
+    local se_leader = alife():create("my_story_csky_ambush_1", pos_leader, lvid_leader, gvid)
+
+    local pos_guard = vector():set(421.5, -1.8, -360.5)
+    local lvid_guard = level.vertex_id(pos_guard)
+    if lvid_guard == -1 or lvid_guard == 4294967295 then lvid_guard = 916674 end
+
+    local se_guard = alife():create("my_story_csky_ambush_2", pos_guard, lvid_guard, gvid)
+
+    ambush_active = true
+    dialog_preparing = false
+
+    CreateTimeEvent("ds_ambush_boost", 555, 0.2, function()
+        local l_obj = level.object_by_id(se_leader.id)
+        local g_obj = level.object_by_id(se_guard.id)
+        if l_obj then
+            l_obj:set_relation(game_object.neutral, db.actor)
+            l_obj:set_start_dialog("my_story_ds_ambush_dialog")
+        end
+        if g_obj then
+            g_obj:set_relation(game_object.neutral, db.actor)
+        end
+        return true
+    end)
+end
+
+function action_start_shooting()
+    ambush_active = false
+    dialog_preparing = false
+    ambush_lock_pos = nil
+    reaction_done = true
+    
+    -- Снимаем блокировку управления с игрока
+    level.enable_input()
+    
+    db.actor:give_info_portion("my_story_ds_csky_attack")
+
+    -- Достаем оружие игроку
+    CreateTimeEvent("ms_ds_draw_weapon", "equip", 0.1, function()
+        if db.actor then
+            for _, slot in ipairs({3, 2, 1}) do
+                local itm = db.actor:item_in_slot(slot)
+                if itm then
+                    db.actor:activate_slot(slot)
+                    break
+                end
+            end
+        end
+        return true
+    end)
+
+    -- Принудительное включение мгновенной агрессии и стрельбы
+    local function set_hostile(sid)
+        local npc = get_story_object(sid)
+        if not (npc and npc:alive()) then return end
+
+        npc:movement_enabled(true)
+        npc:disable_talk()
+        if npc:is_talking() then 
+            npc:stop_talk() 
+        end
+
+        local st = db.storage[npc:id()]
+        if st then
+            st.meet = nil
+            st.combat_ignore = nil
+            st.overrides = nil
+        end
+
+        -- Устанавливаем движковую вражду и сбрасываем нейтралитет
+        npc:set_relation(game_object.enemy, db.actor)
+        npc:force_set_goodwill(-5000, db.actor)
+        
+        -- Регистрация игрока как непосредственного противника в движке
+        if npc.make_object_as_enemy then
+            npc:make_object_as_enemy(db.actor)
+        end
+
+        -- Взгляд и моментальный переход в стрельбу
+        local act_head = db.actor:position():add(vector():set(0, 1.4, 0))
+        npc:set_sight(look.fire_point, act_head)
+        state_mgr.set_state(npc, "threat_fire", nil, nil, {look_object = db.actor}, {fast_set = true})
+    end
+
+    set_hostile("my_story_csky_ambush_1")
+    set_hostile("my_story_csky_ambush_2")
+end
+
+function clear_nearby_entities(pos, radius)
+    local r2 = radius * radius
+    for id, _ in pairs(db.storage) do
+        local obj = level.object_by_id(id)
+        if obj and (IsStalker(obj) or IsMonster(obj)) and obj:alive() and (id ~= db.actor:id()) then
+            if obj:position():distance_to_sqr(pos) <= r2 then
+                local se_obj = alife_object(id)
+                if se_obj then alife():release(se_obj, true) end
+            end
+        end
+    end
+end
