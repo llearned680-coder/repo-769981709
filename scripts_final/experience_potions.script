@@ -1,0 +1,249 @@
+----------------------------------------------------
+-- Experience Framework
+-- Potions Handler
+----------------------------------------------------
+
+
+
+POTIONS = {
+    ["xp_oblivion_potion"]          = { duration = 600,     spawn_chance = 0.005,   buff_value = -0.5,  changeable = false, is_oblivion = true },
+    ["xp_experience_potion_10"]     = { duration = 300,     spawn_chance = 0.025,   buff_value = 0.1,   changeable = true,  is_oblivion = false },
+    ["xp_experience_potion_25"]     = { duration = 300,     spawn_chance = 0.021,   buff_value = 0.25,  changeable = true,  is_oblivion = false },
+    ["xp_experience_potion_50"]     = { duration = 240,     spawn_chance = 0.017,   buff_value = 0.5,   changeable = true,  is_oblivion = false },
+    ["xp_experience_potion_75"]     = { duration = 240,     spawn_chance = 0.013,   buff_value = 0.75,  changeable = true,  is_oblivion = false },
+    ["xp_experience_potion_100"]    = { duration = 180,     spawn_chance = 0.009,   buff_value = 1,     changeable = true,  is_oblivion = false },
+    ["xp_experience_potion_150"]    = { duration = 180,     spawn_chance = 0.005,   buff_value = 1.5,   changeable = true,  is_oblivion = false }
+}
+
+
+local buff = {
+    timer = 0,
+    value = 0,
+    oblivion_flag = false
+}
+
+function get_xp_buff()
+    return dup_table(buff)
+end
+
+function get_xp_buff_duration(sec)
+    if POTIONS[sec] then
+        return POTIONS[sec].changeable and POTIONS[sec].duration * (experience_utils.GetActorPrestige() + 1) or POTIONS[sec].duration
+    end
+    return 0
+end
+
+function remove_xp_buff()
+    buff.timer = 0
+    buff.value = 0
+    buff.oblivion_flag = false
+    UnregisterScriptCallback("actor_on_update", actor_on_update)
+end
+
+local buff_indicators = {
+    ["XpPotion_Buff"] = {
+        index           = 1,
+        typ             = "booster",
+        functor         = {"experience_potions","get_indicator_status","XpPotion_Buff"},
+        icon            = "ui_experience_buff_status_icon",
+        background      = "ui_experience_buff_status_bk",
+        anim_icon       = true,
+        anim_bk         = false
+    },
+    ["XpPotion_Debuff"] = {
+        index           = 1,
+        typ             = "booster",
+        functor         = {"experience_potions","get_indicator_status","XpPotion_Debuff"},
+        icon            = "ui_experience_buff_status_icon",
+        background      = "ui_experience_debuff_status_bk",
+        anim_icon       = true,
+        anim_bk         = false
+    }
+}
+function get_indicator_status(key)
+    if buff.timer > 0 and ((key == "XpPotion_Buff" and not buff.oblivion_flag) or (key == "XpPotion_Debuff" and buff.oblivion_flag)) then
+        return buff.timer
+    end
+end
+
+
+----------------------------------------------------
+-- Callbacks
+----------------------------------------------------
+function actor_on_item_use(obj)
+    local sec = obj:section()
+    if not POTIONS[sec] then
+        return
+    end
+
+    local props = POTIONS[sec]
+    if (buff.oblivion_flag and props.is_oblivion) then
+        db.actor:kill(db.actor)
+        actor_menu.set_msg(2, game.translate_string("st_xp_you_have_oblivion_potion_debuff_death_msg"))
+        return
+    end
+
+    buff.timer = get_xp_buff_duration(sec)
+    buff.value = props.buff_value
+    if props.is_oblivion then
+        buff.oblivion_flag = true
+        level.add_pp_effector("bloody.ppe", 3742, false)
+        experience_core.XP.skillpoints = experience_core.XP.skillpoints + experience_utils.ResetAllSkills()
+    else
+        buff.oblivion_flag = false
+        level.add_pp_effector("electro_fade.ppe", 3741, false)
+    end
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+end
+
+local tg
+local tg_update = 0
+function actor_on_update()
+    tg = time_global()
+    if tg <= tg_update then
+        return
+    end
+    tg_update = tg + 1000
+
+    if buff.timer <= 0 then
+        remove_xp_buff()
+        return
+    end
+    buff.timer = buff.timer - 1
+end
+
+local monsters_to_spawn_potions = {
+    ["burer"]           = true,
+    ["controller"]      = true,
+    ["snork"]           = true,
+    ["fracture"]        = true,
+    ["karlik"]          = true,
+    ["zombie"]          = true
+}
+function monster_on_loot_init(victim, loot_table)
+    local name = experience_utils.GetMutantName(victim)
+    if monsters_to_spawn_potions[name] then
+        try_spawn_potions(loot_table)
+    end
+end
+
+local function actor_on_first_update()
+    if buff.timer > 0 then
+        RegisterScriptCallback("actor_on_update", actor_on_update)
+    end
+end
+
+local function save_state(m_data)
+	if not m_data.experience_framework_savedata then
+		m_data.experience_framework_savedata = {}
+	end
+	
+	m_data.experience_framework_savedata.potion_xp_buff = buff
+end
+
+local function load_state(m_data)
+	if (m_data.experience_framework_savedata and m_data.experience_framework_savedata.potion_xp_buff) then
+		buff = m_data.experience_framework_savedata.potion_xp_buff
+	end
+end
+
+local function experience_on_destroy()
+    UnregisterScriptCallback("save_state", save_state)
+    UnregisterScriptCallback("load_state", load_state)
+    UnregisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    UnregisterScriptCallback("monster_on_loot_init", monster_on_loot_init)
+    UnregisterScriptCallback("actor_on_update", actor_on_update)
+    UnregisterScriptCallback("actor_on_item_use", actor_on_item_use)
+    remove_potions()
+end
+
+function on_game_start()
+    if experience_utils.CanStartFramework() then
+        for k,v in pairs(buff_indicators) do
+            actor_status.add_indicator(k,v)
+        end
+
+        RegisterScriptCallback("save_state", save_state)
+        RegisterScriptCallback("load_state", load_state)
+        RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+        RegisterScriptCallback("monster_on_loot_init", monster_on_loot_init)
+        RegisterScriptCallback("actor_on_item_use", actor_on_item_use)
+        experience_error.SetRemover(experience_on_destroy)
+    end
+end
+
+
+-- Potions spwner
+function try_spawn_potions(box)
+	if not experience_options.Get("Main/CAN_SPAWN_POTIONS") then
+		return
+	end
+
+    local box_typ = type(box)
+	local n = experience_utils.GetActorPrestige() + 1		-- the higher the prestige level, the more potions can spawn
+	local sec
+	for i=1, n do
+		sec = random_key_table(POTIONS)
+		if (math.random(1,1000)/1000) <= POTIONS[sec].spawn_chance then
+            if box_typ == "userdata" then
+			    alife_create_item(sec, box)
+            elseif box_typ == "table" then
+                if not box[sec] then
+                    box[sec] = {count = 0}
+                end
+                box[sec].count = box[sec].count + 1
+            end
+		end
+	end
+end
+
+function remove_potions()
+    local items = {
+        ["xp_oblivion_potion"]          = true,
+        ["xp_experience_potion_10"]     = true,
+        ["xp_experience_potion_25"]     = true,
+        ["xp_experience_potion_50"]     = true,
+        ["xp_experience_potion_75"]     = true,
+        ["xp_experience_potion_100"]    = true,
+        ["xp_experience_potion_150"]    = true,
+        ["xp_experience_potion"]        = true
+    }
+	local sim = alife()
+
+	for i=1, 65534 do
+		local se_obj = sim:object(i)
+		if (se_obj and items[se_obj:section_name()]) then
+            alife_release(se_obj)
+		end
+	end
+end
+
+function menu_potion_drink(obj)
+    return game.translate_string("st_xp_menu_potion_drink")
+end
+
+function drink_experience_potion(obj)
+    hide_hud_inventory()
+    if buff.oblivion_flag then
+        actor_menu.set_msg(2, game.translate_string("st_xp_you_have_oblivion_potion_debuff_msg"))
+        return
+    end
+
+    local exp = SYS_GetParam(0, obj:section(), "experience")
+    if not exp then
+        actor_menu.set_msg(2, game.translate_string("st_xp_unknown_experience_potion_msg"))
+        return
+    end
+    local t = str_explode(exp, ",")
+    t[1] = tonumber(t[1])
+    t[2] = tonumber(t[2])
+    if not (t[1] and t[2]) then
+        actor_menu.set_msg(2, game.translate_string("st_xp_unknown_experience_potion_msg"))
+        return
+    end
+
+    utils_obj.play_sound("interface\\inv_drink_flask_effect")
+    level.add_pp_effector("electro_fade.ppe", 3741, false)
+    alife_release(obj)
+    experience_utils.IncreaseExperience(math.random(t[1], t[2]))
+end

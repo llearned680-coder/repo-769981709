@@ -1,0 +1,2015 @@
+-- Bought gear is held back and handed over later by the same trader.
+-- One purchase is one quest. Each item class has its own deadline and can be collected alone.
+-- Ammo 1-2h, devices 2-5h, pistols 2-10h, SMGs 6-12h, shotguns 10-23h,
+-- rifles 1-2d, snipers 1-3d, light armor 5-23h, medium and scientific 12-30h,
+-- heavy armor 2-4d, helmets 3-6h.
+
+local format = string.format
+local random = math.random
+local concat = table.concat
+local sort = table.sort
+
+local LANE_WORDS = {
+	ammo = "st_twd_lane_ammo",
+	device = "st_twd_lane_device",
+	gear = "st_twd_lane_gear",
+}
+local CLASS_WORDS = {
+	ammo = "st_twd_class_ammo",
+	device = "st_twd_class_device",
+	pistol = "st_twd_class_pistol",
+	shotgun = "st_twd_class_shotgun",
+	smg = "st_twd_class_smg",
+	rifle = "st_twd_class_rifle",
+	sniper = "st_twd_class_sniper",
+	knife = "st_twd_class_knife",
+	explosive = "st_twd_class_explosive",
+	light = "st_twd_class_light",
+	medium = "st_twd_class_medium",
+	sci = "st_twd_class_sci",
+	heavy = "st_twd_class_heavy",
+	helmet = "st_twd_class_helmet",
+}
+local CLASS_ORDER = {
+	ammo = 1,
+	device = 2,
+	helmet = 3,
+	pistol = 4,
+	knife = 5,
+	light = 6,
+	smg = 7,
+	shotgun = 8,
+	medium = 9,
+	sci = 10,
+	rifle = 11,
+	explosive = 12,
+	heavy = 13,
+	sniper = 14,
+	gear = 20,
+}
+local DELAYS = {
+	ammo = { unit = "hour", min = 1, max = 2 },
+	device = { unit = "hour", min = 2, max = 5 },
+	pistol = { unit = "hour", min = 2, max = 10 },
+	knife = { unit = "hour", min = 2, max = 10 },
+	smg = { unit = "hour", min = 6, max = 12 },
+	shotgun = { unit = "hour", min = 10, max = 23 },
+	rifle = { unit = "day", min = 1, max = 2 },
+	sniper = { unit = "day", min = 1, max = 3 },
+	explosive = { unit = "day", min = 1, max = 3 },
+	light = { unit = "hour", min = 5, max = 23 },
+	medium = { unit = "hour", min = 12, max = 30 },
+	sci = { unit = "hour", min = 12, max = 30 },
+	heavy = { unit = "day", min = 2, max = 4 },
+	helmet = { unit = "hour", min = 3, max = 6 },
+}
+local KIND_CLASS = {
+	w_pistol = "pistol",
+	w_shotgun = "shotgun",
+	w_smg = "smg",
+	w_rifle = "rifle",
+	w_sniper = "sniper",
+	w_melee = "knife",
+	w_explosive = "explosive",
+	o_light = "light",
+	o_medium = "medium",
+	o_heavy = "heavy",
+	o_sci = "sci",
+	o_helmet = "helmet",
+}
+local VOICE_COUNT = {
+	bandit = { open = 3, close = 2, lane = 2, part = 2, ready = 2, give = 1, partial = 1, empty = 1 },
+	stalker = { open = 3, close = 2, lane = 2, part = 2, ready = 2, give = 1, partial = 1, empty = 1 },
+	broker = { open = 3, close = 2, lane = 2, part = 2, ready = 2, give = 1, partial = 1, empty = 1 },
+	duty = { open = 2, close = 2, lane = 1, part = 2, ready = 2, give = 1, partial = 1, empty = 1 },
+	freedom = { open = 2, close = 2, lane = 2, part = 2, ready = 2, give = 1, partial = 1, empty = 1 },
+	army = { open = 2, close = 2, lane = 1, part = 2, ready = 2, give = 1, partial = 1, empty = 1 },
+	merc = { open = 2, close = 2, lane = 2, part = 2, ready = 2, give = 1, partial = 1, empty = 1 },
+	ecolog = { open = 2, close = 2, lane = 1, part = 2, ready = 2, give = 1, partial = 1, empty = 1 },
+	monolith = { open = 2, close = 2, lane = 1, part = 2, ready = 2, give = 1, partial = 1, empty = 1 },
+	csky = { open = 2, close = 2, lane = 1, part = 2, ready = 2, give = 1, partial = 1, empty = 1 },
+	greh = { open = 2, close = 2, lane = 1, part = 2, ready = 2, give = 1, partial = 1, empty = 1 },
+}
+local COMMUNITY_VOICE = {
+	bandit = "bandit",
+	renegade = "bandit",
+	dolg = "duty",
+	freedom = "freedom",
+	army = "army",
+	isg = "army",
+	killer = "merc",
+	ecolog = "ecolog",
+	monolith = "monolith",
+	csky = "csky",
+	greh = "greh",
+	trader = "broker",
+	stalker = "stalker",
+}
+local SECTION_HINTS = {
+	{ "bandit", "bandit" },
+	{ "renegade", "bandit" },
+	{ "dolg", "duty" },
+	{ "freedom", "freedom" },
+	{ "military", "army" },
+	{ "army", "army" },
+	{ "killer", "merc" },
+	{ "merc", "merc" },
+	{ "sakharov", "ecolog" },
+	{ "ecolog", "ecolog" },
+	{ "monolith", "monolith" },
+	{ "greh", "greh" },
+	{ "csky", "csky" },
+	{ "clear_sky", "csky" },
+}
+local BANDIT_NICK = {
+	ammo = { "st_twd_n_bandit_ammo_1", "st_twd_n_bandit_ammo_2" },
+	device = { "st_twd_n_bandit_device_1", "st_twd_n_bandit_device_2" },
+	pistol = { "st_twd_n_bandit_pistol_1", "st_twd_n_bandit_pistol_2" },
+	shotgun = { "st_twd_n_bandit_shotgun_1", "st_twd_n_bandit_shotgun_2" },
+	smg = { "st_twd_n_bandit_smg_1", "st_twd_n_bandit_smg_2" },
+	rifle = { "st_twd_n_bandit_rifle_1", "st_twd_n_bandit_rifle_2" },
+	sniper = { "st_twd_n_bandit_sniper_1", "st_twd_n_bandit_sniper_2" },
+	knife = { "st_twd_n_bandit_knife_1", "st_twd_n_bandit_knife_2" },
+	explosive = { "st_twd_n_bandit_explosive_1", "st_twd_n_bandit_explosive_2" },
+	light = { "st_twd_n_bandit_light_1" },
+	medium = { "st_twd_n_bandit_medium_1" },
+	sci = { "st_twd_n_bandit_sci_1" },
+	heavy = { "st_twd_n_bandit_heavy_1", "st_twd_n_bandit_heavy_2" },
+	helmet = { "st_twd_n_bandit_helmet_1", "st_twd_n_bandit_helmet_2" },
+}
+local MERC_NICK = {
+	ammo = { "st_twd_n_merc_ammo_1", "st_twd_n_merc_ammo_2" },
+	device = { "st_twd_n_merc_device_1", "st_twd_n_merc_device_2" },
+	pistol = { "st_twd_n_merc_pistol_1", "st_twd_n_merc_pistol_2" },
+	shotgun = { "st_twd_n_merc_shotgun_1", "st_twd_n_merc_shotgun_2" },
+	smg = { "st_twd_n_merc_smg_1", "st_twd_n_merc_smg_2" },
+	rifle = { "st_twd_n_merc_rifle_1", "st_twd_n_merc_rifle_2" },
+	sniper = { "st_twd_n_merc_sniper_1", "st_twd_n_merc_sniper_2" },
+	knife = { "st_twd_n_merc_knife_1", "st_twd_n_merc_knife_2" },
+	explosive = { "st_twd_n_merc_explosive_1", "st_twd_n_merc_explosive_2" },
+	light = { "st_twd_n_merc_light_1" },
+	medium = { "st_twd_n_merc_medium_1" },
+	sci = { "st_twd_n_merc_sci_1" },
+	heavy = { "st_twd_n_merc_heavy_1", "st_twd_n_merc_heavy_2" },
+	helmet = { "st_twd_n_merc_helmet_1", "st_twd_n_merc_helmet_2" },
+}
+local VOICE_NICK = {
+	bandit = BANDIT_NICK,
+	merc = MERC_NICK,
+}
+local DIALOG_ID = "two_delivery_dialog"
+local COURIER_SECTION = "twd_courier_order"
+local COURIER_LIMIT = 3
+local SAVE_KEY = "twd_state"
+local SLOT_COUNT = 16
+local ICON_FALLBACK = "ui_inGame2_neutral_1"
+local MONTH_DAYS = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }
+
+local orders = {}
+local by_task = {}
+local ready_traders = {}
+local saved_dialogs = {}
+local speech_cache = {}
+local batch = {}
+local pending_cond = {}
+local cond_tries = {}
+local next_id = 1
+local exchange_orig = nil
+local meet_orig = nil
+local exchange_hooked = false
+local meet_hooked = false
+
+local function log(text, ...)
+	printf("[TWD] " .. text, ...)
+end
+
+local function flag(value)
+	return value == true or value == 1
+end
+
+local function month_days(year, month)
+	if month == 2 and year % 4 == 0 then
+		return 29
+	end
+	return MONTH_DAYS[month] or 30
+end
+
+local function roll_days(due, extra)
+	due.d = due.d + extra
+	while due.d > month_days(due.y, due.mo) do
+		due.d = due.d - month_days(due.y, due.mo)
+		due.mo = due.mo + 1
+		if due.mo > 12 then
+			due.mo = 1
+			due.y = due.y + 1
+		end
+	end
+end
+
+local function read_time(clock)
+	local y, mo, d, h, mi, s = 0, 0, 0, 0, 0, 0
+	y, mo, d, h, mi, s = clock:get(y, mo, d, h, mi, s, 0)
+	return {
+		y = y,
+		mo = mo,
+		d = d,
+		h = h,
+		mi = mi,
+		s = s,
+	}
+end
+
+local function add_days(clock, days)
+	local due = read_time(clock)
+	roll_days(due, days)
+	return due
+end
+
+local function add_hours(clock, hours)
+	local due = read_time(clock)
+	due.h = due.h + hours
+	local extra = math.floor(due.h / 24)
+	due.h = due.h % 24
+	if extra > 0 then
+		roll_days(due, extra)
+	end
+	return due
+end
+
+local function time_reached(due)
+	if type(due) ~= "table" then
+		return false
+	end
+	local now = read_time(game.get_game_time())
+	if now.y ~= due.y then return now.y > due.y end
+	if now.mo ~= due.mo then return now.mo > due.mo end
+	if now.d ~= due.d then return now.d > due.d end
+	if now.h ~= due.h then return now.h > due.h end
+	if now.mi ~= due.mi then return now.mi > due.mi end
+	return now.s >= due.s
+end
+
+local function time_before(a, b)
+	if type(a) ~= "table" then
+		return false
+	end
+	if type(b) ~= "table" then
+		return true
+	end
+	if a.y ~= b.y then return a.y < b.y end
+	if a.mo ~= b.mo then return a.mo < b.mo end
+	if a.d ~= b.d then return a.d < b.d end
+	if a.h ~= b.h then return a.h < b.h end
+	if a.mi ~= b.mi then return a.mi < b.mi end
+	return (a.s or 0) < (b.s or 0)
+end
+
+local function clock_label(due)
+	due = due or {}
+	return format("%02d.%02d %02d:%02d", due.d or 0, due.mo or 0, due.h or 0, due.mi or 0)
+end
+
+local function text(id, ...)
+	local template = game.translate_string(id)
+	local count = select("#", ...)
+	if count == 0 then
+		return template
+	end
+	local args = {}
+	for i = 1, count do
+		args[i] = tostring(select(i, ...)):gsub("%%", "%%%%")
+	end
+	local ok, line = pcall(format, template, unpack(args))
+	if ok then
+		return line
+	end
+	return template
+end
+
+local function item_label(section)
+	if ui_item and ui_item.get_sec_name then
+		local name = ui_item.get_sec_name(section)
+		if type(name) == "string" and name ~= "" then
+			return name
+		end
+	end
+	return game.translate_string(section)
+end
+
+local function item_list(items)
+	local names = {}
+	for i = 1, #items do
+		names[i] = item_label(items[i].section)
+	end
+	return concat(names, ", ")
+end
+
+local function npc_label(npc)
+	if npc and npc.character_name then
+		local ok, name = pcall(function()
+			return npc:character_name()
+		end)
+		if ok and type(name) == "string" and name ~= "" then
+			return name
+		end
+	end
+	return text("st_twd_trader")
+end
+
+local function npc_icon(npc)
+	if npc and npc.character_icon then
+		local ok, icon = pcall(function()
+			return npc:character_icon()
+		end)
+		if ok and type(icon) == "string" and icon ~= "" then
+			return icon
+		end
+	end
+	return ICON_FALLBACK
+end
+
+local function send_news(caption, message, icon)
+	if not db.actor or not message or message == "" then
+		return
+	end
+	db.actor:give_game_news(caption or text("st_twd_trader"), message, icon or ICON_FALLBACK, 0, 8000)
+end
+
+local function is_held_gear(obj)
+	if not obj or not obj.section then
+		return false
+	end
+	if IsOutfit(obj) or IsHeadgear(obj) then
+		return true
+	end
+	if not IsWeapon(obj) then
+		return false
+	end
+	local section = obj:section()
+	if type(section) ~= "string" then
+		return false
+	end
+	if section:find("binoc", 1, true) or section:find("addon", 1, true) then
+		return false
+	end
+	if IsItem and IsItem("fake_ammo_wpn", section) then
+		return false
+	end
+	return true
+end
+
+local function is_ammo_item(obj)
+	if IsAmmo and IsAmmo(obj) then
+		return true
+	end
+	local section = obj.section and obj:section()
+	if type(section) ~= "string" then
+		return false
+	end
+	if IsItem and (IsItem("ammo", section) or IsItem("grenade_ammo", section)) then
+		return true
+	end
+	if obj.is_ammo then
+		local ok, ammo = pcall(function()
+			return obj:is_ammo()
+		end)
+		if ok and ammo then
+			return true
+		end
+	end
+	return false
+end
+
+local function is_device_item(obj)
+	local section = obj.section and obj:section()
+	if type(section) ~= "string" then
+		return false
+	end
+	if IsItem and IsItem("device", section) then
+		return true
+	end
+	if ini_sys and ini_sys.r_string_ex and ini_sys:r_string_ex(section, "kind") == "i_device" then
+		return true
+	end
+	return false
+end
+
+local function item_lane(obj)
+	if is_held_gear(obj) then
+		return "gear"
+	end
+	if is_ammo_item(obj) then
+		return "ammo"
+	end
+	if is_device_item(obj) then
+		return "device"
+	end
+	return nil
+end
+
+local function section_kind(section)
+	if type(section) ~= "string" or not ini_sys or not ini_sys.r_string_ex then
+		return nil
+	end
+	local kind = ini_sys:r_string_ex(section, "kind")
+	if type(kind) ~= "string" then
+		return nil
+	end
+	return kind:match("^%s*([%w_]+)")
+end
+
+local function delivery_class(obj)
+	local lane = item_lane(obj)
+	if lane == "ammo" then
+		return "ammo"
+	end
+	if lane == "device" then
+		return "device"
+	end
+	if lane ~= "gear" then
+		return nil
+	end
+	local section = obj.section and obj:section()
+	local mapped = KIND_CLASS[section_kind(section) or ""]
+	if mapped then
+		return mapped
+	end
+	if IsHeadgear(obj) then
+		return "helmet"
+	end
+	if IsOutfit(obj) then
+		return "medium"
+	end
+	return "rifle"
+end
+
+local function addon_name(value)
+	if type(value) ~= "string" or value == "" or value:find(",", 1, true) then
+		return nil
+	end
+	if ini_sys and ini_sys.section_exist and not ini_sys:section_exist(value) then
+		return nil
+	end
+	return value
+end
+
+local function gear_of(obj)
+	if IsHeadgear(obj) then
+		return "helmet"
+	end
+	if IsOutfit(obj) then
+		return "armor"
+	end
+	if is_held_gear(obj) then
+		return "weapon"
+	end
+	return nil
+end
+
+local function gear_from_section(section)
+	if type(section) ~= "string" then
+		return nil
+	end
+	if IsItem and IsItem("helmet", section) then
+		return "helmet"
+	end
+	if IsItem and IsItem("outfit", section) then
+		return "armor"
+	end
+	return "weapon"
+end
+
+local function apply_delivery_condition(snap)
+	if flag(snap.given) or flag(snap.delivery_cond) then
+		return
+	end
+	local gear = snap.gear
+	if gear ~= "weapon" and gear ~= "armor" and gear ~= "helmet" then
+		if snap.lane ~= "gear" then
+			return
+		end
+		gear = gear_from_section(snap.section)
+		snap.gear = gear
+	end
+	local lo, hi = 85, 96
+	if gear == "armor" or gear == "helmet" then
+		lo, hi = 90, 97
+	elseif gear ~= "weapon" then
+		return
+	end
+	if trader_weapon_overhaul_mcm and trader_weapon_overhaul_mcm.cond_range then
+		local kind = gear == "weapon" and "weapon" or "armor"
+		local ok, lo_v, hi_v = pcall(trader_weapon_overhaul_mcm.cond_range, kind)
+		if ok and type(lo_v) == "number" and type(hi_v) == "number" then
+			lo, hi = lo_v, hi_v
+		end
+	end
+	if lo > hi then
+		lo, hi = hi, lo
+	end
+	snap.condition = random(lo, hi) / 100
+	snap.delivery_cond = true
+end
+
+local function capture_item(obj)
+	local snap = {
+		section = obj:section(),
+		lane = item_lane(obj) or "gear",
+		class = delivery_class(obj),
+		gear = gear_of(obj),
+		upgrades = {},
+	}
+	if obj.condition then
+		local cond = obj:condition()
+		if type(cond) == "number" and cond >= 0 and cond <= 1 then
+			snap.condition = cond
+		end
+	end
+	if obj.iterate_installed_upgrades then
+		obj:iterate_installed_upgrades(function(upgrade)
+			if type(upgrade) == "string" and upgrade ~= "" then
+				snap.upgrades[#snap.upgrades + 1] = upgrade
+			end
+		end)
+	end
+	if IsWeapon(obj) and not IsMelee(obj) then
+		local ammo = obj:get_ammo_in_magazine()
+		if type(ammo) == "number" and ammo > 0 then
+			snap.ammo = ammo
+		end
+		local ok_type, ammo_type = pcall(function()
+			return obj:get_ammo_type()
+		end)
+		if ok_type and type(ammo_type) == "number" then
+			snap.ammo_type = ammo_type
+		end
+		if utils_item then
+			snap.scope = addon_name(utils_item.get_attached_scope(obj))
+			snap.silencer = addon_name(utils_item.get_attached_silencer(obj))
+			snap.gl = addon_name(utils_item.get_attached_gl(obj))
+		end
+	end
+	return snap
+end
+
+local function attach_saved_addon(weapon, section, kind)
+	section = addon_name(section)
+	if not section or not utils_item or not utils_item.attach_addon then
+		return
+	end
+	local created = alife_create_item(section, db.actor)
+	if not created or not created.id then
+		return
+	end
+	local addon = level.object_by_id(created.id)
+	if not addon then
+		return
+	end
+	pcall(utils_item.attach_addon, weapon, addon, kind)
+	local leftover = level.object_by_id(created.id)
+	if not leftover then
+		return
+	end
+	local parent = leftover.parent and leftover:parent()
+	if not parent or parent:id() == db.actor:id() then
+		pcall(alife_release, leftover)
+	end
+end
+
+local function write_condition(item_id, cond)
+	if type(cond) ~= "number" then
+		return nil
+	end
+	local se = alife_object(item_id)
+	if se then
+		pcall(function()
+			se.condition = cond
+		end)
+	end
+	local obj = level and level.object_by_id and level.object_by_id(item_id)
+	if obj and obj.set_condition then
+		pcall(function()
+			obj:set_condition(cond)
+		end)
+	end
+	return obj
+end
+
+local function flush_conditions()
+	local left = false
+	for id, cond in pairs(pending_cond) do
+		local obj = write_condition(id, cond)
+		local done = false
+		if obj and obj.condition then
+			local now = obj:condition()
+			if type(now) == "number" and math.abs(now - cond) <= 0.03 then
+				done = true
+			end
+		end
+		cond_tries[id] = (cond_tries[id] or 0) + 1
+		if done or cond_tries[id] > 12 then
+			if not done then
+				log("condition stayed %.0f%% on item %s, wanted %.0f%%", (obj and obj.condition and obj:condition() or 1) * 100, tostring(id), cond * 100)
+			end
+			pending_cond[id] = nil
+			cond_tries[id] = nil
+		else
+			left = true
+		end
+	end
+	if left then
+		ResetTimeEvent("twd", "cond", 0.4)
+		return false
+	end
+	return true
+end
+
+local function queue_condition(item_id, cond)
+	if not item_id or type(cond) ~= "number" then
+		return
+	end
+	pending_cond[item_id] = cond
+	cond_tries[item_id] = 0
+	write_condition(item_id, cond)
+	CreateTimeEvent("twd", "cond", 0.3, flush_conditions)
+end
+
+local function spawn_snap(snap)
+	if snap.given or type(snap.section) ~= "string" or snap.section == "" then
+		return snap.given == true or snap.given == 1
+	end
+	apply_delivery_condition(snap)
+	local created = alife_create_item(snap.section, db.actor)
+	if not created or not created.id then
+		log("failed to spawn [%s]", snap.section)
+		return false
+	end
+	if type(snap.condition) == "number" then
+		pcall(function()
+			created.condition = snap.condition
+		end)
+	end
+	local item = level.object_by_id(created.id)
+	if item then
+		if type(snap.upgrades) == "table" then
+			for i = 1, #snap.upgrades do
+				pcall(function()
+					item:install_upgrade(snap.upgrades[i])
+				end)
+			end
+		end
+		if snap.ammo_type and item.set_ammo_type then
+			pcall(function()
+				item:set_ammo_type(snap.ammo_type)
+			end)
+		end
+		if snap.ammo and item.set_ammo_elapsed then
+			pcall(function()
+				item:set_ammo_elapsed(snap.ammo)
+			end)
+		end
+		attach_saved_addon(item, snap.scope, "scope")
+		attach_saved_addon(item, snap.silencer, "sil")
+		attach_saved_addon(item, snap.gl, "gl")
+	end
+	if snap.delivery_cond and type(snap.condition) == "number" then
+		queue_condition(created.id, snap.condition)
+		log("give [%s] at %.0f%%", snap.section, snap.condition * 100)
+	elseif type(snap.condition) == "number" then
+		write_condition(created.id, snap.condition)
+	end
+	snap.given = true
+	return true
+end
+
+local function order_complete(order)
+	if type(order.items) ~= "table" or #order.items == 0 then
+		return false
+	end
+	for i = 1, #order.items do
+		if not flag(order.items[i].given) then
+			return false
+		end
+	end
+	return true
+end
+
+local function order_has_ready(order)
+	if flag(order.handed) or flag(order.courier) then
+		return false
+	end
+	for i = 1, #order.items do
+		local snap = order.items[i]
+		if not flag(snap.given) and flag(snap.ready) then
+			return true
+		end
+	end
+	return false
+end
+
+local function rebuild_indexes()
+	by_task = {}
+	ready_traders = {}
+	for i = 1, #orders do
+		local order = orders[i]
+		if order.task_id then
+			by_task[order.task_id] = order
+		end
+		if order_has_ready(order) then
+			ready_traders[order.trader_id] = true
+		end
+	end
+end
+
+local function free_task_slot()
+	local manager = task_manager and task_manager.get_task_manager and task_manager.get_task_manager()
+	if not manager or not db.actor then
+		return nil
+	end
+	for i = 1, SLOT_COUNT do
+		local task_id = format("twd_order_%02d", i)
+		local live = db.actor:get_task(task_id, true)
+		local info = manager.task_info and manager.task_info[task_id]
+		local busy = live or (info and info.status ~= "completed" and info.status ~= "fail" and info.stage ~= 255)
+		local owned = false
+		for n = 1, #orders do
+			if orders[n].task_id == task_id and not flag(orders[n].handed) then
+				owned = true
+			end
+		end
+		if not busy and not owned then
+			if manager.task_info then
+				manager.task_info[task_id] = nil
+			end
+			return task_id
+		end
+	end
+	return nil
+end
+
+local function give_quest(order)
+	local task_id = free_task_slot()
+	if not task_id then
+		log("no free quest slot for trader %s", tostring(order.trader_id))
+		return false
+	end
+	order.task_id = task_id
+	by_task[task_id] = order
+	local manager = task_manager.get_task_manager()
+	manager:give_task(task_id, order.trader_id)
+	return true
+end
+
+local function finish_quest(order)
+	if not order.task_id or not task_manager or not task_manager.get_task_manager then
+		return
+	end
+	local manager = task_manager.get_task_manager()
+	if manager and manager.set_task_completed then
+		manager:set_task_completed(order.task_id)
+	end
+end
+
+local function drop_finished_orders()
+	local manager = task_manager and task_manager.get_task_manager and task_manager.get_task_manager()
+	local kept = {}
+	for i = 1, #orders do
+		local order = orders[i]
+		local info = manager and manager.task_info and order.task_id and manager.task_info[order.task_id]
+		local done = flag(order.handed) and (not info or info.status == "completed" or info.status == "fail" or info.stage == 255)
+		if not done then
+			kept[#kept + 1] = order
+		end
+	end
+	orders = kept
+	rebuild_indexes()
+end
+
+local function restore_dialog(npc)
+	if not npc or not npc.set_start_dialog then
+		return
+	end
+	if npc.is_talking and npc:is_talking() then
+		return
+	end
+	local previous = saved_dialogs[npc:id()]
+	saved_dialogs[npc:id()] = nil
+	if type(previous) == "string" and previous ~= "" and previous ~= DIALOG_ID then
+		npc:set_start_dialog(previous)
+	elseif npc.restore_default_start_dialog then
+		npc:restore_default_start_dialog()
+	end
+end
+
+local function force_dialog(npc)
+	if not npc or not npc.set_start_dialog or not npc.get_start_dialog then
+		return
+	end
+	if npc.is_talking and npc:is_talking() then
+		return
+	end
+	local current = npc:get_start_dialog()
+	if current == DIALOG_ID then
+		return
+	end
+	if not saved_dialogs[npc:id()] then
+		saved_dialogs[npc:id()] = current
+	end
+	npc:set_start_dialog(DIALOG_ID)
+end
+
+local function trader_gone(order)
+	local server = alife_object(order.trader_id)
+	if server then
+		order.seen = true
+		if server.alive then
+			local ok, alive = pcall(function()
+				return server:alive()
+			end)
+			if ok and not alive then
+				return true
+			end
+		end
+		return false
+	end
+	return order.seen == true
+end
+
+local function release_bought(object_id)
+	local obj = level.object_by_id(object_id)
+	if not obj then
+		return true
+	end
+	local ok = pcall(alife_release, obj)
+	return ok and level.object_by_id(object_id) == nil
+end
+
+local function wait_label(unit, amount)
+	amount = math.floor(tonumber(amount) or 1)
+	if amount < 1 then
+		amount = 1
+	end
+	if unit == "hour" then
+		return text(format("st_twd_hour_%d", amount))
+	end
+	return text(format("st_twd_day_%d", amount))
+end
+
+local function group_label(key)
+	return text(CLASS_WORDS[key] or LANE_WORDS[key] or "st_twd_lane_gear")
+end
+
+local function lane_groups(items)
+	local map = {}
+	local list = {}
+	for i = 1, #items do
+		local snap = items[i]
+		local key = snap.class or snap.lane or "gear"
+		local group = map[key]
+		if not group then
+			group = {
+				lane = key,
+				items = {},
+				due = snap.due,
+				wait = snap.wait,
+				unit = snap.unit or "day",
+			}
+			map[key] = group
+			list[#list + 1] = group
+		end
+		group.items[#group.items + 1] = snap
+	end
+	sort(list, function(a, b)
+		if time_before(a.due, b.due) then
+			return true
+		end
+		if time_before(b.due, a.due) then
+			return false
+		end
+		return (CLASS_ORDER[a.lane] or 50) < (CLASS_ORDER[b.lane] or 50)
+	end)
+	return list
+end
+
+local function format_group(group)
+	return text(
+		"st_twd_lane_line",
+		group_label(group.lane),
+		wait_label(group.unit, group.wait),
+		clock_label(group.due),
+		item_list(group.items)
+	)
+end
+
+local function known_voice(voice)
+	if voice == "plain" or VOICE_COUNT[voice] then
+		return voice
+	end
+	return "plain"
+end
+
+local function pick_voice(voice, kind, ...)
+	voice = known_voice(voice)
+	local count = VOICE_COUNT[voice][kind] or 1
+	if count < 1 then
+		count = 1
+	end
+	return text(format("st_twd_v_%s_%s_%d", voice, kind, random(1, count)), ...)
+end
+
+local function voiced_name(voice, class_id)
+	local pool = VOICE_NICK[voice] and VOICE_NICK[voice][class_id]
+	if pool then
+		return text(pool[random(1, #pool)])
+	end
+	return group_label(class_id)
+end
+
+local function trader_voice(npc)
+	local community = nil
+	if character_community then
+		local ok, value = pcall(character_community, npc)
+		if ok and type(value) == "string" and value ~= "" and value ~= "monster" then
+			community = value
+		end
+	end
+	local section = ""
+	if npc and npc.section then
+		local ok, value = pcall(function()
+			return npc:section()
+		end)
+		if ok and type(value) == "string" then
+			section = value
+		end
+	end
+	local hinted = nil
+	for i = 1, #SECTION_HINTS do
+		if section:find(SECTION_HINTS[i][1], 1, true) then
+			hinted = SECTION_HINTS[i][2]
+			break
+		end
+	end
+	local mapped = COMMUNITY_VOICE[community]
+	if mapped then
+		if hinted and (community == "stalker" or community == "trader") then
+			return hinted
+		end
+		return mapped
+	end
+	if community then
+		return "plain"
+	end
+	if hinted then
+		return hinted
+	end
+	return "plain"
+end
+
+local function purchase_message(items, voice)
+	voice = known_voice(voice)
+	local groups = lane_groups(items)
+	local parts = {}
+	for i = 1, #groups do
+		local group = groups[i]
+		local names = item_list(group.items)
+		local when = wait_label(group.unit, group.wait)
+		if voice == "plain" then
+			parts[i] = text("st_twd_pda_lane", group_label(group.lane), names, when)
+		else
+			parts[i] = pick_voice(voice, "lane", voiced_name(voice, group.lane), names, when)
+		end
+	end
+	if voice == "plain" then
+		return text("st_twd_pda", concat(parts, " "))
+	end
+	return pick_voice(voice, "open") .. " " .. concat(parts, " ") .. " " .. pick_voice(voice, "close")
+end
+
+local function arrival_message(voice, names, partial)
+	voice = known_voice(voice)
+	if voice == "plain" then
+		return text(partial and "st_twd_pda_part" or "st_twd_pda_ready", names)
+	end
+	return pick_voice(voice, partial and "part" or "ready", names)
+end
+
+local function roll_delay(class_id)
+	local spec = DELAYS[class_id] or DELAYS.rifle
+	local unit, lo, hi = spec.unit, spec.min, spec.max
+	if trader_weapon_overhaul_mcm and trader_weapon_overhaul_mcm.delay_bounds then
+		local ok, unit_v, lo_v, hi_v = pcall(trader_weapon_overhaul_mcm.delay_bounds, class_id)
+		if ok and type(lo_v) == "number" and type(hi_v) == "number" then
+			unit, lo, hi = unit_v, lo_v, hi_v
+		end
+	end
+	if lo > hi then
+		lo, hi = hi, lo
+	end
+	local amount = random(lo, hi)
+	local clock = game.get_game_time()
+	local due
+	if unit == "hour" then
+		due = add_hours(clock, amount)
+	else
+		due = add_days(clock, amount)
+	end
+	return { wait = amount, due = due, unit = unit }
+end
+
+local function assign_delays(items, use_courier)
+	local rolls = {}
+	for i = 1, #items do
+		local snap = items[i]
+		local class_id = snap.class or snap.lane or "rifle"
+		local roll = rolls[class_id]
+		if not roll then
+			if use_courier then
+				-- Экспресс-курьер: всегда быстрый сбор заказа за 2–3 часа
+				local amount = random(2, 3)
+				local clock = game.get_game_time()
+				local due = add_hours(clock, amount)
+				roll = { wait = amount, due = due, unit = "hour" }
+			else
+				-- Самовывоз у торговца: минимум 1–2 дня из-за очередей поставок
+				local spec = DELAYS[class_id] or DELAYS.rifle
+				local unit, lo, hi = spec.unit, spec.min, spec.max
+				if unit == "hour" then
+					unit = "day"
+					lo = 1
+					hi = 2
+				else
+					lo = math.max(1, lo)
+					hi = math.max(lo + 1, hi)
+				end
+				local amount = random(lo, hi)
+				local clock = game.get_game_time()
+				local due = add_days(clock, amount)
+				roll = { wait = amount, due = due, unit = "day" }
+			end
+			rolls[class_id] = roll
+		end
+		snap.wait = roll.wait
+		snap.due = roll.due
+		snap.unit = roll.unit
+		snap.ready = false
+		snap.given = false
+		apply_delivery_condition(snap)
+	end
+end
+
+
+local function trader_community(trader_id)
+	if not level or not level.object_by_id or not character_community then
+		return "stalker"
+	end
+	local npc = level.object_by_id(trader_id)
+	if not npc then
+		return "stalker"
+	end
+	local ok, value = pcall(character_community, npc)
+	if ok and type(value) == "string" and value ~= "" and value ~= "monster" then
+		return value
+	end
+	return "stalker"
+end
+
+local function active_couriers(trader_id)
+	local count = 0
+	for i = 1, #orders do
+		local order = orders[i]
+		if order.trader_id == trader_id and flag(order.courier) and not flag(order.handed) then
+			count = count + 1
+		end
+	end
+	return count
+end
+
+local function take_purchase_group(groups, row)
+	local group = groups[row.trader_id]
+	if not group then
+		group = {
+			trader_id = row.trader_id,
+			name = row.name,
+			icon = row.icon,
+			voice = row.voice,
+			items = {},
+			tokens = {},
+		}
+		groups[row.trader_id] = group
+	end
+	if type(row.name) == "string" and row.name ~= "" then
+		group.name = row.name
+		group.icon = row.icon or group.icon
+		group.voice = row.voice or group.voice
+	end
+	return group
+end
+
+local function flush_batch()
+	local pending = batch
+	batch = {}
+	if #pending == 0 then
+		return true
+	end
+	local groups = {}
+	local retry = {}
+	local failed = {}
+	for i = 1, #pending do
+		local row = pending[i]
+		if row.token then
+			local group = take_purchase_group(groups, row)
+			group.tokens[#group.tokens + 1] = row
+		elseif release_bought(row.object_id) then
+			local group = take_purchase_group(groups, row)
+			group.items[#group.items + 1] = row.snap
+		else
+			row.tries = (row.tries or 0) + 1
+			if row.tries < 8 then
+				retry[#retry + 1] = row
+				failed[row.trader_id] = true
+			else
+				log("left [%s] with the player, withhold failed", tostring(row.snap and row.snap.section))
+			end
+		end
+	end
+	for trader_id, group in pairs(groups) do
+		if #group.items == 0 then
+			if failed[trader_id] then
+				for t = 1, #group.tokens do
+					retry[#retry + 1] = group.tokens[t]
+				end
+			elseif #group.tokens > 0 then
+				send_news(group.name, text("st_twd_courier_alone"), group.icon)
+			end
+		else
+			assign_delays(group.items)
+			local use_courier = false
+			if #group.tokens > 0 then
+				local cap = COURIER_LIMIT
+				if trader_weapon_overhaul_mcm and trader_weapon_overhaul_mcm.courier_cap then
+					local cap_ok, cap_v = pcall(trader_weapon_overhaul_mcm.courier_cap)
+					if cap_ok and type(cap_v) == "number" then
+						cap = cap_v
+					end
+				end
+				if active_couriers(trader_id) < cap then
+					use_courier = true
+					release_bought(group.tokens[1].object_id)
+				else
+					send_news(group.name, text("st_twd_courier_cap", group.name), group.icon)
+				end
+			end
+			local order = {
+				id = next_id,
+				trader_id = group.trader_id,
+				trader_name = group.name,
+				trader_icon = group.icon,
+				voice = known_voice(group.voice),
+				handed = false,
+				seen = true,
+				courier = use_courier,
+				courier_go = false,
+				community = trader_community(group.trader_id),
+				items = group.items,
+			}
+			next_id = next_id + 1
+			orders[#orders + 1] = order
+			give_quest(order)
+			local message = purchase_message(order.items, order.voice)
+			if use_courier then
+				message = message .. " " .. text("st_twd_courier_bought")
+			end
+			send_news(order.trader_name, message, order.trader_icon)
+			log("order %s from %s, items %s, courier %s", tostring(order.id), order.trader_name, tostring(#order.items), tostring(use_courier))
+		end
+	end
+	rebuild_indexes()
+	if #retry > 0 then
+		batch = retry
+		ResetTimeEvent("twd", "flush", 0.5)
+		return false
+	end
+	return true
+end
+
+local function schedule_flush()
+	CreateTimeEvent("twd", "flush", 0.2, flush_batch)
+end
+
+local function queue_hold(npc, obj)
+	batch[#batch + 1] = {
+		trader_id = npc:id(),
+		name = npc_label(npc),
+		icon = npc_icon(npc),
+		voice = trader_voice(npc),
+		snap = capture_item(obj),
+		object_id = obj:id(),
+		tries = 0,
+	}
+	schedule_flush()
+end
+
+local function is_courier_doc(obj)
+	local section = obj and obj.section and obj:section()
+	return section == COURIER_SECTION
+end
+
+local function queue_courier_token(npc, obj)
+	batch[#batch + 1] = {
+		token = true,
+		trader_id = npc:id(),
+		name = npc_label(npc),
+		icon = npc_icon(npc),
+		voice = trader_voice(npc),
+		object_id = obj:id(),
+	}
+	schedule_flush()
+end
+
+local function is_shop(npc)
+	if not npc or not npc.id or not db.storage then
+		return false
+	end
+	local st = db.storage[npc:id()]
+	if not st or not st.ini or not st.section_logic then
+		return false
+	end
+	local ok, has = pcall(function()
+		return st.ini:line_exist(st.section_logic, "trade")
+	end)
+	return ok and has and true or false
+end
+
+local function service_allowed()
+	if not trader_weapon_overhaul_mcm or not trader_weapon_overhaul_mcm.service_on then
+		return true
+	end
+	local ok, value = pcall(trader_weapon_overhaul_mcm.service_on)
+	if not ok or value == nil then
+		return true
+	end
+	return value == true
+end
+
+local function lane_held(obj)
+	local lane = item_lane(obj)
+	if not lane then
+		return nil
+	end
+	if not trader_weapon_overhaul_mcm or not trader_weapon_overhaul_mcm.lane_on then
+		return lane
+	end
+	local ok, allowed = pcall(trader_weapon_overhaul_mcm.lane_on, lane)
+	if not ok or allowed == nil then
+		return lane
+	end
+	if allowed then
+		return lane
+	end
+	return nil
+end
+
+local delivery_cache = {}
+
+local function is_delivery_section(sec)
+	if not sec or sec == "" then
+		return false
+	end
+	if delivery_cache[sec] ~= nil then
+		return delivery_cache[sec]
+	end
+
+	-- Если мод отключен глобально в MCM
+	if trader_weapon_overhaul_mcm and trader_weapon_overhaul_mcm.cfg and not trader_weapon_overhaul_mcm.cfg("enabled") then
+		delivery_cache[sec] = false
+		return false
+	end
+
+	-- Игнорируем бинокли, аддоны прицелов/глушителей и спец-предметы
+	if sec:find("binoc", 1, true) or sec:find("addon", 1, true) then
+		delivery_cache[sec] = false
+		return false
+	end
+	if IsItem and IsItem("fake_ammo_wpn", sec) then
+		delivery_cache[sec] = false
+		return false
+	end
+
+	local kind = section_kind(sec)
+	local lane = nil
+
+	if kind and KIND_CLASS[kind] then
+		lane = "gear"
+	elseif IsItem and (IsItem("outfit", sec) or IsItem("helmet", sec) or IsItem("weapon", sec)) then
+		lane = "gear"
+	elseif IsItem and (IsItem("ammo", sec) or IsItem("grenade_ammo", sec)) then
+		lane = "ammo"
+	elseif kind == "i_device" or (IsItem and IsItem("device", sec)) then
+		lane = "device"
+	end
+
+	if not lane then
+		delivery_cache[sec] = false
+		return false
+	end
+
+	-- Проверка включения конкретной категории (gear / ammo / device) в MCM
+	if trader_weapon_overhaul_mcm and trader_weapon_overhaul_mcm.lane_on then
+		local ok, allowed = pcall(trader_weapon_overhaul_mcm.lane_on, lane)
+		if ok and allowed == false then
+			delivery_cache[sec] = false
+			return false
+		end
+	end
+
+	delivery_cache[sec] = true
+	return true
+end
+
+local function install_desc_hook()
+	-- Item description hook disabled: delivery status text will not be displayed on items
+	return true
+end
+
+local function exchange_hook(self, from_who, to_who, obj)
+	local buying = self.mode == "trade"
+		and db.actor
+		and from_who
+		and to_who
+		and to_who.id
+		and from_who.id
+		and to_who:id() == db.actor:id()
+		and from_who:id() ~= db.actor:id()
+		and is_shop(from_who)
+	if buying and is_courier_doc(obj) then
+		if service_allowed() then
+			local token_ok, token_err = pcall(queue_courier_token, from_who, obj)
+			if not token_ok then
+				log("courier token failed: %s", tostring(token_err))
+			end
+		end
+		return exchange_orig(self, from_who, to_who, obj)
+	end
+	local hold = buying and lane_held(obj)
+	if not hold then
+		return exchange_orig(self, from_who, to_who, obj)
+	end
+	local snap_ok, snap_err = pcall(queue_hold, from_who, obj)
+	if not snap_ok then
+		log("capture failed: %s", tostring(snap_err))
+		return exchange_orig(self, from_who, to_who, obj)
+	end
+	return exchange_orig(self, from_who, to_who, obj)
+end
+
+local function install_exchange_hook()
+	if exchange_hooked then
+		return true
+	end
+	local ui_class = ui_inventory and ui_inventory.UIInventory
+	if not ui_class or not ui_class.On_Item_Exchange then
+		return false
+	end
+	exchange_orig = ui_class.On_Item_Exchange
+	ui_class.On_Item_Exchange = function(self, from_who, to_who, obj)
+		return exchange_hook(self, from_who, to_who, obj)
+	end
+	exchange_hooked = true
+	return true
+end
+
+local function install_meet_hook()
+	if meet_hooked then
+		return true
+	end
+	if not xr_meet or not xr_meet.Cmeet_manager or not xr_meet.Cmeet_manager.update then
+		return false
+	end
+	meet_orig = xr_meet.Cmeet_manager.update
+	xr_meet.Cmeet_manager.update = function(self, ...)
+		meet_orig(self, ...)
+		local npc = self.npc
+		if npc and ready_traders[npc:id()] then
+			force_dialog(npc)
+		end
+	end
+	meet_hooked = true
+	return true
+end
+
+local function orders_for_trader(trader_id, ready_only)
+	local found = {}
+	for i = 1, #orders do
+		local order = orders[i]
+		if order.trader_id == trader_id and not flag(order.handed) and not flag(order.courier) and (not ready_only or order_has_ready(order)) then
+			found[#found + 1] = order
+		end
+	end
+	return found
+end
+
+local function deliver_orders(list, news_id, include_waiting)
+	local names = {}
+	local icon = nil
+	local caption = nil
+	for i = 1, #list do
+		local order = list[i]
+		local got = {}
+		local failed = false
+		for n = 1, #order.items do
+			local snap = order.items[n]
+			if not flag(snap.given) and (include_waiting or flag(snap.ready)) then
+				if spawn_snap(snap) then
+					got[#got + 1] = item_label(snap.section)
+				else
+					failed = true
+				end
+			end
+		end
+		if #got > 0 then
+			names[#names + 1] = concat(got, ", ")
+			icon = icon or order.trader_icon
+			caption = caption or order.trader_name
+		end
+		if not failed and order_complete(order) then
+			order.handed = true
+			finish_quest(order)
+		end
+	end
+	rebuild_indexes()
+	if news_id and #names > 0 then
+		send_news(caption, text(news_id, caption, concat(names, ", ")), icon)
+	end
+	return #names > 0
+end
+
+local function trader_still_waiting(trader_id)
+	for i = 1, #orders do
+		local order = orders[i]
+		if order.trader_id == trader_id and not flag(order.handed) and not flag(order.courier) then
+			for n = 1, #order.items do
+				local snap = order.items[n]
+				if not flag(snap.given) and not flag(snap.ready) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function on_tick()
+	if not db.actor then
+		ResetTimeEvent("twd", "tick", 5)
+		return false
+	end
+	local orphans = {}
+	local announced = {}
+	local courier_ready = {}
+	for i = 1, #orders do
+		local order = orders[i]
+		if not flag(order.handed) then
+			local became = {}
+			for n = 1, #order.items do
+				local snap = order.items[n]
+				if not flag(snap.given) and not flag(snap.ready) then
+					local due = snap.due or order.due
+					if time_reached(due) then
+						snap.ready = true
+						became[#became + 1] = item_label(snap.section)
+					end
+				end
+			end
+			if #became > 0 and not flag(order.courier) then
+				local bucket = announced[order.trader_id]
+				if not bucket then
+					bucket = { name = order.trader_name, icon = order.trader_icon, voice = order.voice, items = {} }
+					announced[order.trader_id] = bucket
+				end
+				bucket.items[#bucket.items + 1] = concat(became, ", ")
+			end
+			if flag(order.courier) and not flag(order.courier_go) then
+				local waiting = false
+				for n = 1, #order.items do
+					local snap = order.items[n]
+					if not flag(snap.given) and not flag(snap.ready) then
+						waiting = true
+						break
+					end
+				end
+				if not waiting then
+					order.courier_go = true
+					courier_ready[#courier_ready + 1] = order
+				end
+			end
+			if trader_gone(order) and not flag(order.courier) then
+				saved_dialogs[order.trader_id] = nil
+				orphans[#orphans + 1] = order
+			elseif order_has_ready(order) and level and level.object_by_id then
+				local npc = level.object_by_id(order.trader_id)
+				if npc then
+					force_dialog(npc)
+				end
+			end
+		end
+	end
+	for trader_id, bucket in pairs(announced) do
+		local names = concat(bucket.items, ", ")
+		local partial = trader_still_waiting(trader_id)
+		send_news(bucket.name, arrival_message(bucket.voice, names, partial), bucket.icon)
+	end
+	for i = 1, #courier_ready do
+		local order = courier_ready[i]
+		local assigned = false
+		if trader_delivired_logic and trader_delivired_logic.assign_courier_meet then
+			local ok, marked = pcall(trader_delivired_logic.assign_courier_meet, order)
+			assigned = ok and marked == true
+		end
+		if not assigned then
+			send_news(order.trader_name, text("st_twd_courier_wait", order.trader_name), order.trader_icon)
+		end
+	end
+	for i = 1, #orphans do
+		deliver_orders({ orphans[i] }, "st_twd_pda_dead", true)
+	end
+	drop_finished_orders()
+	rebuild_indexes()
+	ResetTimeEvent("twd", "tick", 10)
+	return false
+end
+
+local function arm_tick()
+	RemoveTimeEvent("twd", "tick")
+	CreateTimeEvent("twd", "tick", 5, on_tick)
+end
+
+local function on_save_state(data)
+	data[SAVE_KEY] = {
+		orders = orders,
+		next_id = next_id,
+	}
+end
+
+local function normalize_snap(snap, order)
+	if type(snap) ~= "table" then
+		return
+	end
+	snap.given = flag(snap.given)
+	snap.ready = flag(snap.ready) or flag(order.ready)
+	snap.delivery_cond = flag(snap.delivery_cond)
+	if type(snap.condition) == "string" then
+		snap.condition = tonumber(snap.condition)
+	end
+	if snap.gear ~= "weapon" and snap.gear ~= "armor" and snap.gear ~= "helmet" then
+		snap.gear = nil
+	end
+	if not CLASS_WORDS[snap.class] then
+		snap.class = nil
+	end
+	if snap.lane ~= "ammo" and snap.lane ~= "device" and snap.lane ~= "gear" then
+		snap.lane = "gear"
+	end
+	if type(snap.due) ~= "table" then
+		snap.due = order.due
+	end
+	snap.wait = tonumber(snap.wait) or tonumber(order.days) or 1
+	if snap.unit ~= "hour" and snap.unit ~= "day" then
+		snap.unit = "day"
+	end
+end
+
+local function on_load_state(data)
+	orders = {}
+	batch = {}
+	saved_dialogs = {}
+	speech_cache = {}
+	pending_cond = {}
+	cond_tries = {}
+	RemoveTimeEvent("twd", "cond")
+	RemoveTimeEvent("twd", "flush")
+	next_id = 1
+	local saved = data and data[SAVE_KEY]
+	if type(saved) == "table" then
+		if type(saved.orders) == "table" then
+			for _, order in pairs(saved.orders) do
+				if type(order) == "table" and type(order.items) == "table" and order.trader_id then
+					order.trader_id = tonumber(order.trader_id) or order.trader_id
+					order.days = tonumber(order.days)
+					order.ready = flag(order.ready)
+					order.handed = flag(order.handed)
+					order.seen = flag(order.seen)
+					order.courier = flag(order.courier)
+					order.courier_go = flag(order.courier_go)
+					order.arrived = flag(order.arrived)
+					order.coming_sent = flag(order.coming_sent)
+					order.spawn_after = tonumber(order.spawn_after)
+					order.meet = tonumber(order.meet)
+					if not order.meet or order.meet <= 0 then
+						order.meet = nil
+						order.arrived = false
+						order.spawn_after = nil
+						order.coming_sent = false
+					end
+					order.voice = known_voice(order.voice)
+					for n = 1, #order.items do
+						normalize_snap(order.items[n], order)
+					end
+					orders[#orders + 1] = order
+				end
+			end
+		end
+		next_id = tonumber(saved.next_id) or (#orders + 1)
+	end
+	rebuild_indexes()
+end
+
+local function on_first_update()
+	install_exchange_hook()
+	install_meet_hook()
+	arm_tick()
+	rebuild_indexes()
+	for i = 1, #orders do
+		local order = orders[i]
+		if not flag(order.handed) and not order.task_id then
+			give_quest(order)
+		elseif not flag(order.handed) and order.task_id and db.actor and not db.actor:get_task(order.task_id, true) then
+			local manager = task_manager and task_manager.get_task_manager and task_manager.get_task_manager()
+			if manager and manager.task_info then
+				manager.task_info[order.task_id] = nil
+			end
+			by_task[order.task_id] = order
+			if manager then
+				manager:give_task(order.task_id, order.trader_id)
+			end
+		end
+	end
+end
+
+local function on_leave_dialog(npc_id)
+	npc_id = tonumber(npc_id) or npc_id
+	if not npc_id then
+		return
+	end
+	speech_cache[npc_id] = nil
+	if not level or not level.object_by_id then
+		return
+	end
+	local npc = level.object_by_id(npc_id)
+	if npc and not ready_traders[npc:id()] then
+		restore_dialog(npc)
+	end
+end
+
+local function on_trade_started()
+	install_exchange_hook()
+end
+
+local function describe_order(order)
+	if flag(order.courier) then
+		if flag(order.courier_go) then
+			if flag(order.arrived) then
+				return text("st_twd_task_courier_here")
+			end
+			if order.meet then
+				return text("st_twd_task_courier_meet", order.trader_name)
+			end
+			return text("st_twd_task_courier_go", order.trader_name)
+		end
+		return text("st_twd_task_courier", order.trader_name)
+	end
+	local ready = {}
+	local waiting = {}
+	for i = 1, #order.items do
+		local snap = order.items[i]
+		if not flag(snap.given) then
+			if flag(snap.ready) then
+				ready[#ready + 1] = snap
+			else
+				waiting[#waiting + 1] = snap
+			end
+		end
+	end
+	if #waiting == 0 then
+		local shown = #ready > 0 and ready or order.items
+		return text("st_twd_task_ready", order.trader_name, item_list(shown))
+	end
+	local groups = lane_groups(waiting)
+	local lines = {}
+	for i = 1, #groups do
+		lines[i] = format_group(groups[i])
+	end
+	local waiting_text = concat(lines, "\n")
+	if #ready == 0 then
+		return text("st_twd_task_wait", order.trader_name, waiting_text)
+	end
+	return text("st_twd_task_split", order.trader_name, item_list(ready), waiting_text)
+end
+
+function twd_text(task_id, field, fallback)
+	local order = by_task[task_id]
+	if not order then
+		if field == "target" then
+			return nil
+		end
+		return fallback or ""
+	end
+	if field == "target" then
+		if flag(order.courier) then
+			-- Если курьер уже заспавнен — метка на курьере, иначе на точке рандеву (space_restrictor)
+			if order.courier_npc_id and level.object_by_id(order.courier_npc_id) then
+				return order.courier_npc_id
+			end
+			if order.meet and not flag(order.handed) then
+				return tonumber(order.meet)
+			end
+			return nil
+		end
+		return order.trader_id
+	end
+	if field == "title" then
+		return text("st_twd_task_title", order.trader_name)
+	end
+	return describe_order(order)
+end
+
+
+function twd_status(tsk, task_id)
+	local order = by_task[task_id]
+	if order and flag(order.handed) then
+		return "complete"
+	end
+end
+
+local function collect_pickup(trader_id)
+	local ready = {}
+	local waiting = false
+	for i = 1, #orders do
+		local order = orders[i]
+		if order.trader_id == trader_id and not flag(order.handed) and not flag(order.courier) then
+			for n = 1, #order.items do
+				local snap = order.items[n]
+				if not flag(snap.given) then
+					if flag(snap.ready) then
+						ready[#ready + 1] = snap
+					else
+						waiting = true
+					end
+				end
+			end
+		end
+	end
+	return ready, waiting
+end
+
+local function speech_for(npc)
+	local trader_id = npc:id()
+	if speech_cache[trader_id] then
+		return speech_cache[trader_id]
+	end
+	local voice = nil
+	for i = 1, #orders do
+		local order = orders[i]
+		if order.trader_id == trader_id and not flag(order.handed) and order.voice then
+			voice = order.voice
+			break
+		end
+	end
+	voice = known_voice(voice or trader_voice(npc))
+	local ready, waiting = collect_pickup(trader_id)
+	local line
+	if voice == "plain" then
+		if #ready == 0 then
+			line = text("st_twd_npc_empty")
+		elseif waiting then
+			line = text("st_twd_npc_partial", item_list(ready))
+		else
+			line = text("st_twd_npc_give", item_list(ready))
+		end
+	elseif #ready == 0 then
+		line = pick_voice(voice, "empty")
+	elseif waiting then
+		line = pick_voice(voice, "partial", item_list(ready))
+	else
+		line = pick_voice(voice, "give", item_list(ready))
+	end
+	speech_cache[trader_id] = line
+	return line
+end
+
+function npc_line(first_speaker, second_speaker)
+	local npc = dialogs and dialogs.who_is_npc(first_speaker, second_speaker)
+	if not npc then
+		return text("st_twd_npc_empty")
+	end
+	return speech_for(npc)
+end
+
+function twd_orders()
+	return orders
+end
+
+function deliver_courier_order(order_id)
+	order_id = tonumber(order_id) or order_id
+	for i = 1, #orders do
+		local order = orders[i]
+		if order.id == order_id and flag(order.courier) and not flag(order.handed) then
+			return deliver_orders({ order }, nil, true)
+		end
+	end
+	return false
+end
+
+function give_ready(first_speaker, second_speaker)
+	local npc = dialogs and dialogs.who_is_npc(first_speaker, second_speaker)
+	if not npc then
+		return
+	end
+	speech_for(npc)
+	local list = orders_for_trader(npc:id(), true)
+	if #list == 0 then
+		return
+	end
+	deliver_orders(list, nil, false)
+	if not ready_traders[npc:id()] then
+		restore_dialog(npc)
+	end
+end
+
+
+-- ====================================================================
+-- Bridge & Waypoint Handling for Field Store Courier Delivery
+-- ====================================================================
+
+local function lane_from_section(sec)
+	if not sec or sec == "" then return "gear" end
+	local kind = section_kind(sec)
+	if kind == "w_ammo" or (IsItem and (IsItem("ammo", sec) or IsItem("grenade_ammo", sec))) or sec:find("^ammo_") then
+		return "ammo"
+	end
+	if kind == "i_device" or (IsItem and IsItem("device", sec)) then
+		return "device"
+	end
+	return "gear"
+end
+
+local function class_from_section(sec)
+	local lane = lane_from_section(sec)
+	if lane == "ammo" then return "ammo" end
+	if lane == "device" then return "device" end
+	local kind = section_kind(sec)
+	local mapped = kind and KIND_CLASS[kind]
+	if mapped then return mapped end
+	local gear = gear_from_section(sec)
+	if gear == "helmet" then return "helmet" end
+	if gear == "armor" then return "medium" end
+	return "rifle"
+end
+
+local function find_and_release_trader_item(npc, sec, taken_ids)
+	local found_obj = nil
+	if npc and npc.iterate_inventory then
+		npc:iterate_inventory(function(owner, item)
+			if not found_obj and item and item:section() == sec then
+				local id = item:id()
+				if not taken_ids[id] then
+					local se = alife_object(id)
+					if se then
+						found_obj = item
+						taken_ids[id] = true
+					end
+				end
+			end
+		end, npc)
+	end
+
+	local snap = nil
+	if found_obj then
+		snap = capture_item(found_obj)
+		local se = alife_object(found_obj:id())
+		if se then
+			pcall(alife_release_id, se.id)
+		end
+	else
+		snap = {
+			section = sec,
+			lane = lane_from_section(sec),
+			class = class_from_section(sec),
+			gear = gear_from_section(sec),
+			upgrades = {},
+		}
+	end
+	return snap
+end
+
+function create_order_from_cart(trader_npc, cart_items, use_courier, drop_point)
+	if not (trader_npc and cart_items and #cart_items > 0) then
+		return false
+	end
+
+	local order_items = {}
+	local taken_ids = {}
+
+	for _, entry in ipairs(cart_items) do
+		local qty = entry.qty or 1
+		local cfg = entry.cfg
+
+		if cfg then
+			for _ = 1, qty do
+				local snap = find_and_release_trader_item(trader_npc, cfg.sec, taken_ids)
+				if cfg.scope then snap.scope = cfg.scope end
+				if cfg.sil then snap.silencer = cfg.sil end
+				if cfg.gl then snap.gl = cfg.gl end
+				order_items[#order_items + 1] = snap
+
+				if cfg.mags then
+					for msec, n in pairs(cfg.mags) do
+						for _ = 1, n do
+							order_items[#order_items + 1] = find_and_release_trader_item(trader_npc, msec, taken_ids)
+						end
+					end
+				end
+
+				if cfg.ammo then
+					for asec, n in pairs(cfg.ammo) do
+						for _ = 1, n do
+							order_items[#order_items + 1] = find_and_release_trader_item(trader_npc, asec, taken_ids)
+						end
+					end
+				end
+			end
+		else
+			for _ = 1, qty do
+				order_items[#order_items + 1] = find_and_release_trader_item(trader_npc, entry.sec, taken_ids)
+			end
+		end
+	end
+
+	if #order_items == 0 then return false end
+	assign_delays(order_items, use_courier)
+
+	local meet_id = nil
+	if use_courier and drop_point then
+		pcall(function()
+			local pos = vector():set(drop_point.x, drop_point.y, drop_point.z)
+			local se = alife_create("space_restrictor", pos, drop_point.lvid, drop_point.gv)
+			if se then
+				meet_id = se.id
+				level.map_add_object_spot_ser(se.id, "ui_pda2_quest_npc_location", text("st_twd_task_courier", npc_label(trader_npc)))
+			end
+		end)
+	end
+
+	local order = {
+		id = next_id,
+		trader_id = trader_npc:id(),
+		trader_name = npc_label(trader_npc),
+		trader_icon = npc_icon(trader_npc),
+		voice = known_voice(trader_voice(trader_npc)),
+		handed = false,
+		seen = true,
+		courier = use_courier and true or false,
+		courier_go = false,
+		community = trader_community(trader_npc:id()),
+		items = order_items,
+		drop = drop_point,
+		meet = meet_id,
+	}
+
+	next_id = next_id + 1
+	orders[#orders + 1] = order
+	give_quest(order)
+	rebuild_indexes()
+
+	local message = purchase_message(order.items, order.voice)
+	if use_courier then
+		message = message .. " " .. text("st_twd_courier_bought")
+	end
+	send_news(order.trader_name, message, order.trader_icon)
+
+	log("order %s created with custom waypoint: meet = %s", tostring(order.id), tostring(meet_id))
+	return true
+end
+
+
+
+function on_game_start()
+	if task_functor then
+		task_functor.twd_text = twd_text
+	end
+	if task_status_functor then
+		task_status_functor.twd_status = twd_status
+	end
+	RegisterScriptCallback("save_state", on_save_state)
+	RegisterScriptCallback("load_state", on_load_state)
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+	RegisterScriptCallback("actor_on_leave_dialog", on_leave_dialog)
+	RegisterScriptCallback("ActorMenu_on_trade_started", on_trade_started)
+	RegisterScriptCallback("on_option_change", function()
+		delivery_cache = {}
+	end)
+
+	install_exchange_hook()
+	install_meet_hook()
+	install_desc_hook() 
+	log("loaded")
+end

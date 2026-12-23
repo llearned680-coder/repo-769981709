@@ -1,0 +1,102 @@
+--[[
+	ZL Corpse Loot MCM  |  S.T.A.L.K.E.R. Anomaly 1.5.x  (X-Ray 1.6, LuaJIT)
+	-------------------------------------------------------------------
+	[ZLP23] Меню настроек (MCM) для ZL Corpse Loot / ZL Smart Loot / ZL Distress.
+	До этого все настройки были зашиты в таблицы CFG. Теперь значения из MCM применяются:
+		* при загрузке сейва (actor_on_first_update);
+		* при любом изменении настроек (on_option_change).
+	Тексты - configs/text/rus|eng/ui_mcm_zl_corpse_loot.xml (ключи ui_mcm_zl_corpse_loot_<id> и _desc).
+	Каждый блок применения в pcall: если какого-то модуля нет в сборке, остальные настройки всё равно работают.
+]]
+
+local PFX = "zl_corpse_loot/"
+local ORIG = nil   -- исходные значения времени обыска (из CFG), чтобы процент считался от них, а не накапливался
+
+function on_mcm_load()
+	return {
+		id = "zl_corpse_loot", sh = true, gr = {
+			{ id = "title", type = "slide", link = "ui_options_slider_player", text = "ui_mcm_zl_corpse_loot_title", size = {512, 50}, spacing = 20 },
+
+			{ id = "desc_main", type = "desc", text = "ui_mcm_zl_corpse_loot_desc_main", clr = {255, 125, 175, 200} },
+			{ id = "enabled", type = "check", val = 1, def = true },
+			{ id = "allow_skip", type = "check", val = 1, def = true },
+			{ id = "search_pct", type = "track", val = 2, min = 25, max = 200, step = 5, def = 100 },
+			{ id = "ambient_enabled", type = "check", val = 1, def = true },
+			{ id = "ambient_volume", type = "track", val = 2, min = 0, max = 1, step = 0.05, prec = 2, def = 1 },
+			{ id = "auto_close", type = "check", val = 1, def = false },
+			{ id = "line1", type = "line" },
+
+			{ id = "desc_smart", type = "desc", text = "ui_mcm_zl_corpse_loot_desc_smart", clr = {255, 125, 175, 200} },
+			{ id = "smart_guard", type = "check", val = 1, def = true },
+			{ id = "smart_margin", type = "track", val = 2, min = 0, max = 30, step = 1, def = 0 },
+			{ id = "smart_min_vpk", type = "track", val = 2, min = 0, max = 1000, step = 10, def = 150 },
+			{ id = "smart_min_cond", type = "track", val = 2, min = 0, max = 100, step = 5, def = 40 },
+			{ id = "weight_warn", type = "check", val = 1, def = true },
+			{ id = "summary", type = "check", val = 1, def = true },
+			{ id = "line2", type = "line" },
+
+			{ id = "desc_reward", type = "desc", text = "ui_mcm_zl_corpse_loot_desc_reward", clr = {255, 125, 175, 200} },
+			{ id = "reward_enabled", type = "check", val = 1, def = true },
+			{ id = "reward_base", type = "track", val = 2, min = 0, max = 5000, step = 100, def = 1500 },
+			{ id = "line3", type = "line" },
+
+			{ id = "desc_distress", type = "desc", text = "ui_mcm_zl_corpse_loot_desc_distress", clr = {255, 125, 175, 200} },
+			{ id = "distress_enabled", type = "check", val = 1, def = true },
+			{ id = "distress_scale", type = "track", val = 2, min = 0, max = 300, step = 10, def = 100 },
+		}
+	}
+end
+
+local function opt(key, def)
+	local v = ui_mcm and ui_mcm.get(PFX .. key)
+	if v == nil then return def end
+	return v
+end
+
+function apply()
+	-- ядро и окно обыска
+	pcall(function()
+		local C = zl_corpse_loot.CFG
+		if not ORIG then
+			ORIG = { base = C.search_base, cat = C.search_per_cat, item = C.search_per_item, min = C.search_min, max = C.search_max }
+		end
+		C.enabled = opt("enabled", true) and true or false
+		C.allow_skip = opt("allow_skip", true) and true or false
+		C.ambient_enabled = opt("ambient_enabled", true) and true or false
+		C.ambient_volume = opt("ambient_volume", 1)
+		C.auto_close = opt("auto_close", false) and true or false
+		C.reward_enabled = opt("reward_enabled", true) and true or false
+		C.reward_base = opt("reward_base", 1500)
+
+		-- скорость обыска: проценты от исходных значений; верхний предел растёт только при замедлении
+		local f = (opt("search_pct", 100) or 100) / 100
+		C.search_base = ORIG.base * f
+		C.search_per_cat = ORIG.cat * f
+		C.search_per_item = ORIG.item * f
+		C.search_min = ORIG.min * f
+		C.search_max = ORIG.max * math.max(1, f)
+	end)
+
+	-- умный сбор / вес / итог
+	pcall(function()
+		local S = zl_corpse_smart.CFG
+		S.guard = opt("smart_guard", true) and true or false
+		S.margin = opt("smart_margin", 0)
+		S.min_vpk = opt("smart_min_vpk", 150)
+		S.min_cond = (opt("smart_min_cond", 40) or 40) / 100
+		S.weight_warn = opt("weight_warn", true) and true or false
+		S.summary = opt("summary", true) and true or false
+	end)
+
+	-- сигнал бедствия
+	pcall(function()
+		local D = zl_distress.CFG
+		D.enabled = opt("distress_enabled", true) and true or false
+		D.chance_scale = (opt("distress_scale", 100) or 100) / 100
+	end)
+end
+
+function on_game_start()
+	RegisterScriptCallback("actor_on_first_update", apply)
+	RegisterScriptCallback("on_option_change", apply)
+end

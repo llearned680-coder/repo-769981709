@@ -1,0 +1,169 @@
+---------------------------------------------------------------------
+-- Food Degradation Mod
+-- Monkey patch to display all the same foods in one Cell Container.
+---------------------------------------------------------------------
+
+-- [FIX] "x or true" is always true, even when the picker was disabled on purpose
+local enable_item_picker = ui_inventory.enable_item_picker
+if enable_item_picker == nil then enable_item_picker = true end
+
+ui_inventory.UIInventory.Picker_Toggle = function(self, bag, idx, update_mode, force_hide)
+	
+	if (not enable_item_picker) then
+		return
+	end
+	
+	if force_hide then
+		self:Picker_Update(true)
+		return
+	end
+	
+	-- This is needed to avoid resetting picker when we click on item property
+	-- (300 ms should be fine because low time scope might not be enough)
+	local no_hide = self.item_props.action_moment and (time_continual() < self.item_props.action_moment + 300)
+	
+	-- Avoid hiding picker if we are scrolling a pad
+	for bag,cc in pairs(self.CC) do
+		if cc:IsShown() and cc.pad:IsShown() and cc.pad:IsCursorOverWindow() then
+			no_hide = true
+			break
+		end
+	end
+	
+	local cc = self.CC["picker"]
+	
+	if (update_mode) then
+		if (not cc:IsShown()) then
+			return
+		end
+		
+		bag = cc.parent.bag
+		idx = cc.parent.idx
+		if not (bag and idx) then
+			return
+		end
+		
+		no_hide = true
+	else
+		if no_hide then
+			self:Print(nil, "Picker_Toggle(%s, %s) | clicked item property -> continue", bag, idx)
+			return
+		end
+		
+		-- Interacting with picker: hide if clicking outside
+		if cc:IsShown() then
+			if cc:IsCursorOverWindow() then
+				self:Print(nil, "Picker_Toggle(%s, %s) | dealing with picker -> continue", bag, idx)
+				return
+
+			elseif (cc.hold.ico:IsShown()) then
+				self:Print(nil, "Picker_Toggle(%s, %s) | was holding cell -> continue", bag, idx)
+				return
+			else
+				self:Print(nil, "Picker_Toggle(%s, %s) | clicking outside picker area -> hide", bag, idx)
+				self:Picker_Update(true)
+				return
+			end
+		end
+		
+		-- Nothing to interact with
+		if not (bag and idx) then
+			self:Print(nil, "Picker_Toggle(%s, %s) | nothing to deal with -> hide", bag, idx)
+			self:Picker_Update(true)
+			return
+		end
+
+		-- Interacting with picker cell
+		if (bag == "picker") then
+			self:Print(nil, "Picker_Toggle(%s, %s) | dealing with picker -> continue", bag, idx)
+			return
+		end
+	end
+	
+	-- Interacting with cell 
+	local ci = self.CC[bag].cell[idx]
+	if not (ci and ci:HasChild() and ( cc:IsCursorOverWindow() or ci:IsCursorOverWindow() or no_hide )) then
+		self:Print(nil, "Picker_Toggle(%s, %s) | cell has no childs or not focused-> hide", bag, idx)
+		self:Picker_Update(true)
+		return
+	end
+	
+	local obj = level.object_by_id(ci.ID)
+	if (not obj) then
+		self:Print(nil, "Picker_Toggle(%s, %s) | cell has no object -> hide", bag, idx)
+		self:Picker_Update(true)
+		return
+	end
+	
+	-- No picker for items without condition bar
+	local clsid = obj:clsid()
+	
+	-- Food degradation mod --
+	local AVAILABLE_FOOD = food_degradation.AVAILABLE_FOOD
+	local use_cond = AVAILABLE_FOOD[ci.section] or SYS_GetParam(1,ci.section,"use_condition") or IsWeapon(nil,clsid) or IsOutfit(nil,clsid) or IsHeadgear(nil,clsid)
+	-- Food degradation mod end --
+	
+	if not (use_cond or IsAmmo(nil,clsid)) then
+		self:Print(nil, "Picker_Toggle(%s, %s) | cell has no condition -> hide", bag, idx)
+		self:Picker_Update(true)
+		return
+	end
+	
+	-- Prepare picker
+	local t = {}
+	t[#t+1] = obj
+	for id,_ in pairs(ci.childs) do
+		local child = level.object_by_id(id)
+		if child then t[#t+1] = child end -- [FIX] nil would leave a hole in the list
+	end
+
+	if self.mode == "trade" then
+		cc.trade_profile = dup_table( self.CC[bag].trade_profile )
+	end
+	cc:Reinit(t)
+	cc:Show(true)
+	cc.parent.bag = bag
+	cc.parent.idx = idx
+	
+	-- For closing picker if player clicked M1 in outer areas
+	self.tg_m1 = time_global()
+	
+	self:Print(nil, "Picker_Toggle(%s, %s) | started picker -> stop", bag, idx)
+end
+
+
+---------------------------------------------------------------------
+-- [FIX-STASH:FD-04] Register food of a stash / corpse / companion BEFORE the loot window draws its cells.
+-- Without this the cells were built while the food was still unregistered and showed the fake 100% condition.
+---------------------------------------------------------------------
+local fd_ParseInventory = ui_inventory.UIInventory.ParseInventory
+local fd_ParseInventory_Companion = ui_inventory.UIInventory.ParseInventory_Companion
+
+local function fd_register_partner_items(self, npc, inv)
+	if not (inv and npc) then return end
+	if (self.mode ~= "loot") then return end -- trade: the trader's food must stay fresh (100%), never randomise it
+	if (npc:id() == AC_ID) then return end
+	local reg = food_degradation.reg_food_random_condition
+	if (not reg) then return end
+	for _, itm in pairs(inv) do
+		if itm then
+			reg(itm:id(), itm:section())
+		end
+	end
+end
+
+if fd_ParseInventory then
+	ui_inventory.UIInventory.ParseInventory = function(self, npc, all, id_list, ignore_kind)
+		local inv = fd_ParseInventory(self, npc, all, id_list, ignore_kind)
+		fd_register_partner_items(self, npc, inv)
+		return inv
+	end
+end
+
+if fd_ParseInventory_Companion then
+	ui_inventory.UIInventory.ParseInventory_Companion = function(self, npc, id_list, ignore_kind)
+		local inv = fd_ParseInventory_Companion(self, npc, id_list, ignore_kind)
+		fd_register_partner_items(self, npc, inv)
+		return inv
+	end
+end
