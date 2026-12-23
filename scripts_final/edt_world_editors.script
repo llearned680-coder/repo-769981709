@@ -1,0 +1,248 @@
+-- RC15 visible, categorized property sheets. Per-row Apply never commits other rows.
+local C=edt_world_common.api
+local O=edt_world_ops.api
+local W=edt_weather_simple.api
+local active
+local function matches(kind,obj)
+ return O.editable(obj) and (kind=='mutant' and IsMonster(obj) or kind=='npc' and IsStalker(obj))
+end
+local groups={"all","condition","combat","perception","social","flags"}
+local npc_group={health="condition",power="condition",psy_health="condition",satiety="condition",radiation="condition",morale="condition",bleeding="condition",health_restore_boost="condition",fov="perception",range="perception",vision_speed="perception",view_distance_factor="perception",visible_enemy_bias="perception",sound_threshold="perception",vision_enabled="perception",community="social",give_money="social",goodwill="social",sympathy="social",invulnerable="flags",movement_hold="flags",death_sound="flags",panic_threshold="combat"}
+local function fold(text)
+ return tostring(text or ''):lower():gsub('[\192-\223]',function(c) return string.char(c:byte()+32) end):gsub('\168','\184')
+end
+local main_rows={
+ {key="rank",min=0,max=50000,integer=true}, {key="reputation",min=-10000,max=10000,integer=true},
+ {key="role",options={"normal","sniper","assault","support"}}, {key="queue",min=.25,max=4},
+ {key="interval",min=.25,max=4}, {key="take_items",min=0,max=1,integer=true}, {key="select_weapon",min=0,max=1,integer=true}
+}
+local function light_group(row)
+ local n=row.name
+ if n:find('tnmp',1,true) or n:find('tonemap',1,true) then return 'tone' end
+ if n:find('gloss',1,true) or n:find('bloom',1,true) then return 'materials' end
+ if n:find('wet',1,true) then return 'water' end
+ if n:find('optimize',1,true) or n=='rs_vis_distance' then return 'geometry' end
+ return 'light'
+end
+function rows(kind,obj)
+ local out={}
+ if kind=='lighting' then
+  for _,r in ipairs(W.lighting_rows()) do out[#out+1]={key=r.name,group=light_group(r),source=r,min=r.min,max=r.max,step=r.step} end
+ else
+  for _,r in ipairs(O.extra_rows(obj)) do out[#out+1]={key=r.key,group=npc_group[r.key] or 'combat',source=r,min=r.min,max=r.max,integer=r.integer,string=r.string,options=r.integer and r.min==0 and r.max==1 and {0,1} or nil} end
+  if IsStalker(obj) then for _,r in ipairs(main_rows) do out[#out+1]={key=r.key,group=(r.key=='rank' or r.key=='reputation') and 'social' or 'combat',main=true,min=r.min,max=r.max,options=r.options,integer=r.integer,options=r.options or r.integer and r.min==0 and r.max==1 and {0,1} or nil} end end
+ end
+ if kind~='lighting' then
+  local order={condition=1,combat=2,perception=3,social=4,flags=5}
+  for i,r in ipairs(out) do
+   r.order=i
+   if r.key=='health' then r.scale=100;r.min=1;r.max=100;r.step=1 end
+  end
+  table.sort(out,function(a,b) return order[a.group]==order[b.group] and a.order<b.order or order[a.group]<order[b.group] end)
+ end
+ return out
+end
+local function basic(obj)
+ local saved=O.saved_values(obj) or {}
+ return {health=obj.health*100,rank=saved.rank or obj:character_rank(),reputation=saved.reputation or obj:character_reputation(),role=O.role(obj),queue=saved.queue or 1,interval=saved.interval or 1,take_items=obj:take_items_enabled(),select_weapon=obj:can_select_weapon()}
+end
+function value(kind,obj,row)
+ if kind=='lighting' then return W.lighting_value(row.source) end
+ if row.main then local v=basic(obj)[row.key];return type(v)=='boolean' and (v and 1 or 0) or v end
+ local v=O.extra_value(obj,row.source);return row.scale and tonumber(v) and v*row.scale or v
+end
+function apply(kind,obj,row,v)
+ if kind=='lighting' then return W.lighting_apply(row.source,v) end
+ if not matches(kind,obj) then return false,'protected_or_unavailable' end
+ if not row.main then return O.apply_extra(obj,row.source,row.scale and tonumber(v) and tonumber(v)/row.scale or v) end
+ local values=basic(obj)
+ if row.options then local valid=false;for _,s in ipairs(row.options) do if s==v then valid=true end end;if not valid then return false,'npc_parameter_range' end
+ else
+  v=tonumber(v);if not C.finite(v) or v<row.min or v>row.max or row.integer and v~=math.floor(v) then return false,'npc_parameter_range' end
+  
+ end
+ if row.key=="take_items" or row.key=="select_weapon" then v=tonumber(v)==1 end
+ values[row.key]=v
+ return O.apply(obj,values,not O.offline(obj))
+end
+class "EDTPropertyEditor" (CUIScriptWnd)
+function EDTPropertyEditor:__init(kind,obj) super()
+ self.kind=kind;self.level_name=level.name();self.npc_id=obj and obj:id();self.identity=obj and obj:name()
+ self:SetWndRect(Frect():set(0,0,1024,768));self:AllowMovement(false)
+ self.xml=CScriptXmlInit();self.xml:ParseFile('ui_edt_properties.xml');local x=self.xml
+ self.panel=x:InitStatic('panel',self);x:InitStatic('panel:frame',self.panel)
+ self.title=x:InitTextWnd('panel:title',self.panel);self.info=x:InitTextWnd('panel:info',self.panel)
+ self.status=x:InitTextWnd('panel:status',self.panel);self.scroll=x:InitScrollView('panel:scroll',self.panel)
+ self.selector=x:InitComboBox('panel:selector',self.panel);self.category=x:InitComboBox('panel:category',self.panel)
+ self:Register(self.selector,'selector');self:AddCallback('selector',ui_events.LIST_ITEM_SELECT,self.OnSelect,self)
+ self:Register(self.category,'category');self:AddCallback('category',ui_events.LIST_ITEM_SELECT,self.OnCategory,self)
+ self.search=x:InitEditBox('panel:search',self.panel)
+ self.search_label=x:InitTextWnd('panel:search_label',self.panel)
+ self.search_label:SetText(C.tr('edt_full_search_fields','Find parameter:'))
+ self:Register(self.search,'search_fields');self:AddCallback('search_fields',ui_events.EDIT_TEXT_COMMIT,self.OnCategory,self)
+ self.drafts={}
+ self.buttons={}
+ for _,name in ipairs({'refresh','save','load','restore','preview','export','close'}) do
+  local b=x:Init3tButton('panel:'..name,self.panel);self.buttons[name]=b
+  self:Register(b,name);self:AddCallback(name,ui_events.BUTTON_CLICKED,function() self:Action(name) end,self)
+ end
+ self:Setup(obj)
+end
+function EDTPropertyEditor:Subject()
+ local obj=O.subject(self.npc_id);if not matches(self.kind,obj) or obj:name()~=self.identity then return nil end;return obj
+end
+function EDTPropertyEditor:Setup(obj)
+ self.loading=true;self.selector:ClearList();self.ids={}
+ if self.kind~='lighting' then
+  self.title:SetText(C.tr(self.kind=='mutant' and 'edt_full_mutant' or 'edt_full_npc','Entity editor / RC19'))
+  for _,id in ipairs(C.roster(true)) do local candidate=O.subject(id)
+   if matches(self.kind,candidate) then self.ids[#self.ids+1]=id;self.selector:AddItem(C.name(candidate)..' # '..id,#self.ids-1) end
+  end
+  local selected=0;for i,id in ipairs(self.ids) do if id==obj:id() then selected=i-1 end end
+  self.selector:SetCurrentIdx(selected)
+  self.category_keys=groups
+ else
+  self.title:SetText(C.tr('edt_full_light','Lighting editor / RC15'))
+  self.presets=W.presets();local selected=0
+  for i,p in ipairs(self.presets) do self.selector:AddItem(p.label,i-1);if p.name==level.get_weather() then selected=i-1 end end
+  self.selector:SetCurrentIdx(selected)
+  self.category_keys={'all','light','tone','materials','water','geometry'}
+ end
+ self.category:ClearList()
+ for i,key in ipairs(self.category_keys) do self.category:AddItem(C.tr('edt_group_'..key,key),i-1) end
+ self.category:SetCurrentIdx(0)
+ local npc=self.kind~='lighting'
+ local names={refresh='refresh',save=npc and 'appearance' or 'save_profile',load=npc and 'voice' or 'load_profile',restore=npc and 'heal' or 'restore',preview=npc and 'close' or 'preview',export='export',close='close'}
+ for name,key in pairs(names) do self.buttons[name]:TextControl():SetText(C.tr('edt_full_'..key,key)) end
+ if not npc then self.buttons.preview:TextControl():SetText(C.tr('edt_full_preview','Preview / Tab'));self.buttons.close:TextControl():SetText(C.tr('edt_full_close','Close')) end
+ if self.kind=='mutant' then
+  self.buttons.save:TextControl():SetText(C.tr('edt_mutant_snapshot_save','Remember values'))
+  self.buttons.load:TextControl():SetText(C.tr('edt_mutant_snapshot_load','Restore snapshot'))
+ end
+ self.buttons.export:Show(not npc);self.loading=false;self:Build(obj)
+end
+function EDTPropertyEditor:Remember()
+ local identity=self.kind~='lighting' and self.identity or 'lighting'
+ self.drafts[identity]=self.drafts[identity] or {}
+ for _,f in ipairs(self.fields or {}) do
+  self.drafts[identity][f.row.key]=f.row.options and f.row.options[f.field:GetCurrentIdx()+1] or f.field:GetText()
+ end
+end
+function EDTPropertyEditor:Build(obj)
+ self:Remember()
+ self.scroll:Clear();self.fields={};self.all_rows=rows(self.kind,obj)
+ local category=self.category_keys[self.category:GetCurrentIdx()+1] or 'all'
+ for _,r in ipairs(self.all_rows) do
+  local query=fold(self.search:GetText())
+  local label_text=C.tr(self.kind=='lighting' and ('edt_light_'..r.key) or ('edt_npc_param_'..r.key),r.key)
+  if (category=='all' or r.group==category) and (query=='' or fold(label_text..' '..r.key):find(query,1,true)) then
+   local index=#self.fields+1;local x=self.xml;local host=x:InitStatic('row',nil)
+   local label=x:InitTextWnd('row:label',host);local hint=x:InitTextWnd('row:hint',host)
+   label:SetText(label_text)
+   local range=r.options and C.tr('edt_full_role_help','Combat behavior') or r.string and C.tr('edt_npc_faction_help','NPC faction ID') or tostring(r.min)..' - '..tostring(r.max)
+   hint:SetText(C.tr('edt_group_'..r.group,r.group)..' | '..range)
+   local field
+   if r.options then
+    field=x:InitComboBox('row:options',host)
+    local current=self.drafts[self.kind~='lighting' and self.identity or 'lighting'][r.key];if current==nil then current=value(self.kind,obj,r) end
+    for i,role in ipairs(r.options) do field:AddItem(type(role)=='number' and C.tr(role==1 and 'edt_full_yes' or 'edt_full_no',tostring(role)) or C.tr('edt_role_'..role,role),i-1);if role==current then field:SetCurrentIdx(i-1) end end
+   else
+    field=x:InitEditBox('row:value',host)
+    local ok,v=pcall(value,self.kind,obj,r);local draft=self.drafts[self.kind~='lighting' and self.identity or 'lighting'][r.key];field:SetText(draft~=nil and tostring(draft) or ok and tostring(v) or '')
+   end
+   local binding
+   if not r.options and not r.string and edt_ui_controls then
+    binding=edt_ui_controls.api.bind(x,'row:slider',host,field,r)
+   end
+   local b=x:Init3tButton('row:apply',host);b:TextControl():SetText(C.tr('edt_world_apply','Apply'))
+   local f={row=r,field=field,binding=binding};self.fields[index]=f
+   self:Register(b,'apply_'..index);self:AddCallback('apply_'..index,ui_events.BUTTON_CLICKED,function() self:ApplyRow(f) end,self)
+   self.scroll:AddWindow(host,true)
+  end
+ end
+ local count=#self.all_rows
+ self.info:SetText(self.kind~='lighting' and (C.name(obj)..' # '..obj:id()..' | '..C.tr(O.offline(obj) and 'edt_world_npc_queued' or 'edt_full_online','Online')..' | '..count..' '..C.tr('edt_full_fields','fields')..'\\n'..C.tr('edt_full_row_help','Edit a row, then press its Apply button.')) or C.tr('edt_full_light_help','All 30 stock settings. Apply each row; Tab previews; Restore cancels edits.'))
+ self.scroll:SetScrollPos(0)
+end
+function EDTPropertyEditor:ApplyRow(f)
+ local obj=self.kind~='lighting' and self:Subject() or nil
+ if self.kind~='lighting' and not obj then self:Close();return end
+ local v=f.row.options and f.row.options[f.field:GetCurrentIdx()+1] or f.field:GetText()
+ local protected,ok,err=pcall(apply,self.kind,obj,f.row,v)
+ if not protected then err=ok;ok=false end
+ self.status:SetText(ok and C.tr(self.kind~='lighting' and O.offline(obj) and 'edt_world_npc_queued' or 'edt_world_applied','Applied') or C.tr('edt_world_invalid','Cannot apply: ')..C.tr('edt_world_err_'..tostring(err),tostring(err)))
+ if ok and not f.row.options then local success,current=pcall(value,self.kind,obj,f.row);if success then f.field:SetText(tostring(current)) end end
+end
+function EDTPropertyEditor:OnCategory()
+ if self.loading then return end
+ local obj=self.kind~='lighting' and self:Subject() or nil
+ if self.kind~='lighting' and not obj then self:Close();return end
+ self:Build(obj)
+end
+function EDTPropertyEditor:OnSelect()
+ if self.loading then return end
+ if self.kind~='lighting' then
+  local obj=O.subject(self.ids[self.selector:GetCurrentIdx()+1]);if not matches(self.kind,obj) then return end
+  self:Remember();self.fields={};self.npc_id=obj:id();self.identity=obj:name();self:Build(obj)
+ else
+  local p=self.presets[self.selector:GetCurrentIdx()+1]
+  if p and not (level.is_wfx_playing and level.is_wfx_playing()) then level.set_weather(p.name,true) end
+ end
+end
+function EDTPropertyEditor:Action(name)
+ local obj=self.kind~='lighting' and self:Subject() or nil
+ if name=='close' or self.kind~='lighting' and name=='preview' then self:Close();return end
+ if self.kind~='lighting' and not obj then self:Close();return end
+ if name=='export' and self.kind=='lighting' then
+  local ok,err=pcall(function()
+   local path=getFS():update_path('$app_data_root$','edt_lighting_RC15.ltx')
+   local f=assert(io.open(path,'wb'))
+   local lines={'[lighting]'};for _,r in ipairs(W.lighting_rows()) do lines[#lines+1]=r.name..' = '..tostring(W.lighting_value(r)) end
+   local written,reason=f:write(table.concat(lines,'\n')..'\n');f:close();assert(written,reason)
+  end)
+  self.status:SetText(ok and C.tr('edt_full_exported','Exported: appdata/edt_lighting_RC15.ltx') or tostring(err))
+ elseif name=='refresh' then self.fields={};self.drafts[self.kind~='lighting' and self.identity or 'lighting']={};self:Build(obj)
+ elseif name=='preview' then self.preview=not self.preview;self.panel:Show(not self.preview);self:AllowCursor(not self.preview)
+ elseif self.kind~='lighting' then
+  if name=='restore' then for _,r in ipairs(O.extra_rows(obj)) do if r.key=='health' then O.apply_extra(obj,r,1);break end end;self.fields={};self.drafts[self.identity].health=nil;self:Build(obj)
+  elseif self.kind=='mutant' then
+   local ok,err=O.mutant_snapshot(obj,name=='load');self.status:SetText(ok and C.tr(name=='load' and 'edt_profile_loaded' or 'edt_profile_saved','Done') or C.tr('edt_world_err_'..tostring(err),tostring(err)))
+   if ok and name=='load' then self.fields={};self.drafts[self.identity]={};self:Build(obj) end
+  elseif O.offline(obj) or not IsStalker(obj) then self.status:SetText(C.tr('edt_npc_online_required','Online human required'))
+  elseif edt_npc_extended.select_for_editor(obj) then self:Close();if name=='load' then edt_voice_manager.open() else edt_npc_visual_picker.open() end end
+ elseif name=='restore' then W.lighting_reset();self.fields={};self.drafts.lighting={};self:Build()
+ elseif name=='save' then W.save_profile('lighting');self.status:SetText(C.tr('edt_profile_saved','Saved'))
+ elseif name=='load' then local ok,err=W.load_profile('lighting');if ok then self.fields={};self.drafts.lighting={};self:Build() end;self.status:SetText(ok and C.tr('edt_profile_loaded','Loaded') or C.tr('edt_world_err_'..tostring(err),tostring(err))) end
+end
+function EDTPropertyEditor:Close()
+ self:HideDialog();self:Show(false);if Unregister_UI then Unregister_UI('EDTProperties') end;active=nil;GUI=nil
+end
+function EDTPropertyEditor:Update()
+ CUIScriptWnd.Update(self)
+ for _,f in ipairs(self.fields or {}) do if f.binding then f.binding:update() end end
+ if self.level_name~=level.name() or not db.actor or not db.actor:alive() or self.kind~='lighting' and not self:Subject() then self:Close() end
+end
+function EDTPropertyEditor:OnKeyboard(key,event)
+ if event==ui_events.WINDOW_KEY_PRESSED then
+  if key==DIK_keys.DIK_ESCAPE then self:Close();return true end
+  if key==DIK_keys.DIK_TAB and self.kind=='lighting' then self:Action('preview');return true end
+ end
+ return CUIScriptWnd.OnKeyboard(self,key,event)
+end
+function open(kind,obj)
+ if hide_hud_inventory then hide_hud_inventory() end
+ if active then active:Close() end
+ if kind~='lighting' then
+  obj=obj or C.npc_target()
+  if not matches(kind,obj) then for _,id in ipairs(C.roster(true)) do local candidate=O.subject(id);if matches(kind,candidate) then obj=candidate;break end end end
+  if not matches(kind,obj) then C.say(C.tr('edt_world_npc_none','No editable NPC'));return false end
+ end
+ active=EDTPropertyEditor(kind,obj);GUI=active;active:ShowDialog(true)
+ if Register_UI then Register_UI('EDTProperties','edt_world_editors','GUI') end
+ printf('[EDT][EDITOR] RC19 visible property sheet: '..kind)
+ return true
+end
+function on_game_start()
+ RegisterScriptCallback('on_before_load_input',function() if active then active:Close() end end)
+ RegisterScriptCallback('on_before_level_changing',function() if active then active:Close() end end)
+end

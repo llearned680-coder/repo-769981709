@@ -1,0 +1,514 @@
+--[[
+	ZL Corpse Loot - графическое ядро (immediate-mode поверх пулов CUIStatic / CUITextWnd)
+	Всё рисуется в ПИКСЕЛЯХ экрана; в виртуальные координаты 1024x768 пересчитывает place().
+	Слои создаются по порядку => слой 3 всегда выше слоя 2, слой 2 выше слоя 1.
+	Внутри слоя порядок: panel < текстуры < иконки < текст.
+]]
+
+local L = zl_corpse_loot
+
+G = {
+	W = 1920, H = 1080, sx = 1.875, sy = 1.40625, k = 1,
+	layer = 1, now = 0, dt = 0.016, cx = 0, cy = 0,
+	LH = { xs = 16, s = 20, m = 24, l = 32, xl = 44, xxl = 66 },
+	hits = {}, hv = {}, modal = false,
+}
+
+local P = {}          -- P[layer][kind] = { n, prev, [i] = { w, vis } }
+local MEASURE = {}
+local WIDTH = {}
+local DESC_M          -- [ZLP9] окно для измерения высоты описаний
+local HCACHE = {}
+
+-- ZLPATCH:layers4  (v3) 4 слоя: 1 - фон/рамки/фото, 2 - эффекты и текст поверх фото, 3 - окно категории, 4 - тосты/вспышки
+local SPEC = {
+	[1] = { bg = 6, panel = 1100, vig = 4, grain = 4, hatch = 60, beam = 40, ring = 40, disc = 160, body = 8, portrait = 8, photo = 48, icon = 12,
+		t_xs = 150, t_s = 260, t_m = 140, t_l = 60, t_xl = 30, t_xxl = 14, desc = 36 },
+	[2] = { panel = 560, vig = 14, grain = 14, hatch = 6, beam = 28, ring = 6, disc = 140, photo = 14,
+		t_xs = 80, t_s = 60, t_m = 20, t_l = 40, t_xl = 30, t_xxl = 2, desc = 14 },
+	[3] = { panel = 1600, vig = 6, grain = 4, hatch = 24, beam = 8, ring = 4, disc = 12, icon = 96, photo = 4,
+		t_xs = 170, t_s = 200, t_m = 110, t_l = 90, t_xl = 14, t_xxl = 2, desc = 44 },
+	[4] = { panel = 1100, icon = 64, t_xs = 220, t_s = 170, t_m = 90, t_l = 24, t_xl = 8, t_xxl = 2, desc = 16 },  -- [ZLP7] слой 4 - ещё и контекстное меню ПКМ
+}
+-- ZLFIX:core_order
+local ORDER = { "bg", "panel", "vig", "grain", "hatch", "beam", "ring", "disc", "body", "portrait", "photo", "icon",
+	"t_xs", "t_s", "t_m", "t_l", "t_xl", "t_xxl", "desc" }
+
+-- ZLPATCH:fonts  (v3) GetFontSmall давал нечитаемые «пылинки» вместо цифр - берём Letterica 16/18
+local FONTS = {
+	xs = { "GetFontLetterica16Russian", "GetFontSmall" },
+	s = { "GetFontLetterica18Russian", "GetFontLetterica16Russian" },
+	m = { "GetFontLetterica18Russian", "GetFontLetterica16Russian" },
+	l = { "GetFontLetterica25", "GetFontLetterica18Russian" },
+	xl = { "GetFontGraffiti32Russian", "GetFontLetterica25" },
+	xxl = { "GetFontGraffiti50Russian", "GetFontGraffiti32Russian", "GetFontLetterica25" },
+	desc = { "GetFontLetterica16Russian", "GetFontSmall" },
+}
+
+local function set_font(w, size)
+	local list = FONTS[size]
+	if not list then return end
+	for _, name in ipairs(list) do
+		local f = rawget(_G, name)
+		if f then
+			local ok, font = pcall(f)
+			if ok and font and pcall(w.SetFont, w, font) then return end
+		end
+	end
+end
+
+local function is_text(kind) return kind:sub(1, 2) == "t_" or kind == "desc" end
+
+function init(wnd, xml)
+	P = {}
+	for layer = 1, 4 do
+		P[layer] = {}
+		for _, kind in ipairs(ORDER) do
+			local n = SPEC[layer][kind]
+			if n then
+				local pool = { n = 0, prev = 0 }
+				for i = 1, n do
+					local w
+					if is_text(kind) then
+						w = xml:InitTextWnd(kind, wnd)
+						set_font(w, kind == "desc" and "desc" or kind:sub(3))
+					else
+						w = xml:InitStatic(kind, wnd)
+					end
+					w:Show(false)
+					pool[i] = { w = w, vis = false }
+				end
+				P[layer][kind] = pool
+			end
+		end
+	end
+	do
+		local dm = xml:InitTextWnd("desc", wnd)
+		set_font(dm, "desc")
+		dm:Show(false)
+		DESC_M = dm
+	end
+	MEASURE = {}
+	for _, size in ipairs({ "xs", "s", "m", "l", "xl", "xxl" }) do
+		local m = xml:InitTextWnd("t_" .. size, wnd)
+		set_font(m, size)
+		m:Show(false)
+		MEASURE[size] = m
+	end
+end
+
+local function measure_fonts()
+	for size, m in pairs(MEASURE) do
+		local ok, h = pcall(function()
+			m:SetWndSize(vector2():set(900, 20))
+			m:SetText("Ag")
+			m:AdjustHeightToText()
+			return m:GetHeight()
+		end)
+		if ok and h and h > 0 then G.LH[size] = h * G.sy end
+	end
+	WIDTH = {}
+	HCACHE = {}
+end
+
+function begin_frame()
+	local d = device()
+	local W, H = d.width, d.height
+	if W ~= G.W or H ~= G.H or not G.measured then
+		G.W, G.H = W, H
+		G.sx, G.sy = W / 1024, H / 768
+		G.k = H / 1080
+		measure_fonts()
+		G.measured = true
+	end
+	local c = GetCursorPosition()
+	G.cx, G.cy = c.x * G.sx, c.y * G.sy
+	local t = time_global() / 1000
+	G.dt = math.min(0.1, math.max(0.001, t - (G.now > 0 and G.now or t - 0.016)))
+	G.now = t
+	G.hits = {}
+	G.layer = 1
+	for layer = 1, 4 do
+		for _, pool in pairs(P[layer]) do pool.n = 0 end
+	end
+end
+
+function end_frame()
+	for layer = 1, 4 do
+		for _, pool in pairs(P[layer]) do
+			for i = pool.n + 1, pool.prev do
+				local e = pool[i]
+				if e and e.vis then e.w:Show(false); e.vis = false end
+			end
+			pool.prev = pool.n
+		end
+	end
+end
+
+function hide_all()
+	for layer = 1, 4 do
+		for _, pool in pairs(P[layer]) do
+			for i = 1, #pool do
+				local e = pool[i]
+				if e.vis then e.w:Show(false); e.vis = false end
+			end
+			pool.n, pool.prev = 0, 0
+		end
+	end
+end
+
+function set_layer(l) G.layer = l end
+
+local miss_logged = {}
+local function take(kind)
+	local pool = P[G.layer] and P[G.layer][kind]
+	if not pool then return end
+	if pool.n >= #pool then
+		local key = G.layer .. kind
+		if not miss_logged[key] then
+			miss_logged[key] = true
+			printf("[zl_corpse_loot_gfx] pool overflow: layer %s kind %s", G.layer, kind)
+		end
+		return
+	end
+	pool.n = pool.n + 1
+	local e = pool[pool.n]
+	if not e.vis then e.w:Show(true); e.vis = true end
+	return e
+end
+
+local function snap(v) return math.floor(v + 0.5) end
+
+local function place(e, x, y, w, h)
+	local x1, y1 = snap(x), snap(y)
+	local x2, y2 = snap(x + w), snap(y + h)
+	if x2 <= x1 then x2 = x1 + 1 end
+	if y2 <= y1 then y2 = y1 + 1 end
+	local key = x1 .. ":" .. y1 .. ":" .. x2 .. ":" .. y2
+	if e.pos ~= key then
+		e.pos = key
+		e.w:SetWndPos(vector2():set(x1 / G.sx, y1 / G.sy))
+		e.w:SetWndSize(vector2():set((x2 - x1) / G.sx, (y2 - y1) / G.sy))
+	end
+end
+
+local function argb(c, a)
+	a = a or 255
+	if a < 0 then a = 0 elseif a > 255 then a = 255 end
+	return GetARGB(math.floor(a + 0.5), c[1], c[2], c[3])
+end
+
+local function tint(e, c, a)
+	local key = c[1] .. ":" .. c[2] .. ":" .. c[3] .. ":" .. math.floor((a or 255) + 0.5)
+	if e.col ~= key then
+		e.col = key
+		e.w:SetTextureColor(argb(c, a))
+	end
+end
+
+-- ---------- примитивы ----------
+function rect(x, y, w, h, c, a)
+	if a and a <= 0 then return end
+	local e = take("panel")
+	if not e then return end
+	place(e, x, y, w, h)
+	tint(e, c, a)
+	return e
+end
+
+function frame(x, y, w, h, c, a, t)
+	t = t or math.max(1, G.k * 2)
+	rect(x, y, w, t, c, a)
+	rect(x, y + h - t, w, t, c, a)
+	rect(x, y, t, h, c, a)
+	rect(x + w - t, y, t, h, c, a)
+end
+
+-- текстура из атласа: kind = vig|grain|hatch|beam|ring|disc|body ; r = { x1, y1, x2, y2 } (опционально, в пикселях файла)
+function tex(kind, x, y, w, h, c, a, r)
+	if a and a <= 0 then return end
+	local e = take(kind)
+	if not e then return end
+	place(e, x, y, w, h)
+	tint(e, c, a)
+	if r then
+		local key = r[1] .. ":" .. r[2] .. ":" .. r[3] .. ":" .. r[4]
+		if e.rect ~= key then
+			e.rect = key
+			e.w:SetTextureRect(Frect():set(r[1], r[2], r[3], r[4]))
+		end
+	end
+	return e
+end
+
+function icon(sec, x, y, w, h, a, c)
+	if a and a <= 0 then return end
+	local r = sec and L.icon_rect(sec)
+	if not r then return end
+	local e = take("icon")
+	if not e then return end
+	local k = math.min(w / r.w, h / r.h)
+	local dw, dh = r.w * k, r.h * k
+	place(e, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh)
+	local key = sec .. ":" .. r.tex .. ":" .. r.x .. ":" .. r.y
+	if e.icon_key ~= key then
+		e.icon_key = key
+		e.w:InitTexture(r.tex)
+		e.w:SetTextureRect(Frect():set(r.x, r.y, r.x + r.w, r.y + r.h))
+		e.w:SetStretchTexture(true)
+	end
+	tint(e, c or { 255, 255, 255 }, a)
+end
+
+-- [ZLP14] Белые пиктограммы (стиль EFT / S.T.A.L.K.E.R. 2) из атласа textures\ui\ui_zl_icons.dds
+-- Атлас 512x256, ячейка 64x64, 8 колонок. Порядок id = порядок в таблице GLYPHS (см. генератор атласа).
+local GLYPH_TEX = "ui\\ui_zl_icons"
+local GLYPH_CELL = 64
+local GLYPH_COLS = 8
+local GLYPHS = { "dmg", "acc", "hnd", "rpm", "mag", "spd", "wgt", "car", "art", "arm", "wound", "strike", "explosion", "burn", "shock", "chemical", "radiation", "telepatic", "default", "check", "rifle", "compare" }
+local GLYPH_IDX = {}
+for i, id in ipairs(GLYPHS) do GLYPH_IDX[id] = i - 1 end
+
+function glyph(id, x, y, s, a, c)
+	if a and a <= 0 then return end
+	local idx = GLYPH_IDX[id]
+	if not idx then return end
+	local e = take("icon")
+	if not e then return end
+	place(e, x, y, s, s)
+	local key = "glyph:" .. idx
+	if e.icon_key ~= key then
+		e.icon_key = key
+		local col, row = idx % GLYPH_COLS, math.floor(idx / GLYPH_COLS)
+		e.w:InitTexture(GLYPH_TEX)
+		e.w:SetTextureRect(Frect():set(col * GLYPH_CELL, row * GLYPH_CELL, (col + 1) * GLYPH_CELL, (row + 1) * GLYPH_CELL))
+		e.w:SetStretchTexture(true)
+	end
+	tint(e, c or { 255, 255, 255 }, a)
+end
+
+-- ZLPATCH:photo  (v3) Фото карточки с обрезкой текстуры (r = { x1, y1, x2, y2 } в пикселях файла) - «дрейф камеры»
+function photo(tex_name, x, y, w, h, a, c, r)
+	if not tex_name then return end
+	local e = take("photo")
+	if not e then return end
+	place(e, x, y, w, h)
+	if e.icon_key ~= tex_name then
+		e.icon_key = tex_name
+		e.rect = nil
+		e.w:InitTexture(tex_name)
+		e.w:SetStretchTexture(true)
+	end
+	if r then
+		local key = math.floor(r[1]) .. ":" .. math.floor(r[2]) .. ":" .. math.floor(r[3]) .. ":" .. math.floor(r[4])
+		if e.rect ~= key then
+			e.rect = key
+			e.w:SetTextureRect(Frect():set(r[1], r[2], r[3], r[4]))
+		end
+	end
+	tint(e, c or { 255, 255, 255 }, a)
+	return e
+end
+
+-- ZLFIX:core_bg  подложка во весь экран (отдельный пул "bg" - всегда под рамками слоя 1)
+function backdrop(tex_name, x, y, w, h, a, c, r)
+	if not tex_name then return end
+	local e = take("bg")
+	if not e then return end
+	place(e, x, y, w, h)
+	if e.icon_key ~= tex_name then
+		e.icon_key = tex_name
+		e.rect = nil
+		e.w:InitTexture(tex_name)
+		e.w:SetStretchTexture(true)
+	end
+	if r then
+		local key = math.floor(r[1]) .. ":" .. math.floor(r[2]) .. ":" .. math.floor(r[3]) .. ":" .. math.floor(r[4])
+		if e.rect ~= key then
+			e.rect = key
+			e.w:SetTextureRect(Frect():set(r[1], r[2], r[3], r[4]))
+		end
+	end
+	tint(e, c or { 255, 255, 255 }, a)
+	return e
+end
+
+function portrait(tex_name, x, y, w, h, a, c, shader)
+
+	if not tex_name then return end
+	local e = take("portrait")
+	if not e then return end
+	place(e, x, y, w, h)
+	local key = tex_name .. "|" .. tostring(shader)
+	if e.icon_key ~= key then
+		e.icon_key = key
+		-- [ZLP3] если задан шейдер градаций серого (L.CFG.portrait_shader) - портрет ЧБ «по-настоящему»
+		local done = false
+		if shader and e.w.InitTextureEx then done = pcall(e.w.InitTextureEx, e.w, tex_name, shader) end
+		if not done then e.w:InitTexture(tex_name) end
+		e.w:SetStretchTexture(true)
+	end
+	tint(e, c or { 255, 255, 255 }, a)
+end
+
+-- Однострочный текст. align: 0 слева, 1 справа, 2 по центру
+function text(size, s, x, y, w, c, a, align)
+	if a and a <= 0 then return end
+	local e = take("t_" .. size)
+	if not e then return end
+	place(e, x, y, w, G.LH[size] * 1.5)
+	if e.txt ~= s then e.txt = s; e.w:SetText(s) end
+	local al = align or 0
+	if e.al ~= al then e.al = al; e.w:SetTextAlignment(al) end
+	local key = c[1] .. ":" .. c[2] .. ":" .. c[3] .. ":" .. math.floor((a or 255) + 0.5)
+	if e.tcol ~= key then e.tcol = key; e.w:SetTextColor(argb(c, a)) end
+	return e
+end
+
+-- Многострочный текст с переносом (complex mode)
+function wrap(s, x, y, w, h, c, a)
+	if a and a <= 0 then return end
+	local e = take("desc")
+	if not e then return end
+	place(e, x, y, w, h)
+	if e.txt ~= s then e.txt = s; e.w:SetText(s) end
+	local key = c[1] .. ":" .. c[2] .. ":" .. c[3] .. ":" .. math.floor((a or 255) + 0.5)
+	if e.tcol ~= key then e.tcol = key; e.w:SetTextColor(argb(c, a)) end
+	return e
+end
+
+function text_w(size, s)
+	local key = size .. "|" .. s
+	local v = WIDTH[key]
+	if v then return v end
+	v = #s * G.LH[size] * 0.5
+	local m = MEASURE[size]
+	if m then
+		local ok, res = pcall(function()
+			m:SetWndSize(vector2():set(1000, 20))
+			m:SetText(s)
+			m:AdjustWidthToText()
+			return m:GetWidth()
+		end)
+		if ok and res and res > 0 then v = res * G.sx end
+	end
+	WIDTH[key] = v
+	return v
+end
+
+-- Обрезка строки под ширину (в пикселях) с многоточием
+function fit(size, s, w)
+	if text_w(size, s) <= w then return s end
+	local n = #s
+	while n > 1 and text_w(size, s:sub(1, n) .. "...") > w do n = n - 1 end
+	return s:sub(1, n) .. "..."
+end
+
+-- ZLPATCH:straight  (v2: ровные линии, без «рваных» надкусов)
+-- Сигнатура сохранена для совместимости со всеми вызовами g.torn(...)
+function torn(x, y, w, h, seed, c, a, bg, step)
+	rect(x, y, w, h, c, a)
+end
+
+-- ---------- ввод ----------
+function hit(x, y, w, h, key, fn, rfn)
+	G.hits[#G.hits + 1] = { x = x, y = y, w = w, h = h, key = key, fn = fn, rfn = rfn }
+end
+
+function inside(x, y, w, h)
+	return G.cx >= x and G.cx <= x + w and G.cy >= y and G.cy <= y + h
+end
+
+-- Зарегистрировать область, вернуть плавное значение наведения 0..1
+function hover(x, y, w, h, key, fn, rfn)
+	local over = (not G.modal) and inside(x, y, w, h)
+	if (fn or rfn) and not G.modal then hit(x, y, w, h, key, fn, rfn) end
+	local cur = G.hv[key] or 0
+	local target = over and 1 or 0
+	cur = cur + (target - cur) * math.min(1, G.dt * 14)
+	if math.abs(target - cur) < 0.01 then cur = target end
+	G.hv[key] = cur
+	return cur, over
+end
+
+function click()
+	for i = #G.hits, 1, -1 do
+		local h = G.hits[i]
+		if h.fn and inside(h.x, h.y, h.w, h.h) then
+			h.fn()
+			return true
+		end
+	end
+	return false
+end
+
+-- [ZLP6] ключ верхней кликабельной области под курсором (nil - ничего)
+function top_hit_key()
+	for i = #G.hits, 1, -1 do
+		local h = G.hits[i]
+		if (h.fn or h.rfn) and inside(h.x, h.y, h.w, h.h) then return h.key end
+	end
+	return nil
+end
+
+-- [ZLP7] ПКМ: обработчик rfn самой верхней области под курсором (область без rfn поглощает клик)
+function rclick()
+	for i = #G.hits, 1, -1 do
+		local h = G.hits[i]
+		if inside(h.x, h.y, h.w, h.h) then
+			if h.rfn then h.rfn(); return true end
+			if h.blocks_r then return true end
+		end
+	end
+	return false
+end
+
+-- ---------- математика анимаций ----------
+function clamp(v, a, b) if v < a then return a elseif v > b then return b end return v end
+function ease_out(t) t = clamp(t, 0, 1); local u = 1 - t; return 1 - u * u * u end
+function ease_in_out(t) t = clamp(t, 0, 1); return t < 0.5 and 4 * t * t * t or 1 - ((-2 * t + 2) ^ 3) / 2 end
+function lerp(a, b, t) return a + (b - a) * t end
+function mix(c1, c2, t) return { lerp(c1[1], c2[1], t), lerp(c1[2], c2[2], t), lerp(c1[3], c2[3], t) } end
+
+-- [ZLP9] Измерение высоты многострочного текста реальным окном движка + обрезка под заданную высоту (как «Подробнее» в Field Store)
+function wrap_h(s, w)
+	s = s or ""
+	local key = math.floor(w) .. "|" .. s
+	local v = HCACHE[key]
+	if v then return v end
+	local lines = math.max(1, math.ceil(#s * G.LH.s * 0.5 / math.max(40, w)))
+	v = lines * G.LH.s
+	if DESC_M then
+		local ok, h = pcall(function()
+			DESC_M:SetWndSize(vector2():set(w / G.sx, 20))
+			DESC_M:SetText(s)
+			DESC_M:AdjustHeightToText()
+			return DESC_M:GetHeight()
+		end)
+		if ok and h and h > 0 then v = h * G.sy end
+	end
+	HCACHE[key] = v
+	return v
+end
+
+-- [ZLP11] обрезка не должна попадать внутрь цветового тега %c[...]
+local function safe_cut(s, n)
+	local c = s:sub(1, n)
+	local o = c:find("%%c%[[^%]]*$")
+	if o then c = c:sub(1, o - 1) end
+	return c
+end
+
+function wrap_fit(s, w, h)
+	s = s or ""
+	if s == "" or wrap_h(s, w) <= h then return s, false end
+	local tagged = s:find("%c[", 1, true) ~= nil
+	local tail = tagged and "%c[default]..." or "..."
+	local lo, hi = 1, #s
+	while lo < hi do
+		local mid = math.floor((lo + hi + 1) / 2)
+		local c = safe_cut(s, mid):gsub("%s+%S*$", "") .. tail
+		if wrap_h(c, w) <= h then lo = mid else hi = mid - 1 end
+	end
+	return safe_cut(s, lo):gsub("%s+%S*$", "") .. tail, true
+end
