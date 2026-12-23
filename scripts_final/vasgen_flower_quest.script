@@ -1,0 +1,1322 @@
+-- ======================================================================
+-- VAsgen's Cozy Spots Red Flowers: квесты на «Странный цветок»
+--
+-- Заказчиков девять: Сидорович (задание из «Найдётся работа?»), Сахаров,
+-- Озёрский, Душман, Воронин, Лукаш, Султан, Борода, Бармен (свои пункты в
+-- диалоге, DXML --
+-- modxml_vasgen_flower). Цветок один на весь мир, поэтому:
+--  * взять можно все задания сразу, отдать цветок -- только одному. Кому
+--    отдал, у того задание идёт дальше, у остальных проваливается;
+--  * отданный заказчику цветок уходит навсегда -- в поле он больше не растёт
+--    (флаг vasgen_flower_gone). Растёт снова, только если отданный засаде
+--    цветок пропал вместе с бойцом;
+--  * отказ от задания -- в ветке «Насчёт того цветка...»; его можно взять
+--    снова.
+--
+-- Засады. Кто сидит в засаде, решает ПЕРВОЕ из взятых и ещё не сданных
+-- заданий (и группировка игрока):
+--     Сидорович -- бродяги, только две точки на Кордоне;
+--     Сахаров, Озёрский -- наёмники (игроку-наёмнику -- бандиты Султана);
+--     Душман -- бандиты Султана;  Султан -- наёмники;
+--     Борода -- бандиты Султана;  Бармен -- бродяги (на всех четырёх точках);
+--     Воронин -- Свобода;  Лукаш -- Долг.
+-- Точек четыре: две на Кордоне, выход из трубы на Свалке, переход на
+-- Болотах. Засада появляется, только когда цветок у игрока и он подходит.
+-- Сидит скрытно, симуляции не видна и сама её не видит (on_enemy_eval), пока
+-- с ней не заговорят. Если группировка засады воюет с группировкой игрока
+-- (кроме одиночек -- с ними засада всегда сперва говорит), разговора нет:
+-- засада встаёт и сразу атакует. Исходы: отдать даром, продать с торгом,
+-- отказать -- бой. После сделки засада уходит в симуляцию по своим делам и
+-- какое-то время не трогает игрока, даже если её группировка ему враждебна
+-- (перемирие), -- пока игрок не отойдёт или не выстрелит в неё сам.
+--
+-- Диалог засады один на всех: тексты подставляет amb_text по группировке
+-- засады, заданию и группировке игрока.
+--
+-- Состояние: инфопоршни Сидоровича vasgen_flower_q_taken / _done; у прочих --
+-- save_var vfq_q_<k> (taken / wait / done / failed); засады -- vfq_<группа>_*.
+-- ======================================================================
+
+-- Лог выключен: printf в этом файле молчит, пока LOG = false. Аварийные строки
+-- (начинаются с «!» или содержат «!!!») проходят всегда.
+local LOG = false
+local _printf = printf
+local function printf(fmt, ...)
+    if LOG or (type(fmt) == "string" and (string.sub(fmt, 1, 1) == "!" or string.find(fmt, "!!!", 1, true))) then
+        _printf(fmt, ...)
+    end
+end
+
+local M = getfenv(1)       -- сюда кладём функции диалогов, собранные циклами
+
+local FLOWER    = "af_weird_flower"
+local DIALOG    = "vasgen_flower_amb"
+local LUBES     = { "gun_oil", "gun_oil_ru", "gun_oil_ru_d" }   -- «смазку предоставлю»
+local PUR1      = "vasgen_pur1"
+local STUDY_S   = 48 * 3600          -- учёные изучают цветок двое игровых суток
+local RECHARGE  = 30000              -- замена аккумулятора ПУР-1
+
+local SIDOR_TASK = "esc_m_trader_task_vasgen_flower"
+local I_TAKEN    = "vasgen_flower_q_taken"
+local I_DONE     = "vasgen_flower_q_done"
+local I_GONE     = "vasgen_flower_gone"
+
+-- ----------------------------------------------------------------------
+-- Заказчики. kind -- кто устраивает засаду; merc_kind -- засада для
+-- игрока-наёмника; fac -- группировка заказчика (для «свой»-реплик);
+-- sid -- story id или имя серверного объекта (метка задания).
+-- ----------------------------------------------------------------------
+local QUESTS = {
+    sidor = { task = SIDOR_TASK, kind = "loner", fac = "trader", sid = { "esc_m_trader" } },
+    sak   = { task = "vasgen_flower_q_sak",  kind = "merc", merc_kind = "bandit", fac = "ecolog", sci = true,
+              sid = { "yan_stalker_sakharov" } },
+    oz    = { task = "vasgen_flower_q_oz",   kind = "merc", merc_kind = "bandit", fac = "ecolog", sci = true,
+              sid = { "jup_b6_scientist_biochemist" } },
+    dush  = { task = "vasgen_flower_q_dush", kind = "bandit", fac = "killer",
+              sid = { "cit_killers_merc_trader_stalker" } },
+    vor   = { task = "vasgen_flower_q_vor",  kind = "freedom", fac = "dolg", sid = { "bar_dolg_leader" } },
+    luk   = { task = "vasgen_flower_q_luk",  kind = "dolg", fac = "freedom",
+              sid = { "mil_smart_terrain_7_7_freedom_leader_stalker", "mil_freedom_leader" } },
+    sul   = { task = "vasgen_flower_q_sul",  kind = "msult", fac = "bandit", sid = { "zat_b7_bandit_boss_sultan" } },
+    boroda = { task = "vasgen_flower_q_boroda", kind = "bandit", fac = "stalker", sid = { "zat_a2_stalker_barmen" } },
+    barman = { task = "vasgen_flower_q_barman", kind = "lbar",   fac = "stalker",
+               sid = { "bar_visitors_barman_stalker_trader" } },
+}
+local KEYS = { "sidor", "sak", "oz", "dush", "vor", "luk", "sul", "boroda", "barman" }
+local GIVERS = { "sak", "oz", "dush", "vor", "luk", "sul", "boroda", "barman" }
+local TASK2KEY = {}
+for k, q in pairs(QUESTS) do TASK2KEY[q.task] = k end
+
+-- ----------------------------------------------------------------------
+-- Засады. prefix -- начало id текстов (st_vfq_<prefix>_<фраза>); base --
+-- у кого брать недостающие строки; pay -- сделка и сделка после торга.
+-- ----------------------------------------------------------------------
+local KINDS = {
+    loner   = { fac = "stalker", squad = "vasgen_flower_amb_squad",         npc = "vasgen_flower_amb_npc",
+                prefix = "amb",     pay = { 5000, 10000 }, lube = true },
+    -- бродяги Бармена: тексты бродяг (свои строки -- с суффиксом _barman), но
+    -- стоят на всех четырёх точках: к Бару идут через Свалку или Болота
+    lbar    = { fac = "stalker", squad = "vasgen_flower_amb_squad",         npc = "vasgen_flower_amb_npc",
+                prefix = "amb",     pay = { 5000, 10000 }, lube = true },
+    merc    = { fac = "killer",  squad = "vasgen_flower_amb_squad_killer",  npc = "vasgen_flower_amb_npc_killer",
+                prefix = "merc",    pay = { 10000, 15000 } },
+    msult   = { fac = "killer",  squad = "vasgen_flower_amb_squad_killer",  npc = "vasgen_flower_amb_npc_killer",
+                prefix = "msult",   base = "merc", pay = { 10000, 15000 } },
+    bandit  = { fac = "bandit",  squad = "vasgen_flower_amb_squad_bandit",  npc = "vasgen_flower_amb_npc_bandit",
+                prefix = "bandit",  pay = { 5000, 8000 }, lube = true },
+    freedom = { fac = "freedom", squad = "vasgen_flower_amb_squad_freedom", npc = "vasgen_flower_amb_npc_freedom",
+                prefix = "freedom", pay = { 5000, 8000 } },
+    dolg    = { fac = "dolg",    squad = "vasgen_flower_amb_squad_dolg",    npc = "vasgen_flower_amb_npc_dolg",
+                prefix = "dolg",    pay = { 5000, 8000 } },
+}
+
+-- Точки засад. Каждая стоит на АИ-сетке: боец мимо узлов зависает на месте.
+--  a, b -- Кордон, точки из ЛЭ (сидят).
+--  c -- Свалка, устье трубы с Кордона (-145.2, -289.6), труба смотрит на
+--       северо-восток (0.6, 0.8). Бойцы стоят по бокам устья в 3-4.5 м от оси,
+--       из трубы их не видно; разговор -- только когда игрок вышел из трубы.
+--  d -- Болота, переход с макового поля: игрок приходит в (637.85, 470.96),
+--       где сетки нет; ближайшие узлы -- в 6-8 м южнее, там и стоят.
+local GROUPS = {
+    { key = "a", level = "l01_escape", spawn_r = 110, despawn_r = 140, trig_r = 10, pts = {
+        { pos = vector():set(-151.1921, -2.80, 312.1786), yaw = -95 },
+        { pos = vector():set(-156.6922, -1.90, 310.2784), yaw = -95 },
+        { pos = vector():set(-154.7982, -1.50, 298.0389), yaw = 0 },
+    } },
+    { key = "b", level = "l01_escape", spawn_r = 110, despawn_r = 140, trig_r = 10, pts = {
+        { pos = vector():set(0.1078, 14.10, 542.6783), yaw = -95 },
+        { pos = vector():set(-0.1922, 13.80, 549.4782), yaw = -95 },
+        { pos = vector():set(-7.0922, 14.30, 540.1782), yaw = -95 },
+    } },
+    { key = "c", level = "l02_garbage", no_loner = true, idle = "remark@vfq_guard",
+      spawn_r = 70, despawn_r = 100,
+      mouth = vector():set(-145.2, 1.9, -289.6), axis = { 0.6, 0.8 }, mouth_r = 10, pts = {
+        { pos = vector():set(-146.3, 1.26, -285.6), yaw = -164.6 },
+        { pos = vector():set(-145.6, 0.43, -282.8), yaw = -176.6 },
+        { pos = vector():set(-139.3, 0.99, -287.7), yaw = 107.8 },
+    } },
+    { key = "d", level = "k00_marsh", no_loner = true, idle = "remark@vfq_guard",
+      spawn_r = 70, despawn_r = 100,
+      arrive = vector():set(637.85, 12.70, 470.96), arrive_r = 16, delay = 2000, pts = {
+        { pos = vector():set(633.5, 8.84, 464.8), yaw = -35.2 },
+        { pos = vector():set(637.7, 9.45, 464.1), yaw = -1.3 },
+        { pos = vector():set(641.9, 9.99, 463.4), yaw = 28.2 },
+    } },
+}
+for _, g in ipairs(GROUPS) do
+    local c = vector():set(0, 0, 0)
+    for _, p in ipairs(g.pts) do c:add(p.pos) end
+    g.center = c:mul(1 / #g.pts)
+end
+
+local CLEAN_R    = 140     -- после боя: остатки уходят, когда игрок дальше от КАЖДОГО
+local TRUCE_R    = 150     -- перемирие после сделки: пока игрок ближе
+local TRUCE_S    = 6 * 3600
+local TICK_MS    = 250
+local LOST_MS    = 5000
+
+local function has(i) return db.actor and db.actor:has_info(i) end
+local function give(i) if db.actor and not db.actor:has_info(i) then db.actor:give_info_portion(i) end end
+local function drop(i) if db.actor and db.actor:has_info(i) then db.actor:disable_info_portion(i) end end
+
+local function gvar(g, name) return "vfq_" .. g.key .. "_" .. name end
+local function get(g, name, def) return load_var(db.actor, gvar(g, name), def) end
+local function set(g, name, v) save_var(db.actor, gvar(g, name), v) end
+
+local function tr_ok(id)
+    local s = game.translate_string(id)
+    if s and s ~= id then return s end
+    return nil
+end
+local function tr(id) return game.translate_string(id) end
+
+local function actor_comm()
+    local c = "stalker"
+    pcall(function() c = get_actor_true_community() or c end)
+    return c
+end
+
+-- ----------------------------------------------------------------------
+-- Цветок у игрока. db.actor:object() не видит пояс -- сначала пояс.
+-- ----------------------------------------------------------------------
+local function flower_item()
+    if not db.actor then return nil end
+    local found = nil
+    pcall(function()
+        db.actor:iterate_belt(function(owner, obj)
+            if not found and obj and obj:section() == FLOWER then found = obj end
+        end)
+    end)
+    if found then return found end
+    local o = nil
+    pcall(function() o = db.actor:object(FLOWER) end)
+    return o
+end
+
+function actor_has_flower()
+    return flower_item() ~= nil
+end
+
+-- ----------------------------------------------------------------------
+-- Состояние заданий
+-- ----------------------------------------------------------------------
+local function qvar(k) return "vfq_q_" .. k end
+
+function qstate(k)
+    if not db.actor then return nil end
+    if k == "sidor" then
+        if has(I_DONE) then return "done" end
+        if has(I_TAKEN) then return "taken" end
+        return load_var(db.actor, qvar(k), nil)
+    end
+    return load_var(db.actor, qvar(k), nil)
+end
+
+local function set_qstate(k, v)
+    if k == "sidor" then
+        if v == "done" then give(I_DONE) elseif v ~= "taken" then drop(I_TAKEN) end
+        save_var(db.actor, qvar(k), v == "failed" and v or nil)
+        return
+    end
+    save_var(db.actor, qvar(k), v)
+end
+
+local function gone() return has(I_GONE) end
+
+-- порядок взятия: засаду выбирает самое раннее из взятых
+local function stamp_order(k)
+    local n = (load_var(db.actor, "vfq_q_counter", 0) or 0) + 1
+    save_var(db.actor, "vfq_q_counter", n)
+    save_var(db.actor, qvar(k) .. "_n", n)
+end
+
+local function primary()
+    local best, bn = nil, nil
+    for _, k in ipairs(KEYS) do
+        if qstate(k) == "taken" then
+            local n = load_var(db.actor, qvar(k) .. "_n", 0) or 0
+            if not bn or n < bn then best, bn = k, n end
+        end
+    end
+    return best
+end
+
+local function any_taken()
+    for _, k in ipairs(KEYS) do
+        if qstate(k) == "taken" then return true end
+    end
+    return false
+end
+
+-- ----------------------------------------------------------------------
+-- Засада: бойцы
+-- ----------------------------------------------------------------------
+local function ids_of(s)
+    local t = {}
+    for id in string.gmatch(s or "", "%d+") do t[#t + 1] = tonumber(id) end
+    return t
+end
+
+local function amb_ids(g) return ids_of(get(g, "ids", "")) end
+
+local function amb_npcs(g)
+    local t = {}
+    for _, id in ipairs(amb_ids(g)) do
+        local o = level.object_by_id(id)
+        if o and IsStalker(o) and o:alive() then t[#t + 1] = o end
+    end
+    return t
+end
+
+local function find_lvid(p)
+    for _, r in ipairs({ 0, 1, 2, 4, 8 }) do
+        local step = math.max(r, 1)
+        for _, dy in ipairs({ 0, 1, -1, 2, -2 }) do
+            for dx = -r, r, step do
+                for dz = -r, r, step do
+                    local v = level.vertex_id(vector():set(p.x + dx, p.y + dy, p.z + dz))
+                    if v and v < 4294967295 then return v end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- Story id защищает бойцов от фракционных чисток сборки; реестр story_objects
+-- не сохраняется, поэтому после загрузки регистрируем заново.
+local function register_story(g)
+    for _, id in ipairs(amb_ids(g)) do
+        pcall(function()
+            if alife():object(id) and not get_object_story_id(id) then
+                story_objects.register(id, "vasgen_flower_amb_" .. tostring(id))
+            end
+        end)
+    end
+end
+
+local function spawn_ambush(g, kind, qk, tg)
+    local sim = alife()
+    local K = KINDS[kind]
+    if not (sim and K) then return end
+    local gvid = db.actor:game_vertex_id()
+    if g.level == "l01_escape" then
+        pcall(function() gvid = vasgen_poppy_smart.nearest_gvid(g.center) or gvid end)
+    end
+    local pts = {}
+    for _, a in ipairs(g.pts) do
+        local lv = find_lvid(a.pos)
+        if lv then pts[#pts + 1] = { p = a.pos, lvid = lv, yaw = math.rad(a.yaw) } end
+    end
+    if #pts == 0 then
+        printf("!!! [flower_quest] засада %s: ни одного узла сетки", g.key)
+        return
+    end
+    local ok, sq = pcall(function() return sim:create(K.squad, pts[1].p, pts[1].lvid, gvid) end)
+    if not (ok and sq) then
+        printf("!!! [flower_quest] засада %s: сквад %s не создался: %s", g.key, K.squad, tostring(sq))
+        return
+    end
+    local ids = {}
+    for _, pt in ipairs(pts) do
+        pcall(function()
+            local mid = sq:add_squad_member(K.npc, pt.p, pt.lvid, gvid)
+            local mse = mid and sim:object(mid)
+            if mse then
+                mse.angle = vector():set(0, pt.yaw, 0)
+                ids[#ids + 1] = mse.id
+            end
+        end)
+    end
+    local board = sim_board.get_sim_board()
+    for k in sq:squad_members() do
+        local se = k.object or (k.id and sim:object(k.id))
+        if se then pcall(function() board:setup_squad_and_group(se) end) end
+    end
+    set(g, "squad", sq.id)
+    set(g, "ids", table.concat(ids, ","))
+    set(g, "kind", kind)
+    set(g, "quest", qk)
+    g.spawned_at = tg
+    register_story(g)
+    printf("[flower_quest] засада %s (%s, задание %s): сквад %s, бойцов %s",
+        g.key, kind, qk, tostring(sq.id), tostring(#ids))
+end
+
+-- Отданный бойцу цветок лежит у него в инвентаре.
+local function flower_with(ids, sim)
+    local fid = load_var(db.actor, "vfq_flower_id", nil)
+    local fse = fid and sim:object(fid)
+    if not fse then return false end
+    for _, id in ipairs(ids) do
+        if fse.parent_id == id then return true end
+    end
+    return false
+end
+
+local function flower_lost()
+    save_var(db.actor, "vfq_flower_id", nil)
+    if not gone() then pcall(function() vasgen_poppy_arte.reset() end) end
+end
+
+local function release_ambush(g)
+    local sim = alife()
+    if not sim then return end
+    local ids = amb_ids(g)
+    local lost = flower_with(ids, sim)
+    local sq_id = get(g, "squad", nil)
+    local sq = sq_id and sim:object(sq_id)
+    local done = false
+    if sq then
+        done = pcall(function() sim_board.get_sim_board():remove_squad(sq) end)
+    end
+    if not done then
+        for _, id in ipairs(ids) do
+            local se = sim:object(id)
+            if se then pcall(function() sim:release(se, true) end) end
+        end
+        if sq then pcall(function() sim:release(sq, true) end) end
+    end
+    set(g, "squad", nil)
+    set(g, "ids", nil)
+    if lost then
+        flower_lost()
+        printf("[flower_quest] засада %s ушла с цветком -- цветок снова в поле", g.key)
+    end
+    printf("[flower_quest] засада %s убрана", g.key)
+end
+
+local function switch_all(g, section)
+    for _, o in ipairs(amb_npcs(g)) do
+        pcall(function()
+            local st = db.storage[o:id()]
+            if st and st.ini then xr_logic.switch_to_section(o, st.ini, section) end
+        end)
+    end
+end
+
+-- Один разговор за раз: какая группа говорит и что сделать по его закрытии.
+local talk_group, pending, raise, rude = nil, nil, false, false
+
+-- ----------------------------------------------------------------------
+-- Кто чей враг. Таблицу читает on_enemy_eval, а его зовут на каждую пару
+-- «кто -- кого» по всей карте, поэтому только готовая таблица.
+--   idle / alert -- до развязки: засаду никто не видит, и она не видит никого
+--                   (в том числе игрока -- до разговора);
+--   hostile      -- после отказа: игрок для неё враг поверх отношений;
+--   truce        -- после сделки: игрока не трогает, остальное -- как обычно.
+-- ----------------------------------------------------------------------
+local amb_lookup, lookup_group = {}, {}
+local amb_any = false
+local function rebuild_lookup()
+    if not db.actor then return end
+    local t, tg = {}, {}
+    for _, g in ipairs(GROUPS) do
+        local st = get(g, "state", nil) or "idle"
+        if st ~= "peace" then
+            for _, id in ipairs(amb_ids(g)) do t[id], tg[id] = st, g end
+        end
+        for _, id in ipairs(ids_of(get(g, "truce", ""))) do t[id], tg[id] = "truce", g end
+    end
+    amb_lookup, lookup_group = t, tg
+    amb_any = next(t) ~= nil
+end
+
+local function on_enemy_eval(obj, enemy, flags)
+    if not amb_any then return end
+    local so = amb_lookup[obj:id()]
+    local se = amb_lookup[enemy:id()]
+    if not (so or se) then return end
+    local actor_id = db.actor and db.actor:id()
+    if so then
+        if enemy:id() == actor_id then
+            if so == "hostile" then
+                flags.override, flags.result = true, true
+            else
+                flags.override, flags.result = true, false
+            end
+            return
+        end
+        if so == "idle" or so == "alert" then flags.override, flags.result = true, false end
+        return
+    end
+    if se == "idle" or se == "alert" then flags.override, flags.result = true, false end
+end
+
+-- Враждебность: личное отношение сразу -10000 (итог отношения -- СУММА
+-- личного, группировочного, репутации и ранга, враг -- при сумме <= -1000;
+-- одиночки к игроку обычно расположены, и -1000 личных не хватало).
+-- npc:set_relation НЕ звать: он перезаписывает личное тем же -1000.
+local HOSTILE_GOODWILL = -10000
+local hostile_warned = {}
+local function make_hostile(o)
+    pcall(function() o:force_set_goodwill(HOSTILE_GOODWILL, db.actor) end)
+    pcall(function() o:make_object_visible_somewhen(db.actor) end)
+end
+
+local function apply_hostile(g)
+    set(g, "state", "hostile")
+    rebuild_lookup()
+    -- вражду НЕ ставить на уровне сквада (relationship / set_squad_relation):
+    -- он пишет бойцам те же -1000 и перебивает -10000 при загрузке
+    switch_all(g, "remark@vfq_fight")
+    for _, o in ipairs(amb_npcs(g)) do make_hostile(o) end
+    printf("[flower_quest] засада %s напала", g.key)
+end
+
+-- Сделка: засада уходит в симуляцию (схема «nil» снимает нашу логику, как
+-- штатное on_info = nil), группу скрипт забывает, но помнит, что сделка была,
+-- -- засада на этом месте больше не появится. Бойцам -- перемирие с игроком.
+local function apply_peace(g)
+    local ids = get(g, "ids", nil)
+    set(g, "state", "peace")
+    switch_all(g, "nil")
+    if ids then
+        set(g, "truce", ids)
+        save_ctime(db.actor, gvar(g, "truce_t"), game.get_game_time())
+    end
+    set(g, "squad", nil)
+    set(g, "ids", nil)
+    rebuild_lookup()
+    printf("[flower_quest] засада %s: сделка, ушли в симуляцию", g.key)
+end
+
+local function end_truce(g)
+    set(g, "truce", nil)
+    rebuild_lookup()
+    printf("[flower_quest] засада %s: перемирие кончилось", g.key)
+end
+
+local function far_from_ids(ids, r)
+    local sim = alife()
+    if not sim then return false end
+    local me = db.actor:position()
+    for _, id in ipairs(ids) do
+        local se = sim:object(id)
+        if se and se.position:distance_to(me) <= r then return false end
+    end
+    return true
+end
+
+local function truce_tick(g, here)
+    local ids = ids_of(get(g, "truce", ""))
+    if #ids == 0 then return end
+    local t0 = load_ctime(db.actor, gvar(g, "truce_t"))
+    local old = t0 and game.get_game_time():diffSec(t0) > TRUCE_S
+    if old or not here or far_from_ids(ids, TRUCE_R) then end_truce(g) end
+end
+
+-- Игрок выстрелил в засаду: до развязки -- она отвечает боем, в перемирие --
+-- перемирие кончается (дальше решают обычные отношения).
+local function on_npc_hit(npc, amount, dir, who, bone)
+    if not (npc and who and db.actor and who:id() == db.actor:id()) then return end
+    local st = amb_lookup[npc:id()]
+    local g = lookup_group[npc:id()]
+    if not (st and g) then return end
+    if st == "truce" then
+        end_truce(g)
+    elseif st == "idle" or st == "alert" then
+        if talk_group == g then pending, talk_group = nil, nil end
+        save_var(db.actor, "vfq_seen", get(g, "kind", "loner"))
+        save_var(db.actor, "vfq_seen_mode", "attack")
+        apply_hostile(g)
+    end
+end
+
+-- Группировка засады воюет с группировкой игрока -- разговора не будет.
+-- Одиночки -- исключение: наёмники и бандиты им враждебны по таблице, и без
+-- исключения самый частый игрок никогда не увидел бы разговора.
+local function enemy_to_actor(kind)
+    local comm = actor_comm()
+    if comm == "stalker" then return false end
+    local K = KINDS[kind]
+    if not K or K.fac == comm then return false end
+    local ok, res = pcall(function() return game_relations.is_factions_enemies(K.fac, comm) end)
+    return ok and res or false
+end
+
+local function nearest_npc(g, maxd)
+    local me = db.actor:position()
+    local best, bd = nil, maxd or 100000
+    for _, o in ipairs(amb_npcs(g)) do
+        local d = o:position():distance_to(me)
+        if d <= bd then best, bd = o, d end
+    end
+    return best
+end
+
+-- Сработала ли точка: у трубы -- игрок вышел из устья; на Болотах -- игрок
+-- у перехода и прошло пару секунд после появления засады; иначе -- ближе
+-- trig_r к кому-то из бойцов.
+local function trigger_npc(g, tg)
+    local me = db.actor:position()
+    if g.mouth then
+        local vx, vz = me.x - g.mouth.x, me.z - g.mouth.z
+        local along = vx * g.axis[1] + vz * g.axis[2]
+        if along < -0.3 or math.sqrt(vx * vx + vz * vz) > g.mouth_r then return nil end
+        return nearest_npc(g)
+    end
+    if g.arrive then
+        if me:distance_to(g.arrive) > g.arrive_r then return nil end
+        if g.spawned_at and tg < g.spawned_at + (g.delay or 0) then return nil end
+        return nearest_npc(g)
+    end
+    return nearest_npc(g, g.trig_r)
+end
+
+local function try_trigger(g, tg)
+    local best = trigger_npc(g, tg)
+    if not best then return end
+    local kind = get(g, "kind", "loner")
+    save_var(db.actor, "vfq_seen", kind)
+    if enemy_to_actor(kind) then
+        -- у заказчика на это свои реплики (_attack): «напали сразу», а не
+        -- «уговаривали»
+        save_var(db.actor, "vfq_seen_mode", "attack")
+        apply_hostile(g)
+        printf("[flower_quest] засада %s: игрок из враждебной группировки, бой без разговора", g.key)
+        return
+    end
+    save_var(db.actor, "vfq_seen_mode", "talk")
+    set(g, "state", "alert")
+    rebuild_lookup()
+    talk_group, pending, raise = g, nil, false
+    switch_all(g, "remark@vfq_stop")
+    pcall(function()
+        best:enable_talk()
+        best:set_start_dialog(DIALOG)
+        db.actor:run_talk_dialog(best, true)
+    end)
+    printf("[flower_quest] засада %s сработала, говорит %s", g.key, tostring(best:id()))
+end
+
+-- Отданный цветок пропал совсем (труп бойца убрала сборка и т.п.) -- вернуть
+-- его в поле, иначе задание не закрыть.
+local lost_check = 0
+local function check_lost_flower(tg)
+    if tg < lost_check + LOST_MS then return end
+    lost_check = tg
+    local fid = load_var(db.actor, "vfq_flower_id", nil)
+    if not fid or actor_has_flower() then return end
+    local sim = alife()
+    if sim and not sim:object(fid) then
+        flower_lost()
+        printf("[flower_quest] отданный цветок пропал -- снова растёт в поле")
+    end
+end
+
+-- Все задания брошены: засады пропадают и забывают исходы -- с новым заданием
+-- всё начнётся с чистого листа.
+local function reset_cycle()
+    for _, g in ipairs(GROUPS) do
+        if get(g, "squad", nil) then release_ambush(g) end
+        set(g, "state", nil)
+        set(g, "kind", nil)
+        set(g, "quest", nil)
+    end
+    save_var(db.actor, "vfq_seen", nil)
+    save_var(db.actor, "vfq_seen_mode", nil)
+    rebuild_lookup()
+end
+
+local function spawn_kind(g)
+    local pk = primary()
+    if not pk then return nil end
+    local q = QUESTS[pk]
+    local kind = q.kind
+    if q.merc_kind and actor_comm() == "killer" then kind = q.merc_kind end
+    if g.no_loner and kind == "loner" then return nil end
+    return kind, pk
+end
+
+-- ----------------------------------------------------------------------
+-- Главный цикл
+-- ----------------------------------------------------------------------
+local last_tick, story_done = 0, false
+
+local function hostile_keep(g)
+    switch_all(g, "remark@vfq_fight")
+    for _, o in ipairs(amb_npcs(g)) do
+        if o:relation(db.actor) ~= game_object.enemy then
+            make_hostile(o)
+            if o:relation(db.actor) ~= game_object.enemy and not hostile_warned[o:id()] then
+                hostile_warned[o:id()] = true
+                local gw = "?"
+                pcall(function() gw = tostring(o:general_goodwill(db.actor)) end)
+                printf("! [flower_quest] боец %s засады %s не враг игроку: relation=%s, goodwill=%s",
+                    tostring(o:id()), g.key, tostring(o:relation(db.actor)), gw)
+            end
+        end
+    end
+end
+
+local function group_tick(g, active, tg)
+    local spawned = get(g, "squad", nil) ~= nil
+    local state = get(g, "state", nil)
+
+    if not active then
+        if spawned then release_ambush(g) end
+        return
+    end
+    if state == "peace" then
+        if spawned then apply_peace(g) end    -- сохранения до ухода в симуляцию
+        return
+    end
+    if state == "hostile" then
+        if spawned and far_from_ids(amb_ids(g), CLEAN_R) then release_ambush(g) return end
+        hostile_keep(g)
+        return
+    end
+
+    local d = db.actor:position():distance_to(g.center)
+    if not spawned then
+        if d <= g.spawn_r and actor_has_flower() then
+            local kind, qk = spawn_kind(g)
+            if kind then spawn_ambush(g, kind, qk, tg) end
+        end
+        return
+    end
+
+    -- Тревога была, а исхода нет (загрузка посреди разговора): бойцы стоят со
+    -- стволами наготове и заговорят снова, как подойдёшь.
+    if state == "alert" then
+        if not db.actor:is_talking() and not pending then try_trigger(g, tg) end
+        return
+    end
+
+    if g.idle then switch_all(g, g.idle) end
+    if d > g.despawn_r then
+        release_ambush(g)
+        return
+    end
+    if actor_has_flower() and not db.actor:is_talking() then try_trigger(g, tg) end
+end
+
+local function tick()
+    local tg = time_global()
+    if tg < last_tick + TICK_MS then return end
+    last_tick = tg
+    if not (db.actor and db.actor:alive()) then return end
+    if not story_done then
+        story_done = true
+        for _, g in ipairs(GROUPS) do register_story(g) end
+        rebuild_lookup()
+    end
+
+    -- Сидоровича берут штатным списком заданий -- номер в очереди ставим тут
+    if qstate("sidor") == "taken" and not load_var(db.actor, qvar("sidor") .. "_n", nil) then
+        stamp_order("sidor")
+    end
+
+    if pending and talk_group and not db.actor:is_talking() then
+        if pending == "hostile" then apply_hostile(talk_group) else apply_peace(talk_group) end
+        pending, talk_group = nil, nil
+    end
+
+    rebuild_lookup()            -- свежие бойцы сразу скрыты от симуляции
+    local lvl = level.name()
+    local active = any_taken() and not gone()
+    for _, g in ipairs(GROUPS) do
+        local here = g.level == lvl
+        truce_tick(g, here)
+        if here then
+            group_tick(g, active, tg)
+        elseif get(g, "squad", nil) and get(g, "state", nil) ~= "peace" then
+            release_ambush(g)       -- игрок ушёл с уровня, не встретив засаду
+        end
+    end
+    if active then check_lost_flower(tg) end
+end
+
+-- ----------------------------------------------------------------------
+-- Диалог засады: тексты
+-- Порядок поиска текста фразы n: st_vfq_<засада>_<n><суффикс>, где суффиксы
+-- по убыванию: _eco (игрок-учёный), _<задание>, _sci (задание учёных), _own
+-- (игрок из группировки засады), _merc (игрок-наёмник), без суффикса. Если у
+-- засады строки нет -- у базовой засады (msult -> merc), потом у бродяг.
+-- ----------------------------------------------------------------------
+local function amb_kind()
+    return (talk_group and get(talk_group, "kind", nil)) or "loner"
+end
+
+local function amb_text(n)
+    local g = talk_group
+    local kind = amb_kind()
+    local qk = (g and get(g, "quest", nil)) or "sidor"
+    local K = KINDS[kind] or KINDS.loner
+    local comm = actor_comm()
+    local sfx = {}
+    if comm == "ecolog" then sfx[#sfx + 1] = "_eco" end
+    sfx[#sfx + 1] = "_" .. qk
+    if QUESTS[qk] and QUESTS[qk].sci then sfx[#sfx + 1] = "_sci" end
+    if comm == K.fac then sfx[#sfx + 1] = "_own" end
+    if comm == "killer" then sfx[#sfx + 1] = "_merc" end
+    sfx[#sfx + 1] = ""
+    local prefixes = { K.prefix }
+    if K.base then prefixes[#prefixes + 1] = KINDS[K.base].prefix end
+    prefixes[#prefixes + 1] = "amb"
+    for _, p in ipairs(prefixes) do
+        for _, s in ipairs(sfx) do
+            local t = tr_ok("st_vfq_" .. p .. "_" .. n .. s)
+            if t then return t end
+        end
+    end
+    return tr("st_vfq_amb_" .. n)
+end
+
+for _, n in ipairs({ 0, 1, 2, 10, 11, 12, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 40, 41 }) do
+    M["amb_t" .. n] = function() return amb_text(n) end
+end
+
+-- ----------------------------------------------------------------------
+-- Диалог засады: действия
+-- ----------------------------------------------------------------------
+local function other_speaker(fs, ss)
+    if fs and db.actor and fs:id() ~= db.actor:id() then return fs end
+    return ss
+end
+
+-- Закрыть окно разговора -- как ванильное dialogs.break_dialog. Разговор с
+-- засадой не должен возвращать к списку тем («как дела», «работа»).
+local function close_talk(fs, ss)
+    pcall(function() fs:stop_talk() end)
+    pcall(function() ss:stop_talk() end)
+end
+
+local function give_flower_to(npc)
+    local item = flower_item()
+    if not (item and npc) then return end
+    save_var(db.actor, "vfq_flower_id", item:id())
+    pcall(function() db.actor:transfer_item(item, npc) end)
+    pcall(function() news_manager.relocate_item(db.actor, "out", FLOWER) end)
+end
+
+local function money_in(n)
+    db.actor:give_money(n)
+    pcall(function() news_manager.relocate_money(db.actor, "in", n) end)
+end
+
+function dlg_give_free(fs, ss)
+    give_flower_to(other_speaker(fs, ss))
+    pending = "peace"
+    close_talk(fs, ss)
+end
+
+function dlg_give_paid(fs, ss)
+    give_flower_to(other_speaker(fs, ss))
+    local K = KINDS[amb_kind()] or KINDS.loner
+    money_in(raise and K.pay[2] or K.pay[1])
+    pending = "peace"
+end
+
+-- отказ: окно закрывается, бой -- как только оно закрылось
+function dlg_hostile(fs, ss)
+    pending = "hostile"
+    close_talk(fs, ss)
+end
+
+-- «Бывай» после мирной сделки: сделка уже совершена фразой засады
+function dlg_close(fs, ss)
+    close_talk(fs, ss)
+end
+
+-- «Давай сюда...» -- грубо или по-доброму, пополам.
+function dlg_roll(fs, ss) rude = math.random() < 0.5 end
+function dlg_pre_rude(fs, ss) return rude end
+function dlg_pre_polite(fs, ss) return not rude end
+function dlg_raise(fs, ss) raise = true end
+
+function dlg_pre_lube(fs, ss)
+    local K = KINDS[amb_kind()]
+    if not (K and K.lube) then return false end
+    for _, sec in ipairs(LUBES) do
+        local o = nil
+        pcall(function() o = db.actor:object(sec) end)
+        if o then return true end
+    end
+    return false
+end
+
+-- ----------------------------------------------------------------------
+-- Заказчики: общее
+-- ----------------------------------------------------------------------
+function dlg_pre_has_flower(fs, ss)
+    return actor_has_flower()
+end
+
+-- Забрать цветок у игрока -- он уходит заказчику насовсем.
+local function take_flower()
+    local item = flower_item()
+    if not item then return false end
+    local sim = alife()
+    local se = sim and sim:object(item:id())
+    if se then pcall(function() sim:release(se, true) end) end
+    pcall(function() news_manager.relocate_item(db.actor, "out", FLOWER) end)
+    save_var(db.actor, "vfq_flower_id", nil)
+    return true
+end
+
+-- Цветок отдан заказчику k: в поле больше не растёт, остальные задания
+-- проваливаются.
+local function flower_gone(k)
+    give(I_GONE)
+    save_var(db.actor, "vfq_gone_to", k)
+    for _, o in ipairs(KEYS) do
+        if o ~= k and qstate(o) == "taken" then
+            set_qstate(o, "failed")
+            pcall(function() task_manager.get_task_manager():set_task_failed(QUESTS[o].task) end)
+        end
+    end
+end
+
+local function tm_call(fn, task)
+    pcall(function() task_manager.get_task_manager()[fn](task_manager.get_task_manager(), task) end)
+end
+
+-- Предмет в инвентарь игрока; нет секции -- false.
+local function item_in(sec, n)
+    if not (sec and ini_sys:section_exist(sec)) then return false end
+    n = n or 1
+    for i = 1, n do alife_create_item(sec, db.actor) end
+    pcall(function() news_manager.relocate_item(db.actor, "in", sec, n) end)
+    return true
+end
+
+local function ammo_in(sec, total)
+    if not (sec and ini_sys:section_exist(sec)) then return end
+    local box = ini_sys:r_float_ex(sec, "box_size") or total
+    if box < 1 then box = total end
+    local left = total
+    while left > 0 do
+        local n = math.min(box, left)
+        alife_create_item(sec, db.actor, { ammo = n })
+        left = left - n
+    end
+    pcall(function() news_manager.relocate_item(db.actor, "in", sec, total) end)
+end
+
+local function first_sec(list)
+    for _, s in ipairs(list) do
+        if ini_sys:section_exist(s) then return s end
+    end
+    return nil
+end
+
+local function first_ammo(wpn)
+    local s = wpn and ini_sys:r_string_ex(wpn, "ammo_class")
+    if not s then return nil end
+    return string.match(s, "^%s*([%w_]+)")
+end
+
+-- Реплика с вариантом «для своих» (_own), если такой текст есть.
+local function vt(k, name)
+    if actor_comm() == QUESTS[k].fac then
+        local t = tr_ok("st_vfq_" .. k .. "_" .. name .. "_own")
+        if t then return t end
+    end
+    return tr("st_vfq_" .. k .. "_" .. name)
+end
+
+-- Какая засада встретилась по дороге, если у заказчика есть на это реплика.
+local function seen_kind(k)
+    local kind = load_var(db.actor, "vfq_seen", nil)
+    if kind and tr_ok("st_vfq_" .. k .. "_amb_" .. kind) then return kind end
+    return nil
+end
+
+-- Текст с вариантом «засада напала сразу, без разговора» (_attack), если он
+-- есть: игрока-долговца Свобода не уговаривает, а стреляет.
+local function attack_variant(id, attack)
+    if attack then
+        local t = tr_ok(id .. "_attack")
+        if t then return t end
+    end
+    return tr(id)
+end
+
+local function seen_attack()
+    return load_var(db.actor, "vfq_seen_mode", nil) == "attack"
+end
+
+-- Засада этого заказчика будет стрелять в игрока без разговора?
+local function will_attack(k)
+    local q = QUESTS[k]
+    local kind = q.kind
+    if q.merc_kind and actor_comm() == "killer" then kind = q.merc_kind end
+    return enemy_to_actor(kind)
+end
+
+-- ----------------------------------------------------------------------
+-- Награды. G.A.M.M.A. или ваниль -- по наличию секций.
+-- ----------------------------------------------------------------------
+local VOR_GAMMA = { wpn = "wpn_toz34_mark4_23", ammo = "ammo_23x75_barrikada" }
+local VOR_VAN   = { wpn = "wpn_toz34_mark4",    ammo = "ammo_12x76_zhekan" }
+local function vor_gamma()
+    return ini_sys:section_exist(VOR_GAMMA.wpn) and ini_sys:section_exist(VOR_GAMMA.ammo)
+end
+
+-- Душман (20.10.2026, жалобы на дисбаланс): оружие (пункты 4, 5) убрано, КПК (3) -- ещё 08.10.
+-- Пункт 1 -- инструменты СЛЕДУЮЩЕГО уровня после лучших, что есть у игрока (нет никаких --
+-- для грубой работы; есть для калибровки -- пункта нет). Пункт 2 -- ПНВ так же (нет ПНВ или
+-- просто фонарик -- 1ПН93-1; есть «Оракул» -- пункта нет) и только игроку-наёмнику. Пункт 6
+-- -- «Исследователь», только наёмнику. Пункт 7 -- «только деньги», когда предложить нечего.
+local TOOLS = { "itm_basickit", "itm_advancedkit", "itm_expertkit" }
+local NVGS  = { "device_torch_nv_1", "device_torch_nv_2", "device_torch_nv_3" }
+local DUSH_OUTFIT = "merc_combat_scientific_outfit"
+
+-- Борода: патроны Кардана -- «Самодельные аккумуляторы» (GBOOBS), в ванили --
+-- обычные. Детектор -- по тому, что у игрока уже есть: «Медведь» или «Гризли» --
+-- даём «Велес»; «Велес» или «Сварог» -- без детектора; иначе «Гризли»
+-- (G.A.M.M.A.) или «Медведь» (ваниль).
+local GAUSS   = { "ammo_gauss_cardan", "ammo_gauss" }
+local DET_TOP = { detector_elite = true, detector_scientific = true }
+local DET_MID = { detector_advanced = true, detector_grizzly = true }
+local DET_SEC = { grizzly = "detector_grizzly", bear = "detector_advanced", veles = "detector_elite" }
+
+local function actor_has_any(want)
+    local found = false
+    local function chk(owner, obj)
+        if obj and want[obj:section()] then found = true end
+    end
+    pcall(function() db.actor:iterate_inventory(chk, db.actor) end)
+    if not found then pcall(function() db.actor:iterate_belt(chk) end) end
+    return found
+end
+
+local function boroda_det()
+    if actor_has_any(DET_TOP) then return "none" end
+    if actor_has_any(DET_MID) then return "veles" end
+    if ini_sys:section_exist(DET_SEC.grizzly) then return "grizzly" end
+    return "bear"
+end
+
+-- следующая ступень лестницы list после лучшей вещи, что есть у игрока; nil -- выше некуда
+local function next_tier(list)
+    local best = 0
+    for i, sec in ipairs(list) do
+        if actor_has_any({ [sec] = true }) then best = i end
+    end
+    local sec = list[best + 1]
+    if sec and ini_sys:section_exist(sec) then return sec end
+    return nil
+end
+
+local function dush_tool() return next_tier(TOOLS) end
+local function dush_nvg()
+    if actor_comm() ~= "killer" then return nil end
+    return next_tier(NVGS)
+end
+local function dush_outfit()
+    if actor_comm() ~= "killer" or not ini_sys:section_exist(DUSH_OUTFIT) then return nil end
+    return DUSH_OUTFIT
+end
+local DUSH_PICK = { [1] = dush_tool, [2] = dush_nvg, [6] = dush_outfit }
+
+-- Засаду обошли (она так и не встретилась): денег на 30 % меньше у всех, кроме Сахарова --
+-- у него и так 15000 (20.10.2026). Сумма в реплике заказчика меняется так же.
+local QUIET_K = 0.7
+local function quiet() return load_var(db.actor, "vfq_seen", nil) == nil end
+local function quiet_n(k, n)
+    if k ~= "sak" and quiet() then return math.floor(n * QUIET_K + 0.5) end
+    return n
+end
+local function pay(k, n) money_in(quiet_n(k, n)) end
+
+-- «50000» и «50 000» (пробел или неразрывный пробел) в тексте -> уменьшенная сумма
+local function grouped(v, sep)
+    local s = tostring(v):reverse():gsub("(%d%d%d)", "%1" .. sep):reverse()
+    if s:sub(1, #sep) == sep then s = s:sub(#sep + 1) end
+    return s
+end
+local function quiet_sums(k, txt, base)
+    if not base then return txt end
+    local new = quiet_n(k, base)
+    if new == base then return txt end
+    txt = txt:gsub("%f[%d]" .. tostring(base) .. "%f[%D]", tostring(new))
+    for _, sep in ipairs({ " ", "\160" }) do
+        txt = txt:gsub("%f[%d]" .. grouped(base, sep) .. "%f[%D]", grouped(new, sep))
+    end
+    return txt
+end
+local BASE_MONEY = { vor = 50000, luk = 50000, sul = 30000, boroda = 50000, barman = 30000,
+                     dush = 50000, oz = 17000 }
+
+-- Бармен: СЕВА. Шлем к ней (ССП-99, helm_protective) -- только если костюм его
+-- допускает: в G.A.M.M.A. шлем отдельный, в ванили встроен в костюм.
+local function seva_helmet()
+    if not ini_sys:section_exist("helm_protective") then return false end
+    local ok, v = pcall(function() return ini_sys:r_bool_ex("scientific_outfit", "helmet_avaliable", true) end)
+    return ok and v ~= false
+end
+
+local REWARD = {
+    sak = function() money_in(15000) end,
+    vor = function()
+        pay("vor", 50000)
+        local r = vor_gamma() and VOR_GAMMA or VOR_VAN
+        item_in(r.wpn)
+        ammo_in(r.ammo, 50)
+    end,
+    luk = function()
+        pay("luk", 50000)
+        item_in("svoboda_scientific_outfit")
+    end,
+    sul = function()
+        pay("sul", 30000)
+        local w = first_sec({ "wpn_desert_eagle_nimble", "wpn_desert_eagle" })
+        if item_in(w) then ammo_in(first_ammo(w), 21) end
+    end,
+    boroda = function()
+        pay("boroda", 50000)
+        ammo_in(first_sec(GAUSS), 30)
+        local det = boroda_det()
+        save_var(db.actor, "vfq_boroda_det", det)      -- для реплики: детектор уже выдан
+        if DET_SEC[det] then item_in(DET_SEC[det]) end
+    end,
+    barman = function()
+        pay("barman", 30000)
+        item_in("scientific_outfit")
+        if seva_helmet() then item_in("helm_protective") end
+    end,
+}
+
+-- ----------------------------------------------------------------------
+-- Заказчики: функции диалогов, по одной на каждого (движок зовёт функцию по
+-- имени, параметров не передаёт)
+-- ----------------------------------------------------------------------
+local function ready(k)
+    local t0 = load_ctime(db.actor, qvar(k) .. "_t")
+    return t0 ~= nil and game.get_game_time():diffSec(t0) >= STUDY_S
+end
+
+for _, k in ipairs(GIVERS) do
+    local q = QUESTS[k]
+
+    M["dlg_pre_offer_" .. k] = function() return not gone() and qstate(k) == nil end
+    M["dlg_pre_topic_" .. k] = function() return qstate(k) == "taken" end
+
+    M["dlg_take_" .. k] = function()
+        if not any_taken() then
+            save_var(db.actor, "vfq_seen", nil)
+            save_var(db.actor, "vfq_seen_mode", nil)
+        end
+        set_qstate(k, "taken")
+        stamp_order(k)
+        pcall(function() task_manager.get_task_manager():give_task(q.task) end)
+    end
+
+    M["dlg_cancel_" .. k] = function()
+        tm_call("set_task_cancelled", q.task)
+        set_qstate(k, nil)
+        if not any_taken() then reset_cycle() end
+    end
+
+    M["txt_offer_" .. k] = function()
+        local own = actor_comm() == q.fac
+        return tr("st_vfq_" .. k .. (own and "_hi_own" or "_hi")) .. " " .. tr("st_vfq_" .. k .. "_about")
+    end
+    M["txt_give_" .. k] = function() return vt(k, "give") end
+    M["txt_end1_" .. k] = function() return vt(k, "end1") end
+    M["txt_yes_r_" .. k] = function()
+        return attack_variant("st_vfq_" .. k .. "_yes_r", will_attack(k))
+    end
+    M["txt_amb_" .. k] = function()
+        local kind = seen_kind(k)
+        if not kind then return tr("st_vfq_quiet") end
+        return attack_variant("st_vfq_" .. k .. "_amb_" .. kind, seen_attack())
+    end
+    M["txt_re_" .. k] = function()
+        local kind = seen_kind(k)
+        local re = kind and attack_variant("st_vfq_" .. k .. "_re_" .. kind, seen_attack())
+            or tr("st_vfq_" .. k .. "_re_quiet")
+        local rw = "st_vfq_" .. k .. "_reward"
+        if k == "vor" and not vor_gamma() then rw = rw .. "_van" end
+        if k == "barman" and not seva_helmet() then rw = rw .. "_van" end
+        if k == "dush" and not (dush_tool() or dush_nvg() or dush_outfit()) then rw = rw .. "_money" end
+        local txt = re .. " " .. quiet_sums(k, tr(rw), BASE_MONEY[k])
+        if k == "boroda" then
+            -- реплика и выдача могут идти в любом порядке: после выдачи -- то, что выдано
+            local det = qstate(k) == "done" and load_var(db.actor, "vfq_boroda_det", nil) or boroda_det()
+            txt = txt .. " " .. tr("st_vfq_boroda_det_" .. det)
+        end
+        return txt
+    end
+
+    -- Сдача с наградой сразу (Воронин, Лукаш, Султан, Борода, Бармен)
+    M["dlg_done_" .. k] = function()
+        if not take_flower() then return end
+        flower_gone(k)
+        set_qstate(k, "done")
+        if REWARD[k] then REWARD[k]() end
+        tm_call("set_task_completed", q.task)
+    end
+
+    -- Учёные: ждать два дня, потом рассказ и прибор
+    M["dlg_pre_wait_" .. k] = function() return qstate(k) == "wait" and not ready(k) end
+    M["dlg_pre_result_" .. k] = function() return qstate(k) == "wait" and ready(k) end
+    M["dlg_pre_recharge_" .. k] = function()
+        if qstate(k) ~= "done" then return false end
+        local ok, need = pcall(function() return vasgen_pur1.need_recharge() end)
+        return ok and need or false
+    end
+end
+
+-- Учёные: сдача -> «ждать» (две игровые сутки)
+local function hand_sci(k, extra)
+    if not take_flower() then return end
+    flower_gone(k)
+    set_qstate(k, "wait")
+    save_ctime(db.actor, qvar(k) .. "_t", game.get_game_time())
+    if extra then extra() end
+end
+
+function dlg_hand_sak()
+    hand_sci("sak", REWARD.sak)
+end
+
+function dlg_hand_oz_1() hand_sci("oz", function() pay("oz", 17000); item_in("af_oasis_heart") end) end
+-- пункт 2 («Компас») убран 08.10.2026
+function dlg_hand_oz_3() hand_sci("oz", function() pay("oz", 17000 + 100000) end) end
+
+function dlg_result_sak()
+    if qstate("sak") ~= "wait" then return end
+    set_qstate("sak", "done")
+    item_in(PUR1)
+    save_var(db.actor, "vfq_pur1_sak", true)       -- прибор в продаже у Сахарова
+    tm_call("set_task_completed", QUESTS.sak.task)
+end
+
+function dlg_result_oz()
+    if qstate("oz") ~= "wait" then return end
+    set_qstate("oz", "done")
+    save_var(db.actor, "vfq_pur1_oz", true)        -- прибор в продаже у Германа
+    tm_call("set_task_completed", QUESTS.oz.task)
+end
+
+function dlg_pre_money_recharge()
+    return db.actor:money() >= RECHARGE
+end
+
+function dlg_recharge()
+    if db.actor:money() < RECHARGE then return end
+    local ok, n = pcall(function() return vasgen_pur1.recharge_all() end)
+    if ok and n and n > 0 then
+        db.actor:give_money(-RECHARGE)
+        pcall(function() news_manager.relocate_money(db.actor, "out", RECHARGE) end)
+    end
+end
+
+-- Душман: деньги и одна вещь на выбор (что предлагать -- DUSH_PICK, выше). Пункт виден,
+-- только если вещь есть; пункт 7 «только деньги» -- когда не видно ни одного.
+local function dush_done(sec)
+    if not take_flower() then return end
+    flower_gone("dush")
+    set_qstate("dush", "done")
+    pay("dush", 50000)
+    if sec then item_in(sec) end
+    tm_call("set_task_completed", QUESTS.dush.task)
+end
+
+for i, pick in pairs(DUSH_PICK) do
+    M["dlg_pre_dush_" .. i] = function() return pick() ~= nil end
+    M["txt_dush_c" .. i] = function()
+        local sec = pick()
+        if i == 6 or not sec then return tr("st_vfq_dush_c" .. i) end
+        -- имя предмета, как в игре: ступень ПНВ и инструментов разная
+        local name = ini_sys:r_string_ex(sec, "inv_name")
+        return name and (tr(name) .. ".") or tr("st_vfq_dush_c" .. i)
+    end
+    M["dlg_done_dush_" .. i] = function() dush_done(pick()) end
+end
+
+function dlg_pre_dush_7() return not (dush_tool() or dush_nvg() or dush_outfit()) end
+function txt_dush_c7() return tr("st_vfq_dush_c7") end
+function dlg_done_dush_7() dush_done(nil) end
+
+-- ----------------------------------------------------------------------
+-- Сидорович (ветка «Насчёт того цветка...», тексты юзера)
+-- ----------------------------------------------------------------------
+function dlg_pre_sidor_topic(fs, ss)
+    return has(I_TAKEN) and not has(I_DONE)
+end
+
+-- «Разобрался с засадой» -- только если она встретилась; обошёл -- «всё прошло тихо» и
+-- награда на 30 % меньше (on_complete задания смотрит vasgen_flower_q_quiet). 20.10.2026.
+function dlg_pre_sid_seen(fs, ss) return not quiet() end
+function dlg_pre_sid_quiet(fs, ss) return quiet() end
+
+function dlg_sidor_take(fs, ss)
+    if not take_flower() then return end
+    if quiet() then give("vasgen_flower_q_quiet") end    -- до I_DONE: награда по нему
+    give(I_DONE)                 -- задание закрывается само: condlist_0
+    flower_gone("sidor")
+end
+
+function dlg_sidor_cancel(fs, ss)
+    tm_call("set_task_cancelled", SIDOR_TASK)
+    drop(I_TAKEN)
+    save_var(db.actor, qvar("sidor") .. "_n", nil)
+    if not any_taken() then reset_cycle() end
+end
+
+-- ----------------------------------------------------------------------
+-- Задание: метка и описание
+-- ----------------------------------------------------------------------
+-- Функторы метки и описания задания движок зовёт раз в 0.5-1 с, и при открытом
+-- инвентаре тоже. Никаких переборов alife здесь: раньше при промахе шёл полный перебор по
+-- имени, и битый объект в нём ронял функтор -- инвентарь зависал (баг от подписчика,
+-- 09.10.2026). Заказчик -- только по story id, смарт Макового -- по id из vasgen_poppy_smart.
+local function poppy_smart_id()
+    local ok, sid = pcall(function() return vasgen_poppy_smart.get_id("poppy_smart") end)
+    local sim = alife()
+    if ok and sid and sim and sim:object(sid) then return sid end
+    return nil
+end
+
+local function giver_id(k)
+    for _, sid in ipairs(QUESTS[k].sid) do
+        local ok, id = pcall(get_story_object_id, sid)
+        if ok and id then return id end
+    end
+    return nil                       -- заказчика нет в мире (погиб, удалён) -- метки нет
+end
+
+-- Цветок отдан засаде -- метка ведёт к бойцу, у которого он лежит.
+local function flower_holder()
+    local fid = load_var(db.actor, "vfq_flower_id", nil)
+    local sim = alife()
+    local fse = fid and sim and sim:object(fid)
+    local pid = fse and fse.parent_id
+    if pid and pid ~= 65535 and pid ~= db.actor:id() and sim:object(pid) then return pid end
+    return nil
+end
+
+function target_functor_impl(task_id, field, p, tsk)
+    local k = TASK2KEY[task_id] or "sidor"
+    if qstate(k) == "wait" or actor_has_flower() then
+        return giver_id(k)
+    end
+    return flower_holder() or poppy_smart_id()
+end
+
+function descr_functor_impl(task_id, field, p, tsk)
+    local k = TASK2KEY[task_id]
+    if not k then return p end
+    if qstate(k) == "wait" then return "st_vfq_" .. k .. "_descr_wait" end
+    if actor_has_flower() then return "st_vfq_" .. k .. "_descr_bring" end
+    if flower_holder() then return "st_vfq_x_descr_back" end
+    return "st_vfq_x_descr_find"
+end
+
+function on_game_start()
+    task_functor.vasgen_flower_target = target_functor_impl
+    task_functor.vasgen_flower_descr = descr_functor_impl
+    xr_conditions.vasgen_has_flower = function(actor, npc, p) return actor_has_flower() end
+    RegisterScriptCallback("actor_on_update", tick)
+    RegisterScriptCallback("on_enemy_eval", on_enemy_eval)
+    RegisterScriptCallback("npc_on_hit_callback", on_npc_hit)
+    RegisterScriptCallback("actor_on_first_update", function()
+        last_tick, story_done, pending, talk_group = 0, false, nil, nil
+        for _, g in ipairs(GROUPS) do g.spawned_at = nil end
+    end)
+end

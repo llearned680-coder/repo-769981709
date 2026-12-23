@@ -1,0 +1,140 @@
+-- ======================================================================
+-- VAsgen's Cozy Spots: Poppy Field Ч красна€ лужа под вышкой ЋЁѕ зат€гивает
+-- ======================================================================
+-- Ћужа Ч диск R 5 м под вышкой (видимый край 3.5Ц4.7 м, шейдер ppuddle), свет и гул
+-- у неЄ Ч в vasgen_poppy_props. «десь только ловушка: игрок на земле ближе TRIGGER_R
+-- к центру Ч управление отнимаетс€, игрока за TURN_TIME разворачивает лицом к центру лужи
+-- (сам он с места не двигаетс€: тащить капсулу значило бить еЄ об опоры ЋЁѕ), камера
+-- уходит вперЄд и вниз к луже (anims\camera_effects\vasgen_poppy\puddle_pull.anm,
+-- плавно, до земли не достаЄт), экран краснеет и белеет, Ђвсосало в порталї
+-- (anims\vasgen_poppy\puddle_portal.ppe), через KILL_TIME Ч смерть.
+-- ѕроверка раз в CHECK_MS и только р€дом с лужей; дальше FAR_DIST Ч раз в секунду.
+
+local LOG = false
+local _printf = printf
+local function printf(fmt, ...)
+	if LOG or (type(fmt) == "string" and (string.sub(fmt, 1, 1) == "!" or string.find(fmt, "!!!", 1, true))) then
+		_printf(fmt, ...)
+	end
+end
+
+local LEVEL      = "l01_escape"
+local CX, CY, CZ = -100.780, 6.515, 485.155   -- центр лужи (координаты игры)
+local TRIGGER_R  = 4.0          -- м по горизонтали от центра: край лужи
+local MAX_DY     = 1.5          -- м по высоте: выше Ч игрок на вышке, не в луже
+local CHECK_MS   = 100
+local FAR_DIST   = 30           -- м: дальше провер€ем раз в секунду
+local START_MS   = 3000         -- после загрузки не трогать: первые кадры идут под экраном загрузки
+local TURN_TIME  = 0.5          -- с: поворот лицом к центру лужи
+local KILL_TIME  = 3.2          -- с: смерть (экран к этому времени уже белый)
+
+local CAM_ID     = 41893
+local PP_ID      = 41894
+local CAM_ANM    = "camera_effects\\vasgen_poppy\\puddle_pull.anm"
+local PP_FILE    = "vasgen_poppy\\puddle_portal.ppe"
+local SND_PULL   = "anomaly\\gravity_entrance"
+local SND_RUMBLE = "anomaly\\gravi_rumble1"
+
+local next_check = 0
+local active     = false        -- лужа уже т€нет
+local t0, yaw0, yaw1 = 0, 0, 0
+local sounds     = {}
+
+local function play(snd, delay, vol)
+	local s = sound_object(snd)
+	s.volume = vol or 1
+	s:play(db.actor, delay or 0, sound_object.s2d)
+	sounds[#sounds + 1] = s
+end
+
+-- вызываетс€ движком по концу анимации камеры (им€ передаЄтс€ строкой)
+function on_puddle_cam_end()
+end
+
+local function finish()
+	local actor = db.actor
+	level.remove_cam_effector(CAM_ID)
+	level.enable_input()
+	level.show_indicators()
+	if actor and actor:alive() then
+		printf("vasgen_poppy_puddle: игрока зат€нуло в лужу")
+		actor:kill(actor)
+	end
+	sounds = {}
+	return true
+end
+
+local function start_pull(p)
+	local actor = db.actor
+	active = true
+	t0 = time_global()
+	yaw0 = -actor:direction():getH()
+	yaw1 = -vector():set(CX - p.x, 0, CZ - p.z):getH()
+	local d = (yaw1 - yaw0 + math.pi) % (2 * math.pi) - math.pi   -- кратчайший поворот
+	yaw1 = yaw0 + d
+	printf("vasgen_poppy_puddle: лужа зат€гивает (до центра %s м)", string.format("%.1f", math.sqrt((p.x - CX) ^ 2 + (p.z - CZ) ^ 2)))
+	actor:hide_weapon()
+	level.disable_input()
+	level.hide_indicators_safe()
+	level.add_cam_effector(CAM_ANM, CAM_ID, false, "vasgen_poppy_puddle.on_puddle_cam_end")
+	level.add_pp_effector(PP_FILE, PP_ID, false)
+	play(SND_PULL, 0, 1)
+	play(SND_RUMBLE, 0.3, 0.8)
+	CreateTimeEvent("vasgen_poppy_puddle", "kill", KILL_TIME, finish)
+end
+
+-- игрока плавно разворачивает лицом к центру лужи
+local function pull_step()
+	local actor = db.actor
+	if not (actor and actor:alive()) then
+		return
+	end
+	local k = (time_global() - t0) / (TURN_TIME * 1000)
+	if k >= 1 then
+		return
+	end
+	k = k * k * (3 - 2 * k)
+	actor:set_actor_direction(yaw0 + (yaw1 - yaw0) * k)
+end
+
+local function actor_on_update()
+	if active then
+		pull_step()
+		return
+	end
+	local t = time_global()
+	if t < next_check then
+		return
+	end
+	local actor = db.actor
+	if not (actor and actor:alive()) then
+		next_check = t + 1000
+		return
+	end
+	local p = actor:position()
+	local dx, dz = p.x - CX, p.z - CZ
+	local d2 = dx * dx + dz * dz
+	if d2 > FAR_DIST * FAR_DIST then
+		next_check = t + 1000
+		return
+	end
+	next_check = t + CHECK_MS
+	if d2 < TRIGGER_R * TRIGGER_R and math.abs(p.y - CY) < MAX_DY then
+		start_pull(p)
+	end
+end
+
+local function actor_on_first_update()
+	active = false
+	sounds = {}
+	if level.name() == LEVEL then
+		next_check = time_global() + START_MS
+		RegisterScriptCallback("actor_on_update", actor_on_update)
+	else
+		UnregisterScriptCallback("actor_on_update", actor_on_update)
+	end
+end
+
+function on_game_start()
+	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+end

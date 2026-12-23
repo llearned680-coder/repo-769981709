@@ -1,0 +1,296 @@
+-- ======================================================================
+-- VAsgen's Cozy Spots Red Flowers: DXML квестов на «Странный цветок»
+--  * диалог засады (один на все засады) и диалоги заказчиков ->
+--    gameplay\dialogs.xml;
+--  * пункты в профили заказчиков: Сидорович, Сахаров, Озёрский, Душман,
+--    Воронин, Лукаш, Султан.
+-- Условия, действия и тексты с подстановкой -- vasgen_flower_quest.script.
+--
+-- Реплики с <script_text> собирает скрипт в момент показа: так одна фраза
+-- знает, из какой группировки игрок, кто сидит в засаде, была ли стычка по
+-- дороге и есть ли в игре предмет из G.A.M.M.A. Поэтому засада одна на всех:
+-- бродяги, наёмники, бандиты, Свобода и Долг говорят разными словами по
+-- одному дереву.
+--
+-- Засада. Диалог начинает боец (скрипт открывает его сам), поэтому фраза 0 --
+-- его. Разговор с засадой ВСЕГДА кончается закрытием окна, а не возвратом к
+-- списку тем: иначе перед боем можно было спросить «как дела». Поэтому
+-- последняя реплика игрока (отдал даром, отказал) сама закрывает окно, а если
+-- последней говорит засада, у игрока есть закрывающий ответ: «Ну давай,
+-- попробуй» (40) перед боем, «Бывай» (41) после сделки. Реплики 31/32/33 --
+-- повтор 21/22/23 после торга: текст тот же, сумма по флагу фразы 30.
+--
+-- Заказчики. У каждого свои пункты:
+--  vfq_offer_<k>    -- выдача (пока задание не брали и цветок не отдан);
+--  vfq_topic_<k>    -- «Насчёт того цветка...»: сдача, «ещё работаю», отказ;
+--  vfq_wait_<k>     -- учёные: пришёл раньше, чем изучили цветок;
+--  vfq_result_<k>   -- учёные: рассказ о свойствах через два дня;
+--  vfq_recharge_<k> -- учёные: замена аккумулятора ПУР-1 за 30000.
+-- ======================================================================
+
+local Q = "vasgen_flower_quest."
+
+-- ---------------------------------------------------------------- сборка XML
+local function ph(id, o)
+    local t = { '\t\t<phrase id="' .. id .. '">' }
+    for _, p in ipairs(o.pre or {}) do t[#t + 1] = '\t\t\t<precondition>' .. Q .. p .. '</precondition>' end
+    if o.text then t[#t + 1] = '\t\t\t<text>' .. o.text .. '</text>' end
+    if o.st then t[#t + 1] = '\t\t\t<script_text>' .. Q .. o.st .. '</script_text>' end
+    for _, a in ipairs(o.act or {}) do t[#t + 1] = '\t\t\t<action>' .. Q .. a .. '</action>' end
+    for _, n in ipairs(o.nx or {}) do t[#t + 1] = '\t\t\t<next>' .. n .. '</next>' end
+    t[#t + 1] = '\t\t</phrase>'
+    return table.concat(t, '\n')
+end
+
+local function dialog(id, pre, phrases)
+    local t = { '<dialog id="' .. id .. '">' }
+    if pre then t[#t + 1] = '\t<precondition>' .. Q .. pre .. '</precondition>' end
+    t[#t + 1] = '\t<phrase_list>'
+    for _, p in ipairs(phrases) do t[#t + 1] = p end
+    t[#t + 1] = '\t</phrase_list>'
+    t[#t + 1] = '</dialog>'
+    return table.concat(t, '\n')
+end
+
+-- ---------------------------------------------------------------- засада
+local function ambush_dialog()
+    local P = {}
+    local function a(id, st, o) o = o or {}; o.st = st; P[#P + 1] = ph(id, o) end
+    a("0",  "amb_t0",  { nx = { "1", "2" } })
+    a("1",  "amb_t1",  { nx = { "10" } })
+    a("2",  "amb_t2",  { nx = { "20" } })
+    a("10", "amb_t10", { nx = { "11", "12" } })
+    a("11", "amb_t11", { act = { "dlg_give_free" } })
+    a("12", "amb_t12", { act = { "dlg_hostile" } })
+    a("20", "amb_t20", { nx = { "21", "22", "23", "24", "25" } })
+    a("21", "amb_t21", { act = { "dlg_hostile" } })
+    a("22", "amb_t22", { nx = { "26" } })
+    a("23", "amb_t23", { act = { "dlg_roll" }, nx = { "27", "28" } })
+    a("24", "amb_t24", { pre = { "dlg_pre_lube" }, nx = { "29" } })
+    a("25", "amb_t25", { nx = { "30" } })
+    a("26", "amb_t26", { nx = { "40" } })
+    a("27", "amb_t27", { pre = { "dlg_pre_rude" }, act = { "dlg_give_paid" }, nx = { "41" } })
+    a("28", "amb_t28", { pre = { "dlg_pre_polite" }, act = { "dlg_give_paid" }, nx = { "41" } })
+    a("29", "amb_t29", { nx = { "40" } })
+    a("30", "amb_t30", { act = { "dlg_raise" }, nx = { "31", "32", "33" } })
+    a("31", "amb_t21", { act = { "dlg_hostile" } })
+    a("32", "amb_t22", { nx = { "26" } })
+    a("33", "amb_t23", { act = { "dlg_roll" }, nx = { "27", "28" } })
+    a("40", "amb_t40", { act = { "dlg_hostile" } })
+    a("41", "amb_t41", { act = { "dlg_close" } })
+    return dialog("vasgen_flower_amb", nil, P)
+end
+
+-- ---------------------------------------------------------------- Сидорович
+-- Тексты его ветки написал юзер -- статичные, как были. С 20.10.2026 «засаду устроили, но я
+-- разобрался» -- только если засада встретилась; обошёл -- «всё прошло тихо» (фразы 9-10).
+local SIDOR = [[
+<dialog id="vasgen_flower_sidor">
+	<precondition>vasgen_flower_quest.dlg_pre_sidor_topic</precondition>
+	<phrase_list>
+		<phrase id="0">
+			<text>st_vfq_cancel_0</text>
+			<next>1</next>
+		</phrase>
+		<phrase id="1">
+			<text>st_vfq_cancel_1</text>
+			<next>2</next>
+			<next>3</next>
+			<next>4</next>
+		</phrase>
+		<phrase id="2">
+			<precondition>vasgen_flower_quest.dlg_pre_has_flower</precondition>
+			<text>st_vfq_sid_0</text>
+			<next>5</next>
+		</phrase>
+		<phrase id="3">
+			<text>st_vfq_cancel_3</text>
+		</phrase>
+		<phrase id="4">
+			<text>st_vfq_cancel_2</text>
+			<next>6</next>
+		</phrase>
+		<phrase id="5">
+			<text>st_vfq_sid_1</text>
+			<next>7</next>
+			<next>9</next>
+		</phrase>
+		<phrase id="6">
+			<text>st_vfq_cancel_4</text>
+			<action>vasgen_flower_quest.dlg_sidor_cancel</action>
+		</phrase>
+		<phrase id="7">
+			<precondition>vasgen_flower_quest.dlg_pre_sid_seen</precondition>
+			<text>st_vfq_sid_2</text>
+			<next>8</next>
+		</phrase>
+		<phrase id="8">
+			<text>st_vfq_sid_3</text>
+			<action>vasgen_flower_quest.dlg_sidor_take</action>
+		</phrase>
+		<phrase id="9">
+			<precondition>vasgen_flower_quest.dlg_pre_sid_quiet</precondition>
+			<text>st_vfq_sid_2_quiet</text>
+			<next>10</next>
+		</phrase>
+		<phrase id="10">
+			<text>st_vfq_sid_3_quiet</text>
+			<action>vasgen_flower_quest.dlg_sidor_take</action>
+		</phrase>
+	</phrase_list>
+</dialog>
+]]
+
+-- ---------------------------------------------------------------- заказчики
+local function offer(k)
+    return dialog("vfq_offer_" .. k, "dlg_pre_offer_" .. k, {
+        ph("0", { text = "st_vfq_" .. k .. "_ask", nx = { "1" } }),
+        ph("1", { st = "txt_offer_" .. k, nx = { "2", "3" } }),
+        ph("2", { text = "st_vfq_" .. k .. "_yes", act = { "dlg_take_" .. k }, nx = { "4" } }),
+        ph("3", { text = "st_vfq_decline" }),
+        ph("4", { st = "txt_yes_r_" .. k }),
+    })
+end
+
+-- «Насчёт того цветка...»: 0-8 общие, дальше -- продолжение заказчика
+local function topic(k, tail, hand_act)
+    local P = {
+        ph("0", { text = "st_vfq_cancel_0", nx = { "1" } }),
+        ph("1", { text = "st_vfq_" .. k .. "_t1", nx = { "2", "3", "4" } }),
+        ph("2", { pre = { "dlg_pre_has_flower" }, st = "txt_give_" .. k, nx = { "5" } }),
+        ph("3", { text = "st_vfq_cancel_3" }),
+        ph("4", { text = "st_vfq_cancel_2", nx = { "6" } }),
+        ph("5", { text = "st_vfq_" .. k .. "_h1", nx = { "7" } }),
+        ph("6", { text = "st_vfq_" .. k .. "_cancel", act = { "dlg_cancel_" .. k } }),
+        ph("7", { st = "txt_amb_" .. k, nx = { "8" } }),
+    }
+    local nx8 = {}
+    for _, p in ipairs(tail) do nx8[#nx8 + 1] = p.first and p.id or nil end
+    P[#P + 1] = ph("8", { st = "txt_re_" .. k, act = hand_act and { hand_act } or nil, nx = nx8 })
+    for _, p in ipairs(tail) do P[#P + 1] = ph(p.id, p) end
+    return dialog("vfq_topic_" .. k, "dlg_pre_topic_" .. k, P)
+end
+
+local function simple_end(k)   -- «Спасибо» и последняя реплика заказчика
+    return {
+        { id = "9", first = true, st = "txt_end1_" .. k, nx = { "10" } },
+        { id = "10", text = "st_vfq_" .. k .. "_end2" },
+    }
+end
+
+local function wait_dlg(k)
+    return dialog("vfq_wait_" .. k, "dlg_pre_wait_" .. k, {
+        ph("0", { text = "st_vfq_" .. k .. "_w0", nx = { "1" } }),
+        ph("1", { text = "st_vfq_" .. k .. "_w1" }),
+    })
+end
+
+local function result_dlg(k, last)
+    local P = {}
+    for i = 0, last do
+        local o = { text = "st_vfq_" .. k .. "_r" .. i }
+        if i < last then o.nx = { tostring(i + 1) } end
+        if i == 5 then o.act = { "dlg_result_" .. k } end
+        P[#P + 1] = ph(tostring(i), o)
+    end
+    return dialog("vfq_result_" .. k, "dlg_pre_result_" .. k, P)
+end
+
+local function recharge_dlg(k)
+    return dialog("vfq_recharge_" .. k, "dlg_pre_recharge_" .. k, {
+        ph("0", { text = "st_vfq_" .. k .. "_rc0", nx = { "1" } }),
+        ph("1", { text = "st_vfq_" .. k .. "_rc1", nx = { "2", "3" } }),
+        ph("2", { pre = { "dlg_pre_money_recharge" }, text = "st_vfq_" .. k .. "_rc2", act = { "dlg_recharge" }, nx = { "4" } }),
+        ph("3", { text = "st_vfq_" .. k .. "_rc4" }),
+        ph("4", { text = "st_vfq_" .. k .. "_rc3" }),
+    })
+end
+
+local function build_dialogs()
+    local D = { ambush_dialog(), SIDOR }
+
+    -- Сахаров: сдача -> ждать два дня -> прибор
+    D[#D + 1] = offer("sak")
+    D[#D + 1] = topic("sak", { { id = "9", first = true, text = "st_vfq_sak_end1" } }, "dlg_hand_sak")
+    D[#D + 1] = wait_dlg("sak")
+    D[#D + 1] = result_dlg("sak", 8)
+    D[#D + 1] = recharge_dlg("sak")
+
+    -- Озёрский: сдача с выбором награды -> ждать два дня -> рассказ
+    D[#D + 1] = offer("oz")
+    D[#D + 1] = topic("oz", {
+        { id = "9",  first = true, text = "st_vfq_oz_c1", act = { "dlg_hand_oz_1" }, nx = { "12" } },
+        { id = "11", first = true, text = "st_vfq_oz_c3", act = { "dlg_hand_oz_3" }, nx = { "12" } },
+        { id = "12", text = "st_vfq_oz_c_r", nx = { "13" } },
+        { id = "13", text = "st_vfq_oz_end1" },
+    })
+    D[#D + 1] = wait_dlg("oz")
+    D[#D + 1] = result_dlg("oz", 6)
+    D[#D + 1] = recharge_dlg("oz")
+
+    -- Душман: одна вещь на выбор. 3 (КПК) убран 08.10, 4 и 5 (оружие) -- 20.10.2026;
+    -- 1 инструменты, 2 ПНВ (наёмнику), 6 «Исследователь» (наёмнику), 7 только деньги --
+    -- какие пункты видны, решают условия dlg_pre_dush_<n> по инвентарю и группировке
+    local dush = {}
+    for _, i in ipairs({ 1, 2, 6, 7 }) do
+        dush[#dush + 1] = { id = tostring(8 + i), first = true, st = "txt_dush_c" .. i,
+                            pre = { "dlg_pre_dush_" .. i },
+                            act = { "dlg_done_dush_" .. i }, nx = { "17" } }
+    end
+    dush[#dush + 1] = { id = "17", text = "st_vfq_dush_c_r" }     -- 15 теперь у пункта 7
+    D[#D + 1] = offer("dush")
+    D[#D + 1] = topic("dush", dush)
+
+    -- Воронин, Лукаш, Султан: награда сразу
+    for _, k in ipairs({ "vor", "luk", "sul", "boroda", "barman" }) do
+        D[#D + 1] = offer(k)
+        D[#D + 1] = topic(k, simple_end(k), "dlg_done_" .. k)
+    end
+    return table.concat(D, "\n\n")
+end
+
+-- ---------------------------------------------------------------- профили
+-- Имя файла -- строго ТОЧНОЕ: по подстроке инжект попадает во все файлы
+-- профилей сразу -> «duplicate item id» и вылет.
+local function refs(t)
+    local s = {}
+    for _, d in ipairs(t) do s[#s + 1] = "<actor_dialog>" .. d .. "</actor_dialog>" end
+    return table.concat(s, "\n")
+end
+
+local function sci(k)
+    return refs({ "vfq_offer_" .. k, "vfq_topic_" .. k, "vfq_wait_" .. k, "vfq_result_" .. k, "vfq_recharge_" .. k })
+end
+
+local function plain(k)
+    return refs({ "vfq_offer_" .. k, "vfq_topic_" .. k })
+end
+
+local PROFILES = {
+    [ [[gameplay\character_desc_escape.xml]] ]     = { esc_2_12_stalker_trader = refs({ "vasgen_flower_sidor" }) },
+    [ [[gameplay\character_desc_yantar.xml]] ]     = { yan_stalker_sakharov = sci("sak") },
+    [ [[gameplay\character_desc_jupiter.xml]] ]    = { jup_b6_scientist_biochemist = sci("oz") },
+    [ [[gameplay\character_desc_deadcity.xml]] ]   = { cit_killers_merc_trader_stalker = plain("dush") },
+    [ [[gameplay\character_desc_bar.xml]] ]        = { bar_dolg_leader = plain("vor"),
+                                                       bar_visitors_barman_stalker_trader = plain("barman") },
+    [ [[gameplay\character_desc_zaton.xml]] ]      = { zat_a2_stalker_barmen = plain("boroda") },
+    [ [[gameplay\character_desc_military.xml]] ]   = { mil_smart_terrain_7_7_freedom_leader_stalker = plain("luk") },
+    [ [[gameplay\character_desc_darkvalley.xml]] ] = { zat_b7_bandit_boss_sultan = plain("sul") },
+}
+
+function on_xml_read()
+    RegisterScriptCallback("on_xml_read", function(xml_file_name, xml_obj)
+        if xml_file_name == [[gameplay\dialogs.xml]] then
+            xml_obj:insertFromXMLString(build_dialogs())
+            return
+        end
+        local want = PROFILES[xml_file_name]
+        if not want then return end
+        local res = xml_obj:query("specific_character")
+        for _, el in ipairs(res) do
+            local attr = xml_obj:getElementAttr(el)
+            local r = attr and want[attr.id]
+            if r then xml_obj:insertFromXMLString(r, el, #el.kids) end
+        end
+    end)
+end
