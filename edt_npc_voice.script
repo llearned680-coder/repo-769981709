@@ -1,0 +1,578 @@
+-- Extended Debug Tools v1.9.0-RC7 NPC voice backend.
+-- Primary voice replacement covers native reactions AND script prefix themes.
+-- Native collections are rebound at apply/spawn; no old-prefix fallback remains.
+-- Script IDs and fixed story dialogue are preserved.
+
+edt_npc_voice = edt_npc_voice or {}
+local ext = edt_npc_voice
+
+local ORIG_VOICE = "edt_npc_voice_original_prefix"
+local CUR_VOICE  = "edt_npc_voice_selected_prefix"
+local EXACT_VOICE = "edt_npc_voice_exact_original"
+local registered = false
+local retry_at = 0
+local router_installed = false
+local sound_init_hook_installed = false
+local delayed = {}
+local direct_active = {}
+local sequence_index = {}
+local ROUTER_POLL_MS = 50
+local next_router_poll = 0
+local next_router_retry = 0
+local routed_theme_table = nil
+local native_applied = {}
+
+local VOICES = {
+    army={"characters_voice\\human\\military_1\\","characters_voice\\human\\military_3\\"},
+    bandit={"characters_voice\\human\\bandit_1\\","characters_voice\\human\\bandit_2\\","characters_voice\\human\\bandit_3\\"},
+    csky={"characters_voice\\human\\csky_1\\","characters_voice\\human\\csky_3\\"},
+    dolg={"characters_voice\\human\\dolg_1\\","characters_voice\\human\\dolg_3\\"},
+    ecolog={"characters_voice\\human\\ecolog_1\\","characters_voice\\human\\ecolog_3\\","characters_voice\\human\\stalker_1\\","characters_voice\\human\\stalker_2\\","characters_voice\\human\\stalker_3\\"},
+    freedom={"characters_voice\\human\\freedom_1\\","characters_voice\\human\\freedom_3\\"},
+    greh={"characters_voice\\human\\greh_1\\","characters_voice\\human\\greh_3\\"},
+    isg={"characters_voice\\human\\killer_1\\","characters_voice\\human\\killer_3\\","characters_voice\\human\\military_3\\"},
+    killer={"characters_voice\\human\\killer_1\\","characters_voice\\human\\killer_3\\"},
+    monolith={"characters_voice\\human\\monolith_3\\"},
+    renegade={"characters_voice\\human\\bandit_1\\","characters_voice\\human\\bandit_2\\","characters_voice\\human\\bandit_3\\"},
+    stalker={"characters_voice\\human\\stalker_1\\","characters_voice\\human\\stalker_2\\","characters_voice\\human\\stalker_3\\"},
+    zombied={"characters_voice\\human\\zombied_1\\","characters_voice\\human\\zombied_3\\"},
+}
+
+local function tr(id, fallback)
+    if game and game.translate_string then
+        local ok,v=pcall(game.translate_string,id)
+        if ok and v and v~="" and v~=id then return v end
+    end
+    return fallback or id
+end
+
+local function log(fmt,...)
+    local msg=tostring(fmt or "")
+    if select('#',...)>0 then local ok,out=pcall(string.format,msg,...); if ok then msg=out end end
+    printf("[EDT][VOICE] %s",msg)
+end
+
+local function say(msg)
+    if ui_debug_launcher and ui_debug_launcher.send_output then
+        if pcall(ui_debug_launcher.send_output,"~[EDT] "..tostring(msg)) then return end
+    end
+    log("%s",tostring(msg))
+end
+
+local function target()
+    if edt_npc_extended and edt_npc_extended.get_selected_npc then
+        local ok,npc=pcall(edt_npc_extended.get_selected_npc); if ok then return npc end
+    end
+    return nil
+end
+
+local function object_id(npc)
+    if not npc then return nil end
+    local ok,id=pcall(function() return npc:id() end); return ok and tonumber(id) or nil
+end
+
+local function npc_name(npc)
+    if edt_npc_extended and edt_npc_extended.get_object_name then
+        local ok,n=pcall(edt_npc_extended.get_object_name,npc); if ok and n then return tostring(n) end
+    end
+    local ok,n=pcall(function() return npc:character_name() end); return ok and n and tostring(n) or "NPC"
+end
+
+local function community(npc)
+    if not npc then return nil end
+    local ok,c=pcall(character_community,npc); return ok and c and tostring(c) or nil
+end
+
+local function current_prefix(npc)
+    if not npc then return nil end
+    local ok,p=pcall(function() return npc:sound_prefix() end); return ok and p and tostring(p) or nil
+end
+
+local function normalize(v) return tostring(v or ""):gsub("/","\\"):lower() end
+local function short_voice(v)
+    v=tostring(v or "-"):gsub("/","\\"):gsub("\\+$","")
+    return v:match("([^\\]+)$") or v
+end
+
+local function story_or_task(npc)
+    if not npc then return true end
+    local id=object_id(npc)
+    if edt_npc_extended and edt_npc_extended.is_story_npc then local ok,yes=pcall(edt_npc_extended.is_story_npc,npc); if ok and yes then return true end end
+    if id and get_object_story_id then local ok,sid=pcall(get_object_story_id,id); if ok and sid then return true end end
+    if id and edt_npc_extended and edt_npc_extended.is_task_related then local ok,yes=pcall(edt_npc_extended.is_task_related,id); if ok and yes then return true end end
+    return false
+end
+
+local function editable(npc)
+    if not npc then return false,tr("edt_voice_need_target","Aim at a living stalker or remember one first.") end
+    local ok_a,alive=pcall(function() return npc:alive() end)
+    if not ok_a or not alive then return false,tr("edt_voice_need_target","Aim at a living stalker or remember one first.") end
+    local companion=false
+    if edt_npc_extended and edt_npc_extended.is_companion then
+        local ok,v=pcall(edt_npc_extended.is_companion,npc); companion=ok and v==true
+    end
+    if not companion then local ok,v=pcall(function() return npc:has_info("npcx_is_companion") end); companion=ok and v==true end
+    -- Quest escorts and recruited story NPCs may retain a story/task ID. Voice
+    -- routing changes their generic prefix themes, not scripted quest phrases.
+    if not companion and story_or_task(npc) then return false,tr("edt_voice_story_blocked","Voice editing is blocked for story and task NPCs.") end
+    local comm=community(npc)
+    if not (comm and VOICES[comm] and #VOICES[comm]>0) then return false,tr("edt_voice_no_catalog","No compatible voice set is available for this NPC faction.") end
+    return true,comm
+end
+
+local function selected_prefix(npc)
+    if load_var and npc then
+        local ok,p=pcall(load_var,npc,CUR_VOICE,nil); if ok and p and p~="" then return tostring(p) end
+    end
+    return nil
+end
+
+local function exact_choice(npc)
+    if not (load_var and npc) then return false end
+    local ok,value=pcall(load_var,npc,EXACT_VOICE,false)
+    return ok and value==true
+end
+
+local function preserve_original(npc)
+    if not (npc and save_var and load_var) then return false end
+    local ok,original=pcall(load_var,npc,ORIG_VOICE,nil)
+    if ok and original and original~="" then return true end
+    local cur=current_prefix(npc)
+    if cur and cur~="" then
+        pcall(save_var,npc,ORIG_VOICE,cur)
+        local read,saved=pcall(load_var,npc,ORIG_VOICE,nil)
+        return read and saved==cur
+    end
+    return false
+end
+
+local function resolve_npc(npc_id)
+    if db and db.storage and db.storage[npc_id] and db.storage[npc_id].object then return db.storage[npc_id].object end
+    if level and level.object_by_id then return level.object_by_id(npc_id) end
+    return nil
+end
+
+local function variants_for(prefix,theme,npc)
+    if edt_npc_voice_native and edt_npc_voice_native.theme_variants then
+        if npc and exact_choice(npc) then return edt_npc_voice_native.variants(prefix,theme.path) end
+        return edt_npc_voice_native.theme_variants(prefix,theme.path)
+    end
+    return {}
+end
+
+local function set_can_play(theme,npc_id,value)
+    if theme.group_snd then theme.can_play_group_sound=value end
+    if sound_theme and sound_theme.can_play_sound then sound_theme.can_play_sound[npc_id]=value end
+end
+
+local function signal_finished(theme,npc_id,last_in_sequence)
+    theme.played_time=time_global and time_global() or 0
+    local min_idle=tonumber(theme.min_idle) or 3; local max_idle=tonumber(theme.max_idle) or min_idle
+    if max_idle<min_idle then max_idle=min_idle end
+    theme.idle_time=math.random(min_idle,max_idle)*1000
+    set_can_play(theme,npc_id,true)
+    local st=db and db.storage and db.storage[npc_id] or nil
+    if not (st and st.active_scheme and st[st.active_scheme] and st[st.active_scheme].signals) then return end
+    st[st.active_scheme].signals["sound_end"]=true
+    if last_in_sequence then st[st.active_scheme].signals["theme_end"]=true end
+end
+
+local function stop_direct(npc_id,theme,finish)
+    local row=direct_active[npc_id]
+    if not row then return false end
+    if theme and row.theme~=theme then return false end
+    if row.snd then pcall(function() if row.snd:playing() then row.snd:stop() end end) end
+    direct_active[npc_id]=nil
+    if finish and row.theme then signal_finished(row.theme,npc_id,row.last_in_sequence==true) else set_can_play(row.theme or theme,npc_id,true) end
+    return true
+end
+
+local function direct_play(theme,npc_id,faction,point)
+    local npc=resolve_npc(npc_id); if not npc then return false end
+    local prefix=selected_prefix(npc); if not prefix or prefix=="" then return nil end
+    if theme.avail_communities and not theme.avail_communities[community(npc)] then return false end
+    if theme.story_ids then
+        local sid=get_object_story_id and get_object_story_id(npc_id) or ""
+        if not theme.story_ids[sid or ""] then return false end
+    end
+    local list=variants_for(prefix,theme,npc)
+    if #list==0 then
+        -- An absent selected-pack phrase must never call the old native IDs.
+        signal_finished(theme,npc_id,true)
+        return false
+    end
+
+    if theme.group_snd then
+        if theme.can_play_group_sound==false then return false end
+    elseif sound_theme and sound_theme.can_play_sound and sound_theme.can_play_sound[npc_id]==false then return false end
+    if theme.played_time~=nil and (time_global()-theme.played_time)<(tonumber(theme.idle_time) or 0) then return false end
+    if direct_active[npc_id] then return false end
+
+    local idx=1; local last=false
+    local seq_key=tostring(npc_id).."|"..tostring(theme.section)
+    if theme.shuffle=="rnd" then
+        idx=math.random(1,#list)
+    elseif theme.shuffle=="loop" then
+        idx=((sequence_index[seq_key] or 0)%#list)+1; sequence_index[seq_key]=idx
+    elseif theme.shuffle=="seq" then
+        local prev=sequence_index[seq_key] or 0
+        if prev>=#list then sequence_index[seq_key]=0; return false end
+        idx=prev+1; sequence_index[seq_key]=idx; last=(idx==#list)
+    else idx=math.random(1,#list) end
+
+    local path=list[idx]
+    theme.played_id=idx-1
+    local ok_s,snd=pcall(sound_object,path); if not ok_s or not snd then return false end
+    local delay=(tonumber(theme.delay_sound) or 0)+0.05
+    local ok_play=pcall(function() snd:play_at_pos(npc,npc:position(),delay,sound_object.s3d) end)
+    if not ok_play then return false end
+
+    theme.played_time=nil
+    set_can_play(theme,npc_id,false)
+    local started=time_global and time_global() or 0
+    direct_active[npc_id]={snd=snd,theme=theme,path=path,last_in_sequence=last,started=started,ready_at=started+math.floor(delay*1000)+150}
+
+    -- Preserve subtitles/PDA news when the stock helpers accept this exact path.
+    pcall(function()
+        local length=snd:length()
+        local handled=closecaption and closecaption.sound and closecaption.sound(path,length,npc,faction,point,delay)
+        if not handled and news_manager and news_manager.send_sound then
+            local snd_st=tostring(path):gsub("\\","_")
+            local trans=game and game.translate_string and game.translate_string(snd_st) or snd_st
+            local comm=faction or character_community(npc)
+            local pnt=point
+            if not pnt then
+                pnt=npc:profile_name().."_name"
+                if game and game.translate_string and game.translate_string(pnt)==pnt then pnt=nil end
+            end
+            news_manager.send_sound(npc,comm,pnt,path,trans~=snd_st and snd_st or nil,delay)
+        end
+    end)
+    return true
+end
+
+local function install_router()
+    if not (sound_theme and sound_theme.theme) then return false end
+    local patched,eligible=0,0
+    for _,theme in pairs(sound_theme.theme) do
+        if theme and theme.class_id=="npc_sound" and theme.prefix==true and type(theme.play)=="function" then
+            eligible=eligible+1
+            if not theme._edt_v18_orig_play then
+                theme._edt_v18_orig_play=theme.play
+                theme.play=function(self,npc_id,faction,point)
+                    local routed=direct_play(self,npc_id,faction,point)
+                    if routed~=nil then return routed end
+                    return self._edt_v18_orig_play(self,npc_id,faction,point)
+                end
+                if type(theme.is_playing)=="function" then
+                    theme._edt_v18_orig_is_playing=theme.is_playing
+                    theme.is_playing=function(self,npc_id)
+                        local row=direct_active[npc_id]
+                        if row and row.theme==self then
+                            local now=time_global and time_global() or 0
+                            if now < (row.ready_at or 0) then return true end
+                            local ok,v=pcall(function() return row.snd and row.snd:playing() end)
+                            return ok and v==true
+                        end
+                        return self._edt_v18_orig_is_playing(self,npc_id)
+                    end
+                end
+                if type(theme.callback)=="function" then
+                    theme._edt_v18_orig_callback=theme.callback
+                    theme.callback=function(self,npc_id)
+                        local row=direct_active[npc_id]
+                        local direct = row and row.theme==self
+                        if direct then
+                            direct_active[npc_id]=nil
+                            -- Native max indexes belong to the OLD voice set.
+                            -- Finish using the actually routed sequence length.
+                            signal_finished(self,npc_id,row.last_in_sequence==true)
+                            return
+                        end
+                        return self._edt_v18_orig_callback(self,npc_id)
+                    end
+                end
+                if type(theme.stop)=="function" then
+                    theme._edt_v18_orig_stop=theme.stop
+                    theme.stop=function(self,npc_id)
+                        stop_direct(npc_id,self,false)
+                        return self._edt_v18_orig_stop(self,npc_id)
+                    end
+                end
+                if type(theme.reset)=="function" then
+                    theme._edt_v18_orig_reset=theme.reset
+                    theme.reset=function(self,npc_id)
+                        stop_direct(npc_id,self,false)
+                        return self._edt_v18_orig_reset(self,npc_id)
+                    end
+                end
+                patched=patched+1
+            end
+        end
+    end
+    router_installed=eligible>0; routed_theme_table=sound_theme.theme
+    if patched>0 then log("direct voice router installed themes=%s cache_rebind=false",tostring(patched)) end
+    return router_installed
+end
+
+local function stop_current_voice_sound(npc)
+    local id=object_id(npc); if not id then return end
+    stop_direct(id,nil,false)
+    if xr_sound and xr_sound.sound_table and xr_sound.sound_table[id] then
+        local active=xr_sound.sound_table[id]
+        if active and active.reset then pcall(function() active:reset(id) end) end
+        xr_sound.sound_table[id]=nil
+    end
+    pcall(function() npc:set_sound_mask(-1); npc:set_sound_mask(0) end)
+end
+
+local function apply_prefix(npc,prefix,persist,exact_original,restoring)
+    if not (npc and prefix and prefix~="") then return false,"bad_args" end
+    local can,why=editable(npc)
+    if restoring then local ok,alive=pcall(function() return npc:alive() end);can=ok and alive==true end
+    if not can then log("apply blocked id=%s reason=%s",tostring(object_id(npc)),tostring(why)); return false,why end
+    if not install_router() then return false,tr("edt_voice_not_ready","Voice themes are not loaded yet. Reopen the manager after loading the game.") end
+    local native=edt_npc_voice_native
+    if not (native and native.plan and native.apply) then return false,"native_voice_backend_unavailable" end
+    prefix=tostring(prefix):gsub("/","\\"):gsub("\\+$","").."\\"
+    local plan,err=native.plan(npc,prefix,not exact_original)
+    if not plan then return false,err end
+    local available=plan.total>0
+    if not available then
+        for _,theme in pairs(sound_theme.theme) do
+            if theme.class_id=="npc_sound" and theme.prefix==true and #variants_for(prefix,theme)>0 then available=true;break end
+        end
+    end
+    if not available then return false,tr("edt_voice_package_missing","No phrase files were found for this voice package.") end
+    local previous=current_prefix(npc); local prior_selected=selected_prefix(npc)
+    local prior_exact=exact_choice(npc)
+    local st=db and db.storage and db.storage[object_id(npc)]
+    local old_pstor=st and type(st.pstor)=="table" and st.pstor or nil
+    local prior_raw_prefix=old_pstor and old_pstor[CUR_VOICE]
+    local prior_raw_exact=old_pstor and old_pstor[EXACT_VOICE]
+    local previous_plan,rollback_error=native.plan(npc,previous,prior_selected~=nil and not prior_exact)
+    if not previous_plan then return false,rollback_error end
+    if persist and not preserve_original(npc) then return false,tr("edt_voice_storage_failed","Could not save the original voice. Previous voice retained.") end
+    stop_current_voice_sound(npc)
+    local function rollback(reason)
+        local restored,restore_error=native.apply(npc,previous_plan)
+        if not restored then
+            log("rollback failed id=%s reason=%s",tostring(object_id(npc)),tostring(restore_error))
+            return false,tostring(reason).."; rollback="..tostring(restore_error)
+        end
+        return false,reason
+    end
+    local ok,apply_error=native.apply(npc,plan)
+    if not ok then return rollback(apply_error) end
+    if persist then
+        local saved=save_var and pcall(save_var,npc,CUR_VOICE,prefix)
+        local exact_saved=save_var and pcall(save_var,npc,EXACT_VOICE,exact_original==true)
+        if not saved or not exact_saved or normalize(selected_prefix(npc))~=normalize(prefix) or exact_choice(npc)~=(exact_original==true) then
+            if save_var then pcall(save_var,npc,CUR_VOICE,prior_selected);pcall(save_var,npc,EXACT_VOICE,prior_exact) end
+            -- _g.save_var writes these exact pstor entries. Restore their
+            -- snapshot even if a wrapper accepts one write and drops the next,
+            -- so scripted routing and native rollback cannot split voices.
+            if st and type(st.pstor)=="table" then
+                st.pstor[CUR_VOICE]=prior_raw_prefix
+                st.pstor[EXACT_VOICE]=prior_raw_exact
+            end
+            return rollback(tr("edt_voice_storage_failed","Could not save the selected voice. Previous voice retained."))
+        end
+    end
+    local id=object_id(npc)
+    native_applied[id]={prefix=prefix,exact=exact_original==true}
+    sequence_index={}
+    log("applied id=%s name=%s faction=%s prefix=%s mode=primary_native_voice reactions=%d mapped=%d silent=%d",tostring(id),npc_name(npc),tostring(community(npc)),tostring(prefix),#plan.rows,plan.mapped,plan.silent)
+    return true,"primary_native_voice"
+end
+
+local function rebuild_sound_cache(npc)
+    local prefix=selected_prefix(npc) or current_prefix(npc)
+    if not prefix then return false,"no_target" end
+    if edt_npc_voice_native and edt_npc_voice_native.clear_cache then edt_npc_voice_native.clear_cache() end
+    return apply_prefix(npc,prefix,true,exact_choice(npc))
+end
+
+local function reset_npc(npc)
+    if not npc then return false,"no_target" end
+    local can,why=editable(npc); if not can then return false,why end
+    local original=nil
+    if load_var then local ok,p=pcall(load_var,npc,ORIG_VOICE,nil); if ok and p and p~="" then original=tostring(p) end end
+    if not original then return false,"no_original" end
+    local ok,err=apply_prefix(npc,original,true,true); if not ok then return false,err end
+    log("reset id=%s prefix=%s mode=primary_native_voice_original",tostring(object_id(npc)),original)
+    return true,original
+end
+
+local function preview_voice()
+    local npc=target(); if not npc then say(tr("edt_voice_need_target","Aim at a living stalker or remember one first.")); return end
+    local ok,why=editable(npc); if not ok then say(why); return end
+    local prefix=selected_prefix(npc) or current_prefix(npc)
+    if not prefix then return end
+    if not (sound_theme and sound_theme.theme) then return end
+    for _,theme in pairs(sound_theme.theme) do
+        if theme and theme.class_id=="npc_sound" and theme.prefix==true then
+            local list=variants_for(prefix,theme,npc)
+            if #list>0 then
+                local path=list[math.random(1,#list)]
+                local ok_s,snd=pcall(sound_object,path)
+                if ok_s and snd then pcall(function() snd:play_at_pos(db.actor,VEC_ZERO,0,sound_object.s2d) end); say(string.format(tr("edt_voice_preview_done","%s: playing voice preview (%s)."),npc_name(npc),short_voice(prefix))); return end
+            end
+        end
+    end
+end
+
+local function reset_voice()
+    local npc=target(); if not npc then say(tr("edt_voice_need_target","Aim at a living stalker or remember one first.")); return end
+    local ok,why=reset_npc(npc)
+    if not ok then say(string.format(tr("edt_voice_apply_failed","Voice change failed: %s"),tostring(why))); return end
+    say(string.format(tr("edt_voice_reset_done","%s original voice restored."),npc_name(npc)))
+end
+
+local function schedule_reapply(npc)
+    if not (npc and load_var) then return end
+    local ok,prefix=pcall(load_var,npc,CUR_VOICE,nil); if not (ok and prefix and prefix~="") then return end
+    local id=object_id(npc); if id then delayed[id]={prefix=tostring(prefix),at=(time_global and time_global() or 0)+250,tries=0} end
+end
+
+local function process_delayed()
+    if not next(delayed) then return end
+    local now=time_global and time_global() or 0
+    for id,data in pairs(delayed) do
+        if now>=(data.at or 0) then
+            local npc=resolve_npc(id); data.tries=(data.tries or 0)+1
+            if npc then
+                local applied=native_applied[id]
+                local ok=true
+                if not applied or normalize(applied.prefix)~=normalize(data.prefix) or normalize(current_prefix(npc))~=normalize(data.prefix) then
+                    ok=apply_prefix(npc,data.prefix,true,exact_choice(npc),true)
+                end
+                if ok or data.tries>=3 then delayed[id]=nil else data.at=now+300 end
+            elseif data.tries>=3 then delayed[id]=nil else data.at=now+300 end
+        end
+    end
+end
+
+local function process_direct()
+    if not next(direct_active) then return end
+    local now=time_global and time_global() or 0
+    if now<next_router_poll then return end
+    next_router_poll=now+ROUTER_POLL_MS
+    local done={}
+    for id,row in pairs(direct_active) do
+        if now >= (row.ready_at or 0) then
+            local playing=false
+            if row.snd then local ok,v=pcall(function() return row.snd:playing() end); playing=ok and v==true end
+            if not playing then
+                local managed = xr_sound and xr_sound.sound_table and xr_sound.sound_table[id] == row.theme
+                if not managed then done[#done+1]=id end
+            end
+        end
+    end
+    for _,id in ipairs(done) do
+        local row=direct_active[id]
+        if row then
+            if row.theme and row.theme._edt_v18_orig_callback then row.theme:callback(id)
+            else direct_active[id]=nil; signal_finished(row.theme,id,row.last_in_sequence==true) end
+        end
+    end
+end
+
+function ext.get_voice_catalog(comm) local out={}; for i,v in ipairs(VOICES[tostring(comm or "")] or {}) do out[i]=v end; return out end
+function ext.get_all_voice_catalog()
+    local out,seen={},{}
+    for comm,list in pairs(VOICES) do for _,prefix in ipairs(list) do local key=normalize(prefix); local row=seen[key]; if not row then row={prefix=prefix,communities={}}; seen[key]=row; out[#out+1]=row end; row.communities[#row.communities+1]=comm end end
+    local woman="characters_voice\\human\\woman\\"; if not seen[normalize(woman)] then seen[normalize(woman)]=true;out[#out+1]={prefix=woman,communities={"special"}} end
+    if edt_npc_voice_native and edt_npc_voice_native.voice_prefixes then
+        for _,prefix in ipairs(edt_npc_voice_native.voice_prefixes()) do
+            if not seen[normalize(prefix)] then seen[normalize(prefix)]=true;out[#out+1]={prefix=prefix,communities={"custom"}} end
+        end
+    end
+    table.sort(out,function(a,b) return tostring(a.prefix)<tostring(b.prefix) end); return out
+end
+function ext.get_current_prefix(npc) return selected_prefix(npc) or current_prefix(npc) end
+function ext.get_selected_prefix(npc) return selected_prefix(npc) or current_prefix(npc) end
+function ext.apply_prefix(npc,prefix,persist) return apply_prefix(npc,prefix,persist~=false) end
+function ext.rebuild_sound_cache(npc) return rebuild_sound_cache(npc) end
+function ext.preview_selected() return preview_voice() end
+function ext.reset_selected() return reset_voice() end
+function ext.reset_npc(npc) return reset_npc(npc) end
+function ext.stop_npc_sound(npc) return stop_current_voice_sound(npc) end
+function ext.is_editable(npc) return editable(npc) end
+function ext.short_voice(prefix) return short_voice(prefix) end
+function ext.get_npc_name(npc) return npc_name(npc) end
+function ext.get_community(npc) return community(npc) end
+function ext.ensure_router() return install_router() end
+
+local function install_safe_sound_init_hook()
+    if sound_init_hook_installed then return true end
+    if not (sound_theme and type(sound_theme.init_npc_sound)=="function") then return false end
+    if not sound_theme._edt_voice_orig_init_npc_sound then
+        sound_theme._edt_voice_orig_init_npc_sound=sound_theme.init_npc_sound
+        sound_theme.init_npc_sound=function(npc,...)
+            install_router()
+            local prefix=selected_prefix(npc)
+            if prefix then pcall(function() npc:sound_prefix(prefix) end) end
+            local result=sound_theme._edt_voice_orig_init_npc_sound(npc,...)
+            -- LoadSounds ran in native reinit BEFORE Lua init_npc_sound.
+            -- Binding a prefix alone cannot replace those 27 collections.
+            if prefix and npc then
+                local ok,why=apply_prefix(npc,prefix,true,exact_choice(npc),true)
+                if not ok then log("spawn voice restore failed id=%s reason=%s",tostring(object_id(npc)),tostring(why)) end
+            end
+            return result
+        end
+    end
+    if type(sound_theme.load_sound)=="function" and not sound_theme._edt_voice_orig_load_sound then
+        sound_theme._edt_voice_orig_load_sound=sound_theme.load_sound
+        sound_theme.load_sound=function(...)
+            local result=sound_theme._edt_voice_orig_load_sound(...)
+            install_router()
+            return result
+        end
+    end
+    sound_init_hook_installed=true
+    return true
+end
+
+local function register_rows()
+    if registered then return true end
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return false end
+    if not ui_debug_launcher.content.target and ui_debug_launcher.prepare then pcall(ui_debug_launcher.prepare) end
+    local t=ui_debug_launcher.content.target; if not t then return false end
+    local function open_manager()
+        if edt_voice_manager and edt_voice_manager.open then return edt_voice_manager.open() end
+        say(tr("edt_voice_manager_missing","Voice Manager is not ready yet."))
+    end
+    local legacy={npc_voice_status=true,npc_voice_prev=true,npc_voice_next=true,npc_voice_preview=true,npc_voice_reset=true}
+    for i=#t,1,-1 do local e=t[i]; if e and legacy[e._edt_ext_id] then table.remove(t,i) end end
+    local found=false
+    for _,e in ipairs(t) do if e and e._edt_ext_id=="npc_voice_manager" then e.name=tr("edt_voice_row_manager","NPC: Voice Manager..."); e.functor={open_manager}; e.func=nil; e.hide_ui=2; found=true; break end end
+    if not found then t[#t+1]={name=tr("edt_voice_row_manager","NPC: Voice Manager..."),functor={open_manager},hide_ui=2,_edt_ext_id="npc_voice_manager"} end
+    registered=true
+    if edt_debug_tools and edt_debug_tools.rebuild_unified_menu then pcall(edt_debug_tools.rebuild_unified_menu) end
+    log("manager row injected router=direct_prefix persistent=true")
+    return true
+end
+
+local function on_npc_net_spawn(npc,se) schedule_reapply(npc) end
+local function on_npc_net_destroy(npc) local id=object_id(npc); if id then stop_direct(id,nil,false); delayed[id]=nil; native_applied[id]=nil end end
+
+function on_game_start()
+    registered=false; retry_at=0; router_installed=false; sound_init_hook_installed=false
+    delayed={}; direct_active={}; sequence_index={}; native_applied={}; next_router_poll=0; next_router_retry=0; routed_theme_table=nil
+    install_safe_sound_init_hook(); install_router()
+    RegisterScriptCallback("npc_on_net_spawn",on_npc_net_spawn)
+    RegisterScriptCallback("npc_on_net_destroy",on_npc_net_destroy)
+    RegisterScriptCallback("actor_on_update",function()
+        process_delayed(); process_direct()
+        local now=time_global and time_global() or 0
+        if (not router_installed or (sound_theme and sound_theme.theme~=routed_theme_table)) and now>=next_router_retry then
+            next_router_retry=now+1000; install_safe_sound_init_hook(); install_router()
+        end
+        if registered then return end
+        if now<retry_at then return end
+        if not register_rows() then retry_at=now+1000 end
+    end)
+    log("v1.9.0-RC7 initialized mode=primary_native_voice companion_voice=true late_theme_load_hook=true native_reactions=27 no_old_voice_fallback=true")
+end

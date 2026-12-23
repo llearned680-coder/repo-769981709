@@ -1,0 +1,395 @@
+-- RC10: looted corpse cleanup, doors and per-NPC combat parameters.
+local C=edt_world_common.api
+local N={};api=N
+local cleanup=nil
+local restored={}
+local ROLE_KEY="edt_world_npc_role"
+local VALUES_KEY="edt_world_npc_values"
+local roles={normal={false,false,1},sniper={true,true,0.5},assault={false,false,1.5},support={false,false,2.5}}
+local function truth(v) return v==true or v==1 or v=="1" or v=="true" end
+function N.offline(obj) return type(obj)=="table" and obj.edt_offline==true end
+-- UI adapter reads exported server getters; applying offline edits only queues
+-- durable values. Never force an NPC online or change its A-Life flags.
+function N.subject(id)
+    local obj=C.resolve(id);if obj then return obj end
+    local se=alife_object(id)
+    if not se or not (IsStalker(se) or IsMonster(se)) then return nil end
+    local record=se_load_var(id,se:name(),VALUES_KEY)
+    local values=type(record)=="table" and record.identity==se:name() and type(record.values)=="table" and record.values or {}
+    local pending=tonumber(values.health)
+    local subject={edt_offline=true,health=values.health_pending and C.finite(pending) and pending/100 or se:health()}
+    function subject:id() return id end
+    function subject:name() return se:name() end
+    function subject:section() return se:section_name() end
+    function subject:clsid() return se:clsid() end
+    function subject:alive() return se:health()>0 end
+    function subject:character_name() return se:character_name() end
+    function subject:character_profile() return se:profile_name() end
+    function subject:character_rank() return values.rank or se:rank() end
+    function subject:character_reputation() return values.reputation or se:reputation() end
+    function subject:sniper_fire_mode() return values.role=="sniper" end
+    function subject:take_items_enabled() return values.take_items~=false end
+    function subject:can_select_weapon() return values.select_weapon~=false end
+    return subject
+end
+local function queue_offline(obj,values)
+    local old=se_load_var(obj:id(),obj:name(),VALUES_KEY)
+    local record={identity=obj:name(),values=values}
+    local ok,err=pcall(function()
+        se_save_var(obj:id(),obj:name(),VALUES_KEY,record)
+        local actual=se_load_var(obj:id(),obj:name(),VALUES_KEY)
+        if type(actual)~="table" or actual.identity~=obj:name() or type(actual.values)~="table" then error("npc_persist_failed") end
+        for key,value in pairs(values) do if actual.values[key]~=value then error("npc_persist_failed") end end
+    end)
+    if not ok then pcall(se_save_var,obj:id(),obj:name(),VALUES_KEY,old) end
+    if ok then return true end
+    return false,tostring(err):match("npc_[%w_]+") or tostring(err)
+end
+function N.editable(obj)
+    return obj and db.actor and obj:id()~=db.actor:id() and obj:alive() and (IsStalker(obj) or IsMonster(obj)) and (IsMonster(obj) or not C.story(obj:id(),obj))
+end
+-- se_object survives an online->offline cycle; game_object/pstor does not.
+function N.saved_values(obj)
+    if not obj then return nil end
+    local record=se_load_var(obj:id(),obj:name(),VALUES_KEY)
+    if type(record)=="table" and record.identity==obj:name() and type(record.values)=="table" then return record.values end
+    if N.offline(obj) then return nil end
+    local legacy=load_var(obj,VALUES_KEY,nil)
+    return type(legacy)=="table" and legacy or nil
+end
+function N.role(obj)
+    if not IsStalker(obj) then return "normal" end
+    local values=N.saved_values(obj)
+    local value=values and values.role or (not N.offline(obj) and load_var(obj,ROLE_KEY,nil))
+    if roles[value] then return value end
+    return obj:sniper_fire_mode() and "sniper" or "normal"
+end
+function N.apply(obj,values,restore)
+    if not N.editable(obj) then return false,"protected_or_unavailable" end
+    if type(values)~="table" then return false,"npc_parameter_range" end
+    local health=tonumber(values.health)
+    if not restore and (not C.finite(health) or health<1 or health>100) then return false,"health_range" end
+    if IsMonster(obj) then
+        if N.offline(obj) then return queue_offline(obj,{health=health,health_pending=true}) end
+        if not restore then obj:set_health_ex(health/100) end
+        return true
+    end
+    local rank=tonumber(values.rank);local reputation=tonumber(values.reputation)
+    local role=roles[values.role];local queue=tonumber(values.queue);local interval=tonumber(values.interval or 1)
+    local take=values.take_items;local select=values.select_weapon
+    if take~=nil and type(take)~="boolean" or select~=nil and type(select)~="boolean" then return false,"npc_parameter_range" end
+    if not role or not C.finite(rank) or rank<0 or rank>50000 or rank~=math.floor(rank)
+        or not C.finite(reputation) or reputation< -10000 or reputation>10000 or reputation~=math.floor(reputation)
+        or not C.finite(queue) or queue<0.25 or queue>4 or not C.finite(interval) or interval<0.25 or interval>4 then return false,"npc_parameter_range" end
+    if N.offline(obj) then
+        return queue_offline(obj,{health=health,health_pending=true,rank=rank,reputation=reputation,role=values.role,queue=queue,interval=interval,take_items=take,select_weapon=select})
+    end
+    if not obj.set_fire_queue_scale then return false,"engine_queue_unavailable" end
+    local previous=N.saved_values(obj)
+    local prior={rank=obj:character_rank(),reputation=obj:character_reputation(),health=obj.health,
+        fire=obj:sniper_fire_mode(),rate=obj:sniper_update_rate(),queue=previous and previous.queue or load_var(obj,"edt_world_queue",1),
+        interval=previous and previous.interval or load_var(obj,"edt_world_interval",1),take=obj:take_items_enabled(),select=obj:can_select_weapon()}
+    local raw_server=se_load_var(obj:id(),obj:name(),VALUES_KEY)
+    local old_mirror={role=load_var(obj,ROLE_KEY,nil),queue=load_var(obj,"edt_world_queue",nil),
+        interval=load_var(obj,"edt_world_interval",nil),values=load_var(obj,VALUES_KEY,nil)}
+    local normalized={rank=rank,reputation=reputation,role=values.role,queue=queue,interval=interval,
+        take_items=take,select_weapon=select}
+    local ok,err=pcall(function()
+        obj:set_character_rank(rank);obj:set_character_reputation(reputation)
+        obj:sniper_update_rate(role[1]);obj:sniper_fire_mode(role[2]);obj:set_fire_queue_scale(queue,interval)
+        if not restore then obj:set_health_ex(health/100) end
+        if take~=nil then obj:take_items_enabled(take) end
+        if select~=nil then obj:can_select_weapon(select) end
+        if obj:character_rank()~=rank or obj:character_reputation()~=reputation then error("npc_verify_failed") end
+        local stored={};for key,value in pairs(normalized) do stored[key]=value end
+        se_save_var(obj:id(),obj:name(),VALUES_KEY,{identity=obj:name(),values=stored})
+        local written=se_load_var(obj:id(),obj:name(),VALUES_KEY)
+        if type(written)~="table" or written.identity~=obj:name() or type(written.values)~="table" then error("npc_persist_failed") end
+        for key,value in pairs(normalized) do if written.values[key]~=value then error("npc_persist_failed") end end
+        save_var(obj,ROLE_KEY,values.role);save_var(obj,"edt_world_queue",queue);save_var(obj,"edt_world_interval",interval)
+        save_var(obj,VALUES_KEY,normalized)
+    end)
+    if not ok then
+        pcall(function()
+            obj:set_character_rank(prior.rank);obj:set_character_reputation(prior.reputation)
+            obj:sniper_update_rate(prior.rate);obj:sniper_fire_mode(prior.fire);obj:set_fire_queue_scale(prior.queue,prior.interval)
+            obj:set_health_ex(prior.health);obj:take_items_enabled(prior.take);obj:can_select_weapon(prior.select)
+        end)
+        pcall(se_save_var,obj:id(),obj:name(),VALUES_KEY,raw_server)
+        pcall(save_var,obj,ROLE_KEY,old_mirror.role);pcall(save_var,obj,"edt_world_queue",old_mirror.queue)
+        pcall(save_var,obj,"edt_world_interval",old_mirror.interval);pcall(save_var,obj,VALUES_KEY,old_mirror.values)
+    end
+    return ok,not ok and (tostring(err):match("npc_[%w_]+") or err) or err
+end
+function N.default_queue(role) return roles[role] and roles[role][3] or 1 end
+function N.open_door()
+    local obj=C.target()
+    if not obj then return false,"no_target" end
+    local st=db.storage[obj:id()]
+    local active=st and st.active_scheme and st[st.active_scheme]
+    local door=active and active.door_action or st and st.ph_door and st.ph_door.door_action
+    if not (door and door.initialized and door.joint and door.open_door) then
+        C.say(C.tr("edt_world_not_door","Aim at an initialized physical door."));return false,"not_ph_door"
+    end
+    local ok,err=pcall(function()
+        local closing=door.st.closed==false
+        if door.is_closed then closing=not door:is_closed() end
+        door.st.locked=false;door.block=false;door.soundless_block=false
+        obj:unlock_door_for_npc()
+        if closing then
+            if not door.close_door then error("door_close_unavailable") end
+            door.st.closed=true;door:close_door(false)
+            if obj.on_door_is_closed then obj:on_door_is_closed() end
+        else door.st.closed=false;door:open_door(false);obj:on_door_is_open() end
+    end)
+    C.say(C.tr(ok and (door.st.closed and "edt_world_door_closed" or "edt_world_door_opened") or "edt_world_door_failed",ok and "Door unlocked and opened." or "Could not open the door."))
+    return ok,err
+end
+local function item_count(obj)
+    local count=0
+    obj:iterate_inventory(function(owner,item) if item then count=count+1 end end,obj)
+    return count
+end
+function N.looted(obj,se,children)
+    local id=obj and obj:id() or se.id
+    if C.story(id,obj) then return false,"story" end
+    if obj then
+        if obj:alive() then return false,"alive" end
+        if IsMonster(obj) then
+            local done=truth(load_var(obj,"looted",false)) or truth(se_load_var(id,obj:name(),"looted"))
+            local loot=load_var(obj,"loot",nil)
+            if type(loot)=="table" then
+                for _,row in pairs(loot) do
+                    local n=type(row)=="table" and tonumber(row.count) or tonumber(row)
+                    if n and n>0 then return false,"loot_remaining" end
+                    if n==nil and row~=false and row~=nil and (type(row)~="table" or next(row)) then return false,"loot_unknown" end
+                end
+                done=true
+            end
+            return done and item_count(obj)==0,done and "looted" or "not_looted"
+        end
+        -- Loot-detector and task caches can be stale. Actual inventory decides.
+        if obj.money then
+            local ok,money=pcall(obj.money,obj)
+            if not ok or not C.finite(money) or money>0 then return false,"wallet_remaining" end
+        end
+        local done=truth(se_load_var(id,obj:name(),"death_dropped")) or truth(se_load_var(id,obj:name(),"looted"))
+            or (tonumber(load_var(obj,"s_loot_count",0)) or 0)>0
+        return done and item_count(obj)==0,"inventory"
+    end
+    local ok,alive=pcall(function() return se:alive() end)
+    if not ok then
+        local read=IsStalker(se) and utils_stpk.get_stalker_data or utils_stpk.get_monster_data
+        local parsed,data=pcall(read,se);alive=not(parsed and data and tonumber(data.health) and data.health<=0)
+    end
+    if alive then return false,"alive_or_unknown" end
+    if children[id] and #children[id]>0 then return false,"inventory" end
+    if IsMonster(se) then return truth(se_load_var(id,se:name(),"looted")),"offline_mutant" end
+    return IsStalker(se) and (truth(se_load_var(id,se:name(),"death_dropped")) or truth(se_load_var(id,se:name(),"looted"))),"offline_stalker"
+end
+function N.start_cleanup(mutants_only)
+    if cleanup then return false,"cleanup_busy" end
+    local list,children={},{}
+    local lid=C.level_id()
+    alife():iterate_objects(function(se)
+        if se.parent_id and se.parent_id~=65535 then children[se.parent_id]=children[se.parent_id] or {};children[se.parent_id][#children[se.parent_id]+1]=se.id end
+        local ok,relevant=pcall(function()
+            return se.id~=db.actor:id() and (IsMonster(se) or (not mutants_only and IsStalker(se)))
+                and C.server_here(se,lid)
+        end)
+        if ok and relevant then list[#list+1]={id=se.id,name=se:name()} end
+        return false
+    end)
+    cleanup={ids=list,index=1,children=children,removed=0,skipped=0,level=level.name(),level_id=lid}
+    return true
+end
+function N.cleanup_step()
+    local job=cleanup;if not job then return end
+    if job.level~=level.name() then cleanup=nil;return end
+    for _=1,16 do
+        local row=job.ids[job.index];if not row then
+            C.say(string.format(C.tr("edt_world_cleanup_done","Removed: %d; retained: %d."),job.removed,job.skipped));cleanup=nil;return
+        end
+        local id=row.id
+        job.index=job.index+1
+        local se=alife_object(id);local obj=C.resolve(id)
+        local ok,safe=pcall(function()
+            return se and se:name()==row.name and C.server_here(se,job.level_id)
+                and (not obj or obj:name()==row.name) and N.looted(obj,se,job.children)
+        end)
+        if ok and safe then
+            -- Recheck actual server children immediately before removal.
+            local occupied=false
+            for _,child in ipairs(job.children[id] or {}) do local s=alife_object(child);if s and s.parent_id==id then occupied=true;break end end
+            local removed=false
+            if not occupied then
+                local released,result=pcall(alife_release,se,"EDT looted corpse cleanup")
+                removed=released and result==true
+                -- Stock helper deliberately returns false for standalone NPCs.
+                if released and result==false then removed=pcall(function() alife():release(se,true) end) end
+                if removed and xr_corpse_detection and xr_corpse_detection.set_valuable_loot then pcall(xr_corpse_detection.set_valuable_loot,id,false) end
+            end
+            if removed then job.removed=job.removed+1 else job.skipped=job.skipped+1 end
+        else job.skipped=job.skipped+1 end
+    end
+end
+function N.cleanup_busy() return cleanup~=nil end
+local function queue_restore(obj)
+    if obj and (IsStalker(obj) or IsMonster(obj)) then restored[obj:id()]={at=time_global()+500,identity=obj:name()} end
+end
+function on_game_start()
+    cleanup=nil;restored={}
+    RegisterScriptCallback("npc_on_net_spawn",queue_restore)
+    RegisterScriptCallback("monster_on_net_spawn",queue_restore)
+    -- Migrates RC9 online settings into the persistent server record.
+    RegisterScriptCallback("actor_on_first_update",function()
+        for _,st in pairs(db.storage or {}) do
+            local obj=st and st.object
+            if obj and (IsStalker(obj) or IsMonster(obj)) and (N.saved_values(obj) or se_load_var(obj:id(),obj:name(),"edt_world_npc_extra")) then queue_restore(obj) end
+        end
+    end)
+    RegisterScriptCallback("actor_on_update",function()
+        N.cleanup_step()
+        local now=time_global()
+        for id,row in pairs(restored) do if now>=row.at then
+            restored[id]=nil;local obj=C.resolve(id)
+            if obj and obj:name()==row.identity then
+                local queued=se_load_var(obj:id(),obj:name(),'edt_world_npc_extra')
+                local newer_health=type(queued)=='table' and queued.identity==obj:name() and type(queued.values)=='table' and queued.values.health~=nil
+                N.restore_extra(obj);local values=N.saved_values(obj);if values then
+                local ok=N.apply(obj,values,not values.health_pending or newer_health)
+                if ok and values.health_pending and IsMonster(obj) then se_save_var(obj:id(),obj:name(),VALUES_KEY,nil) end
+            end end
+        end end
+    end)
+    RegisterScriptCallback("on_before_load_input",function() cleanup=nil;restored={} end)
+    RegisterScriptCallback("on_before_level_changing",function() cleanup=nil;restored={} end)
+end
+
+-- Additional stable native characteristics, separate from combat-role settings.
+local EXTRA_KEY="edt_world_npc_extra"
+local extra_rows={
+ {key="health",min=0.01,max=1,property=true,setter="set_health_ex",once=true},
+ {key="fov",min=1,max=179,setter="set_fov",getter="fov",universal=true},
+ {key="range",min=1,max=1000,setter="set_range",getter="range",universal=true},
+ {key="power",min=0,max=1,property=true,once=true},
+ {key="psy_health",min=0,max=1,property=true,once=true},
+ {key="satiety",min=0,max=1,property=true,once=true},
+ {key="radiation",min=0,max=1,property=true,once=true},
+ {key="morale",min=0,max=1,property=true,once=true},
+ {key="bleeding",min=0,max=1,property=true,delta=true,once=true},
+ {key="vision_speed",min=0.01,max=10,setter="set_vision_speed",default=1,shared=true},
+ {key="view_distance_factor",min=0.1,max=10,setter="set_view_distance_factor",default=1,shared=true},
+ {key="visible_enemy_bias",min=0,max=1,setter="set_visible_enemy_bias",default=1,two_arguments=true},
+ {key="sound_threshold",min=0,max=1,setter="set_sound_threshold",default=0.01},
+ {key="health_restore_boost",min=0,max=1,setter="set_health_restore_boost",default=0,shared=true},
+ {key="invulnerable",min=0,max=1,integer=true,default=0},
+ {key="community",string=true,once=true},
+ {key="give_money",min=0,max=2000000000,integer=true,once=true,default=0},
+ {key="vision_enabled",min=0,max=1,integer=true,setter="enable_vision",getter="vision_enabled",boolean=true,default=1},
+ {key="movement_hold",min=0,max=1,integer=true,setter="set_movement_hold",boolean=true,default=0},
+ {key="death_sound",min=0,max=1,integer=true,setter="death_sound_enabled",getter="death_sound_enabled",boolean=true,default=1},
+ {key="goodwill",min=-10000,max=10000,integer=true,setter="force_set_goodwill",getter="goodwill",actor_argument=true,once=true},
+ {key="sympathy",min=0,max=1,setter="set_sympathy",getter="sympathy",once=true},
+ {key="panic_threshold",min=0,max=1,setter="set_custom_panic_threshold",monster=true,default=0.3}
+
+}
+function N.extra_rows(obj)
+    local rows={}
+    for _,row in ipairs(extra_rows) do
+        if (IsStalker(obj) and not row.monster) or (not IsStalker(obj) and (row.property or row.universal or row.monster or row.shared or row.key=="invulnerable")) then rows[#rows+1]=row end
+    end
+    return rows
+end
+local function extra_record(obj)
+    local record=se_load_var(obj:id(),obj:name(),EXTRA_KEY)
+    return type(record)=="table" and record.identity==obj:name() and type(record.values)=="table" and record or {identity=obj:name(),values={}}
+end
+function N.extra_value(obj,row)
+    if N.offline(obj) and row.key=='health' then return extra_record(obj).values.health or obj.health end
+    if not N.offline(obj) then
+        if row.property then return obj[row.key] end
+        if row.getter then local v;if row.actor_argument then v=obj[row.getter](obj,db.actor) else v=obj[row.getter](obj) end;return row.boolean and (v and 1 or 0) or v end
+        if row.key=="community" then return obj:character_community() end
+        if row.key=="invulnerable" then return obj:invulnerable() and 1 or 0 end
+    end
+    return extra_record(obj).values[row.key] or row.default or ""
+end
+function N.apply_extra(obj,row,value,restore)
+    if not N.editable(obj) then return false,"protected_or_unavailable" end
+    local known=false;for _,r in ipairs(N.extra_rows(obj)) do if row==r then known=true end end
+    if not known then return false,"npc_parameter_range" end
+    if row.string then
+        if not system_ini():section_exist("communities") or not system_ini():line_exist("communities",value) then return false,"npc_community_invalid" end
+    else
+        value=tonumber(value)
+        if not C.finite(value) or value<row.min or value>row.max or row.integer and value~=math.floor(value) then return false,"npc_parameter_range" end
+    end
+    local prior=extra_record(obj);local values={};for k,v in pairs(prior.values) do values[k]=v end
+    values[row.key]=not N.offline(obj) and row.once and nil or value
+    if not N.offline(obj) and row.once then values[row.key]=nil end
+    local current=not N.offline(obj) and N.extra_value(obj,row) or nil
+    if not N.offline(obj) and row.setter and not obj[row.setter] then return false,"npc_engine_unavailable" end
+    if not N.offline(obj) and row.key=="give_money" and obj:money()+value>2000000000 then return false,"npc_money_limit" end
+    local mutated=false
+    local ok,err=pcall(function()
+        local record={identity=obj:name(),values=values}
+        se_save_var(obj:id(),obj:name(),EXTRA_KEY,record)
+        local stored=se_load_var(obj:id(),obj:name(),EXTRA_KEY)
+        if stored~=record or type(stored)~="table" or stored.identity~=obj:name() or type(stored.values)~="table" or stored.values[row.key]~=values[row.key] then error("npc_persist_failed") end
+        if not N.offline(obj) then
+            mutated=true
+            if row.setter then local v=row.boolean and value==1 or not row.boolean and value;if row.actor_argument then obj[row.setter](obj,v,db.actor) elseif row.two_arguments then obj[row.setter](obj,v,v) else obj[row.setter](obj,v) end
+            elseif row.property then obj[row.key]=row.delta and value-current or value
+            elseif row.key=="community" then obj:set_character_community(value,obj:squad(),obj:group())
+            elseif row.key=="invulnerable" then
+                if IsStalker(obj) and edt_npc_extended and edt_npc_extended.set_editor_invulnerability then assert(edt_npc_extended.set_editor_invulnerability(obj,value==1),"npc_persist_failed")
+                else obj:invulnerable(value==1) end
+            elseif row.key=="give_money" then obj:give_money(value) end
+        end
+    end)
+    if not ok then
+        pcall(se_save_var,obj:id(),obj:name(),EXTRA_KEY,prior)
+        if mutated and not N.offline(obj) and current~=nil then
+            if row.property then pcall(function() obj[row.key]=row.delta and current-obj[row.key] or current end)
+            elseif row.setter then local v=row.boolean and current==1 or not row.boolean and current;if row.actor_argument then pcall(obj[row.setter],obj,v,db.actor) elseif row.two_arguments then pcall(obj[row.setter],obj,v,v) else pcall(obj[row.setter],obj,v) end
+            elseif row.key=="community" then pcall(obj.set_character_community,obj,current,obj:squad(),obj:group())
+            elseif row.key=="invulnerable" then pcall(obj.invulnerable,obj,current==1) end
+        end
+        return false,tostring(err):match("npc_[%w_]+") or tostring(err)
+    end
+    return true
+end
+function N.restore_extra(obj)
+    if not N.editable(obj) then return end
+    local values=extra_record(obj).values;if not next(values) then return end
+    for _,row in ipairs(N.extra_rows(obj)) do if values[row.key]~=nil then N.apply_extra(obj,row,values[row.key],true) end end
+end
+function N.mutant_snapshot(obj,restore_snapshot)
+    if not N.editable(obj) or not IsMonster(obj) then return false,'protected_or_unavailable' end
+    local key='edt_world_mutant_snapshot'
+    if restore_snapshot then
+        local snapshot=se_load_var(obj:id(),obj:name(),key)
+        if type(snapshot)~='table' or snapshot.identity~=obj:name() or type(snapshot.values)~='table' then return false,'mutant_snapshot_missing' end
+        local done,failed=0,0
+        for _,row in ipairs(N.extra_rows(obj)) do if snapshot.values[row.key]~=nil then
+            local guarded,ok=pcall(N.apply_extra,obj,row,snapshot.values[row.key])
+            if guarded and ok then done=done+1 else failed=failed+1 end
+        end end
+        return failed==0,failed>0 and ('mutant_snapshot_partial: '..done..' / '..failed) or nil
+    end
+    local snapshot={identity=obj:name(),values={}}
+    for _,row in ipairs(N.extra_rows(obj)) do
+        local ok,value=pcall(N.extra_value,obj,row)
+        if ok and C.finite(tonumber(value)) then snapshot.values[row.key]=tonumber(value) end
+    end
+    local old=se_load_var(obj:id(),obj:name(),key)
+    local ok=pcall(function()
+        se_save_var(obj:id(),obj:name(),key,snapshot)
+        local current=se_load_var(obj:id(),obj:name(),key)
+        if type(current)~='table' or current.identity~=snapshot.identity then error('snapshot_write_failed') end
+        for k,v in pairs(snapshot.values) do if current.values[k]~=v then error('snapshot_write_failed') end end
+    end)
+    if not ok then pcall(se_save_var,obj:id(),obj:name(),key,old) end
+    return ok,not ok and 'npc_persist_failed' or nil
+end

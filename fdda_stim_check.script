@@ -1,0 +1,92 @@
+-- fdda_stim_check.script
+-- Диагностика патча "FDDA stimpack animation -> morphine, rebirth, hsurv_morphine, analgetic, tetanus, salicidic_acid"
+-- Проверяет на старте: секции DLTX, HUD-секции, наличие .ogf/.omf/.ogg/.dds и пишет результат в лог.
+-- Файл можно безопасно удалить после проверки — геймплейной логики здесь нет.
+
+local PREFIX = "[FDDA-STIM] "
+
+local TARGETS = {
+	["morphine"] = { anm = "item_fdda_morphine", hud = "item_fdda_morphine_hud", visual = "dynamics\\weapons\\wpn_eat\\injectors\\stimulator_3_hud.ogf" },
+	["rebirth"] = { anm = "item_fdda_rebirth", hud = "item_fdda_rebirth_hud", visual = "dynamics\\weapons\\wpn_eat\\injectors\\stimulator_hud.ogf" },
+	["hsurv_morphine"] = { anm = "item_fdda_hsurv_morphine", hud = "item_fdda_hsurv_morphine_hud", visual = "dynamics\\weapons\\wpn_eat\\injectors\\stimulator_eco_hud.ogf" },
+	["analgetic"] = { anm = "item_fdda_analgetic", hud = "item_fdda_analgetic_hud", visual = "dynamics\\weapons\\wpn_eat\\injectors\\stimulator_hud.ogf" },
+	["tetanus"] = { anm = "item_fdda_tetanus", hud = "item_fdda_tetanus_hud", visual = "dynamics\\weapons\\wpn_eat\\injectors\\stimulator_army_hud.ogf" },
+	["salicidic_acid"] = { anm = "item_fdda_salicidic_acid", hud = "item_fdda_salicidic_acid_hud", visual = "dynamics\\weapons\\wpn_eat\\injectors\\stimulator_eco_hud.ogf" },
+}
+
+local SOUND_FILE = "stimulator_use.ogg"
+local OMF_FILE   = "anomaly_weapons\\hud_hands_animation\\zzzz_fdda_stimulator.omf"
+local EXPECT_TM  = 2000
+
+local function log(fmt, ...)
+	printf(PREFIX .. fmt, ...)
+end
+
+local function fs_has(alias, path)
+	local fs = getFS()
+	return fs ~= nil and fs:exist(alias, path) ~= nil
+end
+
+local function check_all()
+	local errors = {}
+	local ini_eff = ini_file("items\\items\\animations_settings.ltx")
+	local sys = system_ini()
+
+	if not fs_has("$game_meshes$", OMF_FILE) then
+		errors[#errors + 1] = "missing hands OMF: " .. OMF_FILE
+	end
+	if not fs_has("$game_sounds$", "interface\\item_usage\\" .. SOUND_FILE) then
+		errors[#errors + 1] = "missing sound: " .. SOUND_FILE
+	end
+
+	for sec, t in pairs(TARGETS) do
+		if not ini_eff:section_exist(sec) then
+			errors[#errors + 1] = "section [" .. sec .. "] not found in animations_settings"
+		else
+			local anm = ini_eff:line_exist(sec, "anm") and ini_eff:r_string(sec, "anm") or "<none>"
+			local tm  = ini_eff:line_exist(sec, "tm") and ini_eff:r_float(sec, "tm") or 0
+			if anm ~= t.anm then
+				errors[#errors + 1] = "[" .. sec .. "] anm=" .. anm .. " (expected " .. t.anm .. ") - overridden by another mod?"
+			end
+			if tm ~= EXPECT_TM then
+				log("note: [%s] tm=%s (patch default %s)", sec, tostring(tm), tostring(EXPECT_TM))
+			end
+		end
+
+		if not sys:section_exist(t.hud) then
+			errors[#errors + 1] = "HUD section [" .. t.hud .. "] not found in system.ltx"
+		else
+			local visual = sys:r_string(t.hud, "item_visual")
+			if not fs_has("$game_meshes$", visual) then
+				errors[#errors + 1] = "missing model: " .. visual
+			end
+		end
+
+		log("[%s] -> %s / %s", sec, t.anm, t.hud)
+	end
+
+	return errors
+end
+
+local function actor_on_first_update()
+	UnregisterScriptCallback("actor_on_first_update", actor_on_first_update)
+	local ok, res = pcall(check_all)
+	if not ok then
+		log("check crashed: %s", tostring(res))
+		return
+	end
+	if #res == 0 then
+		log("OK: all stimpack animations are installed correctly")
+		return
+	end
+	for i = 1, #res do
+		log("ERROR %d/%d: %s", i, #res, res[i])
+	end
+	if actor_menu and actor_menu.set_msg then
+		actor_menu.set_msg(1, PREFIX .. #res .. " problem(s), see log", 8)
+	end
+end
+
+function on_game_start()
+	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+end

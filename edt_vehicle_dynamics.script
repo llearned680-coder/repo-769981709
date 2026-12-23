@@ -1,0 +1,224 @@
+-- Model limits are in km/h; the native wheel governor accepts m/s.
+-- Upgrades and turbo recharge belong to an individual server identity/save.
+local C=edt_world_common.api
+local M={};api=M
+local TRANSPORT=edt_release_config and edt_release_config.transport_enabled()==true or false
+local KEY='edt_vehicle_upgrades_v1'
+local TURBO_KEY='edt_vehicle_turbo_recharge_v1'
+local cooldowns={}
+local hazards={};local next_zones=0;local zone_level
+local history={}
+local specs={
+ veh_niva={name='VAZ-2121 (1982)',max=132,accel=1.55,brake=6.2,reverse=20,length=3.7},
+ veh_uaz_01={name='UAZ-469',max=100,accel=1.1,brake=5.5,reverse=18,length=4},
+ veh_uaz_02={name='UAZ-469',max=100,accel=1.1,brake=5.5,reverse=18,length=4},
+ veh_uaz_buhanka={name='UAZ-452',max=95,accel=1,brake=5,reverse=16,length=4.4},
+ veh_zaz={name='ZAZ-965',max=90,accel=1,brake=5,reverse=16,length=3.3},
+ veh_zaz_968={name='ZAZ-968',max=120,accel=1.25,brake=5.5,reverse=18,length=3.7},
+ veh_moskvich={name='Moskvich-412 (AZLK)',max=140,accel=1.9,brake=6,reverse=22,length=4.2},
+ veh_tr13={name='T-40',max=26.68,accel=.65,brake=3.5,reverse=10,length=3.7},
+ veh_zil_130={name='ZIL-130',max=90,accel=.85,brake=4.5,reverse=14,length=6.7},
+ veh_zil_131={name='ZIL-131',max=80,accel=.75,brake=4.3,reverse=14,length=7},
+ veh_kamaz={name='KamAZ-5320',max=80,accel=.8,brake=4.5,reverse=14,length=7.4},
+ veh_kamaz_fura={name='KamAZ-5410',max=80,accel=.65,brake=4,reverse=12,length=11},
+ veh_laz={name='LAZ-695N',max=80,accel=.75,brake=4.5,reverse=12,length=9.2},
+ veh_kavz={name='KAvZ-685',max=80,accel=.85,brake=4.6,reverse=12,length=6.6},
+ veh_gaz={name='GAZ-66',max=90,accel=.85,brake=4.5,reverse=14,length=5.8},
+ veh_btr={name='BTR-80',max=80,accel=.9,brake=4.5,reverse=16,length=7.7},
+ -- Fictional HL2 buggy has no road homologation or exact real prototype.
+ veh_hl2baggi={name='HL2 buggy (game)',max=90,accel=2.2,brake=6.5,reverse=22,length=3.5,fictional=true}
+}
+M.specs=specs
+M.branches={'engine','brakes','tires','economy','turbo'}
+local prices={engine=4000,brakes=2500,tires=3000,economy=2500,turbo=5000}
+function M.spec(section,visual)
+ local key=tostring(section):gsub('^edt_','')
+ if specs[key] then return specs[key] end
+ -- Custom sections can retain an installed stock model/its coordinate system.
+ visual=tostring(visual or ''):lower()
+ local order={'moskvich','uaz_buhanka','zaz_968','kamaz_fura','zil_131','zil_130','niva','uaz_01','uaz_02','zaz','tr13','kamaz','laz','kavz','gaz','btr','hl2baggi'}
+ for _,n in ipairs(order) do if visual:find('veh_'..n,1,true) then return specs['veh_'..n] end end
+ return {name=key,max=80,accel=1.1,brake=5,reverse=16,length=5,unverified=true}
+end
+function M.levels(obj)
+ local raw=se_load_var(obj:id(),obj:name(),KEY)
+ local out={version=1}
+ for _,key in ipairs(M.branches) do
+  local v=type(raw)=='table' and raw[key] or 0
+  out[key]=C.finite(v) and v>=0 and v<=3 and math.floor(v)==v and v or 0
+ end
+ return out
+end
+function M.settings(obj,profile)
+ local s=profile and profile.spec or M.spec(obj:section())
+ local u=M.levels(obj)
+ return {max=s.max/3.6,reverse=s.reverse/3.6,accel=s.accel*(1+u.engine*.18),
+  brake=s.brake*(1+u.brakes*.18),grip=1+u.tires*.09,
+  fuel_factor=1-u.economy*.12,turbo_seconds=5+u.turbo*2,
+  cooldown=20-u.turbo*2,upgrades=u}
+end
+function M.quote(obj,branch)
+ if not prices[branch] then return nil,'upgrade_branch' end
+ local n=M.levels(obj)[branch]
+ if n>=3 then return nil,'upgrade_max' end
+ return prices[branch]*(n+1),n+1
+end
+function M.buy(obj,branch)
+ local B=edt_vehicle_backend.api
+ if not db.actor or not B.managed(obj) or not alife_object(obj:id()) then return false,'vehicle_unavailable' end
+ if edt_vehicle_pilot and edt_vehicle_pilot.api.active() then return false,'workshop_stop' end
+ if db.actor:position():distance_to_sqr(obj:position())>64 then return false,'workshop_distance' end
+ local car=B.interface(obj)
+ if not car or car:GetfHealth()<=0 then return false,'vehicle_destroyed' end
+ if math.abs(car:GetSpeed())>.3 then return false,'workshop_stop' end
+ local price,n=M.quote(obj,branch);if not price then return false,n end
+ local balance=db.actor:money()
+ if not C.finite(balance) or balance<price then return false,'workshop_money' end
+ local old=se_load_var(obj:id(),obj:name(),KEY);local u=M.levels(obj);u[branch]=n
+ local ok,err=pcall(function()
+  se_save_var(obj:id(),obj:name(),KEY,u)
+  if M.levels(obj)[branch]~=n then error('upgrade_save_failed') end
+  db.actor:give_money(-price)
+  if db.actor:money()~=balance-price then error('upgrade_payment_failed') end
+ end)
+ if not ok then
+  pcall(se_save_var,obj:id(),obj:name(),KEY,old)
+  local refunded,why=pcall(function() db.actor:give_money(balance-db.actor:money());assert(db.actor:money()==balance) end)
+  if not refunded then printf('%s','[EDT][CAR] upgrade refund failed: '..tostring(why)) end
+  return false,tostring(err):match('upgrade_[%w_]+') or tostring(err)
+ end
+ return true,n
+end
+local function identity(obj) return tostring(obj:id())..':'..obj:name() end
+local function recharge(obj)
+ local key=identity(obj);local row=cooldowns[key]
+ if not row then
+  local remaining=se_load_var(obj:id(),obj:name(),TURBO_KEY)
+  remaining=C.finite(remaining) and math.max(0,math.min(31000,remaining)) or 0
+  row={id=obj:id(),name=obj:name(),until_at=time_global()+remaining};cooldowns[key]=row
+ end
+ return row
+end
+function M.turbo_ready(obj)
+ return time_global()>=recharge(obj).until_at
+end
+function M.turbo(state,obj,car)
+ if state.turbo_until and time_global()<state.turbo_until then return false,'turbo_active' end
+ if not M.turbo_ready(obj) then return false,'turbo_cooldown' end
+ if car:GetfFuel()<.1 or car:GetfHealth()<=0 then return false,'vehicle_needs_fuel' end
+ local t=M.settings(obj,state.profile)
+ state.turbo_until=time_global()+t.turbo_seconds*1000
+ local row=recharge(obj);row.until_at=state.turbo_until+t.cooldown*1000
+ se_save_var(obj:id(),obj:name(),TURBO_KEY,row.until_at-time_global())
+ return true
+end
+function M.turbo_status(state,obj)
+ local now=time_global()
+ if state.turbo_until and now<state.turbo_until then return 'active',math.ceil((state.turbo_until-now)/1000) end
+ local c=recharge(obj)
+ if now<c.until_at then return 'cooldown',math.ceil((c.until_at-now)/1000) end
+ return 'ready',0
+end
+-- No position/velocity teleport. Extra engine/turbo torque is a bounded physical
+-- force, applied only when upright, above ground and not driving into a wall.
+local function ray(state,start,dir,range)
+ if not ray_pick then return nil end
+ state.ray=state.ray or ray_pick()
+ local r=state.ray;r:set_flags(2) -- collide::rqtStatic
+ r:set_position(start);r:set_direction(dir);r:set_range(range)
+ if not r:query() then return nil end
+ local d=r:get_distance()
+ return C.finite(d) and d>0 and d<=range and d or nil
+end
+M.ray=ray
+function M.assist(state,obj,car,dt,boost)
+ if not obj.mass or not obj.get_physics_shell or not obj.xform or not car.CurrentVel then return end
+ local settings=state.settings
+ local braking=state.braking and math.abs(car:GetSpeed())>.5
+ if not braking and state.drive_input~=1 then return end
+ local extra=braking and settings.upgrades.brakes*.7 or (settings.upgrades.engine or 0)*.32+(boost and 2.4 or 0)
+ if extra<=0 or not braking and math.abs(car:GetSpeed())>=settings.max*(boost and 1.2 or 1) then return end
+ local matrix=obj:xform(false);if not matrix or matrix.j.y<.65 then return end
+ local vel=car:CurrentVel();if not vel or math.abs(vel.y)>1.5 then return end
+ local pos=obj:position();local start=vector():set(pos.x,pos.y+.3,pos.z)
+ if not ray(state,start,vector():set(0,-1,0),1.8) then return end
+ local dir=braking and vel or obj:direction();local sign=braking and -1 or state.profile.view_forward or 1
+ local mag=math.sqrt(dir.x*dir.x+dir.z*dir.z);if mag<.1 then return end
+ local fwd=vector():set(dir.x/mag*sign,0,dir.z/mag*sign)
+ if not braking and ray(state,start,fwd,(state.profile.spec.length or 5)*.5+1) then return end
+ local mass=obj:mass();local shell=obj:get_physics_shell()
+ if not shell or not shell.apply_force or not C.finite(mass) or mass<=0 or mass>100000 then return end
+ local force=mass*math.min(extra,mag/math.max(dt,.001))*(braking and 1 or math.min(1,state.throttle or 0))
+ shell:apply_force(fwd.x*force,0,fwd.z*force)
+end
+local function collect_zones()
+ local name=level.name();local now=time_global()
+ if zone_level~=name then zone_level=name;next_zones=0;history={} end
+ if now<next_zones then return end
+ next_zones=now+2000;hazards={}
+ local seen={}
+ local function add(z)
+  if not z or not z.is_anomaly or not z:is_anomaly() or seen[z:id()] then return end
+  seen[z:id()]=true
+  local sec=z:section():lower();local ini=system_ini()
+  local hit=ini.r_string_ex and ini:r_string_ex(sec,'hit_type') or ''
+  if sec:find('campfire',1,true) or hit=='radiation' or hit=='telepatic' then return end
+  hazards[#hazards+1]={id=z:id(),name=z:name()}
+ end
+ for _,z in pairs(db.zone_by_name or {}) do add(z) end
+ -- Some custom binders add the physical zone only to db.storage.
+ for _,st in pairs(db.storage or {}) do if st and st.object then add(st.object) end end
+end
+function M.check_anomalies(obj)
+ local now=time_global();local id=obj:id();local row=history[id]
+ if row and row.name==obj:name() and row.level==level.name() and now<row.next_at then return false end
+ collect_zones();row=history[id]
+ local pos=obj:position();local old=row and row.name==obj:name() and row.pos or pos
+ local distance=math.sqrt(pos:distance_to_sqr(old))
+ -- Swept samples catch fast crossings. A teleport does not sweep the whole map.
+ if distance>40 then old=pos;distance=0 end
+ local n=math.min(80,math.max(1,math.ceil(distance/.5)))
+ history[id]={name=obj:name(),level=level.name(),next_at=now+100,pos=vector():set(pos)}
+ local profile=edt_vehicle_backend.api.profile(obj);local extent=(profile.spec.length or 5)*.35
+ local dir=obj:direction()
+ for _,zid in ipairs(hazards) do
+  local zone=C.resolve(zid.id)
+  if zone and zone:name()==zid.name and zone:is_anomaly() and zone:is_enabled_anomaly() and zone:get_anomaly_power()>0 then
+   local pz=zone:position();local radius=zone:get_anomaly_radius()+extent+2
+   if pz:distance_to_sqr(pos)<(radius+distance)^2 then
+    for i=0,n do
+     local t=i/n;local p=vector():set(old.x+(pos.x-old.x)*t,old.y+(pos.y-old.y)*t,old.z+(pos.z-old.z)*t)
+     for _,offset in ipairs({0,extent,-extent}) do
+      local q=vector():set(p.x+dir.x*offset,p.y+.4,p.z+dir.z*offset)
+      if zone:inside(q,.8) then
+       local car=edt_vehicle_backend.api.interface(obj)
+       if car and car:GetfHealth()>0 and car.CarExplode and car.SetfHealth then
+        if edt_vehicle_pilot and edt_vehicle_pilot.api.vehicle_id and edt_vehicle_pilot.api.vehicle_id()==id then edt_vehicle_pilot.api.exit(true) end
+        car:StopEngine();car:SetfHealth(0);car:CarExplode()
+        printf('%s','[EDT][CAR] anomaly explosion vehicle='..obj:name()..' zone='..zone:name())
+        return true
+       end
+       return false
+      end
+     end
+    end
+   end
+  end
+ end
+ return false
+end
+function M.clear() cooldowns={};history={};hazards={};next_zones=0;zone_level=nil end
+function M.flush()
+ for _,row in pairs(cooldowns) do
+  local se=alife_object(row.id)
+  if se and se:name()==row.name then se_save_var(row.id,row.name,TURBO_KEY,math.max(0,row.until_at-time_global())) end
+ end
+end
+function on_game_start()
+ M.clear()
+ if not TRANSPORT then return end
+ printf('%s','[EDT][CAR] v1.10 dynamics: 17 model profiles, timed turbo, saved upgrades, native anomaly explosions')
+ RegisterScriptCallback('actor_on_first_update',M.clear)
+ RegisterScriptCallback('save_state',M.flush)
+ RegisterScriptCallback('on_before_level_changing',function() M.flush();M.clear() end)
+end
