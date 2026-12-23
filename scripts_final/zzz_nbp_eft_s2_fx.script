@@ -1,0 +1,538 @@
+--[[
+    zzz_nbp_eft_s2_fx.script   (NBP: Backpack Transition FX, стиль Escape from Tarkov / S.T.A.L.K.E.R. 2)
+    Платформа: S.T.A.L.K.E.R. Anomaly 1.5.x (X-Ray 1.6, LuaJIT 2.x), DLTX + MCM
+
+    Что делает
+    ----------
+    Надстройка над liz_fdda_redone_backpack (lam2): пока открыт инвентарь (режим "inventory"),
+    рюкзак «в руках» (анимации anm_ea_show / anm_ea_idle), а этот модуль добавляет к ним
+    процедурный кинематографический слой, привязанный к открытию/закрытию инвентаря:
+
+      1. FOV-«панч»      - мировой fov плавно сужается при открытии (эффект «наезда» камеры) и
+                           возвращается при закрытии. Есть отдалённое подобие Tarkov-овского «snap» (out_back).
+      2. Размытие сцены  - pp-эффектор blur.ppe с плавным фактором (как фон инвентаря в STALKER 2).
+                           Если файл не найден в игре - слой тихо отключается.
+      3. Въезд панелей   - панели UIInventory (player/equipment/npc) выезжают по сторонам с easing.
+      4. Скорость рук    - множитель скорости анимаций рюкзака (open/close) по стилю
+                           (get_speed_mult используется патчем в liz_fdda_redone_backpack).
+
+    Стили: 0 = EFT (быстро, «щёлк»), 1 = STALKER 2 (плавно, кинематографично), 2 = Hybrid.
+    Числа стилей можно править без правки скрипта: configs\misc\nbp_eft_s2_presets.ltx
+
+    Безопасность
+    ------------
+    * Любое обращение к движку обёрнуто в pcall; при ошибке слой отключается, игра не падает.
+    * FOV всегда возвращается к исходному; если fov изменил другой скрипт (Free Zoom, dialog_fov и т.д.),
+      модуль отдаёт управление и ничего не перезаписывает.
+    * Полный сброс при смерти, выгрузке уровня, загрузке сохранения, смене настроек MCM.
+--]]
+
+local DEBUG = false
+
+local PRESET_INI   = "misc\\nbp_eft_s2_presets.ltx"
+local PPE_NAME     = "blur.ppe"
+local PPE_ID       = 7771903
+local STYLE_BY_IDX = { [0] = "eft", [1] = "s2", [2] = "hybrid" }
+
+local function dbg(fmt, ...)
+    if DEBUG then printf("[nbp_fx] " .. fmt, ...) end
+end
+
+----------------------------------------------------------------------------------------------
+-- Easing
+----------------------------------------------------------------------------------------------
+local EASE = {
+    linear       = function(t) return t end,
+    out_quad     = function(t) local u = 1 - t return 1 - u * u end,
+    out_cubic    = function(t) local u = 1 - t return 1 - u * u * u end,
+    in_cubic     = function(t) return t * t * t end,
+    in_out_sine  = function(t) return -(math.cos(math.pi * t) - 1) / 2 end,
+    in_out_cubic = function(t)
+        if t < 0.5 then return 4 * t * t * t end
+        local u = -2 * t + 2
+        return 1 - u * u * u / 2
+    end,
+    out_expo     = function(t) if t >= 1 then return 1 end return 1 - 2 ^ (-10 * t) end,
+    out_back     = function(t)
+        local c1 = 1.70158
+        local c3 = c1 + 1
+        local u  = t - 1
+        return 1 + c3 * u * u * u + c1 * u * u
+    end,
+}
+
+local function ease(name, t)
+    if t <= 0 then return 0 end
+    if t >= 1 then return 1 end
+    local f = EASE[name] or EASE.linear
+    return f(t)
+end
+
+local function clamp01(v)
+    if v < 0 then return 0 end
+    if v > 1 then return 1 end
+    return v
+end
+
+----------------------------------------------------------------------------------------------
+-- Пресеты (встроенные значения; перекрываются configs\misc\nbp_eft_s2_presets.ltx)
+----------------------------------------------------------------------------------------------
+local BUILTIN = {
+    eft = {
+        open_time = 0.28, close_time = 0.22,
+        open_ease = "out_back", close_ease = "out_cubic",
+        fov_punch = 3.0, blur = 0.25,
+        ui_slide = 42, ui_time = 0.22, ui_ease = "out_cubic",
+        speed_open = 1.35, speed_close = 1.60,
+    },
+    s2 = {
+        open_time = 0.65, close_time = 0.50,
+        open_ease = "in_out_sine", close_ease = "in_out_sine",
+        fov_punch = 5.5, blur = 0.50,
+        ui_slide = 64, ui_time = 0.50, ui_ease = "in_out_cubic",
+        speed_open = 0.95, speed_close = 1.05,
+    },
+    hybrid = {
+        open_time = 0.42, close_time = 0.32,
+        open_ease = "out_cubic", close_ease = "in_out_sine",
+        fov_punch = 4.0, blur = 0.38,
+        ui_slide = 52, ui_time = 0.32, ui_ease = "out_cubic",
+        speed_open = 1.15, speed_close = 1.30,
+    },
+}
+
+local preset_cache = {}
+
+local function load_preset(key)
+    if preset_cache[key] then return preset_cache[key] end
+    local base = BUILTIN[key] or BUILTIN.hybrid
+    local p = {}
+    for k, v in pairs(base) do p[k] = v end
+
+    local ok = pcall(function()
+        local fs = getFS()
+        if not (fs and fs:exist("$game_config$", PRESET_INI)) then return end
+        local ini = ini_file(PRESET_INI)
+        local sec = "nbp_style_" .. key
+        if not (ini and ini:section_exist(sec)) then return end
+        for name, def in pairs(base) do
+            if ini:line_exist(sec, name) then
+                if type(def) == "number" then
+                    p[name] = ini:r_float(sec, name)
+                else
+                    p[name] = ini:r_string(sec, name)
+                end
+            end
+        end
+    end)
+    if not ok then dbg("не удалось прочитать %s, использую встроенные значения", PRESET_INI) end
+
+    preset_cache[key] = p
+    return p
+end
+
+----------------------------------------------------------------------------------------------
+-- Настройки (MCM)
+----------------------------------------------------------------------------------------------
+local DEFAULTS = {
+    enable = true,
+    style = 2,
+    fov = true,
+    fov_strength = 100,
+    blur = true,
+    blur_strength = 100,
+    ui_slide = true,
+    hands_speed = 100,
+}
+
+local S = {}
+for k, v in pairs(DEFAULTS) do S[k] = v end
+local style = BUILTIN.hybrid -- до первого refresh_config() используем встроенные значения (без чтения файлов при загрузке скрипта)
+
+local function mcm_get(key)
+    local v
+    if ui_mcm and ui_mcm.key_hold then
+        local ok, res = pcall(ui_mcm.get, "nbp_fx/" .. key)
+        if ok then v = res end
+    end
+    if v == nil then v = DEFAULTS[key] end
+    return v
+end
+
+function refresh_config()
+    for k, _ in pairs(DEFAULTS) do
+        -- [REALITY-PATCH] MCM keeps only the ON/OFF switch, every other value is fixed to DEFAULTS
+        if k == "enable" then
+            S[k] = mcm_get(k)
+        else
+            S[k] = DEFAULTS[k]
+        end
+    end
+    S.style = tonumber(S.style) or 2
+    S.fov_strength = tonumber(S.fov_strength) or 100
+    S.blur_strength = tonumber(S.blur_strength) or 100
+    S.hands_speed = tonumber(S.hands_speed) or 100
+    preset_cache = {}
+    style = load_preset(STYLE_BY_IDX[S.style] or "hybrid")
+end
+
+----------------------------------------------------------------------------------------------
+-- Состояние
+----------------------------------------------------------------------------------------------
+local fx = {
+    phase = "idle",       -- idle | opening | hold | closing
+    k = 0,                -- интенсивность 0..1 (для out_back может кратко быть > 1)
+    from = 0, to = 0, t0 = 0, dur = 0, ease = "linear",
+    base_fov = nil,       -- fov до начала эффекта
+    last_fov = nil,       -- последнее значение, записанное нами
+    fov_locked = false,   -- true = fov изменил чужой скрипт, не трогаем
+    ppe_on = false,
+    inv_open = false,
+}
+
+local ui = {
+    active = false, dirty = false, gui = nil,
+    t0 = 0, dur = 0.3, ease = "out_cubic", offset = 0,
+    base = {},
+}
+
+-- Панели UIInventory: имя поля, направление выезда (+1 справа, -1 слева)
+local UI_PANELS = {
+    { "player_dialog",  1 },
+    { "equ_dialog",    -1 },
+    { "npc_dialog",    -1 },
+    { "npc_up_dialog", -1 },
+}
+
+----------------------------------------------------------------------------------------------
+-- FOV
+----------------------------------------------------------------------------------------------
+local function read_fov()
+    local ok, v = pcall(get_console_cmd, 2, "fov")
+    v = ok and tonumber(v) or nil
+    if v and v > 5 then return v end
+    return nil
+end
+
+-- true = записали, false = чужой скрипт перехватил fov
+local function write_fov(value)
+    if fx.fov_locked then return false end
+    if fx.last_fov then
+        local cur = read_fov()
+        if cur and math.abs(cur - fx.last_fov) > 0.75 then
+            fx.fov_locked = true
+            dbg("fov изменён внешним скриптом (%.2f -> %.2f), отдаю управление", fx.last_fov, cur)
+            return false
+        end
+    end
+    exec_console_cmd(string.format("fov %.2f", value))
+    fx.last_fov = value
+    return true
+end
+
+local function apply_fov(k)
+    if not S.fov or not fx.base_fov or fx.fov_locked then return end
+    local punch = (style.fov_punch or 0) * (S.fov_strength / 100)
+    local target = fx.base_fov - punch * k
+    if target < 20 then target = 20 end
+    if fx.last_fov and math.abs(target - fx.last_fov) < 0.02 then return end
+    write_fov(target)
+end
+
+local function restore_fov()
+    if fx.base_fov and not fx.fov_locked then
+        write_fov(fx.base_fov)
+    end
+    fx.base_fov, fx.last_fov, fx.fov_locked = nil, nil, false
+end
+
+----------------------------------------------------------------------------------------------
+-- Размытие сцены (pp-эффектор)
+----------------------------------------------------------------------------------------------
+local ppe_available = nil
+
+local function check_ppe()
+    if ppe_available ~= nil then return ppe_available end
+    ppe_available = false
+    pcall(function()
+        local fs = getFS()
+        if fs and (fs:exist("$game_anims$", PPE_NAME) or fs:exist("$game_data$", "anims\\" .. PPE_NAME)) then
+            ppe_available = true
+        end
+    end)
+    if not ppe_available then dbg("%s не найден, слой размытия отключён", PPE_NAME) end
+    return ppe_available
+end
+
+local function ppe_remove()
+    if fx.ppe_on then
+        pcall(level.remove_pp_effector, PPE_ID)
+        fx.ppe_on = false
+    end
+end
+
+local function apply_ppe(k)
+    if not S.blur or not check_ppe() then
+        ppe_remove()
+        return
+    end
+    local factor = clamp01(k) * (style.blur or 0) * (S.blur_strength / 100)
+    if factor < 0.01 then
+        ppe_remove()
+        return
+    end
+    if not fx.ppe_on then
+        level.add_pp_effector(PPE_NAME, PPE_ID, true)
+        fx.ppe_on = true
+    end
+    level.set_pp_effector_factor(PPE_ID, factor)
+end
+
+----------------------------------------------------------------------------------------------
+-- Въезд панелей UI
+----------------------------------------------------------------------------------------------
+local function ui_set(e)
+    local gui = ui.gui
+    if not gui then return end
+    local rem = 1 - e
+    for _, d in ipairs(UI_PANELS) do
+        local w, b = gui[d[1]], ui.base[d[1]]
+        if w and b then
+            w:SetWndPos(vector2():set(b.x + d[2] * ui.offset * rem, b.y))
+        end
+    end
+end
+
+local function ui_restore()
+    ui.active = false
+    if ui.dirty then
+        pcall(ui_set, 1)
+        ui.dirty = false
+    end
+end
+
+local function ui_begin(gui)
+    if not S.ui_slide or not gui then return end
+    ui.gui = gui
+    if not ui.dirty then
+        ui.base = {}
+        for _, d in ipairs(UI_PANELS) do
+            local w = gui[d[1]]
+            if w then
+                local p = w:GetWndPos()
+                ui.base[d[1]] = { x = p.x, y = p.y }
+            end
+        end
+    end
+    ui.t0 = time_global()
+    ui.dur = math.max(style.ui_time or 0.3, 0.05)
+    ui.ease = style.ui_ease or "out_cubic"
+    ui.offset = style.ui_slide or 0
+    ui.active = true
+    ui.dirty = true
+    ui_set(0)
+end
+
+local function ui_tick()
+    if not ui.active then return end
+    local p = (time_global() - ui.t0) / (ui.dur * 1000)
+    if p >= 1 then
+        ui_restore()
+        return
+    end
+    ui_set(ease(ui.ease, p))
+end
+
+-- Монкипатч UIInventory.Update (тот же приём, что и в custom_functor_autoinject)
+local ui_patched = false
+local function patch_ui_inventory()
+    if ui_patched then return end
+    if not (ui_inventory and ui_inventory.UIInventory) then return end
+    local base_update = ui_inventory.UIInventory.Update
+    if not base_update then return end
+    ui_inventory.UIInventory.Update = function(self)
+        base_update(self)
+        if ui.active then
+            local ok, err = pcall(ui_tick)
+            if not ok then
+                ui.active = false
+                S.ui_slide = false
+                printf("![nbp_fx] ui_tick: %s", tostring(err))
+            end
+        end
+    end
+    ui_patched = true
+end
+
+----------------------------------------------------------------------------------------------
+-- Экранный слой: твин интенсивности
+----------------------------------------------------------------------------------------------
+local function start_tween(to, duration, ease_name)
+    local span = math.abs(to - fx.k)
+    if span < 0.001 then
+        fx.phase = (to > 0) and "hold" or "idle"
+        return
+    end
+    fx.from = fx.k
+    fx.to = to
+    fx.dur = math.max(duration * math.min(span, 1), 0.05) -- прерванная анимация идёт пропорционально короче
+    fx.ease = ease_name
+    fx.t0 = time_global()
+    fx.phase = (to > 0) and "opening" or "closing"
+end
+
+local function apply_screen(k)
+    apply_fov(k)
+    apply_ppe(k)
+end
+
+local function release_screen()
+    ppe_remove()
+    restore_fov()
+    fx.k, fx.from, fx.to, fx.phase = 0, 0, 0, "idle"
+end
+
+function hard_reset()
+    ui_restore()
+    release_screen()
+    fx.inv_open = false
+end
+
+local function safe(fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok then
+        printf("![nbp_fx] %s", tostring(err))
+        pcall(hard_reset)
+        S.enable = false -- отключаем слой до перезапуска/смены настроек
+    end
+end
+
+local function tick()
+    if fx.phase == "idle" then return end
+    if fx.phase == "opening" or fx.phase == "closing" then
+        local p = (time_global() - fx.t0) / (fx.dur * 1000)
+        if p >= 1 then
+            fx.k = fx.to
+            fx.phase = (fx.to > 0) and "hold" or "idle"
+        else
+            fx.k = fx.from + (fx.to - fx.from) * ease(fx.ease, p)
+        end
+    end
+    if fx.phase == "idle" then
+        release_screen()
+    else
+        apply_screen(fx.k)
+    end
+end
+
+function on_update()
+    if fx.phase == "idle" then return end
+    safe(tick)
+end
+
+----------------------------------------------------------------------------------------------
+-- События инвентаря
+----------------------------------------------------------------------------------------------
+local function inventory_opened(gui)
+    refresh_config_if_needed()
+    if not S.enable then return end
+    patch_ui_inventory()
+    fx.inv_open = true
+    if S.fov and not fx.base_fov then
+        fx.base_fov = read_fov()
+        fx.last_fov = fx.base_fov
+        fx.fov_locked = false
+    end
+    start_tween(1, style.open_time, style.open_ease)
+    ui_begin(gui)
+    dbg("open: style=%s dur=%.2f", tostring(S.style), style.open_time)
+end
+
+local function inventory_closed()
+    if not fx.inv_open then return end
+    fx.inv_open = false
+    ui_restore()
+    start_tween(0, style.close_time, style.close_ease)
+    dbg("close: dur=%.2f", style.close_time)
+end
+
+-- Другое окно перебило инвентарь - быстро и аккуратно гасим слой
+local function inventory_overridden()
+    if not fx.inv_open then return end
+    fx.inv_open = false
+    ui_restore()
+    start_tween(0, 0.15, "out_quad")
+end
+
+local cfg_dirty = true
+function refresh_config_if_needed()
+    if cfg_dirty then
+        cfg_dirty = false
+        refresh_config()
+    end
+end
+
+function GUI_on_show(name)
+    if name == "UIInventory" then
+        local gui = ui_inventory and ui_inventory.GUI
+        if gui and gui.mode == "inventory" then
+            safe(inventory_opened, gui)
+        end
+    elseif fx.inv_open then
+        safe(inventory_overridden)
+    end
+end
+
+function GUI_on_hide(name)
+    if name == "UIInventory" then
+        safe(inventory_closed)
+    end
+end
+
+----------------------------------------------------------------------------------------------
+-- Публичное API (используется патчем liz_fdda_redone_backpack)
+----------------------------------------------------------------------------------------------
+-- kind: "open" | "close"
+function get_speed_mult(kind)
+    refresh_config_if_needed()
+    if not S.enable then return 1.0 end
+    local m = (kind == "close") and (style.speed_close or 1.0) or (style.speed_open or 1.0)
+    return m * (S.hands_speed / 100)
+end
+
+function is_active()
+    return fx.phase ~= "idle" or fx.inv_open
+end
+
+function get_state()
+    return fx, ui, S, style
+end
+
+----------------------------------------------------------------------------------------------
+-- Callbacks
+----------------------------------------------------------------------------------------------
+local function on_option_change()
+    cfg_dirty = true
+    refresh_config_if_needed()
+    hard_reset()
+end
+
+local function on_full_reset()
+    pcall(hard_reset)
+end
+
+function on_game_start()
+    RegisterScriptCallback("GUI_on_show", GUI_on_show)
+    RegisterScriptCallback("GUI_on_hide", GUI_on_hide)
+    RegisterScriptCallback("actor_on_update", on_update)
+    RegisterScriptCallback("on_option_change", on_option_change)
+    RegisterScriptCallback("on_game_load", on_full_reset)
+    RegisterScriptCallback("actor_on_net_destroy", on_full_reset)
+    RegisterScriptCallback("actor_on_before_death", on_full_reset)
+    RegisterScriptCallback("actor_on_first_update", function()
+        cfg_dirty = true
+        refresh_config_if_needed()
+        on_full_reset()
+        patch_ui_inventory()
+    end)
+end

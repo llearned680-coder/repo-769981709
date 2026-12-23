@@ -1,0 +1,443 @@
+edt_npc_extended = edt_npc_extended or {}
+local ext = edt_npc_extended
+local GOD_KEY = "edt_v16_npc_manual_invulnerable"
+local rows = {}
+local pinned_id, pinned_level, pinned_name, pinned_identity = nil, nil, nil, nil
+local registered, retry_at = false, 0
+local hooked_update, hooked_reset = false, false
+local original_update_invulnerability, original_reset_invulnerability = nil, nil
+
+local function tr(id, fallback)
+    if game and game.translate_string then
+        local ok, v = pcall(game.translate_string, id)
+        if ok and v and v ~= "" and v ~= id then return v end
+    end
+    return fallback or id
+end
+
+local function say(msg)
+    if ui_debug_launcher and ui_debug_launcher.send_output then
+        if pcall(ui_debug_launcher.send_output, "~[EDT] " .. tostring(msg)) then return end
+    end
+    printf("[EDT][NPC] %s", tostring(msg))
+end
+
+local function record(action, result)
+    if edt_loot_extended and edt_loot_extended.record then
+        pcall(edt_loot_extended.record, "npc", action, result)
+    end
+end
+
+local function level_name()
+    local ok, name = pcall(function() return level.name() end)
+    return ok and tostring(name) or "?"
+end
+
+local function is_living_stalker(obj)
+    if not obj then return false end
+    local ok_s, stalker = pcall(IsStalker, obj)
+    if not ok_s or stalker ~= true then return false end
+    local ok_a, alive = pcall(function() return obj:alive() end)
+    return ok_a and alive == true
+end
+
+local function aimed_stalker()
+    if not (level and level.get_target_obj) then return nil end
+    local ok, obj = pcall(level.get_target_obj)
+    if ok and is_living_stalker(obj) then return obj end
+    return nil
+end
+
+local function object_name(obj)
+    if not obj then return "-" end
+    local ok, n = pcall(function() return obj:character_name() end)
+    if ok and n and n ~= "" then return tostring(n) end
+    ok, n = pcall(function() return obj:name() end)
+    return ok and tostring(n or "-") or "-"
+end
+
+local function object_section(obj)
+    if not obj then return nil end
+    local ok, s = pcall(function() return obj:section() end)
+    if ok and s then return tostring(s) end
+    local id = nil
+    pcall(function() id = obj:id() end)
+    local se = id and alife_object and alife_object(id) or nil
+    if se then
+        ok, s = pcall(function() return se:section_name() end)
+        if ok and s then return tostring(s) end
+    end
+    return nil
+end
+
+local function pinned_object()
+    if not pinned_id or pinned_level ~= level_name() or not (level and level.object_by_id) then return nil end
+    local ok, obj = pcall(level.object_by_id, pinned_id)
+    if ok and is_living_stalker(obj) and obj:name()==pinned_identity then return obj end
+    return nil
+end
+
+local function selected_npc()
+    return aimed_stalker() or pinned_object()
+end
+
+local function marker_enabled(obj)
+    if not (obj and load_var) then return false end
+    local ok, v = pcall(load_var, obj, GOD_KEY, false)
+    if not ok then return false end
+    return v == true or v == 1 or v == "1" or v == "true"
+end
+
+local function apply_edt_invulnerability(obj)
+    if not is_living_stalker(obj) or not marker_enabled(obj) then return false end
+    local ok = pcall(function()
+        if obj:invulnerable() ~= true then obj:invulnerable(true) end
+    end)
+    return ok
+end
+
+local function install_invulnerability_hooks()
+    if not stalker_generic then return false end
+
+    if not hooked_update and type(stalker_generic.update_invulnerability) == "function" then
+        original_update_invulnerability = stalker_generic.update_invulnerability
+        stalker_generic.update_invulnerability = function(npc)
+            local ok, err = pcall(original_update_invulnerability, npc)
+            if not ok then printf("! [EDT][NPC] stock update_invulnerability error: %s", tostring(err)) end
+            apply_edt_invulnerability(npc)
+        end
+        hooked_update = true
+    end
+
+    if not hooked_reset and type(stalker_generic.reset_invulnerability) == "function" then
+        original_reset_invulnerability = stalker_generic.reset_invulnerability
+        stalker_generic.reset_invulnerability = function(npc, ini, section)
+            local ok, err = pcall(original_reset_invulnerability, npc, ini, section)
+            if not ok then printf("! [EDT][NPC] stock reset_invulnerability error: %s", tostring(err)) end
+            apply_edt_invulnerability(npc)
+        end
+        hooked_reset = true
+    end
+
+    return hooked_update or hooked_reset
+end
+
+local function restore_stock_invulnerability(obj)
+    if not is_living_stalker(obj) then return end
+    if original_update_invulnerability then
+        pcall(original_update_invulnerability, obj)
+    elseif stalker_generic and stalker_generic.is_need_invulnerability then
+        local ok, need = pcall(stalker_generic.is_need_invulnerability, obj)
+        if ok then pcall(function() obj:invulnerable(need == true) end) end
+    else
+        pcall(function() obj:invulnerable(false) end)
+    end
+end
+
+local function pin_target()
+    local obj = aimed_stalker()
+    if not obj then
+        say(tr("edt_nx_need_target", "Aim at a living stalker first."))
+        return
+    end
+    pinned_id = obj:id()
+    pinned_level = level_name()
+    pinned_name = object_name(obj)
+    pinned_identity = obj:name()
+    record("pin", tostring(pinned_id))
+    say(string.format(tr("edt_nx_pinned", "NPC remembered: %s (#%s)."), pinned_name, tostring(pinned_id)))
+end
+
+local function toggle_invulnerability()
+    local obj = selected_npc()
+    if not obj then say(tr("edt_nx_need_target_or_pin", "Aim at a living stalker or remember one first.")); return end
+    local enabled = marker_enabled(obj)
+    if not ext.set_editor_invulnerability(obj,not enabled) then
+        say(tr("edt_nx_pstor_missing","Persistent NPC storage API is unavailable."));return
+    end
+    record("godmode",(enabled and "off" or "on").." id="..tostring(obj:id()))
+    say(string.format(tr(enabled and "edt_nx_god_off" or "edt_nx_god_on",enabled and "EDT invulnerability removed from %s." or "EDT invulnerability enabled for %s."),object_name(obj)))
+end
+
+local function has_same_weapon(obj, section)
+    if not (obj and obj.iterate_inventory and section) then return false end
+    local found = false
+    pcall(function()
+        obj:iterate_inventory(function(owner, item)
+            if found or not item then return end
+            local ok, sec = pcall(function() return item:section() end)
+            if ok and sec == section then found = true end
+        end, obj)
+    end)
+    return found
+end
+
+local function first_ammo(section)
+    if not (section and ini_sys and ini_sys:section_exist(section)) then return nil end
+    local ok, raw = pcall(function() return ini_sys:r_string_ex(section, "ammo_class") end)
+    if not ok or not raw or raw == "" then return nil end
+    return tostring(raw):match("^%s*([^,%s]+)")
+end
+
+local function copy_active_weapon_to_target()
+    local npc = selected_npc()
+    if not npc then say(tr("edt_nx_need_target_or_pin", "Aim at a living stalker or remember one first.")); return end
+    if not (db and db.actor) then return end
+
+    local active = nil
+    pcall(function() active = db.actor:active_item() end)
+    local ok_weapon, weapon = pcall(function() return active and IsWeapon(active) end)
+    if not ok_weapon or weapon ~= true then
+        say(tr("edt_nx_need_weapon", "Equip a weapon in the actor's hands first."))
+        return
+    end
+
+    local section = object_section(active)
+    if not section then say(tr("edt_nx_weapon_failed", "Could not resolve the active weapon section.")); return end
+
+    local created, copied_parts = false, false
+    if not has_same_weapon(npc, section) then
+        local se = nil
+        local ok_create = pcall(function()
+            se = alife_create(section, npc:position(), npc:level_vertex_id(), npc:game_vertex_id(), npc:id(), false)
+        end)
+        if not ok_create or not se then
+            say(tr("edt_nx_weapon_failed", "Could not create a weapon for the NPC."))
+            record("equip", "failed section=" .. tostring(section))
+            return
+        end
+        created = true
+
+        local actor_se = alife_object and alife_object(active:id()) or nil
+        if actor_se and se.clone_addons then pcall(function() se:clone_addons(actor_se) end) end
+        if actor_se then
+            pcall(function() se.condition = actor_se.condition end)
+        else
+            local ok_cond, cond = pcall(function() return active:condition() end)
+            if ok_cond and cond then pcall(function() se.condition = cond end) end
+        end
+        if item_parts and item_parts.copy_parts_con then
+            local ok_parts = pcall(item_parts.copy_parts_con, active:id(), se.id)
+            copied_parts = ok_parts == true
+        end
+    end
+
+    local ammo = first_ammo(section)
+    local ammo_given = false
+    if ammo and create_ammo then
+        local ok_ammo = pcall(create_ammo, ammo, npc:position(), npc:level_vertex_id(), npc:game_vertex_id(), npc:id(), 90)
+        ammo_given = ok_ammo == true
+    elseif ammo and alife_create then
+        ammo_given = pcall(alife_create, ammo, npc:position(), npc:level_vertex_id(), npc:game_vertex_id(), npc:id(), false)
+    end
+
+    record("equip", string.format("id=%s section=%s created=%s ammo=%s wpo_parts=%s", tostring(npc:id()), section, tostring(created), tostring(ammo_given), tostring(copied_parts)))
+    say(string.format(tr("edt_nx_weapon_done", "NPC equipment: weapon=%s; created=%s; ammo=%s; WPO parts copied=%s."), section, tostring(created), tostring(ammo_given), tostring(copied_parts)))
+end
+
+local function npc_is_companion(obj)
+    local ok, yes = pcall(function() return obj:has_info("npcx_is_companion") end)
+    return ok and yes == true
+end
+
+local function npc_task_related(id)
+    if not (id and db and db.actor and task_manager and task_manager.get_task_manager) then return false end
+    local ok_tm, tm = pcall(task_manager.get_task_manager)
+    if not ok_tm or not (tm and tm.task_info) then return false end
+    for task_id, tsk in pairs(tm.task_info) do
+        if tsk then
+            if tonumber(tsk.task_giver_id) == tonumber(id) or tonumber(tsk.current_target) == tonumber(id) then return true end
+            if load_var then
+                local ok, stored = pcall(load_var, db.actor, tostring(task_id) .. "_target_id")
+                if ok and tonumber(stored) == tonumber(id) then return true end
+            end
+        end
+    end
+    return false
+end
+
+local function story_id(id)
+    if not (id and get_object_story_id) then return nil end
+    local ok, sid = pcall(get_object_story_id, id)
+    return ok and sid or nil
+end
+
+local function story_squad_id(obj)
+    if not obj then return nil end
+    if get_object_squad then
+        local ok, squad = pcall(get_object_squad, obj)
+        if ok and squad and story_id(squad.id) then return squad.id end
+    end
+    local id = nil
+    pcall(function() id = obj:id() end)
+    local se = id and alife_object and alife_object(id) or nil
+    if se then
+        local gid = nil
+        pcall(function() gid = se.group_id end)
+        if gid and gid ~= 65535 and story_id(gid) then return gid end
+    end
+    return nil
+end
+
+local function canonical_story_npc(obj)
+    if not obj then return true end
+    local id = nil
+    pcall(function() id = obj:id() end)
+    if id and story_id(id) then return true end
+    return story_squad_id(obj) ~= nil
+end
+
+local function safe_recall_target()
+    local npc = selected_npc()
+    if not npc then say(tr("edt_nx_need_target_or_pin", "Aim at a living stalker or remember one first.")); return end
+    local id = npc:id()
+    if npc_is_companion(npc) then
+        say(tr("edt_nx_recall_companion", "This NPC is a companion; use the existing Companion Recall command."))
+        return
+    end
+    if canonical_story_npc(npc) or npc_task_related(id) then
+        say(tr("edt_nx_recall_blocked", "Safe recall blocked for story/task NPC."))
+        record("recall", "blocked id=" .. tostring(id))
+        return
+    end
+    if not (db and db.actor and npc.set_npc_position) then
+        say(tr("edt_nx_recall_failed", "NPC recall API is unavailable.")); return
+    end
+    local pos = nil
+    pcall(function() pos = level.vertex_position(db.actor:level_vertex_id()) end)
+    pos = pos or db.actor:position()
+    local ok = pcall(function() npc:set_npc_position(pos) end)
+    if ok then
+        record("recall", "ok id=" .. tostring(id))
+        say(string.format(tr("edt_nx_recall_done", "NPC recalled: %s."), object_name(npc)))
+    else
+        record("recall", "failed id=" .. tostring(id))
+        say(tr("edt_nx_recall_failed", "NPC recall API is unavailable."))
+    end
+end
+
+-- Public helpers for other EDT modules. They expose the already-selected RC2 target
+-- instead of duplicating aim/pin logic in appearance tools.
+function ext.select_for_editor(obj)
+    if not is_living_stalker(obj) then return false end
+    pinned_id=obj:id();pinned_level=level_name();pinned_name=object_name(obj);pinned_identity=obj:name();return true
+end
+function ext.set_editor_invulnerability(obj,enabled)
+    if not is_living_stalker(obj) or not save_var or not load_var then return false end
+    local previous=load_var(obj,GOD_KEY,nil)
+    local ok=pcall(save_var,obj,GOD_KEY,enabled and true or nil)
+    local read,stored=pcall(load_var,obj,GOD_KEY,nil)
+    if not ok or not read or (enabled and stored~=true) or (not enabled and stored~=nil) then return false end
+    local applied=pcall(function()
+        if enabled then obj:invulnerable(true) else restore_stock_invulnerability(obj) end
+    end)
+    if not applied then pcall(save_var,obj,GOD_KEY,previous);return false end
+    return true
+end
+ext.get_selected_npc = selected_npc
+ext.get_object_name = object_name
+ext.get_object_section = object_section
+ext.get_story_id = story_id
+ext.get_story_squad_id = story_squad_id
+ext.is_story_npc = canonical_story_npc
+ext.is_task_related = npc_task_related
+ext.is_living_stalker = is_living_stalker
+ext.is_companion = npc_is_companion
+function ext.remap_pinned_target(old_id, new_id, new_obj)
+    if tonumber(pinned_id) ~= tonumber(old_id) then return false end
+    pinned_id = tonumber(new_id)
+    pinned_level = level_name()
+    pinned_name = new_obj and object_name(new_obj) or pinned_name
+    pinned_identity = new_obj and new_obj:name() or nil
+    printf("[EDT][NPC] remembered target remapped old_id=%s new_id=%s name=%s", tostring(old_id), tostring(new_id), tostring(pinned_name or "-"))
+    return true
+end
+
+local function control_status()
+    local npc = selected_npc()
+    if not npc then say(tr("edt_nx_need_target_or_pin", "Aim at a living stalker or remember one first.")); return end
+    local id, sec, name = npc:id(), object_section(npc) or "-", object_name(npc)
+    local invul, hp, comm, active_sec = false, "-", "-", "-"
+    pcall(function() invul = npc:invulnerable() == true end)
+    pcall(function() hp = string.format("%.0f%%", math.max(0, math.min(1, npc.health or 0)) * 100) end)
+    pcall(function() comm = character_community(npc) or "-" end)
+    pcall(function() local a=npc:active_item(); if a then active_sec=object_section(a) or "-" end end)
+    local squad = get_object_squad and get_object_squad(npc) or nil
+    local smart_name = "-"
+    if squad and squad.smart_id and squad.smart_id ~= 65535 then
+        local smart = alife_object(squad.smart_id)
+        if smart then pcall(function() smart_name = smart:name() end) end
+    end
+    local story_obj = story_id(id)
+    local story_sq = story_squad_id(npc)
+    printf("[EDT][NPC] id=%s name=%s section=%s community=%s hp=%s invulnerable=%s edt_invulnerable=%s companion=%s story=%s story_object=%s story_squad=%s task_related=%s squad=%s smart=%s active_weapon=%s pinned=%s",
+        tostring(id), tostring(name), tostring(sec), tostring(comm), tostring(hp), tostring(invul), tostring(marker_enabled(npc)),
+        tostring(npc_is_companion(npc)), tostring(story_obj ~= nil or story_sq ~= nil), tostring(story_obj or "-"), tostring(story_sq or "-"), tostring(npc_task_related(id)), tostring(squad and squad.id or "-"), tostring(smart_name), tostring(active_sec), tostring(pinned_id == id))
+    record("status", "id=" .. tostring(id))
+    say(string.format(tr("edt_nx_status_done", "NPC status written to xray log: %s (#%s)."), name, tostring(id)))
+end
+
+local definitions = {
+    {"pin", "npc_ext_pin", pin_target, "edt_nx_pin"},
+    {"god", "npc_ext_god", toggle_invulnerability, "edt_nx_god"},
+    {"equip", "npc_ext_equip", copy_active_weapon_to_target, "edt_nx_equip"},
+    {"recall", "npc_ext_recall", safe_recall_target, "edt_nx_recall"},
+    {"status", "npc_ext_status", control_status, "edt_nx_status"},
+}
+
+local function update_names()
+    for _, d in ipairs(definitions) do
+        if rows[d[1]] then rows[d[1]].name = tr(d[4], d[4]) end
+    end
+    if rows.pin and pinned_id then
+        rows.pin.name = tr("edt_nx_pin", "NPC: remember aimed target") .. " [" .. tostring(pinned_name or pinned_id) .. "]"
+    end
+end
+
+local function register_rows()
+    if registered then return true end
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return false end
+    if not ui_debug_launcher.content.target and ui_debug_launcher.prepare then pcall(ui_debug_launcher.prepare) end
+    if not ui_debug_launcher.content.target then return false end
+    local rebuild = edt_debug_tools and edt_debug_tools.rebuild_unified_menu
+    if type(rebuild) ~= "function" then return false end
+    local target = ui_debug_launcher.content.target
+    for _, d in ipairs(definitions) do
+        local row = nil
+        for _, e in ipairs(target) do if e and e._edt_ext_id == d[2] then row = e; break end end
+        if not row then
+            row = {name="", functor={d[3]}, hide_ui=0, _edt_ext_id=d[2]}
+            table.insert(target, row)
+        end
+        rows[d[1]] = row
+    end
+    update_names()
+    registered = true
+    rebuild()
+    printf("[EDT][NPC] v1.7 rows injected (5 actions)")
+    return true
+end
+
+local function before_hit(npc, hit_data, bone_id, flags)
+    if npc and marker_enabled(npc) and flags then flags.ret_value = false end
+end
+
+local function clear_pin()
+    pinned_id=nil;pinned_level=nil;pinned_name=nil;pinned_identity=nil
+    update_names()
+end
+function on_game_start()
+    RegisterScriptCallback("on_before_load_input",clear_pin)
+    RegisterScriptCallback("on_before_level_changing",clear_pin)
+    install_invulnerability_hooks()
+    RegisterScriptCallback("npc_on_before_hit", before_hit)
+    RegisterScriptCallback("actor_on_update", function()
+        if not hooked_update or not hooked_reset then install_invulnerability_hooks() end
+        if not registered then
+            local now = time_global and time_global() or 0
+            if now >= retry_at then retry_at = now + 1000; register_rows() end
+        end
+    end)
+    RegisterScriptCallback("on_localization_change", update_names)
+    printf("[EDT][NPC] NPC control module initialized hooks(update=%s reset=%s)", tostring(hooked_update), tostring(hooked_reset))
+end

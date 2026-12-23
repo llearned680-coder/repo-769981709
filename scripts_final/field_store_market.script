@@ -1,0 +1,2109 @@
+VERSION = "1.0.0"
+
+CFG = {
+	enabled = true,
+	announce = true,          -- PDA news when a zone / level event starts
+	zone_events = true,
+	trader_events = true,
+	combat_events = true,
+	combat_radius = 70,       -- metres around the trader
+	--[[M2:mk_heat]] combat_window = 120000,   -- ms, how long a shot / death stays "hot"
+	--[[M2:mk_heat]] heat_fire = 45,           -- heat for tier 1 firefight
+	--[[M2:mk_heat]] heat_hot = 120,            -- heat for tier 2 (the trader hides)
+	--[[M2:mk_heat]] heat_mutant = 30,
+	hysteresis = 0.6,         -- an event ends when the heat falls below threshold * hysteresis
+	--[[M2:mk_scale]] rebuild_cooldown = 20000, -- ms between two live catalog rebuilds
+	ripples = true,              -- [RP] incidents of the map turn into market events (bubbles)
+	ripple_scale = 1.0,          -- [RP] multiplies the chance of every ripple template (0 = none)
+	ripple_cooldown_h = 10,      -- [RP] game hours of silence on a location after a ripple
+	ripple_max_zone = 2,         -- [RP] at most this many ripples at the same time in the whole Zone
+	chance_scale = 1.0,         -- multiplies the chance of every BAD scheduled event (0.5 = half as many crises, 0 = none)
+	blockade_closes_all = true, -- the military blockade closes the whole trader: every good is shown as unavailable
+	load_anim = true,            -- [LD] loading animation of the market state widget
+	load_min = 3500, load_max = 7000, -- [LD] ms
+	conn_badge = true,           -- [LD] "Reality Connection" strip
+	hide_blocked = false,       -- true = old behaviour (blocked categories vanish from the catalog instead of being shown locked)
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- UTF-8 -> CP1251
+-- ---------------------------------------------------------------------------------------------
+local U8C = {}
+local function U(s)
+	local c = U8C[s]
+	if c then return c end
+	local out, i, n = {}, 1, #s
+	while i <= n do
+		local b = s:byte(i)
+		if b < 128 then
+			out[#out + 1] = string.char(b)
+			i = i + 1
+		elseif b == 208 or b == 209 then
+			local c2 = s:byte(i + 1) or 0
+			local ch = "?"
+			if b == 208 then
+				if c2 == 129 then ch = "\168" elseif c2 >= 144 and c2 <= 191 then ch = string.char(c2 + 48) end
+			else
+				if c2 >= 128 and c2 <= 143 then ch = string.char(c2 + 112) elseif c2 == 145 then ch = "\184" end
+			end
+			out[#out + 1] = ch
+			i = i + 2
+		elseif b == 226 then
+			local c2, c3 = s:byte(i + 1) or 0, s:byte(i + 2) or 0
+			local ch = "?"
+			if c2 == 128 and (c3 == 147 or c3 == 148) then ch = "-"
+			elseif c2 == 128 and c3 == 162 then ch = "\149"
+			elseif c2 == 128 and c3 == 166 then ch = "..." end
+			out[#out + 1] = ch
+			i = i + 3
+		elseif b >= 240 then
+			out[#out + 1] = "?"
+			i = i + 4
+		elseif b >= 224 then
+			out[#out + 1] = "?"
+			i = i + 3
+		else
+			out[#out + 1] = "?"
+			i = i + 2
+		end
+	end
+	c = table.concat(out)
+	U8C[s] = c
+	return c
+end
+u8 = U
+
+-- ---------------------------------------------------------------------------------------------
+-- constants
+-- ---------------------------------------------------------------------------------------------
+local ALL_CATS = { "pistol", "smg", "rifle", "shotgun", "sniper", "mg", "launcher", "melee", "grenade",
+	"ammo", "mag", "addon", "outfit", "helmet", "medical", "food", "device", "repair", "misc" }
+-- left -> right order on the chart
+local ORDER = { "blocked", "deficit", "limited", "normal", "surplus" }
+local RANK = { normal = 0, surplus = 0, limited = 1, deficit = 2, blocked = 3 }
+local ACCESS = { blocked = 0, deficit = 0.25, limited = 0.6, normal = 1, surplus = 1 }
+local STOCK = { blocked = 0, deficit = 0.2, limited = 0.5, normal = 1, surplus = 1.5 } -- [RT:stock]
+local PRICE = { blocked = 1, deficit = 1.2, limited = 1.05, normal = 1, surplus = 0.97 }
+local SELL = { blocked = 1.2, deficit = 1.12, limited = 1.04, normal = 1, surplus = 0.9 }
+local COL = {
+	blocked = { 214, 64, 58 }, deficit = { 238, 126, 38 }, limited = { 234, 198, 64 },
+	normal = { 112, 186, 98 }, surplus = { 84, 164, 234 },
+}
+local LABEL = { blocked = "Нет в продаже", deficit = "Дефицит", limited = "Ограничено", normal = "В норме", surplus = "Избыток" }
+local TIERS = {
+	[0] = { label = "СТАБИЛЬНО", col = { 112, 186, 98 } },
+	[1] = { label = "НАПРЯЖЁННО", col = { 234, 198, 64 } },
+	[2] = { label = "ПЕРЕБОИ", col = { 238, 150, 44 } },
+	[3] = { label = "ДЕФИЦИТ", col = { 238, 112, 38 } },
+	--[[M2:mk_closed]] [4] = { label = "БЛОКАДА", col = { 214, 64, 58 } },
+	[5] = { label = "ЗАКРЫТО", col = { 214, 64, 58 } },
+}
+local TIER_FAV = { label = "БЛАГОПРИЯТНО", col = { 84, 164, 234 } }
+local SCOPE_LABEL = { zone = "Вся Зона", level = "Эта локация", trader = "Только этот торговец" }
+
+local G = {
+	guns = { "pistol", "smg", "rifle", "shotgun", "sniper", "mg", "launcher" },
+	ammo = { "ammo", "mag", "grenade" },
+	gear = { "outfit", "helmet" },
+	tech = { "addon", "device", "repair" },
+	supply = { "medical", "food" },
+}
+local GROUPS = {
+	{ "guns", "Оружие" }, { "ammo", "Боеприпасы" }, { "gear", "Экипировка" },
+	{ "tech", "Техника и обвесы" }, { "supply", "Медицина и еда" },
+}
+
+local function cats(...)
+	local t, a = {}, { ... }
+	for i = 1, #a, 2 do
+		for _, c in ipairs(a[i]) do t[c] = a[i + 1] end
+	end
+	return t
+end
+
+-- scope: zone (whole Zone) / level (current location) / trader (one trader)
+-- epoch/chance/dmin/dmax: deterministic window (every `epoch` game hours the event may start with `chance` %, lasts dmin..dmax h)
+-- sev: 0..3 (minimum chart tier for bad events), kind: bad / good / neutral, price: global price multiplier
+EVENTS = {
+	--[[M2:mk_closed]] { id = "blockade", scope = "zone", closed = true, --[[M2:mk_events]] epoch = 120, chance = 10, dmin = 8, dmax = 20, sev = 3, kind = "bad", price = 1.10,
+		name = "Военная блокада",
+		news = "Армия перекрыла дороги: оружие и боеприпасы почти не поставляются.",
+		desc = "Военные перекрыли подъездные пути в Зону. Тяжёлое оружие и взрывчатка не поступают, торговцы придерживают остатки боеприпасов.",
+		cats = cats({ "rifle", "shotgun", "sniper", "mg", "launcher", "grenade" }, "blocked",
+			{ "pistol", "smg", "ammo", "mag", "outfit" }, "deficit",
+			{ "helmet", "addon", "device", "repair", "medical", "food" }, "limited") },
+	{ id = "war", scope = "level", --[[M2:mk_events]] epoch = 60, chance = 14, dmin = 6, dmax = 16, sev = 2, kind = "bad", price = 1.12,
+		name = "Война группировок",
+		news = "На локации идут бои между группировками: боеприпасы и медицина в дефиците.",
+		desc = "Группировки воюют за территорию. Оружие, броню и расходники разбирают сразу, цены растут.",
+		cats = cats({ "ammo", "grenade", "medical" }, "deficit",
+			{ "pistol", "smg", "rifle", "shotgun", "sniper", "mg", "mag", "outfit", "helmet" }, "limited") },
+	{ id = "epidemic", scope = "zone", --[[M2:mk_events]] epoch = 144, chance = 10, dmin = 12, dmax = 30, sev = 2, kind = "bad", price = 1.05,
+		name = "Вспышка болезни",
+		news = "В лагерях вспышка заболевания: медикаменты в дефиците.",
+		desc = "В лагерях сталкеров вспыхнула эпидемия. Лекарства и антирады расходятся мгновенно, еду подвозят с перебоями.",
+		cats = cats({ "medical" }, "deficit", { "food" }, "limited") },
+	{ id = "mutants", scope = "level", --[[M2:mk_events]] epoch = 48, chance = 12, dmin = 3, dmax = 8, sev = 1, kind = "bad", price = 1.06,
+		name = "Нашествие мутантов",
+		news = "Стаи мутантов отрезали торговые тропы на локации.",
+		desc = "Стаи мутантов перерезали тропы снабженцев. Еда, медицина и патроны поступают с задержками.",
+		cats = cats({ "food", "medical", "ammo" }, "limited") },
+	{ id = "inspection", scope = "zone", --[[M2:mk_events]] epoch = 84, chance = 10, dmin = 4, dmax = 12, sev = 1, kind = "bad", price = 1.04,
+		name = "Проверки на блокпостах",
+		news = "Военные ужесточили досмотр: часть товаров не провозят.",
+		desc = "Военные проводят досмотр обозов и конфискуют опасные грузы. Взрывчатка и гранатомёты не проходят, приборы и обвесы задерживаются.",
+		cats = cats({ "launcher", "grenade" }, "blocked", { "addon", "device", "mg" }, "limited") },
+	{ id = "panic", scope = "zone", --[[M2:mk_events]] epoch = 96, chance = 8, dmin = 4, dmax = 10, sev = 2, kind = "bad", price = 1.18,
+		name = "Паника и скупка",
+		news = "Сталкеры скупают запасы: еда, медицина и патроны в дефиците.",
+		desc = "По Зоне ползут слухи о большой беде. Сталкеры сметают провиант, медикаменты и патроны, торговцы взвинчивают цены.",
+		cats = cats({ "food", "medical", "ammo" }, "deficit") },
+	{ id = "convoy", scope = "zone", epoch = 60, chance = 18, dmin = 8, dmax = 20, sev = 0, kind = "good", price = 0.95,
+		name = "Прибытие каравана",
+		news = "Большой караван привёз запасы: цены на расходники и боеприпасы снижены.",
+		desc = "Караван с Большой земли доставил свежие партии. На складах избыток расходников и боеприпасов, торговцы сбрасывают цены.",
+		cats = cats({ "food", "medical", "ammo", "mag", "repair", "misc" }, "surplus") },
+	{ id = "fair", scope = "level", epoch = 60, chance = 16, dmin = 8, dmax = 18, sev = 0, kind = "good", price = 0.92,
+		name = "Ярмарка на локации",
+		news = "На локации ярмарка: торговцы распродают запасы со скидкой.",
+		desc = "На локации открылась ярмарка. Торговцы распродают склады, ассортимент шире обычного.",
+		cats = cats({ "pistol", "smg", "rifle", "shotgun", "sniper", "mg", "launcher", "melee", "grenade", "ammo", "mag",
+			"addon", "outfit", "helmet", "medical", "food", "device", "repair", "misc" }, "surplus") },
+	{ id = "smuggle", scope = "zone", epoch = 66, chance = 14, dmin = 10, dmax = 26, sev = 0, kind = "good", price = 0.94,
+		name = "Контрабандный коридор",
+		news = "Открыт контрабандный коридор: обвесы, приборы и броня дешевеют.",
+		desc = "Контрабандисты открыли проход через кордоны. На рынок хлынули обвесы, приборы, броня и магазины.",
+		cats = cats({ "addon", "device", "outfit", "helmet", "mag", "grenade" }, "surplus") },
+	-- [RT:supply] supply / courier events. They are REAL: the same table drives the trader catalogs, the prices, the PDA news,
+	-- the rumours, the forecast and the map, so everything the Zone says about them is what the shop really does.
+	{ id = "courier_lost", scope = "zone", epoch = 72, chance = 12, dmin = 6, dmax = 16, sev = 1, kind = "bad", price = 1.10,
+		name = "Курьеры не вернулись",
+		news = "Курьеры пропали на дорогах: техника, патроны и медицина дорожают.",
+		desc = "Курьеры снабжения не вернулись с маршрутов. Грузы не дошли, торговцы придерживают технику, патроны и аптечки, цены растут.",
+		cats = cats({ "medical" }, "deficit", { "ammo", "mag", "device", "addon", "repair" }, "limited") },
+	{ id = "airdrop", scope = "level", epoch = 54, chance = 14, dmin = 3, dmax = 8, sev = 0, kind = "good", price = 0.96,
+		name = "Сброс припасов",
+		news = "На локацию сбросили контейнеры с припасами: оружие и патроны в избытке.",
+		desc = "С вертолёта сбросили контейнеры с припасами. Торговцы локации получили оружие и боеприпасы сверх обычного и снижают цены.",
+		cats = cats({ "rifle", "shotgun", "sniper", "mg", "ammo", "mag", "grenade" }, "surplus") },
+	{ id = "supply_truck", scope = "zone", epoch = 48, chance = 16, dmin = 6, dmax = 14, sev = 0, kind = "good", price = 0.96,
+		name = "Колонна снабжения",
+		news = "Колонна снабжения добралась до лагерей: медицина, еда и броня в избытке.",
+		desc = "Грузовики с Большой земли прорвались к торговцам. Склады пополнены медициной, провиантом, ремкомплектами и бронёй.",
+		cats = cats({ "medical", "food", "repair", "outfit" }, "surplus") },
+	{ id = "raid", scope = "level", epoch = 72, chance = 9, dmin = 4, dmax = 10, sev = 2, kind = "bad", price = 1.10,
+		name = "Налёт на склады",
+		news = "Банда обчистила склады на локации: оружие и патроны в дефиците.",
+		desc = "Налётчики вывезли часть складов. Оружие и броня отпускаются ограниченно, патронов почти нет, цены растут.",
+		cats = cats(G.guns, "limited", { "ammo", "mag", "grenade" }, "deficit", { "outfit", "medical" }, "limited") },
+	-- trader events (deterministic per trader)
+	{ id = "delay", scope = "trader", --[[M2:mk_events]] epoch = 16, chance = 9, dmin = 3, dmax = 6, sev = 1, kind = "bad", price = 1.04,
+		groups = true, group_status = "deficit",
+		name = "Задержка поставки",
+		desc = "Груз для этого торговца застрял в пути. Одна из товарных групп почти закончилась." },
+	{ id = "fresh", scope = "trader", epoch = 12, chance = 12, dmin = 4, dmax = 8, sev = 0, kind = "good", price = 0.92,
+		groups = true, group_status = "surplus",
+		name = "Свежий завоз",
+		desc = "Торговец только что получил партию товара. Одна из групп в избытке, цены снижены." },
+	{ id = "revision", scope = "trader", --[[M2:mk_events]] epoch = 36, chance = 4, dmin = 2, dmax = 5, sev = 1, kind = "bad", price = 1,
+		name = "Ревизия склада",
+		desc = "Торговец пересчитывает склад и выдаёт товар порциями: весь ассортимент ограничен.",
+		cats = cats(ALL_CATS, "limited") },
+	-- dynamic / special events
+	{ id = "night", scope = "zone", sev = 0, kind = "neutral", price = 1.03,
+		name = "Ночная торговля",
+		desc = "Ночью торговцы работают неохотно: цены чуть выше, приборы отпускают в ограниченном количестве.",
+		cats = cats({ "device" }, "limited") },
+	{ id = "echo", scope = "zone", sev = 1, kind = "bad", price = 1,
+		name = "Эхо Выброса",
+		desc = "После Выброса запасы медицины и еды ограничены. Цены на дефицит уже учтены отдельным правилом.",
+		cats = cats({ "medical", "food" }, "limited") },
+	{ id = "firefight", scope = "trader", sev = 2, kind = "bad", price = 1.06,
+		name = "Перестрелка поблизости",
+		desc = "Рядом с торговцем идёт стрельба. Он держит оружие и боеприпасы при себе.",
+		cats = cats(G.guns, "limited", { "ammo", "mag", "grenade" }, "limited") },
+	--[[M2:mk_closed]] { id = "firefight_hot", scope = "trader", closed = true, sev = 3, kind = "bad", price = 1.15,
+		name = "Торговец прячется",
+		desc = "Бой у самой точки торговли. Торговец убрал оружие и боеприпасы, остальное отдаёт со скрипом.",
+		cats = cats(G.guns, "blocked", { "ammo", "mag", "grenade" }, "blocked", G.gear, "deficit",
+			{ "addon", "device", "repair", "medical", "food", "misc", "melee" }, "limited") },
+	{ id = "siege", scope = "trader", sev = 2, kind = "bad", price = 1.05,
+		name = "Мутанты у лагеря",
+		desc = "Мутанты атакуют стоянку. Торговец бережёт медикаменты и провиант.",
+		cats = cats({ "medical" }, "deficit", { "food" }, "limited") },
+	-- [XRD:market_events] дополнительные события рынка
+	{ id = "px_optics_ban", scope = "zone", epoch = 90, chance = 11, dmin = 10, dmax = 28, sev = 1, kind = "bad", price = 1.08,
+		name = "Запрет на ввоз оптики",
+		news = "Оптику и глушители задерживают на кордонах: обвесы в дефиците, магазины ограничены.",
+		desc = "Военные ужесточили проверки на въезде. Прицелы, глушители и подствольники почти не поставляются, торговцы придерживают остатки.",
+		cats = cats({ "addon" }, "deficit", { "mag" }, "limited") },
+	{ id = "px_arms_expo", scope = "level", epoch = 84, chance = 12, dmin = 6, dmax = 14, sev = 0, kind = "good", price = 0.95,
+		name = "Оружейная выставка",
+		news = "На локации проходит оружейная выставка: стволы и обвесы в избытке.",
+		desc = "Торговцы привезли образцы на выставку. Стволы, магазины и обвесы лежат на прилавках в избытке, цены снижены.",
+		cats = cats({ "pistol", "smg", "rifle", "shotgun", "sniper", "addon", "mag" }, "surplus") },
+	{ id = "px_mech_strike", scope = "zone", epoch = 96, chance = 9, dmin = 8, dmax = 20, sev = 1, kind = "bad", price = 1.06,
+		name = "Забастовка механиков",
+		news = "Механики бросили верстаки: ремкомплекты в дефиците, обвесы и приборы ограничены.",
+		desc = "Мастера требуют платить за риск. Ремкомплекты почти не поступают, обвесы и приборы отпускаются порциями.",
+		cats = cats({ "repair" }, "deficit", { "addon", "device" }, "limited") },
+	{ id = "px_rad_storm", scope = "zone", epoch = 78, chance = 10, dmin = 6, dmax = 14, sev = 1, kind = "bad", price = 1.06,
+		name = "Радиационный шторм",
+		news = "Радиационный шторм накрыл Зону: медицина в дефиците, еда и приборы ограничены.",
+		desc = "Курьеры пережидают шторм в укрытиях. Антирад и аптечки расходятся мгновенно, провиант и приборы отпускаются ограниченно.",
+		cats = cats({ "medical" }, "deficit", { "food", "device" }, "limited") },
+	{ id = "px_merc_contract", scope = "level", epoch = 72, chance = 10, dmin = 6, dmax = 16, sev = 2, kind = "bad", price = 1.09,
+		name = "Контракт наёмников",
+		news = "Наёмники скупили патроны под контракт: боеприпасы в дефиците, оружие ограничено.",
+		desc = "Крупный отряд закупается под контракт. Патроны и магазины в дефиците, гранаты и стволы отпускаются порциями.",
+		cats = cats({ "ammo" }, "deficit", { "mag", "grenade" }, "limited", G.guns, "limited") },
+	{ id = "px_science_grant", scope = "zone", epoch = 108, chance = 12, dmin = 10, dmax = 24, sev = 0, kind = "good", price = 0.95,
+		name = "Грант для учёных",
+		news = "Учёные получили грант: медицина, приборы и ремонт дешевеют.",
+		desc = "Научные группы выкупили излишки по госцене и вернули часть в продажу. Медицина, приборы и ремкомплекты в избытке.",
+		cats = cats({ "medical", "device", "repair" }, "surplus") },
+	{ id = "px_hunt_season", scope = "level", epoch = 66, chance = 14, dmin = 8, dmax = 20, sev = 0, kind = "good", price = 0.96,
+		name = "Охотничий сезон",
+		news = "Охотники принесли много мяса и трофеев: еда и холодное оружие в избытке.",
+		desc = "Стаи отогнали от лагерей, охотники вернулись с добычей. Еда и холодное оружие продаются дёшево.",
+		cats = cats({ "food", "melee" }, "surplus") },
+	{ id = "px_clearance", scope = "trader", epoch = 20, chance = 10, dmin = 3, dmax = 6, sev = 0, kind = "good", price = 0.9,
+		groups = true, group_status = "surplus",
+		name = "Распродажа остатков",
+		desc = "Торговец освобождает склад. Одна из товарных групп в избытке, цены снижены." },
+}
+DEF = {}
+for _, d in ipairs(EVENTS) do DEF[d.id] = d end
+
+-- ---------------------------------------------------------------------------------------------
+-- state
+-- ---------------------------------------------------------------------------------------------
+local M_FORCED = {}
+local M_ON = {}
+local M_TICK, M_REB, M_ANN = 0, 0, 0
+local M_SEEN, M_INIT = {}, false
+local M_COLLAPSED = false
+local M_ANIM = { key = nil, t0 = 0 }
+local FIGHT = {}
+local FC = nil
+local NOTR = nil
+
+local function hash(s)
+	local h = 5381
+	for i = 1, #s do h = (h * 33 + s:byte(i)) % 2147483647 end
+	-- avalanche: keys that differ only in the last digits must not give correlated results
+	h = (h * 48271) % 2147483647
+	h = (h * 69621) % 2147483647
+	h = (h + math.floor(h / 65536)) % 2147483647
+	h = (h * 48271) % 2147483647
+	return h
+end
+
+local function lvname()
+	local ok, n = pcall(function() return level.name() end)
+	return ok and n or "?"
+end
+
+local function window(key, epoch_h, chance, dmin, dmax, t)
+	local E = epoch_h * 3600
+	local k = math.floor(t / E)
+	local h = hash(key .. "|" .. k)
+	if h % 100 >= chance then return nil end
+	local dur = (dmin + math.floor(h / 100) % (dmax - dmin + 1)) * 3600
+	local off = hash(key .. "|o|" .. k) % math.max(1, E - dur + 1)
+	local s = k * E + off
+	if t >= s and t < s + dur then return s, s + dur end
+	return nil
+end
+
+-- [MKT:v2:night_clock] shift between FS.game_sec() and the in-game clock (whole hours)
+local CLK = { t = -1e9, sh = 0 }
+local function clock_shift()
+	local now = time_global()
+	if now - CLK.t < 30000 then return CLK.sh end
+	CLK.t = now
+	local ok1, ch = pcall(function() return level.get_time_hours() end)
+	local ok2, gs = pcall(function() return field_store.game_sec() end)
+	if ok1 and ok2 and ch and gs then CLK.sh = ((ch - math.floor(gs / 3600)) % 24) * 3600 end
+	return CLK.sh
+end
+local function is_night_at(t)
+	local h = math.floor((t + clock_shift()) / 3600) % 24
+	return h >= 22 or h < 5
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- combat heat (shots and deaths around a trader)
+-- ---------------------------------------------------------------------------------------------
+local function push_fight(kind, w, pos)
+	if not pos then return end
+	FIGHT[#FIGHT + 1] = { t = time_global(), x = pos.x, y = pos.y, z = pos.z, w = w, k = kind, lv = lvname() }
+	if #FIGHT > 240 then table.remove(FIGHT, 1) end -- [MKT:v2:fight_cap]
+end
+
+local function heat_at(pos, kind)
+	local now = time_global()
+	local win, rad = CFG.combat_window, CFG.combat_radius
+	local lv = lvname()
+	local sum = 0
+	for i = 1, #FIGHT do
+		local e = FIGHT[i]
+		local age = now - e.t
+		if age >= 0 and age < win and e.k == kind and e.lv == lv then
+			local dx, dy, dz = e.x - pos.x, e.y - pos.y, e.z - pos.z
+			if dx * dx + dy * dy + dz * dz <= rad * rad then sum = sum + e.w * (1 - age / win) end
+		end
+	end
+	return sum
+end
+
+local function tier_of(key, heat, t1, t2)
+	local cur = M_ON[key] or 0
+	local hy = CFG.hysteresis
+	local n = 0
+	if heat >= t2 or (cur >= 2 and heat >= t2 * hy) then
+		n = 2
+	elseif heat >= t1 or (cur >= 1 and heat >= t1 * hy) then
+		n = 1
+	end
+	M_ON[key] = n
+	return n
+end
+
+local function pos_of(o)
+	if not o then return nil end
+	local ok, p = pcall(function() return o:position() end)
+	if ok then return p end
+	return nil
+end
+
+local function who_kind(who)
+	if who then
+		local ok, m = pcall(function() return IsMonster(who) end)
+		if ok and m then return "mutant" end
+	end
+	return "gun"
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- evaluation
+-- ---------------------------------------------------------------------------------------------
+local function has_id(list, id)
+	for _, e in ipairs(list) do if e.id == id then return true end end
+	return false
+end
+
+local function group_for(d, key, s)
+	local k = math.floor(s / ((d.epoch or 12) * 3600))
+	local g = GROUPS[hash(key .. "|g" .. k) % #GROUPS + 1]
+	return g, cats(G[g[1]], d.group_status)
+end
+
+-- t = game seconds. trader_id / pos are optional (nil = zone view / forecast, no local combat events)
+function evaluate(t, trader_id, pos, lv_override) --[[RT:lv_eval]]
+	local out = {}
+	local lv = lv_override or lvname()
+	for _, d in ipairs(EVENTS) do
+		if d.epoch then
+			local key
+			if d.scope == "trader" then
+				if CFG.trader_events and trader_id then key = d.id .. "|t" .. tostring(trader_id) end
+			elseif CFG.zone_events then
+				key = d.id .. "|" .. (d.scope == "zone" and "z" or lv)
+			end
+			if key then
+				--[[M2:mk_scale]] local s, f = window(key, d.epoch, d.chance * ((d.kind == "bad") and (CFG.chance_scale or 1) or 1), d.dmin, d.dmax, t)
+				if s then
+					local r = { id = d.id, def = d, scope = d.scope, start = s, finish = f }
+					if d.groups then r.group, r.cats = group_for(d, key, s) end
+					out[#out + 1] = r
+				end
+			end
+		end
+	end
+	for _, f in ipairs(M_FORCED) do
+		local d = DEF[f.id]
+		if d and t >= f.start and t < f.finish and not has_id(out, f.id) then
+			local r = { id = d.id, def = d, scope = d.scope, start = f.start, finish = f.finish, forced = true }
+			if d.groups then r.group, r.cats = group_for(d, "forced", f.start) end
+			out[#out + 1] = r
+		end
+	end
+	if CFG.zone_events then
+		if is_night_at(t) then
+			local sh = clock_shift()
+			local tt = t + sh
+			local day = math.floor(tt / 86400) * 86400
+			local hr = math.floor(tt / 3600) % 24
+			local s = ((hr >= 22) and (day + 22 * 3600) or (day - 2 * 3600)) - sh
+			local f = ((hr >= 22) and (day + 86400 + 5 * 3600) or (day + 5 * 3600)) - sh
+			out[#out + 1] = { id = "night", def = DEF.night, scope = "zone", start = s, finish = f }
+		end
+		local FS = field_store
+		local pe = FS and FS.S and FS.S.post_surge_end
+		if pe and pe > 0 and t < pe and t >= pe - 3.5 * 3600 then
+			out[#out + 1] = { id = "echo", def = DEF.echo, scope = "zone", start = pe - 3.5 * 3600, finish = pe }
+		end
+	end
+	if CFG.combat_events and trader_id and pos then
+		local hg = heat_at(pos, "gun")
+		local tg = tier_of(tostring(trader_id) .. "|g", hg, CFG.heat_fire, CFG.heat_hot)
+		if tg == 1 then
+			out[#out + 1] = { id = "firefight", def = DEF.firefight, scope = "trader", heat = hg }
+		elseif tg == 2 then
+			out[#out + 1] = { id = "firefight_hot", def = DEF.firefight_hot, scope = "trader", heat = hg }
+		end
+		local hm = heat_at(pos, "mutant")
+		if tier_of(tostring(trader_id) .. "|m", hm, CFG.heat_mutant, 1e9) >= 1 then
+			out[#out + 1] = { id = "siege", def = DEF.siege, scope = "trader", heat = hm }
+		end
+	end
+	--[[RP:eval]] if CFG.ripples ~= false and ripples_all then
+		local okr, rl = pcall(ripples_all)
+		if okr and type(rl) == "table" then
+			for _, r in ipairs(rl) do
+				if t >= r.start and t < r.finish then
+					local hit
+					if r.scope == "level" then
+						hit = (r.lv == lv)
+					elseif trader_id ~= nil then
+						hit = (tostring(r.trader) == tostring(trader_id))
+					end
+					if hit and not has_id(out, r.def.id) then
+						out[#out + 1] = { id = r.def.id, def = r.def, scope = r.scope, start = r.start, finish = r.finish, ripple = true,
+							key = r.key, note = r.note, rx = r.x, rz = r.z, rlv = r.lv, ring = r.ring, trader = r.trader }
+					end
+				end
+			end
+		end
+	end
+	return out
+end
+
+local function merge(cur, new)
+	if new == nil then return cur end
+	if RANK[new] > RANK[cur] then return new end
+	if new == "surplus" and cur == "normal" then return "surplus" end
+	return cur
+end
+
+--[[M2:mk_closed]] -- the event that closes the whole trader (nil = open)
+function closed_event(evs)
+	for _, e in ipairs(evs) do
+		if e.def.closed and (e.id ~= "blockade" or CFG.blockade_closes_all) then return e end
+	end
+end
+function combine(evs)
+	local st = {}
+	for _, c in ipairs(ALL_CATS) do st[c] = "normal" end
+	local up, down = 1, 1
+	for _, e in ipairs(evs) do
+		local cs = e.cats or e.def.cats
+		if cs then
+			for c, s in pairs(cs) do
+				if st[c] then st[c] = merge(st[c], s) end
+			end
+		end
+		local p = e.def.price or 1
+		if p > 1 then up = up * p elseif p < 1 then down = down * p end
+	end
+	--[[M2:mk_closed]] local closed = closed_event(evs)
+	if closed then
+		for _, c in ipairs(ALL_CATS) do st[c] = "blocked" end
+	end
+	return { status = st, up = math.min(1.5, up), down = math.max(0.8, down), closed = closed }
+end
+
+local function cat_price(comb, st)
+	--[[M2:mk_closed]] if st == "blocked" then return math.max(1, math.min(1.7, comb.up)) end
+	local m = PRICE[st] * comb.up
+	if st == "surplus" then m = m * comb.down end
+	return math.max(0.75, math.min(1.7, m))
+end
+
+function analyze(weights, comb)
+	local w = weights
+	if not w or next(w) == nil then
+		w = {}
+		for _, c in ipairs(ALL_CATS) do w[c] = 1 end
+	end
+	local sum, idx_acc, p_acc = 0, 0, 0
+	local cnt, by = {}, {}
+	for _, s in ipairs(ORDER) do cnt[s] = 0; by[s] = {} end
+	for _, c in ipairs(ALL_CATS) do
+		local wc = w[c]
+		if wc and wc > 0 then
+			local st = comb.status[c] or "normal"
+			cnt[st] = cnt[st] + wc
+			by[st][#by[st] + 1] = c
+			sum = sum + wc
+			idx_acc = idx_acc + wc * ACCESS[st]
+			p_acc = p_acc + wc * cat_price(comb, st)
+		end
+	end
+	if sum <= 0 then sum = 1 end
+	local pct = {}
+	for _, s in ipairs(ORDER) do pct[s] = cnt[s] / sum end
+	return { cnt = cnt, pct = pct, by = by, index = math.floor(idx_acc / sum * 100 + 0.5), pidx = p_acc / sum }
+end
+
+--[[M2:mk_neutral]] local function tier_level(an, evs)
+	local any_bad = false
+	for _, e in ipairs(evs) do
+		if e.def.kind == "bad" then any_bad = true break end
+	end
+	if not any_bad then return 0 end
+	local idx = an.index
+	local lvl = 0
+	if idx < 98 then lvl = 1 end
+	if idx < 90 then lvl = 2 end
+	if idx < 65 then lvl = 3 end
+	if idx < 40 then lvl = 4 end
+	local base = lvl
+	for _, e in ipairs(evs) do
+		if e.def.kind == "bad" and e.def.sev > lvl then lvl = math.max(lvl, math.min(e.def.sev, base + 1)) end
+	end
+	return lvl
+end
+
+local function tier_info(an, evs)
+	local lvl = tier_level(an, evs)
+	--[[M2:mk_closed]] if closed_event(evs) then lvl = 5 end
+	local t = TIERS[lvl]
+	if lvl == 4 then t = { label = "КРИЗИС", col = TIERS[4].col } end -- [MKT:v2:tier_crisis]
+	if lvl == 5 then
+		local ce = closed_event(evs)
+		if ce and ce.id == "blockade" then t = TIERS[4] end
+	end
+	if lvl == 0 and an.pct.surplus >= 0.15 then t = TIER_FAV end
+	return { lvl = lvl, label = t.label, col = t.col }
+end
+
+local function signature(evs)
+	local ids = {}
+	for _, e in ipairs(evs) do ids[#ids + 1] = e.id .. (e.group and (":" .. e.group[1]) or "") end
+	table.sort(ids)
+	return table.concat(ids, ",")
+end
+
+local function npc_pos(npc)
+	local o = npc
+	if not o then
+		local S = field_store.S
+		o = S.current_npc_obj
+		if not o and S.current_npc_id then o = level.object_by_id(S.current_npc_id) end
+	end
+	return pos_of(o)
+end
+
+local function resort_buy(S, lst)
+	table.sort(lst, function(a, b)
+		local pa, pb = S.trader_prices[a] or 0, S.trader_prices[b] or 0
+		if pa ~= pb then return pa < pb end
+		local ia, ib = S.info[a], S.info[b]
+		return (ia and ia.name or a) < (ib and ib.name or b)
+	end)
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- hooks called by field_store.script
+-- ---------------------------------------------------------------------------------------------
+-- called after build_trader_catalog(): edits stock / prices / categories of the CURRENT trader
+--[[M2:mk_lock]] function apply(S, npc)
+	pcall(install_lock)
+	S.mkt = nil
+	if not CFG.enabled or not S.current_npc_id then return end
+	local FS = field_store
+	local t = FS.game_sec()
+	local evs = evaluate(t, S.current_npc_id, npc_pos(npc))
+	local comb = combine(evs)
+	local weights, total_w, blocked_w = {}, 0, 0
+	for cat, lst in pairs(S.by_cat) do
+		if #lst > 0 then
+			local w = 0
+			for _, sec in ipairs(lst) do
+				w = w + 1 + 0.25 * math.min(8, math.max(0, (S.trader_stock[sec] or 1) - 1))
+			end
+			weights[cat] = w
+			total_w = total_w + w
+			if comb.status[cat] == "blocked" then blocked_w = blocked_w + w end
+		end
+	end
+	-- safety: the shop never becomes (almost) empty
+	--[[M2:mk_closed]] if CFG.legacy_safety and total_w > 0 and blocked_w / total_w > 0.72 then
+		for c, s in pairs(comb.status) do
+			if s == "blocked" then comb.status[c] = "deficit" end
+		end
+	end
+	for cat in pairs(weights) do
+		local st = comb.status[cat] or "normal"
+		local lst = S.by_cat[cat]
+		--[[M2:mk_closed]] if st == "blocked" and not CFG.hide_blocked then
+			-- goods stay in the catalog, the UI shows them as unavailable (field_store_market.lock_of)
+			local pm = cat_price(comb, st)
+			if pm ~= 1 then
+				for _, sec in ipairs(lst) do
+					local p = S.trader_prices[sec]
+					if p then
+						local np = math.max(1, math.floor(p * pm + 0.5))
+						S.trader_prices[sec] = np
+						if S.info[sec] then S.info[sec].cost = np end
+					end
+				end
+				resort_buy(S, lst)
+			end
+		elseif st == "blocked" then
+			for _, sec in ipairs(lst) do
+				S.trader_stock[sec] = nil
+				S.trader_prices[sec] = nil
+				if S.trader_items then S.trader_items[sec] = nil end
+			end
+			S.by_cat[cat] = {}
+		else
+			local sm, pm = STOCK[st], cat_price(comb, st)
+			for _, sec in ipairs(lst) do
+				local n = S.trader_stock[sec]
+				if n and sm ~= 1 then S.trader_stock[sec] = math.max(1, math.ceil(n * sm)) end --[[RT:stock]]
+				local p = S.trader_prices[sec]
+				if p and pm ~= 1 then
+					local np = math.max(1, math.floor(p * pm + 0.5))
+					S.trader_prices[sec] = np
+					if S.info[sec] then S.info[sec].cost = np end
+				end
+			end
+			if pm ~= 1 then resort_buy(S, lst) end
+		end
+	end
+	S.mkt = { npc = S.current_npc_id, t = t, evs = evs, comb = comb, weights = weights,
+		an = analyze(weights, comb), sig = signature(evs) }
+end
+
+-- called after build_actor_catalog(): scarce goods are bought dearer, surplus goods cheaper
+function apply_sell(S)
+	if not CFG.enabled or not S.current_npc_id or not S.actor_stock then return end
+	local FS = field_store
+	local t = FS.game_sec()
+	local evs = evaluate(t, S.current_npc_id, npc_pos(nil))
+	local comb = combine(evs)
+	local old = S.mkt
+	local weights = old and old.weights or nil
+	S.mkt = { npc = S.current_npc_id, t = t, evs = evs, comb = comb, weights = weights,
+		an = analyze(weights, comb), sig = signature(evs) }
+	local changed = false
+	for sec, rec in pairs(S.actor_stock) do
+		local info = S.info[sec]
+		local cat = info and info.cat
+		local m = SELL[comb.status[cat] or "normal"] or 1
+		if m ~= 1 and rec.tradable_prices then
+			for id, p in pairs(rec.tradable_prices) do
+				rec.tradable_prices[id] = math.max(1, math.floor(p * m + 0.5))
+			end
+			local first = rec.tradable and rec.tradable[1]
+			if first and rec.tradable_prices[first] then
+				S.actor_prices[sec] = rec.tradable_prices[first]
+			elseif S.actor_prices[sec] then
+				S.actor_prices[sec] = math.max(1, math.floor(S.actor_prices[sec] * m + 0.5))
+			end
+			if info then info.cost = S.actor_prices[sec] end
+			changed = true
+		end
+	end
+	if changed then
+		for _, lst in pairs(S.by_cat) do
+			table.sort(lst, function(a, b)
+				local sa, sb = S.actor_stock[a], S.actor_stock[b]
+				local ca = (sa and #sa.tradable > 0) and 1 or 0
+				local cb = (sb and #sb.tradable > 0) and 1 or 0
+				if ca ~= cb then return ca > cb end
+				local pa, pb = S.actor_prices[a] or 0, S.actor_prices[b] or 0
+				if pa ~= pb then return pa < pb end
+				local ia, ib = S.info[a], S.info[b]
+				return (ia and ia.name or a) < (ib and ib.name or b)
+			end)
+		end
+	end
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- live update + announcements
+-- ---------------------------------------------------------------------------------------------
+local function announce()
+	local FS = field_store
+	local t = FS.game_sec()
+	local evs = evaluate(t, nil, nil)
+	for _, e in ipairs(evs) do
+		local d = e.def
+		if d.news and d.epoch and e.start then
+			local key = e.id .. "|" .. tostring(e.start)
+			if not M_SEEN[key] then
+				M_SEEN[key] = true
+				if M_INIT or (t - e.start) < 900 then
+					-- [MKT:v2:news_names] real NPC as the source of the news
+					local src = ""
+					local okp, pf = pcall(function() return field_store_market_view.news_prefix(nil, d.scope == "level") end)
+					if okp and type(pf) == "string" then src = pf end
+					FS.news(U("Рынок Зоны: ") .. U(d.name), src .. U(d.news))
+				end
+			end
+		end
+	end
+	--[[RP:announce]] if announce_ripples then pcall(announce_ripples, t) end
+	M_INIT = true
+end
+
+local function live_check(now)
+	local FS = field_store
+	local S = FS.S
+	if not (S.current_npc_id and S.mkt) then return end
+	if not (field_store_ui and field_store_ui.is_open and field_store_ui.is_open()) then return end
+	if now - M_REB < CFG.rebuild_cooldown then return end
+	local pos = npc_pos(nil)
+	if not pos then return end
+	local evs = evaluate(FS.game_sec(), S.current_npc_id, pos)
+	if signature(evs) ~= S.mkt.sig then
+		M_REB = now
+		FC = nil
+		if FS.set_trade_mode(S.trade_mode or "buy") and field_store_ui.switch_trade_mode then
+			pcall(field_store_ui.switch_trade_mode)
+		end
+	end
+end
+
+local function on_update()
+	local now = time_global()
+	if now < M_TICK then return end
+	M_TICK = now + 2500
+	if not (db.actor and CFG.enabled) then return end
+	if CFG.announce and now >= M_ANN then
+		M_ANN = now + 15000
+		local ok, err = pcall(announce)
+		if not ok then field_store.log_error("market announce: " .. tostring(err)) end
+	end
+	local ok, err = pcall(live_check, now)
+	if not ok then field_store.log_error("market live: " .. tostring(err)) end
+end
+
+-- [RT:incidents] persistent log of REAL incidents (deaths of stalkers and mutants with position, level, factions and game time).
+-- The "Events" page of the market window draws them on the map of the level.
+local INC = {}
+-- [PATCH:safe_comm_market] character_community() у мутанта/аномалии пишет в лог ошибку со стеком, pcall её не гасит -> сначала проверяем класс
+local function comm_name(o)
+	if not o or type(o) ~= "userdata" then return nil end
+	local okt, is_npc = pcall(function()
+		if type(o.id) ~= "function" or type(o.clsid) ~= "function" then return false end
+		if o:id() == 0 then return false end
+		if IsStalker and IsStalker(o) then return true end
+		if IsTrader and IsTrader(o) then return true end
+		return false
+	end)
+	if not okt or not is_npc then return nil end
+	local ok, c = pcall(function() return o:character_community() end)
+	if ok and type(c) == "string" and c ~= "" then return c end
+	return nil
+end
+local function log_incident(victim, who, kind)
+	local p = pos_of(victim)
+	if not p then return end
+	local ok, t = pcall(function() return field_store.game_sec() end)
+	if not ok or not t then return end
+	local lv = lvname()
+	local ck = nil
+	if who then
+		local okid, id = pcall(function() return who:id() end)
+		if okid and id == 0 then ck = "actor" else ck = comm_name(who) end
+	end
+	local cv = (kind == "npc") and comm_name(victim) or "monster"
+	for i = #INC, math.max(1, #INC - 12), -1 do
+		local e = INC[i]
+		if e.lv == lv and e.k == kind and t - e.t < 1800 then
+			local dx, dz = e.x - p.x, e.z - p.z
+			if dx * dx + dz * dz < 90 * 90 then
+				e.n = e.n + 1
+				e.x = (e.x * (e.n - 1) + p.x) / e.n
+				e.z = (e.z * (e.n - 1) + p.z) / e.n
+				e.t = t
+				if cv and not e.cv then e.cv = cv end
+				if ck and not e.ck then e.ck = ck end
+				return
+			end
+		end
+	end
+	INC[#INC + 1] = { lv = lv, x = p.x, z = p.z, t = t, k = kind, n = 1, cv = cv, ck = ck }
+	while #INC > 60 do table.remove(INC, 1) end
+end
+
+-- [RP:begin] RIPPLES: real incidents of the map grow into market events (patch T4)
+-- A fight or a mutant skirmish that is logged in INC can, a little later, spill over into the economy: a bitten courier,
+-- an outbreak of disease, wounded in the camp, marauders on the roads ... or the positive side: a successful hunt,
+-- trophies from the battlefield, cleaned trails, patrols on the roads. It is NOT random noise on every shot:
+--   * only "mature" incidents are taken (no new death within 30 game minutes), they must be big enough (nmin..nmax)
+--   * every template has a low chance (CFG.ripple_scale multiplies it, CFG.chance_scale multiplies the BAD ones)
+--   * one active ripple per location + a cooldown after it (CFG.ripple_cooldown_h) + at most CFG.ripple_max_zone in the Zone
+--   * everything is deterministic from the saved incident log, nothing extra is saved, the forecast and the map see it too
+local RP = { list = {}, sig = nil, tr = {}, defs = nil }
+local RP_FN = {
+	stalker = "Одиночки", dolg = "Долг", freedom = "Свобода", csky = "Чистое небо", ecolog = "Учёные", killer = "Наёмники",
+	army = "Военные", bandit = "Бандиты", monolith = "Монолит", renegade = "Ренегаты", greh = "Грех", isg = "ИИГ", monster = "мутанты",
+}
+local RP_BAD = { bandit = true, renegade = true }
+local RP_LAW = { army = true, dolg = true, csky = true }
+
+RP.defs = {
+	-- ------------------------------------------------------------ mutants
+	{ id = "rp_courier_bitten", src = "mutant", nmin = 1, nmax = 3, chance = 8, dmin = 3, dmax = 7,
+		scope = "trader", kind = "bad", sev = 1, price = 1.06,
+		name = "Курьера покусали",
+		news = "Мутанты напали на курьера: часть груза потеряна, лекарства и патроны подвозят урезанными партиями.",
+		desc = "Курьера торговца потрепали мутанты. Груз потерян, лекарства и патроны приходят урезанными партиями.",
+		cats = cats({ "medical" }, "deficit", { "ammo", "mag", "food" }, "limited") },
+	{ id = "rp_infection", src = "mutant", nmin = 4, chance = 11, dmin = 6, dmax = 12,
+		scope = "level", kind = "bad", sev = 2, price = 1.08,
+		name = "Вспышка болезни после укусов",
+		news = "После схваток с мутантами в лагерях началась лихорадка: бинты, антибиотики и антирады разбирают мгновенно.",
+		desc = "Покусанные сталкеры принесли заразу в лагеря. Лекарства и антирады в дефиците, еду подвозят с перебоями.",
+		cats = cats({ "medical" }, "deficit", { "food" }, "limited") },
+	{ id = "rp_hunt", src = "mutant", nmin = 3, chance = 14, boost = 6, dmin = 4, dmax = 9,
+		scope = "level", kind = "good", sev = 0, price = 0.97,
+		name = "Удачная охота",
+		news = "Охотники вернулись с богатой добычей: еды и расходников больше обычного, торговцы сбрасывают цены.",
+		desc = "Охотники отбили тропы у стай и привезли мясо и трофеи. Еды и расходников на прилавках больше обычного.",
+		cats = cats({ "food", "misc" }, "surplus") },
+	{ id = "rp_trails_clear", src = "mutant", nmin = 6, chance = 18, dmin = 5, dmax = 10,
+		scope = "level", kind = "good", sev = 0, price = 0.96,
+		name = "Тропы очищены",
+		news = "Стаи отброшены от дорог: караваны идут без задержек, медицины и боеприпасов становится больше.",
+		desc = "Стаи отброшены от троп снабжения, караваны ходят без задержек. Боеприпасов, магазинов и медицины больше обычного.",
+		cats = cats({ "ammo", "mag", "medical" }, "surplus") },
+	-- ------------------------------------------------------------ stalkers / factions
+	{ id = "rp_wounded", src = "npc", nmin = 2, chance = 11, dmin = 3, dmax = 7,
+		scope = "level", kind = "bad", sev = 1, price = 1.07,
+		name = "Раненые в лагере",
+		news = "После боя в лагерях полно раненых: бинты и аптечки разобраны, еды в обрез.",
+		desc = "Раненых после перестрелки несут в лагерь. Бинты, аптечки и антирады разбирают мгновенно, еда на пределе.",
+		cats = cats({ "medical" }, "deficit", { "food" }, "limited") },
+	{ id = "rp_ambush", src = "npc", nmin = 1, chance = 7, dmin = 4, dmax = 8,
+		ok = function(ic) return ic.ck == nil end,
+		scope = "trader", kind = "bad", sev = 1, price = 1.06,
+		name = "Нападение неизвестных",
+		news = "На обоз торговца напали неизвестные: часть груза пропала, техника и патроны поступают урезанно.",
+		desc = "На обоз торговца напали неизвестные. Часть груза пропала, техника, патроны и аптечки поступают урезанными партиями.",
+		cats = cats({ "device", "addon", "repair", "ammo", "medical" }, "limited") },
+	{ id = "rp_marauders", src = "npc", nmin = 2, chance = 12, dmin = 4, dmax = 9,
+		ok = function(ic) return RP_BAD[ic.ck] == true end,
+		scope = "level", kind = "bad", sev = 2, price = 1.08,
+		name = "Грабёж на дорогах",
+		news = "Мародёры перехватывают одиночек и мелкие обозы: оружия и брони стало меньше, патронов не хватает.",
+		desc = "Мародёры перехватывают одиночек и мелкие обозы. Оружие и броня отпускаются ограниченно, патронов не хватает.",
+		cats = cats(G.guns, "limited", { "outfit" }, "limited", { "ammo" }, "deficit") },
+	{ id = "rp_trophies", src = "npc", nmin = 3, chance = 13, boost = 8, dmin = 4, dmax = 9,
+		scope = "level", kind = "good", sev = 0, price = 0.96,
+		name = "Трофеи с поля боя",
+		news = "Победители сдают трофеи торговцам: стволов, брони и патронов на прилавках больше, цены ползут вниз.",
+		desc = "Победители сдают трофеи с поля боя. Стволов, брони и патронов на прилавках больше, цены ползут вниз.",
+		cats = cats({ "pistol", "smg", "rifle", "shotgun", "outfit", "helmet", "ammo" }, "surplus") },
+	{ id = "rp_patrol", src = "npc", nmin = 2, chance = 13, dmin = 5, dmax = 10,
+		ok = function(ic) return RP_LAW[ic.ck] == true and (RP_BAD[ic.cv] == true or ic.cv == "monolith" or ic.cv == "greh") end,
+		scope = "level", kind = "good", sev = 0, price = 0.96,
+		name = "Дороги под охраной",
+		news = "Патрули разогнали банду на подходах: дороги спокойны, еда, медицина и боеприпасы подвозятся без перебоев.",
+		desc = "Патруль разогнал банду на подходах к лагерям. Дороги спокойны, поставки идут без перебоев: еды, медицины и боеприпасов больше обычного.",
+		cats = cats({ "food", "medical", "ammo" }, "surplus") },
+}
+for _, d in ipairs(RP.defs) do
+	d.ripple = true
+	if not DEF[d.id] then
+		EVENTS[#EVENTS + 1] = d
+		DEF[d.id] = d
+	end
+end
+
+function ripple_key(ic)
+	return tostring(ic.lv) .. "|" .. tostring(ic.k) .. "|" .. math.floor(ic.x or 0) .. "|" .. math.floor(ic.z or 0)
+end
+
+function RP.lvn(lv)
+	local ok, s = pcall(function() return field_store.level_display(lv) end)
+	if ok and type(s) == "string" and s ~= "" then return s end
+	return tostring(lv)
+end
+
+-- which template (if any) the incident turns into
+function RP.pick(ic, key)
+	local cands = {}
+	for _, d in ipairs(RP.defs) do
+		if d.src == ic.k and (ic.n or 1) >= (d.nmin or 1) and (not d.nmax or (ic.n or 1) <= d.nmax) and (not d.ok or d.ok(ic)) then
+			cands[#cands + 1] = d
+		end
+	end
+	table.sort(cands, function(a, b) return hash(key .. "|o|" .. a.id) < hash(key .. "|o|" .. b.id) end)
+	for _, d in ipairs(cands) do
+		local ch = d.chance or 8
+		if d.kind == "bad" then ch = ch * (CFG.chance_scale or 1) end
+		ch = ch * (CFG.ripple_scale or 1)
+		if d.boost and ic.ck == "actor" then ch = ch + d.boost end
+		if hash(key .. "|r|" .. d.id) % 1000 < ch * 10 then return d end
+	end
+	return nil
+end
+
+-- nearest trader of the same location (cached per incident)
+function RP.trader(ic, key)
+	local c = RP.tr[key]
+	if c ~= nil then return c or nil end
+	local best, bd
+	pcall(function()
+		for _, t in ipairs(field_store.trader_list() or {}) do
+			if t.level == ic.lv and t.pos and not t.hostile then
+				local d = (t.pos.x - ic.x) ^ 2 + (t.pos.z - ic.z) ^ 2
+				if not bd or d < bd then best, bd = t, d end
+			end
+		end
+	end)
+	RP.tr[key] = best and { id = best.id, name = best.name, x = best.pos.x, z = best.pos.z } or false
+	return RP.tr[key] or nil
+end
+
+function RP.build(now)
+	local cand = {}
+	for _, ic in ipairs(INC) do
+		if ic.t and now - ic.t >= 1800 and now - ic.t < 36 * 3600 then
+			local key = ripple_key(ic)
+			local d = RP.pick(ic, key)
+			if d then
+				local start = ic.t + 1800 + hash(key .. "|d") % 5400
+				local dur = (d.dmin + hash(key .. "|u") % (d.dmax - d.dmin + 1)) * 3600
+				cand[#cand + 1] = { key = key, def = d, ic = ic, lv = ic.lv, start = start, finish = start + dur }
+			end
+		end
+	end
+	-- oldest incident first: a new incident can never cancel an older ripple
+	table.sort(cand, function(a, b)
+		if a.ic.t ~= b.ic.t then return a.ic.t < b.ic.t end
+		return a.key < b.key
+	end)
+	local out, last_end = {}, {}
+	local cd = (CFG.ripple_cooldown_h or 10) * 3600
+	for _, r in ipairs(cand) do
+		local ok = true
+		local le = last_end[r.lv]
+		if le and r.start < le + cd then ok = false end
+		if ok then
+			local conc = 0
+			for _, o in ipairs(out) do
+				if o.start < r.finish and o.finish > r.start then conc = conc + 1 end
+			end
+			if conc >= (CFG.ripple_max_zone or 2) then ok = false end
+		end
+		if ok then
+			last_end[r.lv] = r.finish
+			local ic, d = r.ic, r.def
+			r.x, r.z = ic.x, ic.z
+			r.ring = 70 + 12 * math.min(ic.n or 1, 8)
+			r.scope = d.scope
+			if d.scope == "trader" then
+				local tr = RP.trader(ic, r.key)
+				if tr then
+					r.trader, r.trader_name, r.tx, r.tz = tr.id, tr.name, tr.x, tr.z
+				else
+					r.scope = "level"
+				end
+			end
+			local lvn = RP.lvn(ic.lv)
+			local cause
+			if ic.k == "mutant" then
+				cause = string.format(U("Причина: стычка с мутантами, локация %s, убито тварей: %d."), lvn, ic.n or 1)
+			else
+				local vc = (ic.cv and RP_FN[ic.cv]) and U(RP_FN[ic.cv]) or U("сталкеры")
+				local kc = (ic.ck == "actor") and U("вы") or ((ic.ck and RP_FN[ic.ck]) and U(RP_FN[ic.ck]) or U("неизвестные"))
+				cause = string.format(U("Причина: бой, локация %s, погибло: %d (%s), стреляли: %s."), lvn, ic.n or 1, vc, kc)
+			end
+			if r.trader_name then cause = cause .. " " .. U("Затронут торговец: ") .. r.trader_name .. "." end
+			r.note = cause
+			out[#out + 1] = r
+		end
+	end
+	return out
+end
+
+-- all ripples (cached; rebuilt when the incident log changes or every 5 game minutes)
+function ripples_all()
+	if CFG.ripples == false then return {} end
+	local ok, now = pcall(function() return field_store.game_sec() end)
+	if not ok or not now then return RP.list end
+	local last = INC[#INC]
+	local sig = tostring(#INC) .. "|" .. tostring(last and last.t or 0) .. "|" .. math.floor(now / 300)
+	if RP.sig ~= sig then
+		local ok2, res = pcall(RP.build, now)
+		if ok2 and type(res) == "table" then
+			RP.list = res
+		else
+			RP.list = {}
+			pcall(function() field_store.log_error("market ripples: " .. tostring(res)) end)
+		end
+		RP.sig = sig
+	end
+	return RP.list
+end
+
+-- PDA news when a ripple of the current location starts
+function announce_ripples(t)
+	local FS = field_store
+	local lv = lvname()
+	for _, r in ipairs(ripples_all()) do
+		if r.lv == lv and t >= r.start and t < r.finish then
+			local key = "rp|" .. r.key
+			if not M_SEEN[key] then
+				M_SEEN[key] = true
+				if M_INIT or (t - r.start) < 900 then
+					local src = ""
+					local okp, pf = pcall(function() return field_store_market_view.news_prefix(nil, true) end)
+					if okp and type(pf) == "string" then src = pf end
+					local txt = U(r.def.news)
+					if r.trader_name then txt = txt .. " " .. U("Торговец: ") .. r.trader_name .. "." end
+					FS.news(U("Рынок Зоны: ") .. U(r.def.name), src .. txt)
+				end
+			end
+		end
+	end
+end
+-- [RP:end]
+
+local function on_npc_hit(obj, amount, dir, who, bone)
+	--[[M2:mk_heat]] push_fight(who_kind(who), 3, pos_of(obj))
+end
+
+local function on_npc_death(victim, who)
+	--[[M2:mk_heat]] push_fight(who_kind(who), 10, pos_of(victim))
+	pcall(log_incident, victim, who, "npc")
+end
+
+local function on_monster_death(victim, who)
+	--[[M2:mk_heat]] push_fight("gun", 6, pos_of(victim))
+	pcall(log_incident, victim, who, "mutant")
+end
+
+local function on_actor_fired()
+	--[[M2:mk_heat]] push_fight("gun", 1, pos_of(db.actor))
+end
+
+local function save_state(m_data)
+	-- [MKT:v2:seen] remember which news were already shown
+	local seen, n = {}, 0
+	for k in pairs(M_SEEN) do n = n + 1; seen[n] = k end
+	table.sort(seen)
+	while #seen > 80 do table.remove(seen, 1) end
+	m_data.field_store_market = { forced = M_FORCED, seen = seen, inc = INC }
+end
+
+local function load_state(m_data)
+	M_FORCED = {}
+	local d = m_data.field_store_market
+	M_SEEN = {}
+	INC = {}
+	if type(d) == "table" and type(d.inc) == "table" then
+		for _, e in ipairs(d.inc) do
+			if type(e) == "table" and type(e.lv) == "string" and tonumber(e.x) and tonumber(e.z) and tonumber(e.t) then
+				INC[#INC + 1] = { lv = e.lv, x = tonumber(e.x), z = tonumber(e.z), t = tonumber(e.t), k = e.k, n = tonumber(e.n) or 1, cv = e.cv, ck = e.ck }
+			end
+		end
+	end
+	if type(d) == "table" and type(d.seen) == "table" then
+		for _, k in ipairs(d.seen) do M_SEEN[k] = true end
+	end
+	if type(d) == "table" and type(d.forced) == "table" then
+		for _, f in ipairs(d.forced) do
+			if type(f) == "table" and DEF[f.id] and tonumber(f.start) and tonumber(f.finish) then
+				M_FORCED[#M_FORCED + 1] = { id = f.id, start = tonumber(f.start), finish = tonumber(f.finish) }
+			end
+		end
+	end
+end
+
+function on_game_start()
+	pcall(RegisterScriptCallback, "actor_on_update", on_update)
+	pcall(RegisterScriptCallback, "npc_on_hit_callback", on_npc_hit)
+	pcall(RegisterScriptCallback, "monster_on_hit_callback", on_npc_hit)
+	pcall(RegisterScriptCallback, "npc_on_death_callback", on_npc_death)
+	pcall(RegisterScriptCallback, "monster_on_death_callback", on_monster_death)
+	pcall(RegisterScriptCallback, "actor_on_weapon_fired", on_actor_fired)
+	pcall(RegisterScriptCallback, "save_state", save_state)
+	--[[M2:mk_lock]] pcall(RegisterScriptCallback, "load_state", load_state)
+	pcall(install_lock)
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- public API
+-- ---------------------------------------------------------------------------------------------
+function force(id, hours)
+	if not DEF[id] then
+		printf("! field_store_market: unknown event '%s'", tostring(id))
+		return false
+	end
+	local t = field_store.game_sec()
+	M_FORCED[#M_FORCED + 1] = { id = id, start = t, finish = t + (hours or 6) * 3600 }
+	M_REB = 0
+	FC = nil
+	return true
+end
+
+function clear_forced()
+	M_FORCED = {}
+	M_REB = 0
+	FC = nil
+end
+
+function event_ids()
+	for _, d in ipairs(EVENTS) do printf("field_store_market: %s (%s)", d.id, d.scope) end
+end
+
+function state()
+	return field_store.S.mkt
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- widget
+-- ---------------------------------------------------------------------------------------------
+--[[M2:mk_button]] local R_FULL, R_MID, H_MINI, MID_Y, BTN_H, CONN_H = 100, 86, 88 + 16, 340, 34, 16 -- [LD] CONN_H = strip "Reality Connection"
+
+local function rows_for(nev, maxr) return math.max(1, math.min(maxr, nev)) end
+local function h_full(nev) return 24 + (R_FULL + 14) + 4 + 70 + 8 + 14 + --[[M2:mk_button]] rows_for(nev, 3) * 18 + 8 + 52 + 6 + BTN_H + CONN_H end
+local function h_mid(nev) return 24 + (R_MID + 14) + 6 + 16 + 8 + --[[M2:mk_button]] rows_for(nev, 2) * 18 + 8 + BTN_H + CONN_H end
+
+local function lab(st) return U(LABEL[st]) end
+
+local function cat_label(cat)
+	if cat == "misc" then return U("Другое") end
+	local id = "ui_fs_cat_" .. cat
+	local s = game.translate_string(id)
+	if not s or s == id or s == "" then return cat end
+	return s
+end
+
+local function cats_text(list)
+	local t = {}
+	for _, c in ipairs(list) do t[#t + 1] = cat_label(c) end
+	return table.concat(t, ", ")
+end
+
+local function event_name(e)
+	local n = U(e.def.name)
+	if e.group then n = n .. " (" .. U(e.group[2]) .. ")" end
+	return n
+end
+
+local function ev_color(d)
+	if d.kind == "good" then return COL.surplus end
+	if d.kind == "neutral" then return { 150, 150, 162 } end
+	if d.sev >= 3 then return COL.blocked end
+	if d.sev == 2 then return COL.deficit end
+	return COL.limited
+end
+
+local function fmt_left(sec)
+	if not sec or sec <= 0 then return "" end
+	local m = math.max(1, math.floor(sec / 60 + 0.5))
+	if m >= 120 then return string.format(U("ещё %d ч"), math.floor(m / 60 + 0.5)) end
+	if m >= 60 then return string.format(U("ещё 1 ч %d мин"), m - 60) end
+	return string.format(U("ещё %d мин"), m)
+end
+
+local function push_wrapped(g, lines, s, w)
+	for _, l in ipairs(g.wrap("s_l", s, w)) do lines[#lines + 1] = l end
+end
+
+local function event_tip(g, e, t_now)
+	local d = e.def
+	local lines = { event_name(e), U(SCOPE_LABEL[e.scope] or "") }
+	push_wrapped(g, lines, U(d.desc), 300)
+	local cs = e.cats or d.cats
+	if cs then
+		for _, st in ipairs(ORDER) do
+			if st ~= "normal" then
+				local list = {}
+				for _, c in ipairs(ALL_CATS) do if cs[c] == st then list[#list + 1] = c end end
+				if #list > 0 then push_wrapped(g, lines, lab(st) .. ": " .. cats_text(list), 300) end
+			end
+		end
+	end
+	local p = d.price or 1
+	if p ~= 1 then lines[#lines + 1] = string.format(U("Цены: %+d%%"), math.floor((p - 1) * 100 + 0.5)) end
+	if e.finish and t_now then lines[#lines + 1] = fmt_left(e.finish - t_now) end
+	if e.note then push_wrapped(g, lines, e.note, 300) end -- [RP] cause of the event
+	return table.concat(lines, "\n")
+end
+
+local DOTC = {}
+local function dot_layout(R, ratio)
+	local key = string.format("%.1f|%.3f", R, ratio)
+	local c = DOTC[key]
+	if c then return c end
+	local rows, r_in = 6, R * 0.52
+	local step = (R - r_in) / (rows - 1)
+	local list = {}
+	for i = 1, rows do
+		local r = r_in + (i - 1) * step
+		local n = math.max(2, math.floor(math.pi * r / step + 0.5))
+		for j = 1, n do
+			local th = math.pi - math.pi * (j - 1) / (n - 1)
+			list[#list + 1] = { tk = math.floor(th * 1e6 + 0.5), r = r, dx = r * math.cos(th) * ratio, dy = -r * math.sin(th) }
+		end
+	end
+	table.sort(list, function(a, b)
+		if a.tk ~= b.tk then return a.tk > b.tk end
+		return a.r > b.r
+	end)
+	c = { dots = list, step = step }
+	DOTC[key] = c
+	return c
+end
+
+-- largest remainder allocation, every non-empty segment gets at least one dot
+local function allocate(n, fr)
+	local cnt, rem, used = {}, {}, 0
+	for i, e in ipairs(fr) do
+		local v = e[2] * n
+		cnt[i] = math.floor(v)
+		if e[2] > 0 and cnt[i] < 1 then cnt[i] = 1 end
+		rem[i] = v - math.floor(v)
+		used = used + cnt[i]
+	end
+	local guard = 0
+	while used < n and guard < 1000 do
+		guard = guard + 1
+		local bi, bv = 1, -1
+		for i = 1, #fr do
+			if fr[i][2] > 0 and rem[i] > bv then bi, bv = i, rem[i] end
+		end
+		cnt[bi] = cnt[bi] + 1
+		rem[bi] = -1
+		used = used + 1
+	end
+	while used > n and guard < 2000 do
+		guard = guard + 1
+		local bi, bv = 1, 0
+		for i = 1, #fr do
+			if cnt[i] > bv then bi, bv = i, cnt[i] end
+		end
+		cnt[bi] = cnt[bi] - 1
+		used = used - 1
+	end
+	return cnt
+end
+
+-- [V3:grid] чистая монохромная сетка вместо пятен: квадратные клетки, каждая 4-я линия ярче
+function v3_grid(g, x, y, w, h, cell, a)
+	local px, py = 1 / g.sx(), 1 / g.sy()
+	local cw, ch = cell * g.ratio(), cell
+	local nx, ny = math.floor(w / cw), math.floor(h / ch)
+	for i = 0, nx do
+		g.rect(x + i * cw, y, px, ny * ch, { 215, 215, 215 }, math.floor((i % 4 == 0) and a * 1.8 or a))
+	end
+	for j = 0, ny do
+		g.rect(x, y + j * ch, nx * cw, py, { 215, 215, 215 }, math.floor((j % 4 == 0) and a * 1.8 or a))
+	end
+end
+-- [RT:chart_art] sketch picture inside the hemicycle (same look as the pictures of the "Zone market summary" cards).
+-- Needs ui\ui_fs_mk_ext.dds (made by the dashboard). Without the texture nothing is drawn.
+local CHART = { ok = nil, ui = false }
+local function chart_art(g, cx, cy, RR, ratio, tier, age)
+	if CFG.clean_grid ~= false then -- [V3:grid]
+		local k = math.max(0, math.min(1, age / 500))
+		local w, h = 2 * RR * ratio + 10 * ratio, RR + 14
+		local x0, y0 = cx - w / 2, cy - RR - 8
+		g.rect(x0, y0, w, h, { 4, 4, 5 }, math.floor(255 * k))
+		v3_grid(g, x0, y0, w, h, 14, 24 * k)
+		g.frame(x0, y0, w, h, g.C.accent, math.floor(70 * k))
+		return
+	end
+	if CHART.ok == nil then
+		CHART.ok = (g.exists and g.tex and g.exists("ui\\ui_fs_mk_ext")) and true or false
+		CHART.ui = (g.exists and g.exists("ui\\ui_fs_mk_ui")) and true or false
+		CHART.radar = (g.exists and g.tex and g.exists("ui\\ui_fs_mk_radar")) and true or false
+	end
+	if not (CHART.ok or CHART.radar) then return end
+	local k = math.max(0, math.min(1, age / 700))
+	local sx, sy = g.sx(), g.sy()
+	local w, h = 2 * RR * ratio + 10 * ratio, RR + 14
+	local x0, y0 = cx - w / 2, cy - RR - 8
+	local tint = (tier.lvl or 0) >= 2 and tier.col or { 196, 190, 176 }
+	if CHART.radar then
+		g.tex("ui_fs_mkx_radar", x0, y0, w, h, tint, math.floor(235 * k))
+		g.tex("ui_fs_mkx_radarfr", x0, y0, w, h, g.C.accent, math.floor(200 * k))
+	elseif CHART.ok then
+		g.tex("ui_fs_mkx_chart", x0, y0, w, h, tint, math.floor(165 * k))
+		g.tex("ui_fs_mkx_chartfr", x0, y0, w, h, nil, math.floor(120 * k))
+	end
+	if CHART.ui then
+		g.tex("ui_fs_mk_vig", x0, y0, w, h, nil, math.floor(110 * k))
+		g.tex("ui_fs_mk_grain", x0, y0, w, h, nil, math.floor(46 * k))
+		g.tex("ui_fs_mk_tape_a", cx - 26 / sx, y0 - 7 / sy, 52 / sx, 17 / sy, { 214, 206, 178 }, math.floor(220 * k))
+	end
+end
+
+local function draw_chart(g, x, y, w, R, an, tier, hl, t0)
+	local C = g.C
+	local ratio = g.ratio()
+	local RR = math.min(R, (w - 30) / (2 * ratio))
+	local lay = dot_layout(RR, ratio)
+	local cx, cy = x + w / 2, y + R + 4
+	local n = #lay.dots
+	local fr = {}
+	for i, s in ipairs(ORDER) do fr[i] = { s, an.pct[s] } end
+	local cnt = allocate(n, fr)
+	local d = lay.step * 0.74
+	local now = g.now()
+	--[[RT:chart_art]] pcall(chart_art, g, cx, cy, RR, ratio, tier, now - t0)
+	local animating = false
+	local si, left = 1, cnt[1]
+	for i = 1, n do
+		while left <= 0 and si < #ORDER do
+			si = si + 1
+			left = cnt[si]
+		end
+		left = left - 1
+		local st = ORDER[si]
+		local dd = lay.dots[i]
+		local a = 255
+		if hl and hl ~= st then a = 70 end
+		local k = (now - t0 - i * 3) / 180
+		if k < 1 then
+			animating = true
+			a = math.floor(a * math.max(0, k))
+		end
+		if a > 4 then g.dot(cx + dd.dx, cy + dd.dy, d, COL[st], a) end
+	end
+	g.rect(x + 10, cy + 7, w - 20, 1 / g.sy(), C.line, 40)
+	local num = tostring(an.index) .. "%"
+	local nw = g.text_w("xl_l", num)
+	do -- [MKV4:glow]
+		local gpx = 1 / g.sx()
+		for i = 3, 1, -1 do
+			g.rect(cx - nw / 2 - i * 4 * gpx, cy - 34 + (3 - i), nw + i * 8 * gpx, 20 - (3 - i) * 2, tier.col, 5 + (4 - i) * 5)
+		end
+	end
+	g.txt("xl_l", num, cx - nw / 2, cy - 38, nw + 8, 28, tier.col)
+	local lb = g.up(U("доступность"))
+	local lw = g.text_w("s_l", lb)
+	g.txt("s_l", lb, cx - lw / 2, cy - 11, lw + 8, 14, C.label)
+	return animating
+end
+
+local function draw_events(g, x, y, w, evs, rows, t_now)
+	local C, UI = g.C, g.UI
+	if #evs == 0 then
+		g.rect(x + 12, y + 6, 6 * g.ratio(), 6, COL.normal, 255)
+		g.txt("s_l", g.fit("s_l", U("Ограничений нет, рынок работает штатно"), w - 44), x + 26, y, w - 40, 18, C.label)
+		return
+	end
+	for i = 1, math.min(rows, #evs) do
+		local e = evs[i]
+		local ry = y + (i - 1) * 18
+		local col = ev_color(e.def)
+		local hot = g.hovered(x + 6, ry, w - 12, 17)
+		if hot then
+			g.rect(x + 6, ry, w - 12, 17, C.line, 14)
+			if UI.cursor then
+				UI.tip = { text = event_tip(g, e, t_now), x = UI.cursor.x + 14, y = UI.cursor.y + 18 }
+			end
+		end
+		g.rect(x + 10, ry + 3, 3, 11, col, 255)
+		local left = e.finish and fmt_left(e.finish - t_now) or U("сейчас")
+		local lw = g.text_w("s_l", left) + 8
+		g.txt("s_r", left, x + 12, ry, w - 24, 17, hot and C.title or C.dim)
+		g.txt("s_l", g.fit("s_l", event_name(e), w - 34 - lw), x + 20, ry, w - 34 - lw, 17, hot and C.title or C.text)
+	end
+end
+
+local function status_tip(g, an, st)
+	local lines = {}
+	push_wrapped(g, lines, lab(st) .. ": " .. cats_text(an.by[st]), 300)
+	return table.concat(lines, "\n")
+end
+
+local function summary_tip(g, m, an, tier)
+	local lines = { string.format(U("Доступность ассортимента: %d%%"), an.index) }
+	local okn, tname = pcall(function() -- [MKV4:trader]
+		local o = field_store.S.current_npc_obj
+		if not o and m.npc and m.npc ~= 0 then o = level.object_by_id(m.npc) end
+		return o and o:character_name() or nil
+	end)
+	if okn and tname and tname ~= "" then table.insert(lines, 1, U("Торговец: ") .. tname) end
+	local pd = math.floor((an.pidx - 1) * 100 + 0.5)
+	lines[#lines + 1] = string.format(U("Средний сдвиг цен: %+d%%"), pd)
+	lines[#lines + 1] = string.format(U("Активных событий: %d"), #m.evs)
+	lines[#lines + 1] = U("Цифра в центре - доля товаров, доступных без ограничений.")
+	return table.concat(lines, "\n")
+end
+
+local function forecast(m, t0)
+	local key = tostring(m.npc) .. "|" .. tostring(math.floor(t0 / 900)) .. "|" .. tostring(m.sig)
+	if FC and FC.key == key then return FC.list end
+	local list = {}
+	for hr = 0, 23 do
+		local evs, an
+		if hr == 0 then
+			evs, an = m.evs, m.an
+		else
+			evs = evaluate(t0 + hr * 3600, (m.npc and m.npc ~= 0) and m.npc or nil, nil) -- [MKT:v2:fc_tid]
+			an = analyze(m.weights, combine(evs))
+		end
+		list[hr + 1] = { idx = an.index, lvl = tier_level(an, evs), evs = evs }
+	end
+	FC = { key = key, list = list }
+	return list
+end
+
+-- the shop may be open without a trader session (zone view)
+local function current()
+	local FS = field_store
+	local S = FS.S
+	local m = S.mkt
+	if m and (not S.current_npc_id or m.npc == S.current_npc_id) then return m end
+	if S.current_npc_id then return nil end
+	local now = time_global()
+	if NOTR and now - NOTR.rt < 2000 then return NOTR end
+	local weights = {}
+	for cat, lst in pairs(S.by_cat or {}) do
+		if #lst > 0 then weights[cat] = #lst end
+	end
+	local t = FS.game_sec()
+	local evs = evaluate(t, nil, nil)
+	local comb = combine(evs)
+	NOTR = { rt = now, npc = 0, t = t, evs = evs, comb = comb, weights = weights, an = analyze(weights, comb), sig = signature(evs) }
+	return NOTR
+end
+
+-- [LD:begin] LOADING ANIMATION of the market state widget + "Reality Connection" badge (patch T1)
+-- The widget no longer shows its data at once: a random 3.5 - 7 s "uplink" animation runs first (radio waves, spinner,
+-- stages, skeleton of the block). When it ends the old block appears and its dots build up exactly like they do when the
+-- block is expanded (M_ANIM is reset). The block also gets a small "REALITY CONNECTION" footer (stalker radio link).
+-- Needs (optional) ui\ui_fs_mk_conn.dds; without it a small bar glyph is drawn instead of the antenna.
+local LDX = { st = { key = nil, t0 = 0, dur = 0, fin = 0, pts = {}, finished = true, done_t = -1e9 }, tex = nil }
+local LD_STAGES = {
+	{ 0.00, "Поиск частоты Зоны" },
+	{ 0.18, "Соединение с КПК торговца" },
+	{ 0.42, "Приём сводки рынка" },
+	{ 0.68, "Расшифровка сигнала" },
+	{ 0.88, "Сверка цен и поставок" },
+}
+
+-- new loading run: random total time + a random "stalling" progress curve
+function LDX.new(now, key)
+	local lo, hi = CFG.load_min or 3500, CFG.load_max or 7000
+	if hi < lo then hi = lo end
+	local dur = math.random(lo, hi)
+	local st = LDX.st
+	st.key, st.t0, st.dur, st.finished = key, now, dur, false
+	st.fin = math.max(1500, dur - 500) -- 100% is reached here, the rest is a short "ready" hold
+	local n = math.random(4, 6)
+	local ts, ps = {}, {}
+	for i = 1, n do
+		ts[i] = 0.07 + 0.86 * math.random()
+		ps[i] = 0.05 + 0.90 * math.random()
+	end
+	table.sort(ts)
+	table.sort(ps)
+	local pts = { { 0, 0 } }
+	for i = 1, n do
+		if i > 1 and math.random() < 0.30 then ps[i] = ps[i - 1] end -- plateau: the link "hangs" for a moment
+		pts[#pts + 1] = { ts[i], ps[i] }
+	end
+	pts[#pts + 1] = { 1, 1 }
+	st.pts = pts
+end
+
+function LDX.progress(now)
+	local st = LDX.st
+	local e = (now - st.t0) / st.fin
+	if e >= 1 then return 1 end
+	if e <= 0 then return 0 end
+	local pts = st.pts
+	for i = 2, #pts do
+		local a, b = pts[i - 1], pts[i]
+		if e <= b[1] then
+			local k = (e - a[1]) / math.max(1e-6, b[1] - a[1])
+			k = k * k * (3 - 2 * k)
+			return a[2] + (b[2] - a[2]) * k
+		end
+	end
+	return 1
+end
+
+function LDX.stage(p)
+	local s = 1
+	for i = 1, #LD_STAGES do
+		if p >= LD_STAGES[i][1] then s = i end
+	end
+	return s
+end
+
+-- returns the loading progress (0..1) while the animation runs, nil when the widget may show its data
+function LDX.gate(g, m, now)
+	if CFG.load_anim == false then return nil end
+	local st = LDX.st
+	local key = tostring(g.UI.opened_t or 0) .. "|" .. tostring(m.npc)
+	if st.key ~= key then LDX.new(now, key) end
+	if st.finished then return nil end
+	if now - st.t0 >= st.dur then
+		st.finished, st.done_t = true, now
+		M_ANIM.key = nil -- the dot animation of the block starts now (same one as on expanding)
+		return nil
+	end
+	return LDX.progress(now)
+end
+
+function LDX.tex_ok(g)
+	if LDX.tex == nil then
+		LDX.tex = (g.exists and g.tex and g.exists("ui\\ui_fs_mk_conn")) and true or false
+	end
+	return LDX.tex
+end
+
+-- antenna with radio waves. d = height in UI units. active = waves run, otherwise they only shimmer
+function LDX.antenna(g, cx, cy, d, col, now, active)
+	local ratio = g.ratio()
+	if LDX.tex_ok(g) then
+		local w = d * ratio
+		local x0, y0 = cx - w / 2, cy - d / 2
+		g.tex("ui_fs_mkc_ant", x0, y0, w, d, col, 255)
+		local lvl = math.floor(now / 340) % 4
+		for i = 1, 3 do
+			local a
+			if active then
+				a = (i <= lvl) and 255 or 45
+			else
+				a = math.floor(150 + 80 * math.sin(now / 650 - i * 0.9))
+			end
+			g.tex("ui_fs_mkc_w" .. i, x0, y0, w, d, col, a)
+		end
+	else
+		local bw = 2.2 * ratio
+		local lit_n = 1 + math.floor(now / 340) % 4
+		for i = 1, 4 do
+			local bh = 2 + i * 2
+			local lit = (not active) or i <= lit_n
+			g.rect(cx - 5 * ratio + (i - 1) * (bw + ratio), cy + d / 2 - 2 - bh, bw, bh, col, lit and 255 or 70)
+		end
+	end
+end
+
+-- number of lit bars of the radio link (1..4)
+function LDX.level(now, p)
+	local base = p and math.min(4, 1 + math.floor(p * 3.4)) or 4
+	local h = (math.floor(now / 700) * 7919 + 13) % 97
+	if p then
+		if h % 4 == 0 then base = math.max(1, base - 1) end
+	elseif h % 19 == 0 then
+		base = 3
+	end
+	return base
+end
+
+-- "REALITY CONNECTION" strip: antenna icon + caption + signal bars + channel. p = nil when the link is established
+function LDX.footer(g, x, y, w, now, p, m)
+	if CFG.conn_badge == false then return end
+	local C = g.C
+	local py, ratio = 1 / g.sy(), g.ratio()
+	local online = (p == nil)
+	local col = online and C.good or C.accent
+	g.rect(x + 10, y, w - 20, py, C.line, 35)
+	LDX.antenna(g, x + 20, y + CONN_H / 2 + 1, 13, online and C.label or col, now, not online)
+	g.txt("s_l", "REALITY CONNECTION", x + 32, y + 1, w - 110, CONN_H - 2, online and C.label or col)
+	local bw, gap = 3 * ratio, 1.6 * ratio
+	local bx0 = x + w - 12 - (4 * bw + 3 * gap)
+	local lvl = LDX.level(now, p)
+	for i = 1, 4 do
+		local bh = 2 + i * 2
+		local lit = i <= lvl
+		g.rect(bx0 + (i - 1) * (bw + gap), y + CONN_H - 3 - bh, bw, bh, lit and col or C.dead, lit and 255 or 110)
+	end
+	local ch = 1 + (tonumber(m and m.npc) or 0) % 12
+	local label = online and string.format("CH %02d", ch) or "SYNC"
+	local blink = online and 255 or math.floor(120 + 135 * (0.5 + 0.5 * math.sin(now / 240)))
+	g.txt("s_r", label, x + 12, y + 1, (bx0 - 7) - (x + 12), CONN_H - 2, C.dim, blink)
+end
+
+-- short sweep over the block when the data appears
+function LDX.reveal(g, x, y, w, h, now)
+	local k = (now - LDX.st.done_t) / 700
+	if k < 0 or k >= 1 then return end
+	g.UI.dirty_next = true
+	local C = g.C
+	local py = 1 / g.sy()
+	local yy = y + 2 + k * (h - 4)
+	g.rect(x + 2, yy, w - 4, 2 * py, C.accent, math.floor(220 * (1 - k)))
+	g.rect(x + 2, yy - 10, w - 4, 10, C.accent, math.floor(26 * (1 - k)))
+	g.frame(x, y, w, h, C.accent, math.floor(160 * (1 - k)))
+end
+
+-- the loading screen itself (same panel geometry as the real block, so nothing jumps when the data appears)
+function LDX.draw(g, x, y, w, h, mode, tier, now, p, m, nev)
+	local C, UI = g.C, g.UI
+	local ratio, py = g.ratio(), 1 / g.sy()
+	local acc = C.accent
+	UI.dirty_next = true
+	local done = p >= 1
+	local col = done and C.good or acc
+	local pulse = 0.5 + 0.5 * math.sin(now / 260)
+	local num = string.format("%d%%", math.floor(p * 100))
+	local s = LDX.stage(p)
+	local dots = string.rep(".", 1 + math.floor(now / 320) % 3)
+
+	-- panel + header
+	g.hit(x, y, w, h, function() end, "mk_panel")
+	g.rect(x, y, w, h, CFG.clean_grid ~= false and { 9, 9, 10 } or C.panel, CFG.clean_grid ~= false and 255 or g.pa())
+	if CFG.clean_grid ~= false then v3_grid(g, x + 2, y + 26, w - 4, h - 28, 22, 9) end
+	g.frame(x, y, w, h, C.key_line, 140)
+	g.rect(x, y, w, 2 * py, col, 230)
+	g.rect(x + 10, y + 8, 3, 11, acc, 255)
+	g.txt("s_l", g.up(U("Состояние рынка")), x + 18, y + 3, 150, 20, acc)
+	local label = done and U("ГОТОВО") or ((p < 0.18) and U("ПОИСК СЕТИ") or U("ЗАГРУЗКА"))
+	local cw = g.text_w("s_c", label) + 16
+	local chx = x + w - 10 - cw
+	g.rect(chx, y + 4, cw, 16, col, math.floor(30 + 50 * pulse))
+	g.frame(chx, y + 4, cw, 16, col, 255)
+	g.txt("s_c", label, chx, y + 4, cw, 16, col)
+
+	-- scan line
+	local top, bot = y + 24, y + h - CONN_H
+	local sweep = top + ((now / 1500) % 1) * (bot - top - 2)
+	g.rect(x + 2, sweep - 8, w - 4, 8, acc, 6)
+	g.rect(x + 2, sweep, w - 4, 2 * py, acc, 38)
+
+	if mode == "mini" then
+		local bx, by, bw = x + 10, y + 27, w - 20
+		g.rect(bx, by, bw, 8, C.key, 255)
+		g.rect(bx, by, bw * p, 8, col, 200)
+		local sw = math.min(6, bw * p)
+		g.rect(bx + (bw * p - sw) * ((now / 800) % 1), by, sw, 8, C.title, 90)
+		g.frame(bx, by, bw, 8, C.key_line, 200)
+		g.txt("s_l", U("Загрузка данных"), x + 10, y + 37, 150, 14, C.text)
+		g.txt("s_r", num, x + 10, y + 37, w - 20, 14, col)
+	else
+		local R = (mode == "full") and R_FULL or R_MID
+		local cx = x + w / 2
+		local rr = (mode == "full") and 28 or 24
+		local cy = y + 24 + ((mode == "full") and 46 or 40)
+		-- expanding radio waves
+		for i = 0, 2 do
+			local ph = ((now / 1900) + i / 3) % 1
+			g.marker("ui_fs_ring", cx, cy, 2 * rr + 8 + ph * 30, acc, math.floor(120 * (1 - ph) ^ 1.6))
+		end
+		g.marker("ui_fs_ring", cx, cy, 2 * rr + 6, acc, 55)
+		-- spinner with a comet tail
+		local head = (now / 1100) * 2 * math.pi
+		local N = 18
+		for i = 0, N - 1 do
+			local ang = 2 * math.pi * i / N
+			local k = 1 - ((head - ang) % (2 * math.pi)) / (2 * math.pi)
+			if done then k = 1 end
+			local dc = (k > 0.93 and not done) and C.title or col
+			g.dot(cx + rr * math.cos(ang) * ratio, cy + rr * math.sin(ang), 4.2 + 1.4 * k, dc, math.floor(30 + 225 * k ^ 3))
+		end
+		LDX.antenna(g, cx, cy, 2 * rr - 14, col, now, true)
+		-- percent
+		local nw = g.text_w("xl_l", num)
+		local ny = cy + rr + 6
+		local gpx = 1 / g.sx()
+		for i = 3, 1, -1 do
+			g.rect(cx - nw / 2 - i * 4 * gpx, ny + 4 + (3 - i), nw + i * 8 * gpx, 20 - (3 - i) * 2, col, 5 + (4 - i) * 5)
+		end
+		g.txt("xl_l", num, cx - nw / 2, ny, nw + 8, 28, col)
+
+		local ly = y + 24 + R + 14 + 4
+		if mode == "full" then
+			-- stages
+			for i, st in ipairs(LD_STAGES) do
+				local ry = ly + (i - 1) * 14
+				local state = (done or i < s) and 2 or ((i == s) and 1 or 0)
+				if state == 2 then
+					g.marker("ui_fs_ic_check", x + 16, ry + 7, 9, C.good, 255)
+				elseif state == 1 then
+					g.rect(x + 12, ry + 3, 8 * ratio, 8, acc, math.floor(120 + 135 * pulse))
+				else
+					g.rect(x + 12, ry + 3, 8 * ratio, 8, C.dead, 90)
+				end
+				g.txt("s_l", U(st[2]), x + 26, ry, w - 80, 14, state == 2 and C.text or (state == 1 and C.title or C.dead))
+				if state == 2 then
+					g.txt("s_r", "OK", x + 12, ry, w - 24, 14, C.good)
+				elseif state == 1 then
+					g.txt("s_r", dots, x + 12, ry, w - 24, 14, acc)
+				end
+			end
+			-- skeleton of the events and of the forecast
+			local ey = ly + 70 + 8
+			g.rect(x + 12, ey + 3, 2, 9, acc, 255)
+			g.txt("s_l", g.up(U("События")), x + 20, ey, 120, 14, C.label)
+			g.txt("s_r", string.format("RX %04d KB", math.floor(p * 412 + (now / 90) % 7)), x + 12, ey, w - 24, 14, C.dim)
+			local rows = rows_for(nev, 3)
+			for i = 1, rows do
+				local ry = ey + 14 + (i - 1) * 18
+				local sw = (w - 60) * (0.55 + 0.35 * ((i * 37) % 10) / 10)
+				g.rect(x + 10, ry + 3, 3, 11, C.dead, 120)
+				g.rect(x + 20, ry + 6, sw, 5, C.key_line, 90)
+				g.rect(x + 20 + (sw - 18) * (((now / 1100) + i * 0.17) % 1), ry + 6, 18, 5, C.line, 40)
+			end
+			local fy = ey + 14 + rows * 18 + 8
+			g.rect(x + 12, fy - 4, w - 24, py, C.line, 35)
+			g.txt("s_l", g.up(U("Прогноз на 24 ч")), x + 12, fy, 160, 14, C.label)
+			local bw = (w - 24) / 24
+			local by0 = fy + 16
+			local built = math.floor(p * 24 + 0.5)
+			for i = 1, 24 do
+				local bx = x + 12 + (i - 1) * bw
+				local kk = 0.5 + 0.5 * math.sin(now / 420 + i * 0.7)
+				local bh = 5 + 19 * (0.3 + 0.7 * kk)
+				if i <= built then
+					g.rect(bx, by0 + 24 - bh, bw - 2, bh, acc, 150)
+				else
+					g.rect(bx, by0 + 19, bw - 2, 5, C.key_line, 120)
+				end
+				g.rect(bx, by0 + 25, bw - 2, 2 * py, (i == 1) and acc or C.line, (i == 1) and 255 or 40)
+			end
+			g.txt("s_l", U("сейчас"), x + 12, by0 + 28, 80, 12, C.dim)
+			g.txt("s_r", U("+24 ч"), x + 12, by0 + 28, w - 24, 12, C.dim)
+		else
+			local chy = y + 24 + R + 14 + 6
+			g.txt("s_l", done and U("Данные получены") or (U(LD_STAGES[s][2]) .. dots), x + 12, chy, w - 24, 16, done and C.good or C.title)
+			local rows = rows_for(nev, 2)
+			for i = 1, rows do
+				local ry = chy + 24 + (i - 1) * 18
+				local sw = (w - 60) * (0.55 + 0.35 * ((i * 37) % 10) / 10)
+				g.rect(x + 10, ry + 3, 3, 11, C.dead, 120)
+				g.rect(x + 20, ry + 6, sw, 5, C.key_line, 90)
+				g.rect(x + 20 + (sw - 18) * (((now / 1100) + i * 0.17) % 1), ry + 6, 18, 5, C.line, 40)
+			end
+		end
+	end
+
+	-- progress bar in the place of the "details" button
+	local bx, by, bw, bh = x + 10, y + h - CONN_H - BTN_H + 3, w - 20, BTN_H - 9
+	g.rect(bx, by, bw, bh, C.key, 255)
+	local fw = (bw - 4) * p
+	g.rect(bx + 2, by + 2, fw, bh - 4, col, 85)
+	if fw > 3 then
+		g.rect(bx + 2 + fw - 2, by + 2, 2, bh - 4, col, 255)
+		local sw = math.min(14, fw)
+		g.rect(bx + 2 + (fw - sw) * ((now / 900) % 1), by + 2, sw, bh - 4, C.title, 36)
+	end
+	g.frame(bx, by, bw, bh, C.key_line, 200)
+	g.rect(bx + 3, by + 5, 2, bh - 10, col, 255)
+	local cap
+	if done then
+		cap = U("Данные получены")
+	elseif mode == "full" then
+		cap = U("Загрузка данных")
+	else
+		cap = U(LD_STAGES[s][2])
+	end
+	g.txt("s_l", g.up(cap), bx + 14, by, bw - 70, bh, C.title)
+	g.txt("s_r", num, bx + 6, by, bw - 14, bh, col)
+
+	LDX.footer(g, x, y + h - CONN_H, w, now, p, m)
+end
+-- [LD:end]
+
+--[[M2:mk_button]] local function draw_open_button(g, x, y, w, tier, nev, now)
+	local C = g.C
+	if not g.open_big then return end
+	local bx, by, bw, bh = x + 10, y + 3, w - 20, BTN_H - 9
+	local on = g.hovered(bx, by, bw, bh)
+	local pulse = 0
+	if tier.lvl >= 3 then
+		pulse = 0.5 + 0.5 * math.sin(now / 260)
+		g.UI.dirty_next = true
+		g.rect(bx - 2, by - 2, bw + 4, bh + 4, tier.col, math.floor(10 + 34 * pulse))
+	end
+	if g.plate then
+		g.plate(bx, by, bw, bh, on, false, C.panel)
+	else
+		g.rect(bx, by, bw, bh, on and C.card_hover or C.key, 255)
+		g.frame(bx, by, bw, bh, on and C.accent or C.key_line, 255)
+	end
+	g.rect(bx + 3, by + 5, 2, bh - 10, tier.col, 255)
+	g.marker("ui_fs_ic_fwd", bx + bw - 14, by + bh / 2, 11, on and C.accent or C.label)
+	g.txt("s_l", g.up(U("Подробнее о рынке")), bx + 14, by, bw - 70, bh, on and C.accent or C.title)
+	if nev > 0 then
+		local s = tostring(nev)
+		local cw = math.max(16, g.text_w("s_c", s) + 10)
+		local cx = bx + bw - 30 - cw
+		g.rect(cx, by + (bh - 14) / 2, cw, 14, tier.col, 255)
+		g.txt("s_l", s, cx + (cw - g.text_w("s_l", s)) / 2, by + (bh - 14) / 2, cw, 14, { 20, 18, 15 })
+	end
+	g.hit(bx, by, bw, bh, function() g.open_big() end, "mk_open_big")
+end
+-- g = graphics bridge from field_store_ui, area = { x, w, top, bottom } (free zone of the right column)
+function draw(g, area)
+	if not CFG.enabled then return end
+	local m = current()
+	if not m then return end
+	local C, UI = g.C, g.UI
+	local now = g.now()
+	local an = m.an
+	local t_now = field_store.game_sec()
+	local tier = tier_info(an, m.evs)
+	local evs = {}
+	for i, e in ipairs(m.evs) do evs[i] = e end
+	table.sort(evs, function(a, b)
+		if a.def.sev ~= b.def.sev then return a.def.sev > b.def.sev end
+		if a.def.kind ~= b.def.kind then return a.def.kind == "bad" end
+		return a.id < b.id
+	end)
+	local nev = #evs
+	local space = area.bottom - area.top
+	local hf, hm = h_full(nev), h_mid(nev)
+	local mode
+	if not M_COLLAPSED and space >= hf then
+		mode = "full"
+	elseif not M_COLLAPSED and space >= hm then
+		mode = "mid"
+	elseif space >= H_MINI then
+		mode = "mini"
+	else
+		return
+	end
+	local h = (mode == "full" and hf) or (mode == "mid" and hm) or H_MINI
+	local x, w = area.x, area.w
+	local y = math.floor(math.max(area.top, math.min(area.bottom - h, MID_Y - h / 2)) + 0.5)
+	local akey = tostring(m.npc) .. "|" .. tostring(m.sig) .. "|" .. mode
+	--[[LD:gate]] local ldp = LDX.gate(g, m, now)
+	if ldp then
+		LDX.draw(g, x, y, w, h, mode, tier, now, ldp, m, nev)
+		return
+	end
+	if M_ANIM.key ~= akey then M_ANIM.key, M_ANIM.t0 = akey, now end
+	local py = 1 / g.sy()
+
+	-- panel + header
+	g.hit(x, y, w, h, function() end, "mk_panel")
+	g.rect(x, y, w, h, CFG.clean_grid ~= false and { 9, 9, 10 } or C.panel, CFG.clean_grid ~= false and 255 or g.pa())
+	if CFG.clean_grid ~= false then v3_grid(g, x + 2, y + 26, w - 4, h - 28, 22, 9) end
+	g.frame(x, y, w, h, C.key_line, 140)
+	g.rect(x, y, w, 2 * py, tier.col, 230)
+	g.rect(x + 10, y + 8, 3, 11, C.accent, 255)
+	do -- [MKV4:glow]
+		local gpx, tw = 1 / g.sx(), g.text_w("s_l", g.up(U("Состояние рынка")))
+		for i = 3, 1, -1 do
+			g.rect(x + 18 - i * 3 * gpx, y + 6 + (3 - i) * py, tw + i * 6 * gpx, 12 - (3 - i) * 2 * py, C.accent, 5 + (4 - i) * 6)
+		end
+	end
+	g.txt("s_l", g.up(U("Состояние рынка")), x + 18, y + 3, 150, 20, C.accent)
+	local tgx = x + w - 24
+	local on_t = g.hovered(tgx, y + 3, 18, 18)
+	g.marker(M_COLLAPSED and "ui_fs_ic_sort_up" or "ui_fs_ic_sort_dn", tgx + 9, y + 12, 11, on_t and C.accent or C.label)
+	g.hit(tgx, y + 3, 18, 18, function() M_COLLAPSED = not M_COLLAPSED end, "mk_toggle")
+	local pulse = 0
+	if tier.lvl >= 3 then
+		pulse = 0.5 + 0.5 * math.sin(now / 260)
+		UI.dirty_next = true
+	end
+	local label = U(tier.label)
+	local cw = g.text_w("s_c", label) + 16
+	local chx = tgx - 6 - cw
+	g.rect(chx, y + 4, cw, 16, tier.col, math.floor(36 + 50 * pulse))
+	g.frame(chx, y + 4, cw, 16, tier.col, 255)
+	g.txt("s_c", label, chx, y + 4, cw, 16, tier.col)
+	local chip_hot = g.hovered(chx, y + 4, cw, 16)
+
+	local tip = nil
+	if mode == "mini" then
+		local bx, by, bw = x + 10, y + 27, w - 20
+		local acc = 0
+		for _, st in ipairs(ORDER) do
+			local seg = an.pct[st] * bw
+			if seg > 0.4 then
+				g.rect(bx + acc, by, seg, 8, COL[st], 255)
+				acc = acc + seg
+			end
+		end
+		g.frame(bx, by, bw, 8, C.key_line, 200)
+		g.txt("s_l", string.format(U("Доступность: %d%%"), an.index), x + 10, y + 37, 150, 14, C.text)
+		local pd = math.floor((an.pidx - 1) * 100 + 0.5)
+		g.txt("s_r", string.format(U("Цены %+d%%"), pd), x + 10, y + 37, w - 20, 14, pd > 0 and C.warn or (pd < 0 and C.good or C.dim))
+		if g.hovered(bx, by - 2, bw, 12) then tip = summary_tip(g, m, an, tier) end
+	else
+		local R = (mode == "full") and R_FULL or R_MID
+		local y0 = y + 24
+		local hl
+		local ly = y0 + R + 14 + 4
+		local chy = y0 + R + 14 + 6
+		local cellw = (w - 20) / 5
+		if mode == "full" then
+			for i, st in ipairs(ORDER) do
+				if g.hovered(x + 6, ly + (i - 1) * 14, w - 12, 14) then hl = st end
+			end
+		else
+			for i, st in ipairs(ORDER) do
+				if g.hovered(x + 10 + (i - 1) * cellw, chy, cellw, 16) then hl = st end
+			end
+		end
+		local animating = draw_chart(g, x, y0, w, R, an, tier, hl, M_ANIM.t0)
+		if animating then UI.dirty_next = true end
+		if hl and #an.by[hl] > 0 then tip = status_tip(g, an, hl) end
+		if g.hovered(x + 20, y0, w - 40, R) and not hl then tip = summary_tip(g, m, an, tier) end
+		if mode == "full" then
+			for i, st in ipairs(ORDER) do
+				local ry = ly + (i - 1) * 14
+				local dim = an.pct[st] <= 0
+				local on = hl == st
+				if on then g.rect(x + 6, ry, w - 12, 14, C.line, 14) end
+				g.rect(x + 12, ry + 3, 8 * g.ratio(), 8, COL[st], dim and 80 or 255)
+				g.txt("s_l", lab(st), x + 26, ry, 130, 14, dim and C.dead or (on and C.title or C.text))
+				g.txt("s_r", string.format("%d%%", math.floor(an.pct[st] * 100 + 0.5)), x + 12, ry, w - 24, 14,
+					dim and C.dead or (on and COL[st] or C.title))
+				if #an.by[st] > 0 then
+					g.txt("s_r", string.format(U("%d кат."), #an.by[st]), x + 12, ry, w - 24 - 42, 14, C.dim)
+				end
+			end
+			local ey = ly + 70 + 8
+			g.rect(x + 12, ey + 3, 2, 9, C.accent, 255)
+			g.txt("s_l", g.up(U("События")), x + 20, ey, 120, 14, C.label)
+			g.txt("s_r", tostring(nev), x + 12, ey, w - 24, 14, nev > 0 and C.title or C.dim)
+			draw_events(g, x, ey + 14, w, evs, 3, t_now)
+			-- forecast
+			local fy = ey + 14 + rows_for(nev, 3) * 18 + 8
+			g.rect(x + 12, fy - 4, w - 24, py, C.line, 35)
+			g.txt("s_l", g.up(U("Прогноз на 24 ч")), x + 12, fy, 160, 14, C.label)
+			local fc = forecast(m, t_now)
+			local bw = (w - 24) / 24
+			local by0 = fy + 16
+			for i = 1, 24 do
+				local f = fc[i]
+				local bx = x + 12 + (i - 1) * bw
+				local bh = 5 + 19 * (f.idx / 100)
+				local col = TIERS[f.lvl].col
+				local hot = g.hovered(bx, by0, bw, 26)
+				g.rect(bx, by0 + 24 - bh, bw - 2, bh, col, hot and 255 or (i == 1 and 235 or 170))
+				g.rect(bx, by0 + 25, bw - 2, 2 * py, i == 1 and C.accent or C.line, i == 1 and 255 or 40)
+				if hot and UI.cursor then
+					local lines = { (i == 1) and U("Сейчас") or string.format(U("Через %d ч"), i - 1),
+						string.format(U("Доступность: %d%%"), f.idx) }
+					for _, e in ipairs(f.evs) do lines[#lines + 1] = "- " .. event_name(e) end
+					tip = table.concat(lines, "\n")
+				end
+			end
+			g.txt("s_l", U("сейчас"), x + 12, by0 + 28, 80, 12, C.dim)
+			g.txt("s_r", U("+24 ч"), x + 12, by0 + 28, w - 24, 12, C.dim)
+		else
+			for i, st in ipairs(ORDER) do
+				local cx0 = x + 10 + (i - 1) * cellw
+				local dim = an.pct[st] <= 0
+				if hl == st then g.rect(cx0, chy, cellw - 2, 16, C.line, 14) end
+				g.rect(cx0 + 4, chy + 5, 6 * g.ratio(), 6, COL[st], dim and 80 or 255)
+				g.txt("s_l", string.format("%d%%", math.floor(an.pct[st] * 100 + 0.5)), cx0 + 6 + 8 * g.ratio(), chy, cellw - 12, 16,
+					dim and C.dead or C.text)
+			end
+			draw_events(g, x, chy + 16 + 8, w, evs, 2, t_now)
+		end
+	end
+	--[[M2:mk_button]] draw_open_button(g, x, y + h - BTN_H - CONN_H, w, tier, nev, now)
+	LDX.footer(g, x, y + h - CONN_H, w, now, nil, m)
+	LDX.reveal(g, x, y, w, h, now)
+	if chip_hot and not tip then tip = summary_tip(g, m, an, tier) end
+	if tip and UI.cursor and not (UI.tip and UI.tip.text) then
+		UI.tip = { text = tip, x = UI.cursor.x + 14, y = UI.cursor.y + 18 }
+	end
+end
+
+--[[M2:mk_lock]]
+-- MARKET API: export for the big window, goods locks for the shop UI
+local LOCK_SHORT = { blockade = "Блокада", firefight_hot = "Укрытие", inspection = "Досмотр" }
+-- everything the big window (field_store_market_view.script) needs
+function export()
+	return {
+		ALL_CATS = ALL_CATS, ORDER = ORDER, RANK = RANK, ACCESS = ACCESS, STOCK = STOCK, PRICE = PRICE, SELL = SELL,
+		COL = COL, LABEL = LABEL, TIERS = TIERS, SCOPE_LABEL = SCOPE_LABEL, EVENTS = EVENTS, DEF = DEF, CFG = CFG,
+		evaluate = evaluate, combine = combine, analyze = analyze, closed_event = closed_event,
+		tier_info = tier_info, tier_level = tier_level, cat_price = cat_price, current = current, forecast = forecast,
+		incidents = function() return INC end,
+		ripples = function() if ripples_all then return ripples_all() end return {} end,
+		 event_name = event_name, ev_color = ev_color, fmt_left = fmt_left, cat_label = cat_label, cats_text = cats_text, lab = lab,
+	}
+end
+-- the reason (event) why a category is blocked for the current trader, cached inside S.mkt
+function lock_reason(m, cat)
+	m.lock_cache = m.lock_cache or {}
+	local c = m.lock_cache[cat]
+	if c ~= nil then return c or nil end
+	local best
+	for _, e in ipairs(m.evs) do
+		local cs = e.cats or e.def.cats
+		if (cs and cs[cat] == "blocked") or (m.comb.closed == e) then
+			if not best or e.def.sev > best.def.sev then best = e end
+		end
+	end
+	local r = false
+	if best then
+		local idx = 1
+		for i, d in ipairs(EVENTS) do
+			if d == best.def then idx = i end
+		end
+		r = { code = idx, id = best.id, event = best, label = U("Нет в продаже"), badge = U(LOCK_SHORT[best.id] or "Нет в прод."), name = event_name(best) }
+	end
+	m.lock_cache[cat] = r
+	return r or nil
+end
+local function live_mkt()
+	local S = field_store.S
+	local m = S and S.mkt
+	if not (CFG.enabled and m and S.current_npc_id and m.npc == S.current_npc_id) then return nil end
+	if S.trade_mode == "sell" then return nil end
+	return m, S
+end
+-- called by the UI for every goods card: nil = for sale
+function lock_of(sec)
+	local m, S = live_mkt()
+	if not m then return nil end
+	local info = S.info and S.info[sec]
+	local cat = info and info.cat
+	if not cat or m.comb.status[cat] ~= "blocked" then return nil end
+	return lock_reason(m, cat)
+end
+function lock_short(code)
+	local d = EVENTS[code]
+	if not d then return U("Нет в прод.") end
+	return U(LOCK_SHORT[d.id] or "Нет в прод.")
+end
+function lock_notice(code)
+	local d = EVENTS[code]
+	if not d then return U("Товар сейчас недоступен") end
+	return U("Торговец не продаёт этот товар: ") .. U(d.name)
+end
+function lock_tip(code)
+	local d = EVENTS[code]
+	if not d then return U("[Недоступно]") end
+	return U("[Недоступно]") .. "\n" .. U(d.name) .. "\n" .. U("Дождитесь окончания события")
+end
+-- status of the category of a goods item (for the price badge): status, price shift in %, colour
+function status_info(sec)
+	local m, S = live_mkt()
+	if not m then return nil end
+	local info = S.info and S.info[sec]
+	local cat = info and info.cat
+	local st = cat and m.comb.status[cat]
+	if not st then return nil end
+	local pm = cat_price(m.comb, st)
+	return st, math.floor((pm - 1) * 100 + 0.5), COL[st]
+end
+-- status of a whole category (category rail)
+function cat_info(cat)
+	local m = live_mkt()
+	if not m then return nil end
+	local st = m.comb.status[cat]
+	if not st then return nil end
+	return st, COL[st]
+end
+-- Replaces field_store.check_item_rep_access(): market locks come back as (false, -event_code, 0).
+-- Every caller that already treats "no access" as "locked" (shop cards, add to cart, buy now, ammo / slot lists) keeps working.
+function install_lock()
+	local FS = field_store
+	if not FS or FS.mkt_lock_installed then return end
+	local orig = FS.check_item_rep_access
+	if type(orig) ~= "function" then return end
+	FS.mkt_lock_installed = true
+	FS.check_item_rep_access = function(sec, ...)
+		local ok, r = pcall(lock_of, sec)
+		if ok and r then return false, -(r.code or 1), 0 end
+		return orig(sec, ...)
+	end
+end

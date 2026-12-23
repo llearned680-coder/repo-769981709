@@ -1,0 +1,145 @@
+local holdDelay = 0.5
+
+local lastHelmet
+local lastHelmetId = nil
+local ini_whitelist = nil
+
+local KEY = headgear_animations_mcm.get_config("keybind")
+local modifier = headgear_animations_mcm.get_config("modifier")
+local mode = headgear_animations_mcm.get_config("mode")
+local mcm_keybinds = ui_mcm and ui_mcm.key_hold
+
+-----------------------------------------------------------------------------------------------------------------------
+-- Callbacks
+-----------------------------------------------------------------------------------------------------------------------
+function on_game_start()
+	RegisterScriptCallback("on_game_load", on_game_load)
+	RegisterScriptCallback("on_option_change", on_option_change)
+
+	RegisterScriptCallback("on_key_hold", on_key_hold)
+	RegisterScriptCallback("on_key_press", on_key_press)
+	RegisterScriptCallback("on_key_release", on_key_release)
+
+	RegisterScriptCallback("load_state", on_load_state)
+	RegisterScriptCallback("save_state", on_save_state)
+	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+end
+
+function on_game_load()
+	ini_whitelist = ini_file("items\\items\\headgear_item_use_whitelist.ltx")
+end
+
+-----------------------------------------------------------------------------------------------------------------------
+-- Options
+-----------------------------------------------------------------------------------------------------------------------
+function on_option_change()
+	KEY = headgear_animations_mcm.get_config("keybind")
+	modifier = headgear_animations_mcm.get_config("modifier")
+	mode = headgear_animations_mcm.get_config("mode")
+end
+
+-----------------------------------------------------------------------------------------------------------------------
+-- MCM Keybinding setup
+-----------------------------------------------------------------------------------------------------------------------
+function on_key_hold(key)
+	if mcm_keybinds and (key == KEY) and (mode == 2) and ui_mcm.get_mod_key(modifier) and ui_mcm.key_hold("liz_qht", key) then
+		toggle_helmet()
+	end	
+end
+
+function on_key_press(key)
+	if key ~= KEY then return end
+
+	if not mcm_keybinds then
+		RemoveTimeEvent("quick_actions", "toggleHelmet")
+        -- [XRMD-HK01] TimeEvent повторяется каждый кадр, пока callback не вернёт true
+        CreateTimeEvent("quick_actions", "toggleHelmet", holdDelay, function()
+            toggle_helmet()
+            return true
+        end)
+		return
+	end
+
+	if (mode == 0) and ui_mcm.get_mod_key(modifier) then
+		ui_mcm.simple_press("liz_qht", key, toggle_helmet)
+	end
+
+	if (mode == 1) and ui_mcm.get_mod_key(modifier) and ui_mcm.double_tap("liz_qht", key) then 
+		toggle_helmet()
+		return
+	end
+end
+
+function on_key_release(key)
+	if mcm_keybinds then return end
+
+	if key == KEY then
+		RemoveTimeEvent("quick_actions", "toggleHelmet")		
+	end
+end
+
+-----------------------------------------------------------------------------------------------------------------------
+-- Persistance
+-----------------------------------------------------------------------------------------------------------------------
+function on_save_state(m_data)
+	-- [XRMD-HK02] храним только id: ссылка на game_object устаревает после выгрузки уровня / загрузки сейва
+	m_data.lastHelmetId = lastHelmetId
+end
+
+function on_load_state(m_data)
+	lastHelmet = nil
+	lastHelmetId = m_data.lastHelmetId
+end
+
+function actor_on_first_update()
+	-- id шлема уже восстановлен в on_load_state; поиск предмета в рюкзаке делается при нажатии клавиши
+end
+
+-----------------------------------------------------------------------------------------------------------------------
+-- Main
+-----------------------------------------------------------------------------------------------------------------------
+function toggle_helmet()
+	if (not db.actor) or (not db.actor:alive()) then return end
+	if actor_menu and actor_menu.is_open and actor_menu.is_open() then return end
+	if enhanced_animations and enhanced_animations.used_item ~= nil then return end
+	if headgear_animations and headgear_animations.is_anim_in_progress then return end
+
+	local currentHelmet = db.actor:item_in_slot(12)
+	if currentHelmet then
+		lastHelmetId = currentHelmet:id()
+		headgear_animations.on_toggle_unequip(currentHelmet)
+	elseif lastHelmetId then
+		if not is_have_helmet() then
+			local target = nil
+			db.actor:iterate_ruck(function(actor, item)
+				if item:id() == lastHelmetId then
+					target = item
+				end
+			end, nil)
+			if target then
+				headgear_animations.on_toggle_equip(target)
+			end
+		end
+	end
+end
+
+function is_have_helmet()
+	local o_helm = db.actor:item_in_slot(12)
+	if o_helm then 
+		if ini_whitelist and ini_whitelist:section_exist(o_helm:section()) then
+			return false
+		else
+			return true
+		end
+	end
+
+	local o_outfit = db.actor:item_in_slot(7)
+	if o_outfit then
+		local c_outfit = o_outfit:cast_CustomOutfit()
+		if c_outfit and not c_outfit.bIsHelmetAvaliable then
+			return true
+		end
+	end
+
+	return false
+end

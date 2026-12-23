@@ -1,0 +1,95 @@
+-- Temporary access to the original container, never a cloned inventory.
+api={}
+local lease=nil
+local KEY='edt_stash_remote_lease_v111'
+local function same(se,row) return se and se:name()==row.name and se:section_name()==row.section end
+local function valid(row)
+ for _,key in ipairs({'id','gvid','lvid','x','y','z'}) do
+  local n=row[key];if type(n)~='number' or n~=n or math.abs(n)==math.huge then return false end
+ end
+ if row.id<0 or row.id>=65535 or row.gvid<0 or row.gvid>=65535 or row.lvid<0 or row.lvid>=4294967295 then return false end
+ local graph=game_graph and game_graph()
+ return not graph or not graph.valid_vertex_id or graph:valid_vertex_id(row.gvid)
+end
+local function persist(text)
+ if not db.actor then return false end
+ local read,old=pcall(load_var,db.actor,KEY,'');if not read then return false end
+ local ok=pcall(save_var,db.actor,KEY,text)
+ local checked,value=pcall(load_var,db.actor,KEY,nil)
+ if ok and checked and value==text then return true end
+ pcall(save_var,db.actor,KEY,old);return false
+end
+local function serialize(row)
+ return table.concat({row.id,row.name,row.section,row.gvid,row.lvid,row.x,row.y,row.z,row.online and 1 or 0,row.offline and 1 or 0},'\t')
+end
+local function decode(text)
+ local a={};for word in tostring(text):gmatch('[^\t]+') do a[#a+1]=word end
+ if #a~=10 then return nil end
+ local row={id=tonumber(a[1]),name=a[2],section=a[3],gvid=tonumber(a[4]),lvid=tonumber(a[5]),x=tonumber(a[6]),y=tonumber(a[7]),z=tonumber(a[8]),online=a[9]=='1',offline=a[10]=='1'}
+ for _,key in ipairs({'id','gvid','lvid','x','y','z'}) do local v=row[key];if not v or v~=v or math.abs(v)==math.huge then return nil end end
+ return valid(row) and row or nil
+end
+function api.busy() return lease~=nil end
+function api.release()
+ if not lease then return true end
+    lease.closing=true
+ local row=lease;local se=alife_object(row.id)
+ if not same(se,row) then
+  if persist('') then lease=nil;return true end
+  return false
+ end
+ local ok,why=pcall(function()
+  alife():teleport_object(row.id,row.gvid,row.lvid,vector():set(row.x,row.y,row.z))
+  alife():set_switch_online(row.id,row.online)
+  alife():set_switch_offline(row.id,row.offline)
+ end)
+ if not ok then printf('[EDT][STASH] return failed: %s',tostring(why));return false end
+ se=alife_object(row.id)
+ if not same(se,row) or se.m_game_vertex_id~=row.gvid or se.m_level_vertex_id~=row.lvid then return false end
+ if not persist('') then return false end
+ lease=nil;return true
+end
+function api.acquire(row)
+ if lease and lease.closing and not api.release() then return nil,'edt_pocket_return_failed' end
+ if lease and (lease.id~=row.id or lease.name~=row.name) and not api.release() then return nil,'edt_pocket_return_failed' end
+ local live=level.object_by_id(row.id)
+ if live and IsInvbox(live) and live:name()==row.name and live:section()==row.section then return live end
+ local se=alife_object(row.id)
+ if not same(se,row) or not IsInvbox(se) then return nil,'edt_stash_unavailable' end
+ if not lease then
+  if not alife().teleport_object or not se.can_switch_online or not se.can_switch_offline then return nil,'edt_pocket_api_missing' end
+  local p=se.position
+  local record={id=row.id,name=row.name,section=row.section,gvid=se.m_game_vertex_id,lvid=se.m_level_vertex_id,
+   x=p.x,y=p.y,z=p.z,online=se:can_switch_online(),offline=se:can_switch_offline()}
+  if not valid(record) then return nil,'edt_stash_unavailable' end
+  if not persist(serialize(record)) then return nil,'edt_stash_storage' end
+  lease=record;lease.deadline=time_global()+10000
+  local ok,why=pcall(function()
+   local a=db.actor
+   alife():teleport_object(row.id,a:game_vertex_id(),a:level_vertex_id(),a:position())
+   alife():set_switch_online(row.id,true);alife():set_switch_offline(row.id,false)
+  end)
+  if not ok then api.release();return nil,'edt_pocket_access_failed' end
+ end
+ if time_global()>(lease.deadline or 0) then api.release();return nil,'edt_stash_unavailable' end
+ return nil,'edt_pocket_wait'
+end
+function api.update()
+ if lease and lease.closing and time_global()>=(lease.retry or 0) then
+  lease.retry=time_global()+1000;api.release()
+ end
+end
+function api.recover()
+ local text=db.actor and load_var(db.actor,KEY,'') or ''
+ if text=='' then lease=nil;return true end
+ lease=decode(text)
+ if not lease then return false end
+ return api.release()
+end
+function on_game_start()
+ RegisterScriptCallback('actor_on_first_update',api.recover)
+ RegisterScriptCallback('actor_on_update',api.update)
+ RegisterScriptCallback('on_before_level_changing',api.release)
+ RegisterScriptCallback('on_before_load_input',api.release)
+ RegisterScriptCallback('actor_on_net_destroy',api.release)
+end
