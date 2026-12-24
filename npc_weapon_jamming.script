@@ -1,0 +1,626 @@
+-- NPC Weapon Jamming v0.5.8
+-- Cleaned version - sound removed, cover system stabilized for RE:DONE
+
+local cfg = {
+    base_jam_chance     = 8,
+    condition_scale     = 30,
+    novice_bonus        = 10,
+    experienced_bonus   = 4,
+    professional_bonus  = 1,
+    veteran_bonus       = -2,
+    master_bonus        = -8,
+    legend_bonus        = -14,
+    variance_scale      = 8,
+    jam_seek_cover      = true,
+    cover_cooldown_ms   = 8000,
+    cover_search_radius = 18,
+    condition_rng_min   = 30,
+    condition_rng_max   = 80,
+    fumble_enabled      = true,
+    fumble_min_sec      = 2.0,
+    fumble_max_sec      = 10.0,
+    cover_wait_min_ms   = 1800,
+    cover_wait_max_ms   = 8500,
+    update_interval_ms  = 200,
+    skip_companions     = true,
+    monolith_immune            = true,
+    cover_reached_distance     = 6.5,
+    cover_reaction_timeout_ms  = 15000,
+    empty_mag_guard_ratio      = 0.8,
+    debug_log           = false,
+}
+
+local MAX_RANK_VALUE = 1000
+local MCM_ROOT       = "npcweaponjamming"
+
+-- State tables
+local last_ammo        = {}
+local jammed_weapons   = {}
+local pending_fumble   = {}
+local next_cover_react = {}
+local npc_conditions   = {}
+local fumble_end_times = {}
+local last_active_wpn  = {}
+local next_update_time = {}
+local cover_target_pos = {}
+local cover_end_times  = {}
+local cover_start_times = {} -- track when cover seeking began for fallback
+
+-- Exposed for patches
+function npc_weapon_jamming_cfg() return cfg end
+function npc_weapon_jamming_get_conditions() return npc_conditions end
+function npc_weapon_jamming_set_cover_target(id, pos)
+    cover_target_pos[id] = pos
+    cover_start_times[id] = time_global()
+end
+
+local function dlog(msg)
+    if cfg.debug_log then
+        log("[NPC Weapon Jamming] " .. msg)
+    end
+end
+
+local function clamp(v, lo, hi)
+    return math.min(math.max(v, lo), hi)
+end
+
+-- D1: preserve false booleans. The old `val ~= nil and val or fallback` pattern
+-- treated `false` as falsy and returned the fallback, which made it impossible
+-- to disable any MCM checkbox (jam_seek_cover, fumble_enabled, etc.).
+local function get_setting(path, fallback)
+    if not ui_mcm then return fallback end
+    local val = ui_mcm.get(path)
+    if val == nil then return fallback end
+    return val
+end
+
+local function get_npc_rank(npc)
+    local ok, r = pcall(npc.character_rank, npc)
+    if ok and r then return r end
+    ok, r = pcall(npc.rank, npc)
+    return ok and r or 0
+end
+
+local function get_weapon_condition(wpn)
+    local ok, c = pcall(wpn.condition, wpn)
+    return (ok and c) and clamp(c, 0, 1) or 1
+end
+
+local function get_rank_condition_bias(npc)
+    if npc_weapon_jamming_get_rank_condition_bias then
+        return npc_weapon_jamming_get_rank_condition_bias(npc)
+    end
+    return clamp(get_npc_rank(npc), 0, MAX_RANK_VALUE) / MAX_RANK_VALUE
+end
+
+local function roll_and_cache_condition(npc)
+    local lo = clamp(cfg.condition_rng_min / 100, 0, 1)
+    local hi = clamp(cfg.condition_rng_max / 100, 0, 1)
+    if lo > hi then lo, hi = hi, lo end
+
+    local bias = get_rank_condition_bias(npc)
+    local spread = 0.1
+    local center = lo + bias * (hi - lo)
+
+    local level_hash = 0
+    local level_name = level and level.name and level.name() or ""
+    for i = 1, #level_name do
+        level_hash = (level_hash * 31 + string.byte(level_name, i)) % 2147483647
+    end
+
+    local saved_seed = math.random(2147483647)
+    -- B6: keep seed within 31-bit range to avoid double-precision loss on
+    -- high npc:id() values.
+    local seed = (npc:id() * 2654435761 + level_hash) % 2147483647
+    math.randomseed(seed)
+    local noise = (math.random() * 2 - 1) * spread * (hi - lo)
+    math.randomseed(saved_seed)
+
+    local cond = clamp(center + noise, lo, hi)
+    npc_conditions[npc:id()] = cond
+    return cond
+end
+
+local function init_npc_weapon_conditions(npc)
+    local id = npc:id()
+    if npc_conditions[id] then return end
+
+    if npc_weapon_jamming_apply_conditions then
+        npc_conditions[id] = -1 -- Sentinel for external handlers
+        -- A6: pcall the external handler so a throw inside a patch doesn't
+        -- propagate up through npc_on_update.
+        local ok = pcall(npc_weapon_jamming_apply_conditions, npc, npc_conditions, roll_and_cache_condition)
+        if ok and npc_conditions[id] ~= -1 then return end
+        -- fall through to local roll on failure or if sentinel is still set
+    end
+
+    roll_and_cache_condition(npc)
+end
+
+function reroll_all_conditions()
+    -- C6: clear ALL runtime state so it matches the freshly rolled conditions.
+    npc_conditions    = {}
+    jammed_weapons    = {}
+    pending_fumble    = {}
+    fumble_end_times  = {}
+    cover_target_pos  = {}
+    cover_end_times   = {}
+    cover_start_times = {}
+    next_cover_react  = {}
+    last_ammo         = {}
+    last_active_wpn   = {}
+    local count = 0
+    if not db or not db.actor or not level then return end
+    for id, _ in pairs(db.storage or {}) do
+        local npc = level.object_by_id(id)
+        if npc and npc:alive() and IsStalker(npc) then
+            init_npc_weapon_conditions(npc)
+            count = count + 1
+        end
+    end
+    log("[NPC Weapon Jamming] rerolled conditions for " .. count .. " NPCs")
+end
+
+local function get_rank_modifier(npc)
+    local rank = clamp(get_npc_rank(npc), 0, MAX_RANK_VALUE)
+    if rank >= 900 then return cfg.legend_bonus end
+    if rank >= 700 then return cfg.master_bonus end
+    if rank >= 550 then return cfg.veteran_bonus end
+    if rank >= 400 then return cfg.professional_bonus end
+    if rank >= 200 then return cfg.experienced_bonus end
+    return cfg.novice_bonus
+end
+-- A2/A3: expose as a global so external patches (AlifePlus) can override it
+-- with their own rank bands, and WPO patches can call it as a fallback when
+-- AlifePlus is absent.
+npc_weapon_jamming_get_rank_modifier = get_rank_modifier
+
+local function calculate_jam_chance(npc, wpn)
+    local id = npc:id()
+    local cond = npc_conditions[id]
+    if not cond or cond == -1 then
+        cond = roll_and_cache_condition(npc)
+    end
+    local wear = 1 - clamp(cond, 0, 1)
+    local chance = cfg.base_jam_chance + (wear * cfg.condition_scale) + get_rank_modifier(npc)
+    chance = chance + ((math.random() * 2 - 1) * cfg.variance_scale)
+    return clamp(chance, 0, 100)
+end
+
+local function should_jam(shot_chance, shots_fired)
+    if shot_chance <= 0 or shots_fired <= 0 then return false end
+    local p = clamp(shot_chance, 0, 100) / 100
+    return math.random() <= (1 - (1 - p) ^ shots_fired)
+end
+
+-- B5: monolith immunity is now MCM-configurable (cfg.monolith_immune).
+local function npc_should_jam(npc)
+    local ok, comm = pcall(npc.character_community, npc)
+    if not ok then ok, comm = pcall(npc.community, npc) end
+    if not (ok and comm) then return true end
+    if comm == "zombied" or comm == "monster" then return false end
+    if comm == "monolith" and cfg.monolith_immune then return false end
+    return true
+end
+
+local function npc_has_melee_threat(npc)
+    if not db or not db.actor then return false end
+    local ok, e = pcall(npc.get_enemy, npc)
+    if not (ok and e) then return false end
+    return not IsStalker(e) and e:id() ~= db.actor:id()
+end
+
+local function get_cover_position(npc)
+    local origin = npc:position()
+    local r = cfg.cover_search_radius
+    -- C9: pass radius to find_best_cover so the MCM slider actually affects
+    -- the primary search, not just the fallback safe_cover call.
+    local ok, cover = pcall(npc.find_best_cover, npc, origin, r)
+    if not (ok and cover) then
+        ok, cover = pcall(npc.safe_cover, npc, origin, r, r * 0.5)
+    end
+    if not (ok and cover) then return nil end
+    local pos = cover:position()
+    if not pos or pos:distance_to(origin) > r then return nil end
+    return pos
+end
+
+local function react_to_jam(npc)
+    local id = npc:id()
+    local now = time_global()
+    if (next_cover_react[id] or 0) > now then return end
+
+    -- C7: pcall the external hook; only commit the cooldown if the hook ran
+    -- cleanly, so a buggy patch doesn't suppress future reactions.
+    if _G.npc_weapon_jamming_react_to_jam then
+        local ok = pcall(_G.npc_weapon_jamming_react_to_jam, npc)
+        if ok then
+            next_cover_react[id] = now + cfg.cover_cooldown_ms
+        else
+            dlog("react_to_jam: external hook threw, cooldown not set")
+        end
+        return
+    end
+
+    next_cover_react[id] = now + cfg.cover_cooldown_ms
+
+    if not cfg.jam_seek_cover or npc_has_melee_threat(npc) then return end
+
+    local cover_pos = get_cover_position(npc)
+    if cover_pos then
+        npc_weapon_jamming_set_cover_target(id, cover_pos)
+    end
+
+    pcall(function()
+        if not db.actor then return end
+        local threat = db.actor:position()
+        local ok, enemy = pcall(npc.get_enemy, npc)
+        if ok and enemy then threat = enemy:position() end
+        npc:add_danger_object(threat, 15000, game_object.pure_active_threat, now + 30000)
+    end)
+end
+
+local function tick_cover_reaction(npc)
+    local id = npc:id()
+    local start_time = cover_start_times[id]
+    if not start_time then return end
+
+    local now = time_global()
+
+    -- Start timer when NPC reaches cover OR after a configurable fallback
+    -- timeout (in case they got stuck / RE:DONE interrupted).
+    if not cover_end_times[id] then
+        local target = cover_target_pos[id]
+        local reached = target and (npc:position():distance_to(target) <= cfg.cover_reached_distance)
+        local timeout = (now - start_time > cfg.cover_reaction_timeout_ms)
+
+        if reached or timeout then
+            local lo = math.min(cfg.cover_wait_min_ms, cfg.cover_wait_max_ms)
+            local hi = math.max(cfg.cover_wait_min_ms, cfg.cover_wait_max_ms)
+            local wait = math.random(lo, hi)
+            cover_end_times[id] = now + wait
+
+            local reason = reached and "reached cover" or "reaction timeout"
+            dlog(string.format("NPC %d %s -> will leave in %.1fs", id, reason, wait/1000))
+        end
+    end
+
+    -- Time to leave cover and re-engage
+    if cover_end_times[id] and now >= cover_end_times[id] then
+        cover_end_times[id] = nil
+        cover_target_pos[id] = nil
+        cover_start_times[id] = nil
+
+        dlog("NPC " .. id .. " leaving cover -> silent re-engagement")
+
+        pcall(function()
+            -- Nudge AI back to combat without dangerous state resets
+            npc:set_path_type(game_object.level_path)
+
+            local threat = npc:position()
+            local ok, enemy = pcall(npc.get_enemy, npc)
+            if ok and enemy then
+                threat = enemy:position() + vector():set(math.random(-5, 5), 0, math.random(-5, 5))
+            end
+
+            -- B2: explicit move hint toward enemy so re-engagement doesn't
+            -- rely on the danger push alone. Best-effort; pcall swallows any
+            -- API mismatch across engine versions.
+            if ok and enemy then
+                pcall(function()
+                    local epos = enemy:position()
+                    local evid = enemy.level_vertex_id and enemy:level_vertex_id() or 0
+                    npc:set_desired_position(epos, evid, false)
+                end)
+            end
+
+            -- Push a fresh, aggressive danger object to wake up the combat evaluator
+            npc:add_danger_object(threat, 20000, game_object.pure_active_threat, now + 15000)
+        end)
+    end
+end
+
+-- Fumble logic
+local function calculate_fumble_duration(npc, wpn)
+    -- C4: defensively swap min/max like cover_wait does, so a user misconfig
+    -- (min > max) doesn't make every roll collapse to a single value.
+    local lo = math.min(cfg.fumble_min_sec, cfg.fumble_max_sec)
+    local hi = math.max(cfg.fumble_min_sec, cfg.fumble_max_sec)
+    local recovery = (get_rank_condition_bias(npc) + get_weapon_condition(wpn)) / 2
+    return clamp(hi - recovery * (hi - lo), lo, hi)
+end
+
+local function apply_fumble(npc, wpn)
+    if not cfg.fumble_enabled then return end
+    local npc_id = npc:id()
+    if fumble_end_times[npc_id] then return end
+    local duration = calculate_fumble_duration(npc, wpn)
+    if duration <= 0 then return end
+    fumble_end_times[npc_id] = time_global() + math.floor(duration * 1000)
+    dlog(string.format("fumble START: NPC id=%d duration=%.2fs", npc_id, duration))
+end
+
+local function tick_fumble(npc)
+    local npc_id = npc:id()
+    local ends = fumble_end_times[npc_id]
+    if not ends then return end
+    local now = time_global()
+    if now >= ends then
+        fumble_end_times[npc_id] = nil
+        dlog("fumble END: NPC id=" .. npc_id)
+        -- B1: if the NPC still has an enemy when the fumble ends, restore
+        -- combat mental state explicitly. The engine usually does this on
+        -- the next evaluator tick, but there can be a visible delay where
+        -- the NPC stands around in anim.free.
+        local has_enemy = false
+        local ok_e, enemy = pcall(npc.get_enemy, npc)
+        if ok_e and enemy then has_enemy = true end
+        if not has_enemy then
+            local ok_b, best = pcall(npc.best_enemy, npc)
+            if ok_b and best then has_enemy = true end
+        end
+        if has_enemy then
+            pcall(function() npc:set_mental_state(anim.combat) end)
+        end
+        return
+    end
+    -- Fumble still active: relax mental state if no enemy is present.
+    local has_enemy = false
+    local ok_e, enemy = pcall(npc.get_enemy, npc)
+    if ok_e and enemy then has_enemy = true end
+    if not has_enemy then
+        local ok_b, best = pcall(npc.best_enemy, npc)
+        if ok_b and best then has_enemy = true end
+    end
+    if not has_enemy then
+        pcall(function() npc:set_mental_state(anim.free) end)
+    end
+end
+
+-- A5: only treat as companion via the explicit companion API. The old
+-- relation-based fallback matched any friendly stalker, which made friendly
+-- faction NPCs immune to jams when skip_companions was enabled.
+local function is_companion(npc)
+    if grok_get_companions and grok_get_companions.is_companion then
+        local ok, result = pcall(grok_get_companions.is_companion, npc)
+        if ok then return result end
+    end
+    return false
+end
+
+local function clear_npc_state(id)
+    npc_conditions[id]   = nil
+    next_cover_react[id] = nil
+    fumble_end_times[id] = nil
+    last_active_wpn[id]  = nil
+    next_update_time[id] = nil
+    cover_target_pos[id] = nil
+    cover_end_times[id]  = nil
+    cover_start_times[id] = nil
+
+    -- Clean up per-weapon ammo tracking
+    for k, v in pairs(last_ammo) do
+        if k:find("^" .. id .. "_") then
+            last_ammo[k] = nil
+        end
+    end
+end
+
+function npc_on_net_destroy(npc)
+    local id = npc:id()
+    clear_npc_state(id)
+
+    pcall(function()
+        npc:iterate_inventory(function(item)
+            if IsWeapon(item) then
+                local wpn_id = item:id()
+                jammed_weapons[wpn_id] = nil
+                pending_fumble[wpn_id] = nil
+            end
+        end)
+    end)
+end
+
+function npc_on_death(npc, who)
+    npc_on_net_destroy(npc)
+end
+
+function npc_on_update(npc)
+    if not (db.actor and npc and npc:alive()) then return end
+
+    local npc_id = npc:id()
+    local now = time_global()
+
+    tick_fumble(npc)
+    tick_cover_reaction(npc)
+
+    if (next_update_time[npc_id] or 0) > now then return end
+    next_update_time[npc_id] = now + cfg.update_interval_ms
+
+    init_npc_weapon_conditions(npc)
+
+    local wpn = npc:active_item()
+    if not (wpn and IsWeapon(wpn)) then
+        last_active_wpn[npc_id] = nil
+        return
+    end
+
+    local ok_wt, wtype = pcall(wpn.weapon_type, wpn)
+    if ok_wt and wtype == 0 then last_active_wpn[npc_id] = nil; return end
+    local ok_k, knife = pcall(wpn.is_knife, wpn)
+    if ok_k and knife then last_active_wpn[npc_id] = nil; return end
+
+    local wpn_id = wpn:id()
+
+    local prev_wpn_id = last_active_wpn[npc_id]
+    if prev_wpn_id and prev_wpn_id ~= wpn_id then
+        -- Clean up state for the weapon being put away
+        jammed_weapons[prev_wpn_id] = nil
+        pending_fumble[prev_wpn_id] = nil
+        last_ammo[npc_id .. "_" .. prev_wpn_id] = nil
+        fumble_end_times[npc_id] = nil
+    end
+    last_active_wpn[npc_id] = wpn_id
+
+    local ammo_key = npc_id .. "_" .. wpn_id
+    local ammo_now = wpn:get_ammo_in_magazine()
+    local ammo_was = last_ammo[ammo_key]
+
+    if ammo_was == nil then
+        last_ammo[ammo_key] = ammo_now
+        return
+    end
+
+    if jammed_weapons[wpn_id] then
+        if ammo_now > 0 then
+            jammed_weapons[wpn_id] = nil
+            if pending_fumble[wpn_id] then
+                local pf = pending_fumble[wpn_id]
+                pending_fumble[wpn_id] = nil
+                apply_fumble(pf.npc, pf.wpn)
+            end
+        end
+        last_ammo[ammo_key] = ammo_now
+        return
+    end
+
+    local shots_fired = ammo_was - ammo_now
+    last_ammo[ammo_key] = ammo_now
+
+    if shots_fired <= 0 then return end
+
+    if not npc_should_jam(npc) then return end
+    if cfg.skip_companions and is_companion(npc) then return end
+
+    local ok_mag, wpn_max_ammo = pcall(wpn.get_ammo_magazine_size, wpn)
+    if not (ok_mag and wpn_max_ammo and wpn_max_ammo > 0) then wpn_max_ammo = 30 end
+    if ammo_now == 0 and ammo_was >= wpn_max_ammo * cfg.empty_mag_guard_ratio then return end
+
+    local jam_chance = npc_weapon_jamming_calculate_jam_chance
+        and npc_weapon_jamming_calculate_jam_chance(npc, wpn)
+        or calculate_jam_chance(npc, wpn)
+
+    if not should_jam(jam_chance, shots_fired) then return end
+
+    -- G1: unload_magazine() touches the weapon's internal condition/state.
+    -- If it's called while the weapon is still mid fire/cycle animation
+    -- ("hands busy"), the engine can throw from inside its own condition
+    -- update path (surfaces as a set_condition-related error). pcall it so
+    -- a busy weapon just skips this jam cycle instead of crashing, and
+    -- don't mark the weapon jammed/fumbling if the unload didn't happen.
+    local ok_unload = pcall(wpn.unload_magazine, wpn)
+    if not ok_unload then
+        dlog(string.format("unload_magazine failed (weapon busy?) NPC id=%d - skipping jam", npc_id))
+        return
+    end
+
+    jammed_weapons[wpn_id] = true
+    pending_fumble[wpn_id] = {npc = npc, wpn = wpn}
+    react_to_jam(npc)
+
+    dlog(string.format("jammed NPC id=%d | chance=%.2f", npc_id, jam_chance))
+end
+
+function loadsettings()
+    cfg.base_jam_chance     = get_setting(MCM_ROOT .. "/base_jam_chance",     cfg.base_jam_chance)
+    cfg.condition_scale     = get_setting(MCM_ROOT .. "/condition_scale",     cfg.condition_scale)
+    cfg.novice_bonus        = get_setting(MCM_ROOT .. "/novice_bonus",        cfg.novice_bonus)
+    cfg.experienced_bonus   = get_setting(MCM_ROOT .. "/experienced_bonus",   cfg.experienced_bonus)
+    cfg.professional_bonus  = get_setting(MCM_ROOT .. "/professional_bonus",  cfg.professional_bonus)
+    cfg.veteran_bonus       = get_setting(MCM_ROOT .. "/veteran_bonus",       cfg.veteran_bonus)
+    cfg.master_bonus        = get_setting(MCM_ROOT .. "/master_bonus",        cfg.master_bonus)
+    cfg.legend_bonus        = get_setting(MCM_ROOT .. "/legend_bonus",        cfg.legend_bonus)
+    cfg.variance_scale      = get_setting(MCM_ROOT .. "/variance_scale",      cfg.variance_scale)
+    cfg.jam_seek_cover      = get_setting(MCM_ROOT .. "/jam_seek_cover",      cfg.jam_seek_cover)
+    cfg.cover_cooldown_ms   = get_setting(MCM_ROOT .. "/cover_cooldown_ms",   cfg.cover_cooldown_ms)
+    cfg.cover_search_radius = get_setting(MCM_ROOT .. "/cover_search_radius", cfg.cover_search_radius)
+    cfg.condition_rng_min   = get_setting(MCM_ROOT .. "/condition_rng_min",   cfg.condition_rng_min)
+    cfg.condition_rng_max   = get_setting(MCM_ROOT .. "/condition_rng_max",   cfg.condition_rng_max)
+    cfg.fumble_enabled      = get_setting(MCM_ROOT .. "/fumble_enabled",      cfg.fumble_enabled)
+    cfg.fumble_min_sec      = get_setting(MCM_ROOT .. "/fumble_min_sec",      cfg.fumble_min_sec)
+    cfg.fumble_max_sec      = get_setting(MCM_ROOT .. "/fumble_max_sec",      cfg.fumble_max_sec)
+    cfg.cover_wait_min_ms   = get_setting(MCM_ROOT .. "/cover_wait_min_ms",   cfg.cover_wait_min_ms)
+    cfg.cover_wait_max_ms   = get_setting(MCM_ROOT .. "/cover_wait_max_ms",   cfg.cover_wait_max_ms)
+    cfg.update_interval_ms  = get_setting(MCM_ROOT .. "/update_interval_ms",  cfg.update_interval_ms)
+    cfg.skip_companions     = get_setting(MCM_ROOT .. "/skip_companions",     cfg.skip_companions)
+    cfg.monolith_immune            = get_setting(MCM_ROOT .. "/monolith_immune",            cfg.monolith_immune)
+    cfg.cover_reached_distance     = get_setting(MCM_ROOT .. "/cover_reached_distance",     cfg.cover_reached_distance)
+    cfg.cover_reaction_timeout_ms  = get_setting(MCM_ROOT .. "/cover_reaction_timeout_ms",  cfg.cover_reaction_timeout_ms)
+    cfg.empty_mag_guard_ratio      = get_setting(MCM_ROOT .. "/empty_mag_guard_ratio",      cfg.empty_mag_guard_ratio)
+    cfg.debug_log           = get_setting(MCM_ROOT .. "/debug_log",           cfg.debug_log)
+end
+
+-- A4: clear ALL state tables on new game to prevent ID collision bugs where
+-- a freshly spawned NPC inherits a stale jammed-weapon flag from the prior
+-- save.
+function on_new_game_started()
+    npc_conditions    = {}
+    last_ammo         = {}
+    jammed_weapons    = {}
+    pending_fumble    = {}
+    next_cover_react  = {}
+    fumble_end_times  = {}
+    last_active_wpn   = {}
+    next_update_time  = {}
+    cover_target_pos  = {}
+    cover_end_times   = {}
+    cover_start_times = {}
+end
+
+function npc_on_switch_online(npc)
+    if not (npc and IsStalker(npc) and npc:alive()) then return end
+    local npc_id = npc:id()
+    -- B3: clear stale cover/fumble state that may have been left over from a
+    -- prior online session for the same ID, so the NPC doesn't walk toward an
+    -- outdated cover position.
+    cover_target_pos[npc_id]  = nil
+    cover_end_times[npc_id]   = nil
+    cover_start_times[npc_id] = nil
+    fumble_end_times[npc_id]  = nil
+    next_cover_react[npc_id]  = nil
+    if npc_conditions[npc_id] and npc_conditions[npc_id] ~= -1 then return end
+    roll_and_cache_condition(npc)
+end
+
+-- B4: free non-essential state when NPCs go offline to prevent slow memory
+-- growth over long sessions with high population churn. Keep npc_conditions
+-- for re-online persistence.
+function npc_on_switch_offline(npc)
+    if not npc then return end
+    local id = npc:id()
+    next_cover_react[id] = nil
+    fumble_end_times[id] = nil
+    last_active_wpn[id]  = nil
+    next_update_time[id] = nil
+    cover_target_pos[id] = nil
+    cover_end_times[id]  = nil
+    cover_start_times[id] = nil
+    for k, _ in pairs(last_ammo) do
+        if k:find("^" .. id .. "_") then
+            last_ammo[k] = nil
+        end
+    end
+end
+
+function on_game_start()
+    RegisterScriptCallback("on_option_change",     loadsettings)
+    RegisterScriptCallback("npc_on_update",        npc_on_update)
+    if callback_exists and callback_exists("npc_on_death") then
+        RegisterScriptCallback("npc_on_death", npc_on_death)
+    end
+    if callback_exists and callback_exists("npc_on_net_destroy") then
+        RegisterScriptCallback("npc_on_net_destroy", npc_on_net_destroy)
+    end
+    if callback_exists and callback_exists("npc_on_switch_online") then
+        RegisterScriptCallback("npc_on_switch_online", npc_on_switch_online)
+    end
+    if callback_exists and callback_exists("npc_on_switch_offline") then
+        RegisterScriptCallback("npc_on_switch_offline", npc_on_switch_offline)
+    end
+    if axr_main and axr_main.callback and axr_main.callback["on_new_game_started"] then
+        RegisterScriptCallback("on_new_game_started", on_new_game_started)
+    end
+
+    loadsettings()
+    log("[NPC Weapon Jamming] v0.5.8 loaded | base chance: " .. cfg.base_jam_chance .. "% | cover wait: " .. cfg.cover_wait_min_ms .. "-" .. cfg.cover_wait_max_ms .. "ms")
+end
