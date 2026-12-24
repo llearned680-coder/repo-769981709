@@ -1,0 +1,104 @@
+-- ======================================================================
+-- vasgen_poppy_poi.script -- точка интереса «Маковое Поле» на карте (01.10.2026)
+-- ======================================================================
+-- Невидимый маркер poppy_poi_marker стоит в центре места; при первом подходе (ближе RADIUS м)
+-- на него вешается постоянная метка карты со своей иконкой (тип vasgen_poi_poppy, подключает
+-- DXML -- modxml_map_spots_vasgen_poppy.script) и подписью при наведении, плюс ванильные
+-- титры «обнаружено место» со звуком (как у штатных точек интереса). Без DXML (чистая
+-- Аномаля) -- обычный кружок primary_object. Сейвы, где метка уже стоит, переезжают на
+-- нужный вид сами.
+-- ======================================================================
+
+local LEVEL    = "l01_escape"
+local POS      = vector():set(-188.60, 4.31, 494.80)
+local RADIUS   = 70.0
+local MARKER   = "poppy_poi_marker"
+local SPOT     = "vasgen_poi_poppy"
+local STR      = "st_poppy_field_poi"
+local INFO     = "vasgen_poppy_field_poi_found"
+local CHECK_MS = 1000
+
+local marker_id, scanned, last_check = nil, false, 0
+
+local function spot_type()
+    local ok, m = pcall(function() return modxml_map_spots_vasgen_poppy end)
+    if ok and m and (m.is_injected and m.is_injected() or m.injected) then return SPOT end
+    return "primary_object"
+end
+
+local function has_spot(id, t)
+    local n = 0
+    pcall(function() n = level.map_has_object_spot(id, t) end)
+    return n ~= nil and n ~= 0
+end
+
+-- Безопасно спросить у серверного объекта секцию / имя: битый объект в alife (бывает в
+-- больших сборках) не должен ронять перебор -- его просто пропускаем (09.10.2026).
+local function sec_of(se) local ok, s = pcall(se.section_name, se) return ok and s or nil end
+local function name_of(se) local ok, s = pcall(se.name, se) return ok and s or nil end
+
+-- маркер: один полный перебор за сессию, дальше по id; нет -- создаём
+local function find_marker(sim)
+    if marker_id and sim:object(marker_id) then return marker_id end
+    marker_id = nil
+    if not scanned then
+        scanned = true
+        for i = 1, 65534 do
+            local se = sim:object(i)
+            if se and sec_of(se) == MARKER then
+                marker_id = i
+                return i
+            end
+        end
+    end
+    local ok, se = pcall(function()
+        return sim:create(MARKER, POS, level.vertex_id(POS), db.actor:game_vertex_id())
+    end)
+    if not (ok and se) then return nil end
+    pcall(function()
+        local data = utils_stpk.get_anom_zone_data(se)
+        if data then
+            data.shapes = { { shtype = 0, offset = vector():set(0, 0, 0),
+                              center = vector():set(0, 0, 0), radius = 2.0 } }
+            utils_stpk.set_anom_zone_data(data, se)
+        end
+    end)
+    marker_id = se.id
+    return marker_id
+end
+
+local function update()
+    local tg = time_global()                 -- сначала дешёвый таймер, потом движок
+    if tg < last_check + CHECK_MS then return end
+    last_check = tg
+    if not db.actor or level.name() ~= LEVEL then return end
+    local sim = alife()
+    if not sim then return end
+    local found = db.actor:has_info(INFO)
+    if not found and db.actor:position():distance_to(POS) > RADIUS then return end
+    local id = find_marker(sim)
+    if not id then return end
+    pcall(function() vasgen_poi_scale.set_id("poppy", id) end)   -- масштабу перебор не нужен
+    local hint = game.translate_string(STR)
+    if not found then
+        db.actor:give_info_portion(INFO)
+        pcall(function() actor_menu.set_fade_msg(hint, 5, nil, [[device\pda\spot_discovered]]) end)
+    end
+    -- метка нужного вида; старый вид (кружок <-> иконка) снимаем
+    local want  = spot_type()
+    local other = (want == SPOT) and "primary_object" or SPOT
+    if has_spot(id, other) then pcall(function() level.map_remove_object_spot(id, other) end) end
+    if not has_spot(id, want) then pcall(function() level.map_add_object_spot_ser(id, want, hint) end) end
+end
+
+local function reset()
+    marker_id, scanned, last_check = nil, false, 0
+end
+
+function on_game_start()
+    -- размер иконки от зума карты (общий модуль vasgen_poi_scale.script)
+    pcall(function() vasgen_poi_scale.register("poppy", { spot = SPOT, section = MARKER,
+        level = LEVEL, top = 870.0, height = 1500.0 }) end)
+    RegisterScriptCallback("actor_on_update", update)
+    RegisterScriptCallback("actor_on_net_destroy", reset)
+end
