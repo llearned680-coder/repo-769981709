@@ -1,0 +1,775 @@
+-- ======================================================================================
+--  PRO HUD INDICATORS  (pih)  |  pih_place.script  |  "place discovered" banner
+--
+--  Replaces the vanilla fading text that appears when the player reaches a place of interest
+--  ("Cordon. South checkpoint"). The vanilla text is produced by pda.discover_spots():
+--
+--      give_info(v.target)
+--      actor_menu.set_fade_msg( game.translate_string(v.hint), 5, nil, "device\\pda\\spot_discovered" )
+--
+--  This module does NOT overwrite any vanilla file. At game start it wraps actor_menu.set_fade_msg:
+--  a call with the sound "device\pda\spot_discovered" is taken over by the themed banner below (with an icon
+--  of the place category), every other fade message (new task, ...) goes to the original function untouched.
+--  If the module is switched off in MCM, disabled by an error or the mod is disabled, the original function
+--  is called and the vanilla text is shown, so nothing is ever lost.
+--
+--  Optional exact hook (instead of the wrapper), see the dashboard "Patch studio" for pda.script:
+--      if not pih_place.on_discover(v.target, v.hint) then <vanilla call> end
+--
+--  Public API:
+--      pih_place.on_discover(target, hint_id)   -> true when the banner took the message
+--      pih_place.show(text, category)           -> show any text with a category icon (debug / other mods)
+--      pih_place.classify(target, hint_id)      -> "pin" | "anomaly" | "danger" | "outpost" | "village" |
+--                                                  "industry" | "bunker" | "trade" | "camp"
+--      pih_place.test()                         -> shows a sample banner
+--  Source is pure ASCII: every localized string lives in configs/text/*/ui_st_pih.xml
+-- ======================================================================================
+
+local floor, max, min = math.floor, math.max, math.min
+local ui = pih_ui
+
+local DISCOVER_SND = "device\\pda\\spot_discovered"
+
+local function cfg(k) return pih_mcm.get_config(k) end
+local function T(id) return game.translate_string(id) end
+
+-- ----------------------------------------------------------------------------- data
+-- every {story_object_target, hint_string_id} pair of pda.primary_objects_tbl (vanilla + MLR)
+local PLACES = {
+	{ "mar_2c_01_anomaly_spot", "st_mar_2c_01_anomaly_spot_name" },
+	{ "mar_2c_02_anomaly_spot", "st_mar_2c_02_anomaly_spot_name" },
+	{ "ds_2c_01_anomaly_spot", "st_ds_2c_01_anomaly_spot_name" },
+	{ "ds_2c_02_anomaly_spot", "st_ds_2c_02_anomaly_spot_name" },
+	{ "ds_2c_03_anomaly_spot", "st_ds_2c_03_anomaly_spot_name" },
+	{ "ds_2c_04_anomaly_spot", "st_ds_2c_04_anomaly_spot_name" },
+	{ "trc_2c_01_rift_anom_spot", "st_trc_2c_01_rift_anom_spot_name" },
+	{ "trc_2c_02_chem_anom_spot", "st_trc_2c_02_chem_anom_spot_name" },
+	{ "trc_2c_03_desolation_anom_spot", "st_trc_2c_03_desolation_anom_spot_name" },
+	{ "esc_2c_01_high_hopes_anomaly_spot", "st_esc_2c_01_high_hopes_anomaly_spot_name" },
+	{ "gar_2c_01_nwi_anomaly_spot", "st_gar_2c_01_nwi_anomaly_spot_name" },
+	{ "gar_2c_02_toaster_anomaly_spot", "st_gar_2c_02_toaster_anomaly_spot_name" },
+	{ "agr_2c_01_hg_anomaly_spot", "st_agr_2c_01_hg_anomaly_spot_name" },
+	{ "labx18_2c_01_deep_burn_anomaly_spot", "st_labx18_2c_01_deep_burn_anomaly_spot_name" },
+	{ "labx18_2c_02_ff_anomaly_spot", "st_labx18_2c_02_ff_anomaly_spot_name" },
+	{ "labx18_2c_03_elders_anomaly_spot", "st_labx18_2c_03_elders_anomaly_spot_name" },
+	{ "labx18_2c_04_bioh_anomaly_spot", "st_labx18_2c_04_bioh_anomaly_spot_name" },
+	{ "bar_2c_01_grant_anomaly_spot", "st_bar_2c_01_grant_anomaly_spot_name" },
+	{ "ros_2c_01_tunnel_anomaly_spot", "st_ros_2c_01_tunnel_anomaly_spot_name" },
+	{ "ros_2c_02_crispy_train_anomaly_spot", "st_ros_2c_02_crispy_train_anomaly_spot_name" },
+	{ "ros_2c_03_yc_anomaly_spot", "st_ros_2c_03_yc_anomaly_spot_name" },
+	{ "mil_2c_01_hw_anomaly_spot", "st_mil_2c_01_hw_anomaly_spot_name" },
+	{ "yan_2c_01_cd_anomaly_spot", "st_yan_2c_01_cd_anomaly_spot_name" },
+	{ "x16_lab_2c_01_fb_anomy_spot", "st_x16_lab_2c_01_fb_anomy_spot_name" },
+	{ "cit_2c_01_ch_anomaly_spot", "st_cit_2c_01_ch_anomaly_spot_name" },
+	{ "cit_2c_02_pg_anomaly_spot", "st_cit_2c_02_pg_anomaly_spot_name" },
+	{ "lim_2c_01_ls_anomaly_spot", "st_lim_2c_01_ls_anomaly_spot_name" },
+	{ "lim_2c_02_ib_anomaly_spot", "st_lim_2c_02_ib_anomaly_spot_name" },
+	{ "rad_2c_01_bl_anomaly_spot", "st_rad_2c_01_bl_anomaly_spot_name" },
+	{ "rad_2c_02_pp_anomaly_spot", "st_rad_2c_02_pp_anomaly_spot_name" },
+	{ "bun_2c_01_f_anomaly_spot", "st_bun_2c_01_f_anomaly_spot_name" },
+	{ "bun_2c_02_gp_anomaly_spot", "st_bun_2c_02_gp_anomaly_spot_name" },
+	{ "pri_2c_01_pp_anomaly_spot", "st_pri_2c_01_pp_anomaly_spot_name" },
+	{ "pri_2c_02_gt_anomaly_spot", "st_pri_2c_02_gt_anomaly_spot_name" },
+	{ "pri_2c_03_wr_anomaly_spot", "st_pri_2c_03_wr_anomaly_spot_name" },
+	{ "pri_2c_04_o_anomaly_spot", "st_pri_2c_04_o_anomaly_spot_name" },
+	{ "aes_2c_01_ce_anomaly_spot", "st_aes_2c_01_ce_anomaly_spot_name" },
+	{ "aes_2c_02_p_anomaly_spot", "st_aes_2c_02_p_anomaly_spot_name" },
+	{ "aes2_2c_01_bo_anomaly_spot", "st_aes2_2c_01_bo_anomaly_spot_name" },
+	{ "aes2_2c_02_at_anomaly_spot", "st_aes2_2c_02_at_anomaly_spot_name" },
+	{ "sar_2c_01_r_anomaly_spot", "st_sar_2c_01_r_anomaly_spot_name" },
+	{ "gen_2c_01_ss_anomaly_spot", "st_gen_2c_01_ss_anomaly_spot_name" },
+	{ "mar_smart_terrain_11_3_anomaly_spot", "st_mar_smart_terrain_11_3_anomaly_spot_name" },
+	{ "mar_smart_terrain_10_10_anomaly_spot", "st_mar_smart_terrain_10_10_anomaly_spot_name" },
+	{ "mar_smart_terrain_base_anomaly_spot", "st_mar_smart_terrain_base_anomaly_spot_name" },
+	{ "mar_smart_terrain_8_8_anomaly_spot", "st_mar_smart_terrain_8_8_anomaly_spot_name" },
+	{ "mar_smart_terrain_12_2_anomaly_spot", "st_mar_smart_terrain_12_2_anomaly_spot_name" },
+	{ "mar_smart_terrain_3_7_anomaly_spot", "st_mar_smart_terrain_3_7_anomaly_spot_name" },
+	{ "mar_smart_terrain_3_3_anomaly_spot", "st_mar_smart_terrain_3_3_anomaly_spot_name" },
+	{ "esc_smart_terrain_1_11_anomaly_spot", "st_esc_smart_terrain_1_11_anomaly_spot_name" },
+	{ "esc_smart_terrain_8_9_anomaly_spot", "st_esc_smart_terrain_8_9_anomaly_spot_name" },
+	{ "esc_smart_terrain_5_4_anomaly_spot", "st_esc_smart_terrain_5_4_anomaly_spot_name" },
+	{ "gar_smart_terrain_3_7_anomaly_spot", "st_gar_smart_terrain_3_7_anomaly_spot_name" },
+	{ "gar_smart_terrain_3_7_anomaly_spot_2", "st_gar_smart_terrain_3_7_anomaly_spot_2_name" },
+	{ "gar_smart_terrain_2_4_anomaly_spot", "st_gar_smart_terrain_2_4_anomaly_spot_name" },
+	{ "gar_smart_terrain_6_7_anomaly_spot", "st_gar_smart_terrain_6_7_anomaly_spot_name" },
+	{ "gar_smart_terrain_5_6_anomaly_spot", "st_gar_smart_terrain_5_6_anomaly_spot_name" },
+	{ "gar_smart_terrain_1_7_anomaly_spot", "st_gar_smart_terrain_1_7_anomaly_spot_name" },
+	{ "agr_smart_terrain_1_3_anomaly_spot", "st_agr_smart_terrain_1_3_anomaly_spot_name" },
+	{ "agr_smart_terrain_4_4_near_3_anomaly_spot", "st_agr_smart_terrain_4_4_near_3_anomaly_spot_name" },
+	{ "agr_smart_terrain_5_7_anomaly_spot", "st_agr_smart_terrain_5_7_anomaly_spot_name" },
+	{ "agr_smart_terrain_5_2_anomaly_spot", "st_agr_smart_terrain_5_2_anomaly_spot_name" },
+	{ "agr_smart_terrain_1_2_anomaly_spot", "st_agr_smart_terrain_1_2_anomaly_spot_name" },
+	{ "val_smart_terrain_9_10_anomaly_spot", "st_val_smart_terrain_9_10_anomaly_spot_name" },
+	{ "val_smart_terrain_6_4_anomaly_spot", "st_val_smart_terrain_6_4_anomaly_spot_name" },
+	{ "val_smart_terrain_8_6_anomaly_spot", "st_val_smart_terrain_8_6_anomaly_spot_name" },
+	{ "val_smart_terrain_9_4_anomaly_spot", "st_val_smart_terrain_9_4_anomaly_spot_name" },
+	{ "val_smart_terrain_8_9_anomaly_spot", "st_val_smart_terrain_8_9_anomaly_spot_name" },
+	{ "mil_smart_terrain_4_7_anomaly_spot", "st_mil_smart_terrain_4_7_anomaly_spot_name" },
+	{ "mil_smart_terrain_2_1_anomaly_spot", "st_mil_smart_terrain_2_1_anomaly_spot_name" },
+	{ "mil_smart_terrain_2_6_anomaly_spot", "st_mil_smart_terrain_2_6_anomaly_spot_name" },
+	{ "mil_smart_terrain_7_4_anomaly_spot", "st_mil_smart_terrain_7_4_anomaly_spot_name" },
+	{ "mil_smart_terrain_8_3_anomaly_spot", "st_mil_smart_terrain_8_3_anomaly_spot_name" },
+	{ "yan_smart_terrain_2_5_anomaly_spot", "st_yan_smart_terrain_2_5_anomaly_spot_name" },
+	{ "yan_smart_terrain_zombi_spawn_anomaly_spot", "st_yan_smart_terrain_zombi_spawn_anomaly_spot_name" },
+	{ "yan_smart_terrain_5_3_anomaly_spot", "st_yan_smart_terrain_5_3_anomaly_spot_name" },
+	{ "yan_smart_terrain_4_2_anomaly_spot", "st_yan_smart_terrain_4_2_anomaly_spot_name" },
+	{ "red_smart_terrain_6_3_anomaly_spot", "st_red_smart_terrain_6_3_anomaly_spot_name" },
+	{ "red_smart_terrain_4_5_anomaly_spot", "st_red_smart_terrain_4_5_anomaly_spot_name" },
+	{ "red_smart_terrain_monsters_anomaly_spot", "st_red_smart_terrain_monsters_anomaly_spot_name" },
+	{ "red_smart_terrain_3_2_anomaly_spot", "st_red_smart_terrain_3_2_anomaly_spot_name" },
+	{ "red_smart_terrain_6_6_anomaly_spot", "st_red_smart_terrain_6_6_anomaly_spot_name" },
+	{ "red_smart_terrain_3_1_anomaly_spot", "st_red_smart_terrain_3_1_anomaly_spot_name" },
+	{ "gen_smart_terrain_urod_anomaly_spot", "st_gen_smart_terrain_urod_anomaly_spot_name" },
+	{ "trc_sim_13_anomal_zone_spot", "st_trc_sim_13_anomal_zone_spot_name" },
+	{ "pol_smart_terrain_1_2_anomaly_spot", "st_pol_smart_terrain_1_2_anomaly_spot_name" },
+	{ "dasc_treesucker_state_spot", "st_dasc_treesucker_state_name" },
+	{ "tc_smart_terrain_bandit_base_spot", "st_tc_bandit_base_name" },
+	{ "rad_smart_terrain_kpp_spot", "st_tc_kpp_name" },
+	{ "rad_smart_terrain_vert_spot", "st_tc_vert_name" },
+	{ "radar_smart_terrain_first_zastava_spot", "st_radar_first_zastava_name" },
+	{ "rad_smart_terrain_bunker_spot", "st_rad_bunker_name" },
+	{ "red_smart_terrain_dark_yar_spot", "st_red_dark_yar_name" },
+	{ "red_smart_terrain_central_mine_spot", "st_red_central_mine_name" },
+	{ "red_smart_terrain_crap_spot", "st_red_crap_name" },
+	{ "agr_smart_terrai_SRI_spot", "st_agr_SRI_name" },
+	{ "mar_smart_terrain_post_spot", "st_lim_post_vishka_name" },
+	{ "mar_smart_terrain_old_church_spot", "st_lim_old_church_name" },
+	{ "mar_smart_terrain_village_csky_spot", "st_lim_village_csky_name" },
+	{ "mar_smart_terrain_water_pump_station_spot", "st_lim_water_pump_station_name" },
+	{ "mar_smart_terrain_mechanic_yard_spot", "st_lim_mechanic_yard_name" },
+	{ "red_smart_terrain_bridge_spot", "st_lim_bridge_name" },
+	{ "red_smart_terrain_house_lesnik_spot", "st_lim_house_lesnik_name" },
+	{ "lim_smart_first_zastava_spot", "st_lim_zastava_name" },
+	{ "lim_smart_bubbles_spot", "st_lim_bubbles_name" },
+	{ "lim_smart_nonbuild_spot", "st_lim_nonbuild_name" },
+	{ "lim_smart_dyga_spot", "st_lim_dyga_name" },
+	{ "ds_smart_administration_spot", "st_ds_administration_name" },
+	{ "ds_smart_market_spot", "st_ds_market_name" },
+	{ "ds_smart_house_of_culture_spot", "st_ds_HoC_name" },
+	{ "esc_smart_terrain_novice_village_spot", "st_novice_village_name" },
+	{ "esc_smart_terrain_south_blokpost_spot", "st_south_blokpost_name" },
+	{ "esc_smart_terrain_ATP_spot", "st_ATP_name" },
+	{ "esc_smart_terrain_elevator_spot", "st_elevator_name" },
+	{ "esc_smart_terrain_tunnel_electr_spot", "st_tunnel_electr_name" },
+	{ "esc_smart_terrain_neut_base_spot", "st_neut_base_name" },
+	{ "esc_smart_terrain_north_blockpost_spot", "st_north_blockpost_name" },
+	{ "dar_smart_terrain_farm_spot", "st_dar_farm_name" },
+	{ "dar_smart_terrain_complex_proizv_spot", "st_dar_complex_name" },
+	{ "mil_smart_terrain_bs_village_spot", "st_bs_village_name" },
+	{ "mil_smart_terrain_base_freedom_spot", "st_base_freedom_name" },
+	{ "mil_smart_terrain_border_spot", "st_border_name" },
+	{ "pri_smart_terrain_mon_base_spot", "st_mon_base_name" },
+	{ "pri_smart_terrain_hotel_poless_spot", "st_hotel_poless_name" },
+	{ "pri_smart_terrain_big_bus_station_spot", "st_big_bus_station_name" },
+	{ "gar_smart_terrain_6_3_baraholka_spot", "st_gar_baraholka_name" },
+	{ "gar_smart_terrain_dolg_outpost_spot", "st_gar_outpost_name" },
+	{ "gar_smart_terrain_3_5_angar_spot", "st_gar_angar_name" },
+	{ "bar_smart_terrain_bar100rent_spot", "st_bar100rent_name" },
+	{ "yan_smart_terrain_6_4_bunker_spot", "st_yanbunker_name" },
+	{ "yan_smart_terrain_proizvcomplex_spot", "st_yancomplex_name" },
+	{ "zat_b55_spot", "st_zat_b55_name_land" },
+	{ "zat_b100_spot", "st_zat_b100_name_land" },
+	{ "zat_b104_spot", "st_zat_b104_name_land" },
+	{ "zat_b38_spot", "st_zat_b38_name_land" },
+	{ "zat_b40_spot", "st_zat_b40_name_land" },
+	{ "zat_b56_spot", "st_zat_b56_name_land" },
+	{ "zat_b5_spot", "st_zat_b5_name_land" },
+	{ "zat_a2_spot", "st_zat_a2_name_land" },
+	{ "zat_b20_spot", "st_zat_b20_name_land" },
+	{ "zat_b20_spot", "st_zat_fire_name_land" },
+	{ "zat_b53_spot", "st_zat_b53_name_land" },
+	{ "zat_b101_spot", "st_zat_b101_name_land" },
+	{ "zat_b101_spot", "st_zat_waste_name_land" },
+	{ "zat_b106_spot", "st_zat_b106_name_land" },
+	{ "zat_b7_spot", "st_zat_b7_name_land" },
+	{ "zat_b14_spot", "st_zat_b14_name_land" },
+	{ "zat_b14_spot", "st_zat_tide_name_land" },
+	{ "zat_b52_spot", "st_zat_b52_name_land" },
+	{ "zat_b39_spot", "st_zat_b39_name_land" },
+	{ "zat_b33_spot", "st_zat_b33_name_land" },
+	{ "zat_b18_spot", "st_zat_b18_name_land" },
+	{ "zat_b54_spot", "st_zat_b54_name_land" },
+	{ "zat_b12_spot", "st_zat_b12_name_land" },
+	{ "zat_b28_spot", "st_zat_b28_name_land" },
+	{ "zat_b103_spot", "st_zat_b103_name_land" },
+	{ "jup_b1_spot", "st_jup_b1_name_land" },
+	{ "jup_b46_spot", "st_jup_b46_name_land" },
+	{ "jup_b202_spot", "st_jup_b202_name_land" },
+	{ "jup_b211_spot", "st_jup_b211_name_land" },
+	{ "jup_b200_spot", "st_jup_b200_name_land" },
+	{ "jup_b19_spot", "st_jup_b19_name_land" },
+	{ "jup_a6_spot", "st_jup_a6_name_land" },
+	{ "jup_b25_spot", "st_jup_b25_name_land" },
+	{ "jup_b25_spot", "st_jup_earth_name_land" },
+	{ "jup_b6_spot", "st_jup_b6_name_land" },
+	{ "jup_b205_spot", "st_jup_b205_name_land" },
+	{ "jup_b206_spot", "st_jup_b206_name_land" },
+	{ "jup_b206_spot", "st_jup_grove_name_land" },
+	{ "jup_b32_spot", "st_jup_b32_name_land" },
+	{ "jup_a10_spot", "st_jup_a10_name_land" },
+	{ "jup_b209_spot", "st_jup_b209_name_land" },
+	{ "jup_b208_spot", "st_jup_b208_name_land" },
+	{ "jup_a12_spot", "st_jup_a12_name_land" },
+	{ "jup_b212_spot", "st_jup_b212_name_land" },
+	{ "jup_b9_spot", "st_jup_b9_name_land" },
+	{ "jup_b201_spot", "st_jup_b201_name_land" },
+	{ "jup_a9_spot", "st_jup_a9_name_land" },
+	{ "pri_a28_spot", "st_pri_a28_name_land" },
+	{ "pri_b36_spot", "st_pri_b36_name_land" },
+	{ "pri_b303_spot", "st_pri_b303_name_land" },
+	{ "pri_b301_spot", "st_pri_b301_name_land" },
+	{ "pri_a17_spot", "st_pri_a17_name_land" },
+	{ "pri_b306_spot", "st_pri_b306_name_land" },
+	{ "pri_b306_spot", "st_pri_plug_name_land" },
+	{ "pri_a16_spot", "st_pri_a16_name_land" },
+	{ "pri_a25_spot", "st_pri_a25_name_land" },
+	{ "pri_b35_spot", "st_pri_b35_name_land" },
+	{ "pri_a21_spot", "st_pri_a21_name_land" },
+	{ "pri_b304_spot", "st_pri_b304_name_land" },
+	{ "pri_b304_spot", "st_pri_bath_name_land" },
+	{ "pri_a18_spot", "st_pri_a18_name_land" },
+	{ "pri_anomal_vulkan_spot", "st_pri_b307_name_land" },
+	{ "pri_anomal_loza_spot", "st_pri_b302_name_land" },
+}
+
+local TARGETS = {}
+for i = 1, #PLACES do TARGETS[PLACES[i][1]] = true end
+
+local ACCENTS = {
+	amber  = { 255, 176, 32 }, cyan = { 0, 214, 255 }, green = { 110, 235, 130 },
+	red    = { 240, 80, 70 },  white = { 240, 240, 240 }, purple = { 180, 120, 255 },
+}
+
+-- category -> atlas texture (configs/ui/textures_descr/ui_pih_places.xml) + tint
+local CAT = {
+	pin      = { icon = "pih_pl_pin",      col = { 255, 200, 90 } },
+	anomaly  = { icon = "pih_pl_anomaly",  col = { 96, 208, 255 } },
+	danger   = { icon = "pih_pl_danger",   col = { 240, 84, 72 } },
+	outpost  = { icon = "pih_pl_outpost",  col = { 255, 176, 32 } },
+	village  = { icon = "pih_pl_village",  col = { 196, 164, 104 } },
+	industry = { icon = "pih_pl_industry", col = { 160, 178, 196 } },
+	bunker   = { icon = "pih_pl_bunker",   col = { 130, 164, 255 } },
+	trade    = { icon = "pih_pl_trade",    col = { 255, 206, 92 } },
+	camp     = { icon = "pih_pl_camp",     col = { 255, 138, 48 } },
+}
+
+-- ordered rules: the first category with a matching word in "<target> <hint id>" wins
+local RULES = {
+	{ "danger",   { "monsters", "zombi", "urod", "treesucker", "nest" } },
+	{ "anomaly",  { "anomal", "anom_", "_anom", "_2c_", "zone_spot" } },
+	{ "bunker",   { "bunker", "tunnel" } },
+	{ "trade",    { "baraholka", "market", "bar100", "rent" } },
+	{ "outpost",  { "blokpost", "blockpost", "zastava", "post", "kpp", "border", "outpost", "administration", "_base", "freedom" } },
+	{ "industry", { "complex", "proizv", "atp", "elevator", "mine", "pump", "yard", "crap", "vert", "radar", "_sri", "factory" } },
+	{ "camp",     { "camp" } },
+	{ "village",  { "village", "house", "church", "hotel", "_hoc", "bus_station", "farm", "lesnik", "csky" } },
+}
+
+function classify(target, hint)
+	local s = string.lower((target or "") .. " " .. (hint or ""))
+	for i = 1, #RULES do
+		local pats = RULES[i][2]
+		for j = 1, #pats do
+			if string.find(s, pats[j], 1, true) then return RULES[i][1] end
+		end
+	end
+	return "pin"
+end
+
+-- style used when a theme has no "place" table (old pih_themes.script)
+local DEFAULT_PLACE = {
+	x = 0.5, y = 0.12, fontName = "xl", fontLabel = "s", upperName = false, upperLabel = true,
+	iconStyle = "square", padX = 14, padY = 9, gap = 12, minW = 210, typing = false,
+	plate = { shape = "rect", radius = 0, bg = { 12, 14, 16, 214 }, border = { 255, 255, 255, 38 }, borderW = 1 },
+	deco = "bar_left",
+}
+
+local function get_style(th)
+	local p = th.place or DEFAULT_PLACE
+	return setmetatable({}, { __index = function(_, k)
+		local v = p[k]
+		if v == nil then v = DEFAULT_PLACE[k] end
+		return v
+	end })
+end
+
+-- ----------------------------------------------------------------------------- state
+local W, E = nil, nil
+local shown = false
+local errors, disabled = 0, false
+local retry_at, err_logged = 0, 0
+local t_last = 0
+local ready_tg = 0
+local queue = {}
+local cur = nil
+local memo_id, memo_t = nil, 0
+local rev = nil
+local hooked_orig = nil
+
+local LINE_H = { s = 16, m = 19, l = 23, xl = 28 }
+
+local function build()
+	ui.refresh_metrics()
+	W = ui.new_window()
+	E = {}
+	E.glow  = ui.new_part(W, "pih_glow")
+	E.bg    = ui.new_box(W)
+	E.bd    = ui.new_frame(W)
+	E.bar   = ui.new_part(W, "pih_solid")
+	E.gl    = ui.new_part(W, "pih_grad_l")
+	E.gr    = ui.new_part(W, "pih_grad_r")
+	E.br    = {
+		ui.new_part(W, "pih_br_tl"), ui.new_part(W, "pih_br_tr"),
+		ui.new_part(W, "pih_br_bl"), ui.new_part(W, "pih_br_br"),
+	}
+	E.ul    = ui.new_part(W, "pih_solid")
+	E.ring  = ui.new_part(W, "pih_ring")
+	E.ibox  = ui.new_box(W)
+	E.icir  = ui.new_part(W, "pih_circle")
+	E.ic    = ui.new_part(W, "pih_pl_pin")
+	E.t_lbl  = ui.new_shadowed(W)
+	E.t_lvl  = ui.new_shadowed(W)
+	E.t_name = ui.new_shadowed(W)
+end
+
+local function hide_parts()
+	if not E then return end
+	ui.part_hide(E.glow) ui.box_hide(E.bg) ui.frame_hide(E.bd)
+	ui.part_hide(E.bar) ui.part_hide(E.gl) ui.part_hide(E.gr)
+	for i = 1, 4 do ui.part_hide(E.br[i]) end
+	ui.part_hide(E.ul) ui.part_hide(E.ring)
+	ui.box_hide(E.ibox) ui.part_hide(E.icir) ui.part_hide(E.ic)
+	ui.shadowed_hide(E.t_lbl) ui.shadowed_hide(E.t_lvl) ui.shadowed_hide(E.t_name)
+end
+
+-- the window is re-attached to the HUD at most every 500 ms (see pih_ui.attach_window)
+local attach_next = 0
+local function show_wnd(now)
+	if not W then build() end
+	now = now or time_global()
+	if shown and now < attach_next and (attach_next - now) <= 1000 then return end
+	if ui.attach_window(W) then
+		shown = true
+		attach_next = now + 500
+	end
+end
+
+local function hide_wnd()
+	if shown and W then ui.detach_window(W) end
+	shown = false
+	attach_next = 0
+	hide_parts()
+end
+
+local function reset_all()
+	if shown and W then pcall(ui.detach_window, W) end
+	W, E = nil, nil
+	shown = false
+	attach_next = 0
+	queue, cur = {}, nil
+	-- time_global() restarts from zero in a new session: drop every stored timestamp
+	errors, disabled = 0, false
+	t_last = 0
+	memo_id, memo_t = nil, 0
+	rev = nil
+end
+
+-- ----------------------------------------------------------------------------- text
+local function strip(s)
+	s = tostring(s or "")
+	s = string.gsub(s, "%%c%[[^%]]*%]", "")
+	s = string.gsub(s, "^%s+", "")
+	s = string.gsub(s, "%s+$", "")
+	return s
+end
+
+-- "Cordon. South checkpoint" -> "Cordon", "South checkpoint"
+-- a text without the "Level. " prefix gets the name of the current level
+local function split_place(text)
+	local i = string.find(text, ". ", 1, true)
+	if i and i > 1 and i <= 32 and (i + 2) <= #text then
+		return strip(string.sub(text, 1, i - 1)), strip(string.sub(text, i + 2))
+	end
+	local lvl = ""
+	local ok, ln = pcall(function() return level.name() end)
+	if ok and ln and ln ~= "" then
+		local t = T(ln)
+		if t and t ~= "" and t ~= ln then lvl = t end
+	end
+	return lvl, text
+end
+
+local function resolve_target(text)
+	local now = time_global()
+	if memo_id and now >= memo_t and (now - memo_t) < 2500 then
+		return memo_id
+	end
+	if not rev then
+		rev = {}
+		for i = 1, #PLACES do
+			local tr = T(PLACES[i][2])
+			if tr and tr ~= "" and not rev[tr] then rev[tr] = PLACES[i][1] end
+		end
+	end
+	return rev[text]
+end
+
+-- ----------------------------------------------------------------------------- queue
+local function enqueue(text, cat, target)
+	text = strip(text)
+	if text == "" then return true end
+	local lvl, name = split_place(text)
+	if name == "" then name = text end
+	-- same place twice in a row (e.g. two hints of one spot): show once
+	for i = 1, #queue do
+		if queue[i].name == name then return true end
+	end
+	if cur and cur.e.name == name then return true end
+	if #queue >= 6 then table.remove(queue, 1) end
+	queue[#queue + 1] = { name = name, lvl = lvl, cat = CAT[cat] and cat or "pin", target = target, t = time_global() }
+	return true
+end
+
+-- called from a (patched) pda.discover_spots(); true = the banner took the message
+function on_discover(target, hint)
+	if disabled or not (cfg("enabled") and cfg("place_on")) then return false end
+	local ok, res = pcall(function()
+		local text = hint and T(hint) or ""
+		return enqueue(text, classify(target, hint), target)
+	end)
+	return ok and res or false
+end
+
+-- any text with a category icon
+function show(text, cat)
+	if disabled or not (cfg("enabled") and cfg("place_on")) then return false end
+	return enqueue(text or "", cat or "pin", nil)
+end
+
+function test()
+	return show(T("pih_place_test"), "outpost")
+end
+
+local function on_discover_text(msg)
+	if disabled or not (cfg("enabled") and cfg("place_on")) then return false end
+	local text = tostring(msg or "")
+	local target = resolve_target(text)
+	local hint = nil
+	if target then
+		for i = 1, #PLACES do
+			if PLACES[i][1] == target and T(PLACES[i][2]) == text then hint = PLACES[i][2] break end
+		end
+	end
+	return enqueue(text, classify(target, hint), target)
+end
+
+local function wrapped_fade(msg, tm, cl, snd)
+	if snd == DISCOVER_SND then
+		local ok, handled = pcall(on_discover_text, msg)
+		if ok and handled then return end
+	end
+	if hooked_orig then return hooked_orig(msg, tm, cl, snd) end
+end
+
+local function install_hook()
+	local am = _G.actor_menu
+	if not am or type(am.set_fade_msg) ~= "function" then return end
+	if am.set_fade_msg == wrapped_fade then return end
+	hooked_orig = am.set_fade_msg
+	am.set_fade_msg = wrapped_fade
+end
+
+-- exact target of the last discovered place (more precise than the text lookup)
+local function actor_on_info_callback(obj, info_id)
+	if info_id and TARGETS[info_id] then
+		memo_id, memo_t = info_id, time_global()
+	end
+end
+
+-- ----------------------------------------------------------------------------- layout / paint
+local function clamp01(v) if v < 0 then return 0 elseif v > 1 then return 1 end return v end
+
+local function layout(e, th, P, s, rx, with_icon)
+	local sig = table.concat({ th.id or "?", tostring(s), tostring(floor(rx * 1000)), e.name, e.lvl, tostring(with_icon) }, "|")
+	if e.L and e.sig == sig then return e.L end
+	e.sig = sig
+	local L = {}
+	local nf, lf = P.fontName, P.fontLabel
+	L.nf, L.lf = nf, lf
+	L.name = P.upperName and ui.ucase(e.name) or e.name
+	L.label = P.upperLabel and ui.ucase(T("pih_place_new")) or T("pih_place_new")
+	L.lvl = P.upperLabel and ui.ucase(e.lvl) or e.lvl
+	L.lh_n = LINE_H[nf] * s
+	L.lh_l = LINE_H[lf] * s
+	L.pad = P.padX * s * rx
+	L.padY = P.padY * s
+	L.gap = P.gap * s * rx
+	L.icon = with_icon
+	L.isz = max(40 * s, L.lh_n + L.lh_l + 2 * s)
+	L.iw = L.isz * rx
+	local maxtw = 520 * s * rx
+	local w_n = ui.text_w(nf, L.name) + 6
+	local w_l = ui.text_w(lf, L.label)
+	local w_v = (L.lvl ~= "") and ui.text_w(lf, L.lvl) or 0
+	local tw = max(w_n, w_l + ((w_v > 0) and (22 * s * rx + w_v) or 0), P.minW * s * rx)
+	L.tw = min(tw, maxtw)
+	L.name = ui.fit_text(nf, L.name, L.tw)
+	L.h = L.padY * 2 + L.lh_l + 2 * s + L.lh_n
+	L.h = max(L.h, with_icon and (L.isz + L.padY * 2) or 0)
+	L.w = L.pad + (with_icon and (L.iw + L.gap) or 0) + L.tw + L.pad
+	e.L = L
+	return L
+end
+
+local function paint(now)
+	ui.refresh_metrics()
+	local th = pih_themes.get(cfg("theme"))
+	local P = get_style(th)
+	local s = (cfg("scale") or 100) / 100
+	local op = (cfg("opacity") or 100) / 100
+	local rx = ui.get_rx()
+	local e = cur.e
+	local L = layout(e, th, P, s, rx, cfg("place_icon") and true or false)
+
+	local age = now - cur.born
+	local remain = cur.dur - age
+	local fin = clamp01(age / 450)
+	local ein = 1 - (1 - fin) * (1 - fin) * (1 - fin)
+	local fout = 1
+	if remain < 650 then fout = max(0, remain / 650) end
+	local a = ein * fout * op
+
+	-- accent: MCM accent > category tint (when the theme allows it) > theme accent
+	local acc = th.accent
+	local ca = cfg("accent")
+	if ca and ACCENTS[ca] then
+		acc = ACCENTS[ca]
+	elseif cfg("kind_tint") and th.kindTint then
+		acc = CAT[e.cat].col
+	end
+	local accc = { acc[1], acc[2], acc[3], 255 }
+
+	local cx = 512 + (cfg("x_off") or 0)
+	local x1 = cx - L.w / 2
+	local x2 = x1 + L.w
+	local y1 = 768 * P.y + (cfg("y_off") or 0) - (1 - ein) * 16 * s
+	local y2 = y1 + L.h
+
+	-- glow
+	if th.glow then
+		local gx, gy = 34 * s * rx, 26 * s
+		ui.part_set(E.glow, x1 - gx, y1 - gy, x2 + gx, y2 + gy, ui.argb(accc, a * 0.26))
+	else
+		ui.part_hide(E.glow)
+	end
+
+	-- plate
+	local pl = P.plate
+	if pl.shape ~= "none" then
+		local rad = 0
+		if pl.shape == "pill" then rad = L.h / 2 elseif pl.shape == "round" then rad = (pl.radius or 0) * s end
+		ui.box_set(E.bg, x1, y1, x2, y2, rad, ui.argb(pl.bg, a))
+		if pl.border and pl.shape == "rect" then
+			local bc = pl.border
+			if bc == "accent" then bc = { acc[1], acc[2], acc[3], pl.borderA or 255 } end
+			ui.frame_set(E.bd, x1, y1, x2, y2, pl.borderW or 1, ui.argb(bc, a))
+		else
+			ui.frame_hide(E.bd)
+		end
+	else
+		ui.box_hide(E.bg)
+		ui.frame_hide(E.bd)
+	end
+
+	-- decoration
+	local deco = P.deco
+	ui.part_hide(E.bar) ui.part_hide(E.gl) ui.part_hide(E.gr)
+	for i = 1, 4 do ui.part_hide(E.br[i]) end
+	if deco == "bar_left" then
+		ui.part_set(E.bar, x1, y1, x1 + 3 * s * rx, y2, ui.argb(accc, a))
+	elseif deco == "bar_top" then
+		ui.part_set(E.bar, x1, y1, x2, y1 + 2.5 * s, ui.argb(accc, a))
+	elseif deco == "glow_line" then
+		ui.part_set(E.gl, x1 - 10 * s * rx, y1 - 1.5 * s, cx, y1 + 1.5 * s, ui.argb(accc, a))
+		ui.part_set(E.gr, cx, y1 - 1.5 * s, x2 + 10 * s * rx, y1 + 1.5 * s, ui.argb(accc, a))
+	elseif deco == "brackets" then
+		local bw, bh = 12 * s * rx, 12 * s
+		local o = 3 * s
+		local ox = o * rx
+		ui.part_set(E.br[1], x1 - ox, y1 - o, x1 - ox + bw, y1 - o + bh, ui.argb(accc, a))
+		ui.part_set(E.br[2], x2 + ox - bw, y1 - o, x2 + ox, y1 - o + bh, ui.argb(accc, a))
+		ui.part_set(E.br[3], x1 - ox, y2 + o - bh, x1 - ox + bw, y2 + o, ui.argb(accc, a))
+		ui.part_set(E.br[4], x2 + ox - bw, y2 + o - bh, x2 + ox, y2 + o, ui.argb(accc, a))
+	end
+
+	-- sweeping underline (grows from the centre)
+	local lp = clamp01((age - 120) / 800)
+	local el = 1 - (1 - lp) * (1 - lp) * (1 - lp)
+	local half = (L.w / 2) * el
+	local uy = (pl.shape == "none") and (y2 + 2 * s) or (y2 - 2 * s)
+	ui.part_set(E.ul, cx - half, uy, cx + half, uy + 1.6 * s, ui.argb(accc, a * 0.9))
+
+	-- icon
+	ui.box_hide(E.ibox) ui.part_hide(E.icir) ui.part_hide(E.ic) ui.part_hide(E.ring)
+	local tx = x1 + L.pad
+	if L.icon then
+		local pp = clamp01(age / 380)
+		local pe = 1 - (1 - pp) * (1 - pp) * (1 - pp)
+		local pop = 0.6 + 0.4 * pe + 0.10 * math.sin(pp * math.pi)
+		local icx = x1 + L.pad + L.iw / 2
+		local icy = (y1 + y2) / 2
+		local hw, hh = (L.iw / 2) * pop, (L.isz / 2) * pop
+		local style = P.iconStyle
+		local glyph_col
+		if style == "plain" then
+			glyph_col = ui.argb(accc, a)
+		else
+			if style == "circle" then
+				ui.part_set(E.icir, icx - hw, icy - hh, icx + hw, icy + hh, ui.argb(accc, a))
+			else
+				ui.box_set(E.ibox, icx - hw, icy - hh, icx + hw, icy + hh, (style == "round") and (5 * s) or 0, ui.argb(accc, a))
+			end
+			glyph_col = ui.argb({ 12, 14, 16, 255 }, a)
+		end
+		local g = (style == "plain") and (L.isz * 0.04) or (L.isz * 0.16)
+		ui.part_tex(E.ic, CAT[e.cat].icon)
+		ui.part_set(E.ic, icx - hw + g * rx * pop, icy - hh + g * pop, icx + hw - g * rx * pop, icy + hh - g * pop, glyph_col)
+		-- one expanding ring when the banner appears
+		local rt = clamp01((age - 80) / 1000)
+		if rt > 0 and rt < 1 then
+			local rr = (L.isz / 2) * (0.95 + 0.9 * rt)
+			ui.part_set(E.ring, icx - rr * rx, icy - rr, icx + rr * rx, icy + rr, ui.argb(accc, a * (1 - rt) * 0.7))
+		end
+		tx = x1 + L.pad + L.iw + L.gap
+	end
+
+	-- texts
+	local shadow = th.shadow and GetARGB(floor(190 * a), 0, 0, 0) or nil
+	local tc, sc = th.text, th.sub
+	local name_col = ui.argb({ tc[1], tc[2], tc[3], 255 }, a)
+	local lbl_col = ui.argb(accc, a)
+	local lvl_col = ui.argb({ sc[1], sc[2], sc[3], 255 }, a)
+	local block = L.lh_l + 2 * s + L.lh_n
+	local top = y1 + (L.h - block) / 2
+	local tx2 = tx + L.tw
+	ui.shadowed_set(E.t_lbl, L.label, tx, top, tx2, top + L.lh_l, L.lf, lbl_col, "left", shadow)
+	if L.lvl ~= "" then
+		ui.shadowed_set(E.t_lvl, L.lvl, tx, top, tx2, top + L.lh_l, L.lf, lvl_col, "right", shadow)
+	else
+		ui.shadowed_hide(E.t_lvl)
+	end
+	local nm = L.name
+	if P.typing then
+		local n = floor(#nm * clamp01((age - 100) / 650) + 0.999)
+		nm = string.sub(nm, 1, n)
+	end
+	local ny = top + L.lh_l + 2 * s
+	if nm ~= "" then
+		ui.shadowed_set(E.t_name, nm, tx, ny, tx2 + 4, ny + L.lh_n, L.nf, name_col, "left", shadow)
+	else
+		ui.shadowed_hide(E.t_name)
+	end
+end
+
+local function step(now)
+	if now < t_last then
+		reset_all()
+		ready_tg = now + 3000
+	end
+	local dt = now - t_last
+	t_last = now
+	if dt < 0 then dt = 0 elseif dt > 5000 then dt = 5000 end
+
+	if not (cfg("enabled") and cfg("place_on")) then
+		queue, cur = {}, nil
+		if shown then hide_wnd() end
+		return
+	end
+
+	if not cur then
+		if #queue == 0 then
+			if shown then hide_wnd() end
+			return
+		end
+		-- drop entries that waited too long (dialogs / menus kept the HUD busy)
+		for i = #queue, 1, -1 do
+			local q = queue[i]
+			if q.t > now then q.t = now end
+			if now - q.t > 90000 then table.remove(queue, i) end
+		end
+		if #queue == 0 then return end
+		if now < ready_tg or not ui.hud_allowed() then return end
+		local e = table.remove(queue, 1)
+		local dur = (cfg("place_time") or 5) * 1000
+		cur = { e = e, born = now, dur = dur }
+		if cfg("place_sound") then
+			pcall(function() utils_obj.play_sound(DISCOVER_SND) end)
+		end
+	end
+
+	-- the HUD is hidden (menu / dialog / PDA): freeze the timeline
+	if not ui.hud_allowed() then
+		cur.born = cur.born + dt
+		if shown then hide_wnd() end
+		return
+	end
+
+	show_wnd(now)
+	if not E then return end
+	paint(now)
+
+	if now - cur.born >= cur.dur then
+		cur = nil
+		if #queue == 0 then hide_wnd() end
+	end
+end
+
+-- ----------------------------------------------------------------------------- callbacks
+-- errors are counted only while they follow each other; 3 in a row rebuild the UI and pause the module for 1.5 s
+function actor_on_update()
+	local now = time_global()
+	if disabled then
+		if now < retry_at and (retry_at - now) <= 6000 then return end
+		disabled = false
+		errors = 0
+	end
+	local ok, err = pcall(step, now)
+	if ok then
+		errors = 0
+		return
+	end
+	errors = errors + 1
+	err_logged = err_logged + 1
+	if err_logged <= 10 or err_logged % 100 == 0 then
+		printf("[PIH] place error: %s", tostring(err))
+	end
+	if errors >= 3 then
+		reset_all()
+		disabled = true
+		retry_at = now + 1500
+	end
+end
+
+function on_config_changed()
+	if cur and cur.e then cur.e.sig = nil end
+	for i = 1, #queue do queue[i].sig = nil end
+	errors = 0
+	disabled = false
+end
+
+local function on_reset()
+	reset_all()
+	ready_tg = time_global() + 2500
+	pcall(install_hook) -- the hook survives a session, but it is cheap to be sure
+end
+
+function on_game_start()
+	reset_all()
+	ready_tg = 0
+	install_hook()
+	RegisterScriptCallback("actor_on_update", actor_on_update)
+	RegisterScriptCallback("actor_on_first_update", on_reset)
+	RegisterScriptCallback("actor_on_net_destroy", reset_all)
+	RegisterScriptCallback("on_before_level_changing", reset_all)
+	RegisterScriptCallback("actor_on_info_callback", actor_on_info_callback)
+end
