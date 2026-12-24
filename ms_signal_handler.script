@@ -1,0 +1,93 @@
+-- ms_signal_handler.script
+local DOWNLOAD_DELAY = 15        
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+end
+
+function actor_on_update()
+    if has_alife_info("my_story_kholod_quest_done") and not load_var(db.actor, "ms_signal_timer_start") then
+        local current_min = level.get_time_days() * 1440 + level.get_time_hours() * 60 + level.get_time_minutes()
+        save_var(db.actor, "ms_signal_timer_start", current_min + 120)
+        return
+    end
+
+    local target_time = load_var(db.actor, "ms_signal_timer_start")
+    if target_time and not has_alife_info("ms_unknown_msg_sent") then
+        local now = level.get_time_days() * 1440 + level.get_time_hours() * 60 + level.get_time_minutes()
+        if now >= target_time then
+            execute_signal_event()
+        end
+    end
+end
+
+-- Функция принудительной регистрации статьи в таблице справочника
+function force_register_article(article_id)
+    if not ui_pda_encyclopedia_tab then return end
+    
+    local categories = ui_pda_encyclopedia_tab.categories or {}
+    for i=1, #categories do
+        if categories[i].section == "encyclopedia__notes" then
+            local found = false
+            for _, art in ipairs(categories[i].articles) do
+                if art == article_id then found = true break end
+            end
+            if not found then
+                table.insert(categories[i].articles, article_id)
+                printf("--- [MY_STORY]: Статья %s принудительно добавлена в таблицу", article_id)
+            end
+        end
+    end
+end
+
+-- ПОЛНАЯ ЗАМЕНА ФУНКЦИИ execute_signal_event
+function execute_signal_event()
+    if has_alife_info("ms_unknown_msg_sent") then return end
+    
+    local msg = game.translate_string("st_ms_unknown_sms_text")
+    local sender = game.translate_string("st_ms_unknown_sender_name")
+    
+    -- Озвучка
+    local snd = sound_object("scripts\\my_story\\unknown_msg_2")
+    if snd then
+        snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0)
+    end
+    
+    -- ПОДКЛЮЧЕНИЕ СУБТИТРОВ (unknown_msg_2)
+    local sub_logic = my_story_after_td_logic
+    if sub_logic then
+        CreateTimeEvent("ms_sub_event_2", "p1", 0,  function() sub_logic.update_subtitle("st_ms_v_tree_p1") return true end)
+        CreateTimeEvent("ms_sub_event_2", "p2", 4,  function() sub_logic.update_subtitle("st_ms_v_tree_p2") return true end)
+        CreateTimeEvent("ms_sub_event_2", "p3", 7,  function() sub_logic.update_subtitle("st_ms_v_tree_p3") return true end)
+        CreateTimeEvent("ms_sub_event_2", "p4", 10, function() sub_logic.update_subtitle("st_ms_v_tree_p4") return true end)
+        CreateTimeEvent("ms_sub_event_2", "clear", 15, function() sub_logic.clear_subtitle() return true end)
+    end
+    
+    dynamic_news_helper.send_tip(msg, sender, nil, 15, "ui_inGame2_no_data", nil, "npc")
+    
+    CreateTimeEvent("ms_download_event", "pda_download", DOWNLOAD_DELAY, function()
+        -- Точный ID заметки фотографии
+        local art_id = "encyclopedia__notes_ms_photo"
+        force_register_article(art_id)
+        
+        -- Выдаем инфопоршень статьи для движка
+        db.actor:give_info_portion(art_id)
+        
+        if ui_pda_encyclopedia_tab and ui_pda_encyclopedia_tab.unlock_note then
+            ui_pda_encyclopedia_tab.unlock_note(art_id)
+        end
+        
+        xr_sound.set_sound_play(db.actor:id(), "pda_alarm")
+        local system_sender = game.translate_string("st_ms_system_sender")
+        -- Исправленный ID сообщения
+        local download_msg = game.translate_string("st_ms_file_downloaded_0")
+        db.actor:give_game_news(system_sender, download_msg, "ui_inGame2_Radiopomehi", 0, 5000)
+        return true
+    end)
+    
+    db.actor:give_info_portion("ms_unknown_msg_sent")
+end
+
+function activate_now()
+    execute_signal_event()
+end

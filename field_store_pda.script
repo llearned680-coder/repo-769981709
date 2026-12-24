@@ -1,0 +1,329 @@
+-- =============================================================================================
+-- field_store_pda.script                                                           v2.0.0
+-- PDA tab "Рынок": the same window as the button "Подробнее о рынке" in the trader menu
+-- (hub of 8 cards: Доступность / Разделы товаров / Фракции / Слухи Зоны / Прогноз / События / Хроника / Розыск).
+--
+-- v2.0 (what changed against 1.0)
+--   * the window is opened by field_store_pda_ui.script (own bridge for field_store_market_view.draw), so the tab
+--     works even when field_store_ui.script (the trade window) is missing or broken
+--   * only ONE way to get the tab into the PDA: the button lives in ui\pda_16.xml (like the "Объявления" tab);
+--     for every other ui\pda*.xml the DXML hook below injects it (checked by id, never twice)
+--   * the PDA is closed with the engine's own hide_hud_pda() and re-opened through the real slot of the PDA
+--
+-- How the tab works
+--   click on the tab -> pda.set_active_subdialog("eptFsMarket") -> get_ui() -> landing page inside the PDA
+--   -> 0.25 s later the PDA is closed -> the market window opens -> on close the PDA opens again (CFG.reopen_pda)
+--
+-- Files: scripts\field_store_pda.script (this), scripts\field_store_pda_ui.script (window host),
+--        scripts\modxml_field_store.script (DXML hook), configs\ui\pda_16.xml (tab button),
+--        configs\ui\ui_fs_pda_tab.xml (landing page), strings in configs\text\<lang>\ui_st_field_store.xml
+-- =============================================================================================
+VERSION = "2.0.0"
+
+CFG = {
+	enabled    = true,
+	auto_open  = true,     -- open the market window right after the tab is selected
+	open_delay = 0.08,     -- seconds between selecting the tab and closing the PDA (the landing page is blank meanwhile)
+	reopen_pda = true,     -- open the PDA again when the market window is closed
+	debug      = false,
+}
+
+TAB_ID = "eptFsMarket"
+local FIRST_TAB = "eptTasks"
+local WND, HOOKED
+local LAUNCH = { busy = false, last = 0 }
+
+local function log(fmt, ...)
+	local ok, s = pcall(string.format, fmt, ...)
+	printf("[FS-PDA] %s", ok and s or tostring(fmt))
+end
+
+local function dbg(fmt, ...)
+	if CFG.debug then log(fmt, ...) end
+end
+
+local function T(id)
+	return game.translate_string(id)
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- DXML: called from modxml_field_store.script for every XML the engine reads.
+-- ui\pda_16.xml already contains the button; this only helps other PDA layouts (ui\pda.xml and mod variants).
+-- ---------------------------------------------------------------------------------------------
+local BTN_XML = [[
+<button x="%d" y="0" width="%d" height="%d" id="]] .. TAB_ID .. [[" frame_mode="0">
+	<text align="c" vert_align="c" x="0" y="0" font="letterica16">st_fs_pda_market_tab</text>
+	<texture>ui_inGame2_pda_button</texture>
+	<text_color>
+		<t r="255" g="255" b="255"/>
+		<d r="255" g="255" b="255"/>
+		<e r="200" g="200" b="200"/>
+		<h r="170" g="170" b="170"/>
+	</text_color>
+</button>
+]]
+
+function xml_patch(file_name, xml_obj)
+	if not CFG.enabled or type(file_name) ~= "string" then return end
+	if not file_name:match("^ui\\pda[%w_]*%.xml$") then return end
+	local tabs = xml_obj:query("tab")
+	if not (tabs and tabs[1]) then return end
+	local strip = tabs[1]
+	local list, has_tasks, has_ours = {}, false, false
+	for _, b in ipairs(xml_obj:query("tab > button")) do
+		local a = xml_obj:getElementAttr(b) or {}
+		if a.id == TAB_ID then has_ours = true end
+		if a.id == FIRST_TAB then has_tasks = true end
+		local w, h = tonumber(a.width) or 0, tonumber(a.height) or 0
+		-- tabs another mod switched off stay in the XML with a zero size: not a real tab
+		if w > 0 and h > 0 then list[#list + 1] = { el = b, x = tonumber(a.x) or 0, w = w, h = h } end
+	end
+	-- only the real PDA tab strip (it always has the "Tasks" button); never twice
+	if not has_tasks or has_ours then return end
+	local n = #list
+	if n == 0 then return end
+	local W = tonumber((xml_obj:getElementAttr(strip) or {}).width) or 550
+	table.sort(list, function(a, b) return a.x < b.x end)
+	local last = list[n]
+	local step = (n >= 2) and (last.x - list[n - 1].x) or last.w
+	if step <= 0 then step = last.w end
+	local nx = last.x + step
+	if nx + last.w > W + 0.5 then
+		-- no room: spread n + 1 buttons evenly, but never crush a button below 60% of its width
+		local ns = (W - last.w) / n
+		if ns < last.w * 0.6 then ns = last.w * 0.6 end
+		for i, b in ipairs(list) do
+			xml_obj:setElementAttr(b.el, { x = math.floor((i - 1) * ns + 0.5) })
+		end
+		nx = math.floor(n * ns + 0.5)
+	end
+	xml_obj:insertFromXMLString(string.format(BTN_XML, math.floor(nx + 0.5), math.floor(last.w + 0.5), math.floor(last.h + 0.5)), strip, #strip.kids)
+	dbg("tab button injected into %s at x=%d", file_name, math.floor(nx + 0.5))
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- PDA helpers
+-- ---------------------------------------------------------------------------------------------
+-- slot of the PDA item (8 in vanilla Anomaly, 14 in some Warfare / backpack-animation packs)
+local function pda_slot()
+	if not db.actor then return nil end
+	for _, s in ipairs({ 8, 14 }) do
+		local ok, obj = pcall(function() return db.actor:item_in_slot(s) end)
+		if ok and obj then
+			local okk, sec = pcall(function() return obj:section() end)
+			if okk and sec and sec:find("device_pda", 1, true) then return s end
+		end
+	end
+	return nil
+end
+
+local function pda_shown()
+	local ok, v = pcall(function() return ActorMenu.get_pda_menu():IsShown() end)
+	return ok and v and true or false
+end
+
+-- back to the first tab (so the PDA never reopens on this launcher), then close the PDA
+local function close_pda()
+	pcall(function() ActorMenu.get_pda_menu():SetActiveSubdialog(FIRST_TAB) end)
+	local closed = false
+	if type(hide_hud_pda) == "function" then
+		local ok, r = pcall(hide_hud_pda)
+		closed = ok and r and true or false
+	end
+	if pda_shown() then
+		pcall(function() get_hud():HidePdaMenu() end)
+	end
+	if pda_shown() then
+		pcall(function() ActorMenu.get_pda_menu():HideDialog() end)
+	end
+	if pda_shown() then
+		local s = pda_slot()
+		if s then pcall(function() db.actor:activate_slot(0) end) end
+	end
+end
+
+local function reopen_pda()
+	if not CFG.reopen_pda then return end
+	local t0 = time_global()
+	pcall(RemoveTimeEvent, "fs_pda_market", "reopen")
+	CreateTimeEvent("fs_pda_market", "reopen", 0, function()
+		if time_global() - t0 < 350 then return false end
+		pcall(function()
+			if not (db.actor and db.actor:alive()) then return end
+			-- the market window is gone, nothing else may be on screen
+			if field_store_pda_ui and field_store_pda_ui.is_open() then return end
+			local trade_open = false
+			pcall(function() trade_open = field_store_ui and field_store_ui.is_open and field_store_ui.is_open() end)
+			if trade_open then return end
+			local s = pda_slot()
+			if s then db.actor:activate_slot(s) end
+		end)
+		return true
+	end)
+end
+
+local function notify(id)
+	pcall(function() actor_menu.set_msg(1, T(id), "red") end)
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- launching the market window
+-- ---------------------------------------------------------------------------------------------
+function launch(force)
+	local now = time_global()
+	if LAUNCH.busy then return false end
+	if not force and now - LAUNCH.last < 1500 then return false end
+	if not (db.actor and db.actor:alive()) then return false end
+	if not (field_store_pda_ui and field_store_pda_ui.open) then
+		notify("st_fs_pda_err_ui")
+		return false
+	end
+	LAUNCH.busy, LAUNCH.last = true, now
+	local t0, closed_at = now, nil
+	pcall(function() if WND then WND:SetStateText("st_fs_pda_market_opening") end end)
+	pcall(RemoveTimeEvent, "fs_pda_market", "launch")
+	CreateTimeEvent("fs_pda_market", "launch", 0, function()
+		local t = time_global()
+		if t - t0 < CFG.open_delay * 1000 then return false end
+		if not closed_at then
+			close_pda()
+			closed_at = t
+			return false
+		end
+		if t - closed_at < 350 then return false end
+		LAUNCH.busy = false
+		local ok, res = pcall(field_store_pda_ui.open, reopen_pda)
+		if not ok or not res then
+			log("open failed: %s", tostring(res))
+			notify("st_fs_pda_err_ui")
+			reopen_pda()
+		end
+		return true
+	end)
+	return true
+end
+
+-- public: other scripts / the console can open the market window without the PDA
+function open_market()
+	if not (field_store_pda_ui and field_store_pda_ui.open) then return false end
+	return field_store_pda_ui.open(nil)
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- the tab window (landing page inside the PDA)
+-- ---------------------------------------------------------------------------------------------
+class "fs_pda_market_tab" (CUIScriptWnd)
+
+function fs_pda_market_tab:__init() super()
+	self:SetWndRect(Frect():set(0, 0, 1024, 768))
+	local xml = CScriptXmlInit()
+	xml:ParseFile("ui_fs_pda_tab.xml")
+	self.xml = xml
+	self.title = xml:InitTextWnd("title", self)
+	self.sub = xml:InitTextWnd("sub", self)
+	self.state = xml:InitTextWnd("state", self)
+	self.hint = xml:InitTextWnd("hint", self)
+	self.items = {}
+	for i = 1, 8 do
+		local it = xml:InitTextWnd("item", self)
+		it:SetWndPos(vector2():set(36, 176 + (i - 1) * 24))
+		it:SetText(T("st_fs_pda_cat_" .. i))
+		self.items[i] = it
+	end
+	self.btn = xml:Init3tButton("btn_open", self)
+	self:Register(self.btn, "btn_open")
+	self:AddCallback("btn_open", ui_events.BUTTON_CLICKED, self.OnOpen, self)
+	-- [FIX:flash] the page is invisible by default: it is only a fallback (see Reset)
+	self:ShowContent(false)
+end
+
+-- [FIX:flash] the landing page is shown only when the market window can not be started automatically
+-- (CFG.auto_open = false, the window script is missing or the launch was throttled)
+function fs_pda_market_tab:ShowContent(on)
+	on = on and true or false
+	if self.content_on == on then return end
+	self.content_on = on
+	local list = { self.title, self.sub, self.state, self.hint, self.btn }
+	for i = 1, #self.items do list[#list + 1] = self.items[i] end
+	for _, w in ipairs(list) do
+		pcall(function() w:Show(on) end)
+	end
+end
+
+function fs_pda_market_tab:OnOpen()
+	launch(true)
+end
+
+function fs_pda_market_tab:SetStateText(id)
+	self.state:SetText(T(id))
+end
+
+-- one line about the market: taken from the same calculation as the window itself
+local function market_state_id()
+	local ok, id = pcall(function()
+		local X = field_store_market.export()
+		local m = X.current()
+		if not m then return "st_fs_pda_state_none" end
+		local tier = X.tier_info(m.an, m.evs)
+		local lvl = math.max(0, math.min(5, tier.lvl or 0))
+		return "st_fs_pda_state_" .. lvl
+	end)
+	return ok and id or "st_fs_pda_state_none"
+end
+
+function fs_pda_market_tab:Reset()
+	self:SetStateText(market_state_id())
+	local busy = LAUNCH.busy
+	local started = CFG.auto_open and launch(false)
+	-- [FIX:flash] nothing is drawn while the PDA is about to close; the page is a fallback only
+	self:ShowContent(not (CFG.auto_open and (started or busy)))
+end
+
+function get_ui()
+	if not WND then WND = fs_pda_market_tab() end
+	WND:Reset()
+	return WND
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- registration: the PDA asks pda.set_active_subdialog for the window of our tab id
+-- ---------------------------------------------------------------------------------------------
+local function hook_pda()
+	if HOOKED or not CFG.enabled then return end
+	local ok = pcall(function()
+		local base = pda.set_active_subdialog
+		if type(base) ~= "function" then error("pda.set_active_subdialog is missing") end
+		pda.set_active_subdialog = function(section)
+			if section == TAB_ID then return get_ui() end
+			return base(section)
+		end
+	end)
+	if ok then
+		HOOKED = true
+		dbg("pda.set_active_subdialog hooked")
+	else
+		log("pda hook failed")
+	end
+end
+
+local function on_game_load()
+	hook_pda()
+end
+
+local function actor_on_first_update()
+	hook_pda()
+end
+
+-- a script window must never survive a load / level change
+local function actor_on_net_destroy()
+	WND = nil
+	LAUNCH.busy = false
+	pcall(RemoveTimeEvent, "fs_pda_market", "launch")
+	pcall(RemoveTimeEvent, "fs_pda_market", "reopen")
+end
+
+function on_game_start()
+	RegisterScriptCallback("on_game_load", on_game_load)
+	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+	RegisterScriptCallback("actor_on_net_destroy", actor_on_net_destroy)
+end

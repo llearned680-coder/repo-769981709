@@ -1,0 +1,194 @@
+-- Objective layout and local defense rules; no changes to A-Life base ownership.
+api={}
+local D=api
+local C=edt_world_common.api
+-- X-Ray scripts run in separate namespaces: the major-camp helpers are defined in
+-- edt_debug_tools, so they must be resolved through that module (a bare name is nil here).
+local core = setmetatable({}, {__index = function(_, k)
+    local m = edt_debug_tools
+    return m and m[k] or nil
+end})
+local function tr(key,fallback) return C.tr('edt_battle_'..key,fallback or key) end
+local function pos(pt) return vector():set(pt.x,pt.y,pt.z) end
+local function integer(v,a,b) return C.finite(v) and v==math.floor(v) and v>=a and v<=b end
+function D.defaults()
+ return {waves=3,interval=20,radius=20,approach=55,capture=20,anchor_name=tr('anchor_player','Player point')}
+end
+function D.active(p) return p and p.mode=='defense' end
+function D.validate(p,points)
+ if not D.active(p) then return true end
+ local d=p.defense
+ if type(d)~='table' or not integer(d.waves,1,6) or not integer(d.interval,5,120)
+  or not integer(d.radius,10,35) or not integer(d.approach,30,80) or d.approach<d.radius+10
+  or not integer(d.capture,10,60) then return false,'defense_settings' end
+ if points and (not d.center or d.center.level~=level.name()) then return false,'defense_anchor' end
+ if d.center and not (C.finite(d.center.x) and C.finite(d.center.y) and C.finite(d.center.z)
+  and math.abs(d.center.x)<1000000 and math.abs(d.center.y)<1000000 and math.abs(d.center.z)<1000000
+  and integer(d.center.lvid,0,4294967294) and integer(d.center.gvid,0,65534) and type(d.center.level)=='string') then return false,'bad_point' end
+ if d.base_id then
+  if not integer(d.base_id,0,65534) or type(d.base_name)~='string' then return false,'base_missing' end
+  if points then
+   local se=alife_object(d.base_id)
+   if not se or se:name()~=d.base_name then return false,'base_missing' end
+  end
+ end
+ for _,g in ipairs(p.groups) do
+  if g.side==1 then
+   local u=edt_battle_catalog.api.find(g.unit)
+   if not u or u.kind~='human' then return false,'defenders_human' end
+  end
+ end
+ return true
+end
+function D.bases()
+ local out={};if not (SIMBOARD and SIMBOARD.smarts_by_names and db.actor) then return out end
+ local lid=game_graph():vertex(db.actor:game_vertex_id()):level_id()
+ local major=core.edt_major_camp_registry and core.edt_major_camp_registry() or {}
+ for name,smart in pairs(SIMBOARD.smarts_by_names) do
+  local id=smart.id;local se=id and alife_object(id)
+  local props=smart.props or {}
+  if se and ((tonumber(props.base) or 0)>0 or major[name]) and C.server_here(se,lid) then
+   local title=smart.translated_name or smart.display_name
+   if type(title)~='string' then
+    local key='st_'..name..'_name';title=C.tr(key,C.tr(name,name))
+   end
+   out[#out+1]={id=id,name=se:name(),label=title,position=vector():set(se.position)}
+  end
+ end
+ table.sort(out,function(a,b) return a.label<b.label end);return out
+end
+-- Look for the nearest valid surface around a requested point, never substitute
+-- the actor's unrelated location. Used for imperfect smart-terrain centers.
+function D.near(point,snap,max_radius)
+ local best,score
+ for _,radius in ipairs({0,2,4,7,10,14}) do
+  if radius<=(max_radius or 14) then
+   for n=1,(radius==0 and 1 or 12) do
+    local angle=n*math.pi/6
+    local p=vector():set(point.x+math.cos(angle)*radius,point.y,point.z+math.sin(angle)*radius)
+    local candidate=snap(p)
+    if candidate then
+     local distance=pos(candidate):distance_to_sqr(point)
+     if not score or distance<score then best,score=candidate,distance end
+    end
+   end
+   if best then return best end
+  end
+ end
+end
+function D.bind_here(plan,snap)
+ local pt,why=snap(db.actor:position());if not pt then return false,why end
+ plan.mode='defense';plan.defense=plan.defense or D.defaults()
+ local d=plan.defense;d.center=pt;d.anchor_name=tr('anchor_player','Player point');d.base_id=nil;d.base_name=nil
+ plan.level=level.name();return true
+end
+function D.bind_base(plan,row,snap)
+ if not row then return false,'base_missing' end
+ local pt=D.near(row.position,snap,14);if not pt then return false,'base_ground' end
+ plan.mode='defense';plan.defense=plan.defense or D.defaults()
+ local d=plan.defense;d.center=pt;d.base_id=row.id;d.base_name=row.name;d.anchor_name=row.label
+ plan.level=level.name();return true
+end
+function D.queues(plan,snap)
+ local valid,why=D.validate(plan,true);if not valid then return nil,why end
+ local d=plan.defense;local center=d.center;local queues={};local saved_points={}
+ for wave=1,d.waves do
+  local queue,used={},{}
+  local side_index={0,0}
+  for group,g in ipairs(plan.groups) do
+   side_index[g.side]=side_index[g.side]+1
+   local ring=g.side==1 and math.min(d.radius*.55,10) or d.approach
+   local angle=g.side==1 and (side_index[1]-1)*2.399963229728653
+    or (wave-1)*2.399963229728653+(side_index[2]-1)*1.5707963267948966
+   local requested=vector():set(center.x+math.cos(angle)*ring,center.y,center.z+math.sin(angle)*ring)
+   local group_point=D.near(requested,snap,g.side==1 and 7 or 14)
+   if not group_point then return nil,'defense_ground' end
+   if wave==1 then saved_points[group]=group_point end
+   for i=1,g.count do
+    local angle2=(i-1)*2.399963229728653
+    local width=g.side==1 and math.min(g.spread,math.max(2,d.radius-ring-1)) or g.spread
+    local spread=g.count==1 and 0 or width*math.sqrt((i-.5)/g.count)
+    local requested2=vector():set(group_point.x+math.cos(angle2)*spread,group_point.y,group_point.z+math.sin(angle2)*spread)
+    local pt=snap(requested2)
+    if not pt or used[pt.lvid] or g.side==1 and pos(pt):distance_to_sqr(pos(center))>d.radius^2 then
+     -- Nav meshes are often thin near bases; try neighbouring directions before
+     -- rejecting a usable area. Every chosen actor gets its own vertex.
+     pt=nil
+     for attempt=1,20 do
+      local a=angle2+attempt*.7;local r=math.min(g.spread+3,2+attempt*.45)
+      local alt=snap(vector():set(group_point.x+math.cos(a)*r,group_point.y,group_point.z+math.sin(a)*r))
+      if alt and not used[alt.lvid] and (g.side~=1 or pos(alt):distance_to_sqr(pos(center))<=d.radius^2) then pt=alt;break end
+     end
+    end
+    if not pt then return nil,'defense_ground' end
+    if pos(pt):distance_to_sqr(db.actor:position())>120^2 then return nil,'too_far' end
+    if g.side==1 and pos(pt):distance_to_sqr(pos(center))>d.radius^2 then return nil,'defense_ground' end
+    if g.side==2 and pos(pt):distance_to_sqr(pos(center))<(d.radius+5)^2 then return nil,'defense_ground' end
+    used[pt.lvid]=true
+    if wave==1 or g.side==2 then
+     queue[#queue+1]={group=group,side=g.side,point=pt,unit=edt_battle_catalog.api.find(g.unit),settings=g}
+    end
+   end
+  end
+  queues[wave]=queue
+ end
+ return queues,nil,saved_points
+end
+function D.pressure(plan,rows,live,dt,current)
+ local d=plan.defense;local center=pos(d.center);local friends,enemies=0,0
+ for _,r in ipairs(rows) do
+  local o=live(r)
+  if o and o:alive() and o:position():distance_to_sqr(center)<=d.radius^2 then
+   if r.side==1 then friends=friends+1 else enemies=enemies+1 end
+  end
+ end
+ if plan.player==1 and db.actor and db.actor:alive() and db.actor:position():distance_to_sqr(center)<=d.radius^2 then friends=friends+1 end
+ return friends==0 and enemies>0 and (current or 0)+math.max(0,math.min(1,dt)) or 0,friends,enemies
+end
+function D.hold_guard(obj)
+ -- Movement-only hold, NOT target_freeze: frozen entities cannot deal damage.
+ -- The defender keeps ordinary aiming, firing, health and ammunition.
+ obj:movement_enabled(false)
+end
+function D.prepare_attacker(obj,kind)
+ if kind~='monster' then return end
+ -- Called only for a newly-created, journaled encounter actor. Its inherited
+ -- home/walker must not overwrite the wave route. The stock binder still runs
+ -- its get_enemy -> mob_release branch, preserving native combat decisions.
+ local st=db.storage and db.storage[obj:id()]
+ local stored=st and st.object
+ if not stored or stored:id()~=obj:id() or stored:name()~=obj:name() or stored:section()~=obj:section() then error('control_missing') end
+ st.active_scheme=nil;st.active_section=nil
+ if obj.remove_home then obj:remove_home() end
+end
+function D.advance(obj,kind,center)
+ local target=vector():set(center.x,center.y,center.z)
+ if kind=='human' then
+  if obj.get_enemy and obj:get_enemy() or obj.best_enemy and obj:best_enemy() then return end
+  local lv=center.lvid
+  if obj.accessible and not obj:accessible(lv) then
+   if not obj.accessible_nearest then return end
+   lv=obj:accessible_nearest(target,vector():set(target))
+   if type(lv)~='number' or lv<0 or lv>=4294967295 or not obj:accessible(lv) then return end
+  end
+  if obj.set_path_type then obj:set_path_type(game_object.level_path) end
+  if obj.set_dest_level_vertex_id then obj:set_dest_level_vertex_id(lv) end
+  if obj.set_desired_position then obj:set_desired_position(target) end
+  if state_mgr and state_mgr.set_state then state_mgr.set_state(obj,'rush') end
+ else
+  -- The supplied monster binder already uses ScriptEntity movement. Keep its
+  -- ordinary combat AI when an enemy is selected; only advance while idle.
+  local scripted=obj.get_script and obj:get_script()
+  local ours=scripted and obj.get_script_name and obj:get_script_name()=='xr_logic'
+  if obj.get_enemy and obj:get_enemy() or obj.best_enemy and obj:best_enemy() then
+   if ours and xr_logic and xr_logic.mob_release then xr_logic.mob_release(obj) end
+   return
+  end
+  if scripted and not ours then return end
+  if not scripted and obj.can_script_capture and not obj:can_script_capture() then return end
+  if xr_logic and xr_logic.mob_capture and action and move and cond then
+   xr_logic.mob_capture(obj,true)
+   action(obj,move(move.run_with_leader,target),cond(cond.move_end))
+  end
+ end
+end

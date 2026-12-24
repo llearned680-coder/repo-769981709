@@ -1,0 +1,499 @@
+----------------------------------------------------
+-- Author: Orleon
+-- Last Edit: 31.07.2025
+-- Experience Framework for STALKER Anomaly 1.5.2/1.5.3
+----------------------------------------------------
+MOD_VERSION = "2.2"
+
+-- Main table of character progression
+-- Properties:
+--		level
+--		prestige
+--		skillpoints
+--		experience
+--		experience_cap
+XP = {}
+
+local ini_skills_props = ini_file_ex("experience_framework\\cached\\skills_props.ltx", true)
+local loaded_skills = {}
+local skills_savedata = {}
+
+local precondition_ignore = {
+	["req_level"]		= true,
+	["each_level"]		= true,
+	["req_prestige"]	= true
+}
+
+----------------------------------------------------
+-- Skill Injector
+----------------------------------------------------
+local function inject_skill(skill_id, skill_props)
+	if loaded_skills[skill_id] then
+		experience_dbg.Write(1, "Error loading '%s' skill. | This skill already exist!", skill_id)
+		return
+	end
+
+	loaded_skills[skill_id] = {}
+	local t = {
+		["name"]			= true,
+		["description"]		= true,
+		["icon"]			= true,
+		["req_level"]		= true,
+		["max_level"]		= true,
+		["each_level"]		= true,
+		["req_prestige"]	= true
+	}
+	
+	local has_precondition = type(skill_props["precondition"]) == "function"
+
+	for key in pairs(t) do
+		if skill_props[key] then
+			local value = skill_props[key]
+			local err = false
+
+			if key == "name" then
+				if type(value) ~= "string" then
+					value = skill_id .. "_NAME"
+					err = true
+				end
+			elseif key == "description" then
+				if type(value) ~= "string" then
+					value = skill_id .. "_DESCR"
+					err = true
+				end
+			elseif key == "icon" then
+				if type(value) ~= "string" then
+					value = ""
+					err = true
+				end
+			elseif (key == "req_level" or key == "each_level" or key == "req_prestige") then
+				if (type(value) ~= "number" or value < 0) then
+					value = 0
+					err = true
+				else
+					value = math.floor(value)
+				end
+			elseif key == "max_level" then
+				if (type(value) ~= "number" or value < 1) then
+					value = 1
+					err = true
+				else
+					value = math.floor(value)
+				end
+			end
+			t[key] = value
+
+			if err then
+				experience_dbg.Write(2, "Loading '%s' skill... | Incorrect value in the '%s' field!", skill_id, key)
+			end
+		elseif not (has_precondition and precondition_ignore[key]) then
+			experience_dbg.Write(1, "Error loading '%s' skill. | The '%s' field was not found in its settings table!", skill_id, key)
+			loaded_skills[skill_id] = nil
+			return
+		end
+	end
+
+	-- If not specified, the skill will be sorted into the "misc" category in the skill menu.
+	if type(skill_props["category"]) == "string" then
+		t["category"] = skill_props["category"]
+	end
+
+	-- Allows to display changing values in the skill description.
+	if type(skill_props["stats"]) == "table" then
+		local stats_table = {}
+		for i, v in pairs(skill_props["stats"]) do
+			if (type(i) == "number" and type(v) == "table") then
+				local can_add = false
+				for key, val in pairs(v) do
+					if (type(val) == "table" and type(val[1]) == "function") then
+						can_add = true
+					else
+						can_add = false
+						experience_dbg.Write(1, "Loading '%s' skill... | Incorrect value in the 'stats' field. | Array: %s, Key: %s", skill_id, i, key)
+						break
+					end
+				end
+				if can_add then
+					stats_table[i] = v
+				else
+					empty_table(stats_table)
+					break
+				end
+			else
+				experience_dbg.Write(1, "Loading '%s' skill... | The 'stats' field is filled incorrectly.", skill_id)
+				empty_table(stats_table)
+				break
+			end
+		end
+		if is_not_empty(stats_table) then
+			t["stats"] = stats_table
+		end
+	end
+
+	-- Unique skills do not reset their level after increasing prestige and after using the oblivion potion.
+	if type(skill_props["unique"]) == "boolean" then
+		t["unique"] = skill_props["unique"]
+	else
+		t["unique"] = false
+	end
+
+	-- Allows to disable the skill by default and hide it from the general list upon first initialization
+	-- and then, under certain conditions, enable it again.
+	if type(skill_props["enable"]) == "boolean" then
+		t["enable"] = skill_props["enable"]
+	else
+		t["enable"] = true
+	end
+
+	-- Whether to hide the skill from the general list until it becomes available for first learning.
+	if type(skill_props["hidden"]) == "boolean" then
+		t["hidden"] = skill_props["hidden"]
+	else
+		t["hidden"] = false
+	end
+
+	-- Set condition for learning the skill. The condition function takes the skill level
+	-- for learning as its first argument and should return "nil" or "false" if the skill can be learned
+	-- or a "string" describing the requirements. With this parameter the following parameters are ignored:
+	-- "req_level", "each_level", "req_prestige".
+	if has_precondition then
+		t["precondition"] = skill_props["precondition"]
+		for key in pairs(precondition_ignore) do
+			t[key] = nil
+		end
+	end
+
+	loaded_skills[skill_id] = t
+	experience_dbg.WriteDebug(3, "'%s' Skill Successfully Loaded!", skill_id)
+end
+
+----------------------------------------------------
+-- Changeable Skill Properties Controls
+----------------------------------------------------
+local changeable_skill_props = {
+	["req_level"]		= 2,
+	["each_level"]		= 2,
+	["req_prestige"]	= 2
+}
+local function check_skill_props(skill_id)
+	local need_save = false
+	for key, typ in pairs(changeable_skill_props) do
+		local value = loaded_skills[skill_id][key]
+		local def_changed = false
+		local key_def = key .. "_def"
+
+		if not ini_skills_props:line_exist(skill_id, key_def) then
+			ini_skills_props:w_value(skill_id, key_def, value)
+			need_save = true
+		elseif ini_skills_props:r_value(skill_id, key_def, typ) ~= value then
+			ini_skills_props:w_value(skill_id, key_def, value)
+			def_changed = true
+		end
+		if not ini_skills_props:line_exist(skill_id, key) or def_changed then
+			ini_skills_props:w_value(skill_id, key, value)
+			need_save = true
+		end
+	end
+	if need_save then
+		ini_skills_props:save()
+	end
+end
+
+local function remove_skill_props(skill_id)
+	local need_save = false
+	for key in pairs(changeable_skill_props) do
+		if ini_skills_props:line_exist(skill_id, key) then
+			ini_skills_props:remove_line(skill_id, key)
+			need_save = true
+		end
+		if ini_skills_props:line_exist(skill_id, key .. "_def") then
+			ini_skills_props:remove_line(skill_id, key .. "_def")
+			need_save = true
+		end
+	end
+	if need_save then
+		ini_skills_props:save()
+	end
+end
+
+function get_skill_props(skill_id)
+	local t = {}
+	for key, typ in pairs(changeable_skill_props) do
+		t[key] = ini_skills_props:r_value(skill_id, key, typ)
+		t[key .. "_def"] = ini_skills_props:r_value(skill_id, key .. "_def", typ)
+	end
+	return t
+end
+
+function update_skill_props(skill_id)
+	local props = get_skill_props(skill_id)
+	for key in pairs(changeable_skill_props) do
+		if loaded_skills[skill_id][key] ~= props[key] then
+			loaded_skills[skill_id][key] = props[key]
+		end
+	end
+end
+
+function reset_skill_props(skill_id)
+	local props = get_skill_props(skill_id)
+	for key in pairs(changeable_skill_props) do
+		local value = props[key .. "_def"]
+		loaded_skills[skill_id][key] = value
+		ini_skills_props:w_value(skill_id, key, value)
+	end
+	ini_skills_props:save()
+end
+
+function get_ini_skill_props()
+	return ini_skills_props
+end
+
+----------------------------------------------------
+-- Skill Data Loader
+----------------------------------------------------
+local function load_skilldata()
+	empty_table(loaded_skills)
+
+	-- Load skills from LTX
+	local ini_skills = ini_file("experience_framework\\skills\\_includes.ltx")
+	ini_skills:section_for_each(function(id)
+		local data = {
+			["name"]			= ini_skills:r_string_ex(id, "name"),
+			["description"]		= ini_skills:r_string_ex(id, "description"),
+			["icon"]			= ini_skills:r_string_ex(id, "icon") or "",
+			["req_level"]		= ini_skills:r_float_ex(id, "req_level"),
+			["max_level"]		= ini_skills:r_float_ex(id, "max_level"),
+			["each_level"]		= ini_skills:r_float_ex(id, "each_level"),
+			["req_prestige"]	= ini_skills:r_float_ex(id, "req_prestige"),
+			["category"]		= ini_skills:r_string_ex(id, "category"),
+			["unique"]			= ini_skills:r_bool_ex(id, "unique", false),
+			["enable"]			= ini_skills:r_bool_ex(id, "enable", true),
+			["hidden"]			= ini_skills:r_bool_ex(id, "hidden", false)
+		}
+		local str = ini_skills:r_string_ex(id, "stats")
+		if str then
+			str = str_explode(str, "%.")
+			if (str[1] and str[2] and _G[ str[1] ] and _G[ str[1] ][ str[2] ]) then
+				local result = _G[ str[1] ][ str[2] ](id)
+				if type(result) == "table" then
+					data["stats"] = result
+				else
+					experience_dbg.Write(1, "Loading from LTX '%s' skill... | Incorrect function result in the 'stats' field (table expected, got %s).", id, type(result))
+				end
+			else
+				experience_dbg.Write(1, "Loading from LTX '%s' skill... | Can't find function (%s) in the 'stats' field.", id, tostring(str[1]) .. "." .. tostring(str[2]))
+			end
+		end
+		str = ini_skills:r_string_ex(id, "precondition")
+		if str then
+			str = str_explode(str, "%.")
+			if (str[1] and str[2] and _G[ str[1] ] and _G[ str[1] ][ str[2] ]) then
+				data["precondition"] = _G[ str[1] ][ str[2] ]
+			end
+		end
+		inject_skill(id, data)
+	end)
+
+	-- Load skills from scripts
+	SendScriptCallback("experience_skills_on_load", inject_skill)
+	experience_dbg.Write(6, "Skills Loaded: %s", size_table(loaded_skills))
+
+	-- Remove saved properties of a skill if it is not loaded
+	ini_skills_props.ini:section_for_each(function(id)
+		if not loaded_skills[id] then
+			remove_skill_props(id)
+		end
+	end)
+
+	-- Check skills savedata
+	for id, v in pairs(skills_savedata) do
+		if not loaded_skills[id] then
+			experience_dbg.Write(2, "'%s' skill no longer exist. | Removing skill and return [%s] skillpoints...", id, v.curr_level)
+			XP.skillpoints = XP.skillpoints + v.curr_level
+			skills_savedata[id] = nil
+		end
+	end
+
+	-- Register skills savedata and send first callback
+	for id, v in pairs(loaded_skills) do
+		if not v.precondition then
+			check_skill_props(id)
+			update_skill_props(id)
+		end
+
+		if not skills_savedata[id] then
+			skills_savedata[id] = { curr_level = 0, enable = v.enable }
+		elseif skills_savedata[id].enable == nil then
+			skills_savedata[id].enable = v.enable
+			if (not skills_savedata[id].enable and skills_savedata[id].curr_level > 0) then
+				XP.skillpoints = XP.skillpoints + skills_savedata[id].curr_level
+				skills_savedata[id].curr_level = 0
+			end
+		end
+
+		if skills_savedata[id].curr_level > 0 then
+			SendScriptCallback("experience_skill_on_update", id, dup_table(skills_savedata[id]))
+		end
+	end
+end
+
+----------------------------------------------------
+-- Experience Action Multipliers
+----------------------------------------------------
+local xp_action_adders = {}
+local xp_actions = {
+	["killed_npc"]				= 0,
+	["killed_mutant"]			= 0,
+	["task_completed"]			= 0,
+	["finded_stash"]			= 0,
+	["discovered_spot"]			= 0,
+	["disassemble_item"]		= 0,
+	["looted_mutant"]			= 0,
+	["repaired_item"]			= 0,
+	["cooking"]					= 0,
+	["workshop"]				= 0,
+	["finded_artefact"]			= 0,
+	["haru_skill_up"]			= 0
+}
+
+local function update_xp_actions()
+	for key in pairs(xp_actions) do
+		xp_actions[key] = 0
+	end
+
+	for _,v in pairs(xp_action_adders) do
+		for key, val in pairs(v) do
+			if xp_actions[key] then
+				xp_actions[key] = xp_actions[key] + val
+			end
+		end
+	end
+end
+
+function add_xp_action_mult(adder_key, actions_table, force)
+	if force or not xp_action_adders[adder_key] then
+		xp_action_adders[adder_key] = dup_table(actions_table)
+		update_xp_actions()
+		return true
+	end
+	return false
+end
+
+function remove_xp_action_mult(adder_key)
+	if xp_action_adders[adder_key] then
+		xp_action_adders[adder_key] = nil
+		update_xp_actions()
+	end
+end
+
+function get_xp_action_mult(key)
+	return xp_actions[key] or 0
+end
+
+function xp_action_mult_exist(key)
+	return xp_actions[key] and true or false
+end
+
+----------------------------------------------------
+-- Experience Location Multiplier
+----------------------------------------------------
+function get_xp_location_mult()
+	return experience_options.Get("XP/LOC_MULT_" .. level.name(), 0)
+end
+
+----------------------------------------------------
+-- Framework Starter
+----------------------------------------------------
+local function start_experience_framework()
+	local features = {
+		["WorkInPause"] = experience_utils.CanWorkInPause() and "ON" or "OFF"
+	}
+
+	experience_dbg.Write(4, "Experience Framework version %s", MOD_VERSION)
+	experience_dbg.Write(5, "Debug Mode: " .. (experience_dbg.IsDebugMode() and "ENABLED" or "DISABLED"))
+
+	for key, value in pairs(features) do
+		experience_dbg.Write(7, strformat("Feature [%s]: %s", key, value))
+	end
+
+	-- Init character leveling progress
+	if is_empty(XP) then
+		local m_data = alife_storage_manager.get_state()
+		if m_data.experience_manager then
+			XP = experience_utils.GetPreviousActorProgression(m_data.experience_manager)
+		else
+			XP = experience_utils.GetActorProperties()
+		end
+	end
+
+	experience_tasks.init_tasks()
+	load_skilldata()
+end
+
+----------------------------------------------------
+-- Callbacks
+----------------------------------------------------
+local function save_state(m_data)
+	if not m_data.experience_framework_savedata then
+		m_data.experience_framework_savedata = {}
+	end
+	
+	m_data.experience_framework_savedata.XP = XP
+	m_data.experience_framework_savedata.skills_savedata = skills_savedata
+end
+
+local function load_state(m_data)
+	if m_data.experience_framework_savedata then
+		XP = m_data.experience_framework_savedata.XP or {}
+		skills_savedata = m_data.experience_framework_savedata.skills_savedata or {}
+	end
+end
+
+local function experience_on_destroy()
+	UnregisterScriptCallback("save_state", save_state)
+	UnregisterScriptCallback("load_state", load_state)
+	experience_tasks.GetXPTasks():Stop()
+end
+
+if experience_utils.CanStartFramework() then
+	AddScriptCallback("experience_skill_on_update")				-- Params: (<string>,<table>)
+	AddScriptCallback("experience_on_level_up")					-- Params: ()
+	AddScriptCallback("experience_on_increase")					-- Params: (<number>)
+	AddScriptCallback("experience_skills_on_load")				-- Params: (<function>)
+	AddScriptCallback("experience_on_option_change")			-- Params: (<table>)
+
+	AddScriptCallback("experience_on_before_spawn_traits")		-- Params: (<game_object>,<string>,<number>)
+	AddScriptCallback("experience_on_before_init_trait")		-- Params: (<string>,<table>)
+	AddScriptCallback("experience_on_upgrade_trait_chance")		-- Params: (<string>,<number>,<number>,<number>,<table>)
+
+	function on_game_start()
+		RegisterScriptCallback("save_state", save_state)
+		RegisterScriptCallback("load_state", load_state)
+		RegisterScriptCallback("on_game_load", start_experience_framework)
+		experience_error.SetRemover(experience_on_destroy)
+	end
+end
+
+----------------------------------------------------
+-- Utilities
+----------------------------------------------------
+function SetSkillData(id, data, send_callback)
+	if skills_savedata[id] then
+		skills_savedata[id] = dup_table(data)
+		if send_callback then
+			SendScriptCallback("experience_skill_on_update", id, data)
+		end
+	end
+end
+
+function GetSkillData(id)
+	return skills_savedata[id] and dup_table(skills_savedata[id])
+end
+
+function GetSkillOption(id, option)
+	return loaded_skills[id] and loaded_skills[id][option]
+end
+
+function GetLoadedSkills()
+	return dup_table(loaded_skills)
+end
