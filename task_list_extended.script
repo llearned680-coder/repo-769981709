@@ -1,0 +1,665 @@
+-- This script was generated with Anomaly Packer v0.4.0 (https://github.com/piscopancer/anomaly-packer)
+-- Author: piscopancer
+-- Version: 1.0.1
+-- Created at: 17.08.2026
+-- Source: https://github.com/piscopancer/stalker-anomaly-task-list-extended
+
+____class = task_list_extended__ap_class
+defclass = ____class.defclass
+XML_FILE = "task_list_extended.xml"
+--- The PDA tab the panel belongs to.
+TASKS_SECTION = "eptTasks"
+--- Where `pda_16.xml` puts `background_static`, the window every PDA tab is attached to.
+PDA_FRAME_X = -10
+PDA_FRAME_Y = -34
+--- Row metrics, in the PDA's coordinate space.
+ROW_PADDING = 6
+META_GAP = 1
+CELL_GAP = 4
+--- Side of one grid cell: three quarters of the 50 the inventory draws a 1x1 item at, which keeps the icon plainly legible without a single item making a row half again as tall as its neighbours.
+CELL_SIZE = 38
+--- Left edge of the cell inside a row: the text column, so the item lines up under the task's name rather than under its picture. The cell is built from the shared utils layout and cannot take its position from this addon's own.
+CELL_X = 38
+--- Hover delay before a row's description appears, in ms; the engine's task hint uses the same (`UITaskWnd.cpp`, `hint_wt`).
+HINT_DELAY = 500
+--- Gap between the cursor and the tooltip drawn beside it.
+HINT_OFFSET = 12
+--- The layout space every window is positioned in, the same numbers `utils_xml.sync_cursor` keeps its windows inside of.
+SCREEN_WIDTH = 1024
+SCREEN_HEIGHT = 768
+--- How often the open panel re-reads the task list, in ms.
+REFRESH_INTERVAL = 1000
+--- What a layout width must be multiplied by to keep its texture's proportions: layouts are authored in a fixed 1024?768 space the engine stretches over the screen (`ui_core::OnDeviceReset`), so a square comes out oval on 16:9. Same quantity as `ui_core::get_current_kx`.
+ASPECT = utils_xml.screen_ratio()
+--- Row titles, in the engine list's own `unread` colour (`pda_tasks_16.xml`, `task_item`) rather than white. Which task is active is said by the ring on the row's focus button, not by this.
+CLR_TITLE = GetARGB(255, 220, 220, 220)
+--- Main-plot tasks take the yellow `map_spots.xml` tints `storyline_task_spot` with.
+CLR_STORYLINE = GetARGB(255, 242, 231, 11)
+--- The mode in force takes the layout's pressed colour (`text_color:t`), the other its enabled one.
+CLR_MODE_ON = GetARGB(255, 255, 255, 255)
+CLR_MODE_OFF = GetARGB(255, 200, 200, 200)
+--- [TLE-FIX:main-helpers] Name of the panel window: lets the PDA be asked whether our panel is really attached to it.
+PANEL_NAME = "tle_panel"
+--- Every distinct error is written to the log once, not once per frame.
+reported = {}
+reported_count = 0
+function report_once(where, err)
+  local key = tostring(where) .. "|" .. tostring(err)
+  if reported[key] or reported_count >= 100 then
+    return
+  end
+  reported[key] = true
+  reported_count = reported_count + 1
+  printf("[task_list_extended] %s failed: %s", tostring(where), tostring(err))
+end
+--- Runs fn(...) under pcall; returns its first result, or nil after logging the error.
+function guarded(where, fn, ...)
+  local ok, result = pcall(fn, ...)
+  if ok then
+    return result
+  end
+  report_once(where, result)
+  return nil
+end
+--- Anything but the two known modes (a stale or hand-edited MCM value) falls back to "latest".
+function normalize_mode(mode)
+  if mode == "location" then
+    return "location"
+  end
+  return "latest"
+end
+function xy(x, y)
+  return vector2():set(x, y)
+end
+--- MCM options, cached because rows read them while a list is built.
+settings = {task_captions = task_list_extended_mcm.defaultConfig.task_captions, default_mode = task_list_extended_mcm.defaultConfig.default_mode, show_giver = task_list_extended_mcm.defaultConfig.show_giver}
+function load_settings()
+  if not ui_mcm then
+    return
+  end
+  local addonId = "task_list_extended"
+  for key in pairs(settings) do
+    local value = ui_mcm.get((addonId .. "/") .. key)
+    if value ~= nil then
+      settings[key] = value
+    end
+  end
+end
+--- The level's display name; level ids are string table entries, so this matches the map and the news.
+function level_caption(level)
+  if level == task_list_extended_tasks.UNKNOWN_LEVEL then
+    local unknown = "st_tle_unknown_location"
+    return game.translate_string(unknown)
+  end
+  return game.translate_string(level)
+end
+--- The levels to head groups with, in the order they should be drawn: the level the actor stands on first, since the errands within walking distance are the ones being read for, then the rest as their newest task puts them.
+function group_levels(entries)
+  local here = level.name()
+  local levels = {}
+  local seen = {}
+  do
+    local i = 0
+    while i < #entries do
+      do
+        local key = entries[i + 1].level
+        if seen[key] then
+          goto __continue11
+        end
+        seen[key] = true
+        levels[#levels + 1] = key
+      end
+      ::__continue11::
+      i = i + 1
+    end
+  end
+  if not seen[here] then
+    return levels
+  end
+  local ordered = {here}
+  do
+    local i = 0
+    while i < #levels do
+      if levels[i + 1] ~= here then
+        ordered[#ordered + 1] = levels[i + 1]
+      end
+      i = i + 1
+    end
+  end
+  return ordered
+end
+--- A row's second line: where the task points and who gave it, the level dropped in `location` mode because the group header already says it.
+function meta_line(entry, mode)
+  local level = mode ~= "location" and entry.level ~= task_list_extended_tasks.UNKNOWN_LEVEL and level_caption(entry.level) or nil
+  local giver = settings.show_giver and entry.giver and entry.giver or nil
+  if level and giver then
+    return string.format("%s (%s)", level, giver)
+  end
+  return level or giver
+end
+panel = defclass(
+  "tle_task_panel",
+  {
+    xml = nil,
+    toggle = nil,
+    body = nil,
+    list = nil,
+    btn_latest = nil,
+    btn_location = nil,
+    mode = "latest",
+    entries = {},
+    rows = {},
+    row_colors = {},
+    cells = {},
+    item_info = nil,
+    hint = nil,
+    hint_frame = nil,
+    hint_text = nil,
+    hovered = "",
+    hovered_at = 0,
+    refreshed_at = 0,
+    built = "",
+    __init = function(self)
+      _G.super()
+      self:SetWndRect(Frect():set(PDA_FRAME_X, PDA_FRAME_Y, PDA_FRAME_X + 1024, PDA_FRAME_Y + 768))
+      --- [TLE-FIX:main-init]
+      self.bound = {}
+      self.rebuild_requested = false
+      self.scroll_to_top = false
+      self.item_info_open = false
+      self:SetWindowName(PANEL_NAME)
+      self.mode = normalize_mode(settings.default_mode)
+      local xml = CScriptXmlInit()
+      xml:ParseFile(XML_FILE)
+      self.xml = xml
+      self.toggle = xml:Init3tButton("btn_toggle", self)
+      self.toggle:Show(false)
+      self:on_click(
+        self.toggle,
+        "tle_toggle",
+        function() return self:on_toggle() end
+      )
+      self.body = xml:InitStatic("panel", self)
+      xml:InitFrame("panel:background_frame", self.body)
+      xml:InitStatic("panel:caption", self.body)
+      self:on_click(
+        xml:Init3tButton("panel:btn_close", self.body),
+        "tle_close",
+        function() return self:on_close() end --[TLE-FIX:main-close-btn]
+      )
+      self.btn_latest = xml:Init3tButton("panel:btn_latest", self.body)
+      self:on_click(
+        self.btn_latest,
+        "tle_latest",
+        function() return self:set_mode("latest") end
+      )
+      self.btn_location = xml:Init3tButton("panel:btn_location", self.body)
+      self:on_click(
+        self.btn_location,
+        "tle_location",
+        function() return self:set_mode("location") end
+      )
+      self.list = xml:InitScrollView("panel:list", self.body)
+      self.body:Show(false)
+      self.hint = xml:InitStatic("hint", self)
+      self.hint_frame = xml:InitFrame("hint:background", self.hint)
+      self.hint_text = xml:InitTextWnd("hint:caption", self.hint)
+      self.hint:Show(false)
+      self.item_info = utils_ui.UIInfoItem(self, HINT_DELAY)
+      task_list_extended_map.attach(xml)
+      self:paint()
+    end,
+    --- [TLE-FIX:main-on-click] A callback is added once per (id, event): rows are rebuilt with the same ids, so repeats would only pile up.
+    bind_once = function(self, key, id, event, handler)
+      if self.bound[key] then
+        return
+      end
+      self.bound[key] = true
+      self:AddCallback(id, event, handler, self)
+    end,
+    on_click = function(self, control, id, handler)
+      self:Register(control, id)
+      self:bind_once(id .. "#click", id, ui_events.BUTTON_CLICKED, handler)
+    end,
+    add_window = function(self, wnd)
+      self.list:AddWindow(wnd, true)
+      wnd:SetAutoDelete(true)
+    end,
+    paint = function(self)
+      local latest = self.mode == "latest"
+      self.btn_latest:TextControl():SetTextColor(latest and CLR_MODE_ON or CLR_MODE_OFF)
+      self.btn_location:TextControl():SetTextColor(latest and CLR_MODE_OFF or CLR_MODE_ON)
+      do
+        local i = 0
+        while i < #self.rows do
+          local row = self.rows[i + 1]
+          if row then
+            row:TextControl():SetTextColor(self.row_colors[i + 1])
+          end
+          i = i + 1
+        end
+      end
+    end,
+    add_spacer = function(self)
+      self:add_window(self.xml:InitStatic("panel:spacer", nil))
+    end,
+    add_group = function(self, level)
+      local group = self.xml:InitStatic("panel:group", nil)
+      self.xml:InitTextWnd("panel:group_caption", group):SetText(level_caption(level))
+      self.xml:InitStatic("panel:group_line", group)
+      self:add_window(group)
+    end,
+    add_row = function(self, entry, index)
+      local xml = self.xml
+      local row = xml:InitStatic("panel:row", nil)
+      --- Created even without a picture, so a task lacking one still lines its text up with the rest.
+      local icon = xml:InitStatic("panel:row_icon", row)
+      if entry.picture then
+        icon:InitTexture(entry.picture)
+        icon:SetStretchTexture(true)
+        --- Height is the layout's, width follows the texture's own crop: task pictures are not all 83?47.
+        local rect = icon:GetTextureRect()
+        if rect and rect.y2 - rect.y1 > 0 then
+          local height = icon:GetHeight()
+          icon:SetWndSize(xy(height * ((rect.x2 - rect.x1) / (rect.y2 - rect.y1)) * ASPECT, height))
+        end
+      end
+      local name = xml:Init3tButton("panel:row_name", row)
+      name:TextControl():SetText(entry.title)
+      name:AdjustHeightToText()
+      self.rows[index + 1] = name
+      self.row_colors[index + 1] = entry.storyline and CLR_STORYLINE or CLR_TITLE
+      local row_id = "tle_row_" .. tostring(index)
+      self:on_click(
+        name,
+        row_id,
+        function() return self:on_row_click(index) end
+      )
+      self:bind_once( --[TLE-FIX:main-db-click]
+        row_id .. "#db",
+        row_id,
+        ui_events.WINDOW_LBUTTON_DB_CLICK,
+        function() return self:on_row_focus(index) end
+      )
+      local bottom = name:GetWndPos().y + name:GetHeight()
+      local meta = meta_line(entry, self.mode)
+      if meta then
+        local meta_wnd = xml:InitTextWnd("panel:row_meta", row)
+        meta_wnd:SetWndPos(xy(
+          meta_wnd:GetWndPos().x,
+          bottom + META_GAP
+        ))
+        meta_wnd:SetText(meta)
+        bottom = meta_wnd:GetWndPos().y + meta_wnd:GetHeight()
+      end
+      if entry.fetch then
+        bottom = self:add_cell(row, entry.fetch.section, entry.fetch.count, bottom + CELL_GAP)
+      end
+      if entry.target then
+        local focus = xml:Init3tButton("panel:row_focus", row)
+        self:on_click(
+          focus,
+          "tle_focus_" .. tostring(index),
+          function() return self:on_row_focus(index) end
+        )
+        if db.actor and db.actor:is_active_task(entry.task) then --[TLE-FIX:main-active-border]
+          local border = xml:InitStatic("panel:row_focus_border", row)
+          if entry.storyline then
+            border:SetTextureColor(CLR_STORYLINE)
+          end
+        end
+      end
+      row:SetWndSize(xy(
+        row:GetWidth(),
+        bottom + ROW_PADDING
+      ))
+      self:add_window(row)
+    end,
+    add_cell = function(self, row, section, count, top)
+      local item = utils_ui.UICellItem(
+        {
+          path = "container",
+          xml = utils_ui.get_utils_xml(),
+          grid_size = CELL_SIZE
+        },
+        {path = "container:st", base = row},
+        0,
+        false
+      )
+      item.showcase = 1
+      if not item:Set(section) then
+        item.cell:Show(false)
+        return top
+      end
+      item.cell:SetWndPos(xy(CELL_X, top))
+      local ____temp_0
+      if count > 1 then
+        ____temp_0 = utils_ui.get_utils_xml():InitStatic("container:cell:cnt", item.cell)
+      else
+        ____temp_0 = nil
+      end
+      --- The stack badge the inventory draws on a stacked item, built exactly as `UICellItem:Add_Counter` builds it — the same xml node off the same path, so its corner, frame and colour are the game's rather than this addon's. `Add_Counter` itself bails out on a showcase cell, having no stack to count, so the node is asked for here and given the amount the task wants.
+      local cnt = ____temp_0
+      local cnt_text = cnt and cnt:TextControl()
+      if cnt and cnt_text then
+        item.cnt = cnt
+        cnt_text:SetText(string.format("x%d", count))
+        cnt:Show(true)
+      end
+      local ____self_cells_3 = self.cells
+      ____self_cells_3[#____self_cells_3 + 1] = {item = item, section = section}
+      return top + item.cell:GetHeight()
+    end,
+    rebuild = function(self)
+      self.built = self:signature()
+      --- Kept across the rebuild: the list is thrown away and built again for something as small as picking a task, and a reader who had scrolled down to reach that task should not be sent back to the top by having reached it.
+      local scroll = self.list:GetCurrentScrollPos()
+      self.list:Clear()
+      self.rows = {}
+      self.row_colors = {}
+      self.cells = {}
+      self:hide_hint() --[TLE-FIX:main-rebuild-hide]
+      self:add_spacer()
+      if self.mode == "location" then
+        for ____, level_key in ipairs(group_levels(self.entries)) do
+          guarded("add_group", self.add_group, self, level_key) --[TLE-FIX:main-add-group]
+          do
+            local k = 0
+            while k < #self.entries do
+              if self.entries[k + 1].level == level_key then
+                guarded("add_row", self.add_row, self, self.entries[k + 1], k) --[TLE-FIX:main-add-row-loc]
+              end
+              k = k + 1
+            end
+          end
+        end
+      else
+        do
+          local i = 0
+          while i < #self.entries do
+            guarded("add_row", self.add_row, self, self.entries[i + 1], i) --[TLE-FIX:main-add-row-latest]
+            i = i + 1
+          end
+        end
+      end
+      self:add_spacer()
+      self.list:SetScrollPos(1)
+      self.list:SetScrollPos(math.min(
+        math.floor(scroll),
+        self.list:GetMaxScrollPos()
+      ))
+      if self.scroll_to_top then --[TLE-FIX:main-scroll-top]
+        self.scroll_to_top = false
+        self.list:SetScrollPos(self.list:GetMinScrollPos())
+      end
+    end,
+    refresh = function(self)
+      self.refreshed_at = time_global() --[TLE-FIX:main-refresh]
+      local entries = guarded("collect", task_list_extended_tasks.collect)
+      if entries then
+        self.entries = entries
+      end
+      guarded("map captions", task_list_extended_map.refresh, self.entries)
+      if self.body:IsShown() and (self.rebuild_requested or self:signature() ~= self.built) then
+        self.rebuild_requested = false
+        local ok, err = pcall(self.rebuild, self)
+        if not ok then
+          --- Retry on the next refresh; the signature no longer matches, so the list is built again.
+          report_once("rebuild", err)
+          self.built = ""
+        end
+      end
+    end,
+    signature = function(self)
+      local parts = {self.mode}
+      do
+        local i = 0
+        while i < #self.entries do
+          local entry = self.entries[i + 1]
+          parts[#parts + 1] = string.format(
+            "%s|%s|%s|%s|%s|%s",
+            entry.id,
+            entry.title,
+            entry.level,
+            entry.giver or "",
+            entry.fetch and (entry.fetch.section .. "x") .. tostring(entry.fetch.count) or "",
+            db.actor and db.actor:is_active_task(entry.task) and "*" or ""
+          )
+          i = i + 1
+        end
+      end
+      return table.concat(parts, "\n")
+    end,
+    set_mode = function(self, mode)
+      mode = normalize_mode(mode) --[TLE-FIX:main-set-mode]
+      if self.mode ~= mode then
+        self.mode = mode
+        self:paint()
+        self.scroll_to_top = true
+        self:request_rebuild()
+      end
+    end,
+    on_toggle = function(self)
+      local showing = not self.body:IsShown()
+      self.body:Show(showing)
+      if showing then
+        self:refresh()
+      else
+        self:hide_hint() --[TLE-FIX:main-toggle]
+      end
+    end,
+    on_row_click = function(self, index)
+      local entry = self.entries[index + 1]
+      if entry and db.actor then
+        db.actor:set_active_task(entry.task)
+        self:request_rebuild() --[TLE-FIX:main-row-click]
+      end
+    end,
+    on_row_focus = function(self, index)
+      local entry = self.entries[index + 1]
+      if not entry or not entry.target or entry.level == task_list_extended_tasks.UNKNOWN_LEVEL then
+        return
+      end
+      local server_object = alife_object(entry.target)
+      if server_object then
+        level.map_pan_to(entry.level, server_object.position.x, server_object.position.z, true)
+      end
+    end,
+    --- [TLE-FIX:main-update] Update never throws: a failure is logged once and every floating window is dismissed.
+    Update = function(self)
+      _G.CUIScriptWnd.Update(self)
+      local ok, err = pcall(self.update_panel, self)
+      if not ok then
+        report_once("Update", err)
+        pcall(self.hide_hint, self)
+      end
+    end,
+    update_panel = function(self)
+      local pda = ActorMenu.get_pda_menu()
+      local on_tasks = pda ~= nil and pda:IsShown() and pda:GetActiveSection() == TASKS_SECTION
+      self.toggle:Show(on_tasks)
+      if not on_tasks then
+        self.body:Show(false)
+        self:hide_hint()
+        return
+      end
+      if self.rebuild_requested and self.body:IsShown() then
+        self.rebuild_requested = false
+        guarded("rebuild", self.rebuild, self)
+      end
+      if time_global() - self.refreshed_at > REFRESH_INTERVAL then
+        self:refresh()
+      end
+      if self.body:IsShown() then
+        self:paint()
+        self:update_hint()
+      else
+        self:hide_hint()
+      end
+    end,
+    --- Hides the row description and the inventory-style item info, whichever is up.
+    hide_hint = function(self)
+      self.hovered = ""
+      if self.hint:IsShown() then
+        self.hint:Show(false)
+      end
+      if self.item_info_open then
+        self.item_info_open = false
+        pcall(self.item_info.Update, self.item_info, nil, nil)
+      end
+    end,
+    on_close = function(self)
+      self.body:Show(false)
+      self:hide_hint()
+    end,
+    --- Rebuilds happen from Update, never from inside a button callback (the button would be destroyed under its own click).
+    request_rebuild = function(self)
+      self.rebuild_requested = true
+    end,
+    hovered_section = function(self)
+      do
+        local i = 0
+        while i < #self.cells do
+          if self.cells[i + 1].item.cell:IsCursorOverWindow() then
+            return self.cells[i + 1].section
+          end
+          i = i + 1
+        end
+      end
+      return nil
+    end,
+    hovered_hint = function(self)
+      do
+        local i = 0
+        while i < #self.rows do
+          local entry = self.entries[i + 1]
+          if entry and entry.descr and self.rows[i + 1] and self.rows[i + 1]:IsCursorOverWindow() then
+            return {key = "row:" .. entry.id, text = entry.descr}
+          end
+          i = i + 1
+        end
+      end
+      return nil
+    end,
+    update_hint = function(self)
+      --- An item cell is answered by the inventory's own info window, which is what an item hovered anywhere in the game puts on screen; called every frame either way, since passing it nothing is how it is dismissed.
+      local section = self:hovered_section()
+      self.item_info:Update(nil, section or nil)
+      self.item_info_open = section ~= nil --[TLE-FIX:main-hint-flag]
+      if section then
+        --- Placed here rather than left where `UIInfoItem:Update` put it: that call works in screen coordinates and keeps the window on screen by flipping it above the cursor, which is right for the inventory, whose owner sits at the origin, but this panel's does not — so the same placement is redone in the space the window is actually a child of, with its top edge held inside the screen so a tall description is never cut off.
+        local origin = Frect()
+        self:GetAbsoluteRect(origin)
+        local cursor = GetCursorPosition()
+        local x = cursor.x - origin.x1
+        local y = cursor.y - origin.y1
+        local width = self.item_info.frame:GetWidth()
+        local height = self.item_info.frame:GetHeight()
+        local left = x + width > SCREEN_WIDTH - origin.x1 and x - width or x
+        --- Never above the panel it belongs to: a description tall enough to be flipped over the cursor would otherwise run off the top of the PDA and lose its first lines, the name among them.
+        local top = math.max(
+          y + height > SCREEN_HEIGHT - origin.y1 and y - height or y,
+          self.body:GetWndPos().y
+        )
+        self.item_info.dialog:SetWndPos(xy(left, top))
+        self.hovered = ""
+        self.hint:Show(false)
+        return
+      end
+      local over = self:hovered_hint()
+      if not over then
+        self.hovered = ""
+        self.hint:Show(false)
+        return
+      end
+      if over.key ~= self.hovered then
+        self.hovered = over.key
+        self.hovered_at = time_global()
+        self.hint:Show(false)
+        return
+      end
+      if time_global() - self.hovered_at < HINT_DELAY then
+        return
+      end
+      if self.hint_text:GetText() ~= over.text then
+        self.hint_text:SetText(over.text)
+        self.hint_text:AdjustHeightToText()
+        --- The frame is resized too, being its own window: left alone it keeps the layout's height and long descriptions spill past it.
+        local width = self.hint:GetWidth()
+        local height = self.hint_text:GetHeight() + self.hint_text:GetWndPos().y * 2
+        self.hint:SetWndSize(xy(width, height))
+        self.hint_frame:SetWndSize(xy(width, height))
+      end
+      --- The cursor is in absolute coordinates and the panel is not at the origin, so it comes back into the panel's space.
+      local origin = Frect()
+      self:GetAbsoluteRect(origin)
+      local cursor = GetCursorPosition()
+      self.hint:SetWndPos(xy(cursor.x - origin.x1 + HINT_OFFSET, cursor.y - origin.y1 + HINT_OFFSET))
+      self.hint:Show(true)
+    end
+  },
+  CUIScriptWnd
+)
+--- One panel per game session, attached to the PDA the first time the actor updates.
+instance = nil
+function attach_panel()
+  local pda = ActorMenu.get_pda_menu()
+  if not pda then --[TLE-FIX:main-attach]
+    return
+  end
+  if instance then
+    if pda:FindChild(PANEL_NAME) then
+      return
+    end
+    --- The panel belonged to a PDA that no longer exists (a save was loaded): build a new one.
+    instance = nil
+  end
+  local ok, created = pcall(panel)
+  if not ok then
+    report_once("panel()", created)
+    return
+  end
+  instance = created
+  pda:AttachChildKeepOwner(instance)
+  instance:SetAutoDelete(false)
+  instance:Show(true)
+  instance:Enable(true)
+end
+function on_before_level_changing()
+  task_list_extended_map.clear()
+  --- Detaching while the old PDA is alive keeps `~CUIWindow` off a freed parent pointer; dropping the reference makes the next `actor_on_first_update` build a fresh panel.
+  local pda = ActorMenu.get_pda_menu()
+  if pda and instance and pda:FindChild(PANEL_NAME) then --[TLE-FIX:main-detach]
+    pda:DetachChild(instance)
+  end
+  instance = nil
+  task_list_extended_map.detach()
+end
+--- Wrapped so every task handed to the actor is noted: tasks cannot be enumerated, so this is the only way one created outside the task manager reaches the list.
+--- [TLE-FIX:main-task-callback] The original callback is captured in on_game_start, once, and only if it exists.
+vanilla_task_callback = nil
+task_callback_wrapped = false
+function on_task_callback(binder, task_object, state)
+  if task_object and state ~= _G.task.fail and state ~= _G.task.completed then
+    local id = guarded("note_task", task_object.get_id, task_object)
+    if id then
+      task_list_extended_tasks.note_task(id)
+    end
+  end
+  if vanilla_task_callback then
+    return vanilla_task_callback(binder, task_object, state)
+  end
+end
+function on_game_start()
+  if not task_callback_wrapped and bind_stalker_ext then
+    task_callback_wrapped = true
+    vanilla_task_callback = bind_stalker_ext.actor_on_task_callback
+    bind_stalker_ext.actor_on_task_callback = on_task_callback
+  end
+  load_settings()
+  RegisterScriptCallback("on_option_change", load_settings)
+  RegisterScriptCallback("actor_on_first_update", attach_panel)
+  RegisterScriptCallback("on_before_level_changing", on_before_level_changing)
+  RegisterScriptCallback("save_state", task_list_extended_tasks.save_state)
+  RegisterScriptCallback("load_state", task_list_extended_tasks.load_state)
+end

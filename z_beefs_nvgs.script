@@ -1,0 +1,983 @@
+-- Beef NVG MCM values
+local nvg_gain_max = 2.0				-- max value for nvg gain (brightness)
+local nvg_gain_min = 0.5				-- min value for nvg gain (brightness)
+local nvg_gain_offset = 1.0				-- offset for nvg gain to accomodate for brighter/darker worlds
+local nvg_washout_thresh = 0.1			-- used to calculate washout effect on light sources
+local nvg_view_through_scope = false	-- can you keep your NVGs on when looking through scope?
+local nvg_num_tubes_gen1 = 1.0
+local nvg_mode_gen1 = 0.0				-- overlay mode gen 1
+local nvg_num_tubes_gen2 = 2.0 			-- number of tubes for NVG gen 2
+local nvg_mode_gen2 = 0.0				-- overlay mode gen 2
+local nvg_num_tubes_gen3 = 4.0 			-- number of tubes for NVG gen 3
+local nvg_mode_gen3 = 0.0				-- overlay mode gen 3
+local nvg_stays_pda = true				-- disable nvg on PDA?
+local shader_scope_compat = false 		-- compatibility with 2d shader scopes
+local nvg_radius = 0.5					-- Radius of circles
+
+-- Variables
+local nvg_generation = 0		-- 1, 2, or 3
+local nvg_num_tubes = 0			-- 1, 2, or 4 tubes
+local nvg_gain_current = 1		-- current gain setting
+local gain_directionality = true -- directionality of brightness adjust
+local vignette_amount = 0.05		-- standard vignette value
+local vignette_current = 1.0		-- current vignette value, for turn-on/ turn-off effect
+local vignette_speed = 1.4 -- how fast vignette changes
+local glitch_power = 0			-- how much 'glitch' to add to NVGs
+local nvg_mode = 0			-- overlay preset (0 = blur, 1 = black)
+local saved_nvg_mode = nil      -- to store mode before aiming in scope
+local crt_latch = false       -- latches crt effect on turn-on
+local flip_latch = false		-- latches flip down effect on turn-on
+local nv_eff = {}				-- to store the effect
+local flip_speed = 1.4			-- how fast to flip down
+local flip_down = 1			-- flip down value (1 all the way up, 100 all the way down)
+
+-- Variables for turn-on animation
+local torch_anm_state = 0
+local torch_anm_start = 0
+local torch_anm_time = 0
+local mc_anm_time_1 = 0
+local torch_anm_sec = "anim_headlamp"
+local mc_anm_sec = "anim_mask_clean"
+local snd_headlamp = sound_object('interface\\inv_torch')
+local hide_hand_speed = 1.5
+
+-- Variables for on-weapon zoom
+local zoomed_in = false
+local tube_count_temp = 0
+local radius_temp
+local scope_blur_temp = 0
+local shader_scope_flag = false
+local zoom = true
+
+-- Variables for PDA auto-turn-off
+local disable_nvg = false
+local using_scope = false
+
+local normal_fov
+local base_fov
+
+local nvg_weather_preset = "w_reality1_nvg"
+local original_weather = nil
+local nvg_weather_active = false
+local last_weather_switch = 0
+
+function activate_nvg_weather()
+	if nvg_weather_active then return end
+	nvg_weather_active = true
+	last_weather_switch = time_global()
+
+	local wm = level_weathers and level_weathers.get_weather_manager and level_weathers.get_weather_manager()
+	local current = (wm and wm.weather_file and wm.weather_file ~= nvg_weather_preset) and wm.weather_file or level.get_weather()
+	
+	if current and current ~= nvg_weather_preset then
+		original_weather = current
+	else
+		original_weather = "w_reality1"
+	end
+
+	if wm then
+		wm.weather_file = nvg_weather_preset
+	end
+
+	level.set_weather(nvg_weather_preset, true)
+
+	if wm and wm.set_brightness_boosts then
+		wm:set_brightness_boosts()
+	end
+end
+
+function deactivate_nvg_weather()
+	if not nvg_weather_active and (not level or level.get_weather() ~= nvg_weather_preset) then return end
+	nvg_weather_active = false
+	last_weather_switch = time_global()
+
+	local target = original_weather or "w_reality1"
+	if target == nvg_weather_preset then
+		target = "w_reality1"
+	end
+
+	local wm = level_weathers and level_weathers.get_weather_manager and level_weathers.get_weather_manager()
+	if wm then
+		wm.weather_file = target
+		if wm.preset == nvg_weather_preset then
+			wm.preset = target
+		end
+	end
+
+	if level and level.set_weather then
+		level.set_weather(target, true)
+	end
+
+	if wm and wm.set_brightness_boosts then
+		wm:set_brightness_boosts()
+	end
+
+	original_weather = nil
+end
+
+-----------------------------------------------------------------------------
+-- MCM Option Change
+-----------------------------------------------------------------------------
+function on_option_change()
+	if z_beefs_nvgs_mcm then
+		nvg_gain_max = z_beefs_nvgs_mcm.get_config("nvg_gain_max_mcm")
+		nvg_gain_min = z_beefs_nvgs_mcm.get_config("nvg_gain_min_mcm")
+		nvg_gain_offset = z_beefs_nvgs_mcm.get_config("nvg_gain_offset_mcm")
+		nvg_washout_thresh = z_beefs_nvgs_mcm.get_config("nvg_washout_thresh_mcm")
+		nvg_view_through_scope = z_beefs_nvgs_mcm.get_config("nvg_view_through_scope_mcm")
+		nvg_num_tubes_gen1 = z_beefs_nvgs_mcm.get_config("nvg_gen1_tubes_mcm")
+		nvg_num_tubes_gen2 = z_beefs_nvgs_mcm.get_config("nvg_gen2_tubes_mcm")
+		nvg_num_tubes_gen3 = z_beefs_nvgs_mcm.get_config("nvg_gen3_tubes_mcm")
+		nvg_mode_gen1 = z_beefs_nvgs_mcm.get_config("nvg_gen1_mode_mcm")
+		nvg_mode_gen2 = z_beefs_nvgs_mcm.get_config("nvg_gen2_mode_mcm")
+		nvg_mode_gen3 = z_beefs_nvgs_mcm.get_config("nvg_gen3_mode_mcm")
+		nvg_stays_pda = z_beefs_nvgs_mcm.get_config("nvg_stays_pda_mcm")
+		shader_scope_compat = z_beefs_nvgs_mcm.get_config("shader_scope_compat")
+	end
+	base_fov = get_console():get_float("fov")
+end
+
+-----------------------------------------------------------------------------
+-- NVG DATA PACKING AND UPDATE FUNCTION
+-----------------------------------------------------------------------------
+function pack_nvg_data()
+	local x_1 = tostring(nvg_generation)
+	local x_2 = tostring(nvg_num_tubes * 10)
+	local y_1 = tostring(math.floor(nvg_gain_current * 10))
+	local y_2 = tostring(math.floor(nvg_washout_thresh * 10))
+	local z_1 = tostring(math.floor(vignette_current * 100))
+	local z_2 = tostring(math.floor(glitch_power * 10))
+	local w_1 = tostring((math.floor(nvg_gain_offset * 10)))
+	local w_2 = tostring(nvg_mode)
+
+	return "(" .. x_1 .. "." .. x_2 .. "," .. y_1 .. "." .. y_2 .. "," .. z_1 .. "." .. z_2 .. "," .. w_1 .. "." .. w_2 .. ")"
+end
+
+function pack_nvg_data_2()
+	local x_1 = tostring(math.floor(flip_down))
+	local x_2 = tostring(0)								
+	local y_1 = tostring(0)
+	local y_2 = tostring(math.floor(nvg_radius * 10))
+	local z_1 = tostring(0)
+	local z_2 = tostring(0)
+	local w_1 = tostring(0)
+	local w_2 = tostring(0)
+
+	return "(" .. x_1 .. "." .. x_2 .. "," .. y_1 .. "." .. y_2 .. "," .. z_1 .. "." .. z_2 .. "," .. w_1 .. "." .. w_2 .. ")"
+end
+
+function update_nvgs()
+	if disable_nvg then return end
+
+	get_console():execute("r__nightvision " .. nvg_generation)
+	get_console():execute("shader_param_8 " .. pack_nvg_data())
+	get_console():execute("shader_param_7 " .. pack_nvg_data_2())
+end
+
+local function force_reset_nvg_console()
+	get_console():execute("r__nightvision 0")
+	get_console():execute("shader_param_7 (0.0, 0.0, 0.0, 0.0)")
+	get_console():execute("shader_param_8 (0.0, 0.0, 0.0, 0.0)")
+end
+
+-----------------------------------------------------------------------------
+-- NVG TURN ON AND TURN OFF FUNCTIONS
+-----------------------------------------------------------------------------
+function allow_animation()
+	return (torch_anm_state == 0 and game.hud_motion_allowed() and (not game.only_movekeys_allowed()) and actor_menu.get_last_mode() == 0 and (not IsMoveState("mcClimb")))
+end
+
+local lowered_anm_kinds = {
+	["w_sniper"] 	= true,
+	["w_rifle"] 	= true,
+	["w_smg"]	    = true,
+	["w_shotgun"] 	= true,
+}
+
+local lowered_anm_classes = {
+	["WP_VAL"] 		= true,
+	["WP_AK74"] 	= true,
+	["WP_LR300"] 	= true,
+	["WP_BM16"] 	= true,
+	["WP_SVD"] 		= true,
+	["WP_SVU"]		= true,
+	["WP_GROZA"] 	= true,
+	["WP_ASHTG"] 	= true,
+	["WP_SHOTG"] 	= true,
+	["WP_RG6"] 		= true,
+	["WP_RPG7"] 	= true,
+	["D_PDA"]		= true,
+}
+
+function item_device.set_nightvision(section, state)
+	if (not section) then
+		return
+	end
+
+	nv_eff[section] = nv_eff[section] or ini_sys:r_string_ex(section, "nv_effect")
+
+	if nv_eff[section] ~= nil then
+
+		if (nv_eff[section] == "nightvision_1") then 
+			nvg_generation = 1 
+			nvg_num_tubes = nvg_num_tubes_gen1
+			nvg_mode = nvg_mode_gen1
+		end
+		
+		if (nv_eff[section] == "nightvision_2") then 
+			nvg_generation = 2 
+			nvg_num_tubes = nvg_num_tubes_gen2
+			nvg_mode = nvg_mode_gen2
+		end
+		
+		if (nv_eff[section] == "nightvision_3") then 
+			nvg_generation = 3 
+			nvg_num_tubes = nvg_num_tubes_gen3
+			nvg_mode = nvg_mode_gen3
+		end
+
+		if state and (not item_device.nv_state) then
+
+			if (not allow_animation()) or (not item_device.can_toggle_torch()) then
+				return
+			end
+			
+			local weapon_zoomed = axr_main.weapon_is_zoomed and (not (IsPistol(db.actor:active_item(), nil)) or db.actor:active_detector())
+			local det_active = db.actor:active_detector() or nil
+			local det_hide_time = 0
+			local new_speed = 0
+			local anm_name = "script\\headlamp.anm"
+			local anm_additional_length = 0.45
+			
+			if (db.actor:active_item()) then
+				local itm = db.actor:active_item()
+				local hud = ini_sys:r_string_ex(itm:section(), "hud") or "hud_base"
+				local name = ini_sys:r_string_ex(hud, "gasmask_anm")
+				if (name) then
+					anm_name = name
+				else
+					local kind = ini_sys:r_string_ex(itm:section(), "kind") or nil
+					local class = ini_sys:r_string_ex(itm:section(), "class") or nil
+					if ((kind and lowered_anm_kinds[kind]) or (class and lowered_anm_classes[class])) then
+						anm_name = "script\\lower.anm"
+						anm_additional_length = 0.8
+					end
+				end
+				
+				if (not det_active and weapon_zoomed) then
+					if (get_console():get_bool("wpn_aim_toggle")) then
+						level.press_action(bind_to_dik(key_bindings.kWPN_ZOOM))
+					else
+						level.release_action(bind_to_dik(key_bindings.kWPN_ZOOM))
+					end
+				end
+			end
+			
+			if (det_active) then
+				if (weapon_zoomed) then
+					det_active:switch_state(2)
+					det_hide_time = (det_active:play_hud_motion("anm_zoom_hide_fast", true, 3, 1, 0) / 1000)
+					
+					if (get_console():get_bool("wpn_aim_toggle")) then
+						level.press_action(bind_to_dik(key_bindings.kWPN_ZOOM))
+					else
+						level.release_action(bind_to_dik(key_bindings.kWPN_ZOOM))
+					end
+				else
+					det_hide_time = (det_active:play_hud_motion("anm_hide_fast", true, 3, 2, 0) / 1000) + 0.1
+				end
+				
+				if (det_hide_time == 0) then 
+					det_hide_time = (det_active:play_hud_motion("anm_hide", true, 3, 3.5, 0) / 1000) + 0.1
+				end
+				
+				game.play_hud_anm(anm_name, 0, 0.25, 1, false)
+			end
+			
+			local function torch_toggle_anim_fast()
+				local time_g = time_global()
+				
+				if (torch_anm_state == 1) then
+					game.play_hud_motion(1, torch_anm_sec, "anm_switch", true, 0.75)
+					level.add_cam_effector("camera_effects\\headlamp\\headlamp.anm", 7539, false, "", 0, false)
+					torch_anm_start = time_g
+					torch_anm_state = 2
+					
+				elseif (torch_anm_state == 2) and (time_g > torch_anm_start + torch_anm_time - 350) then
+					torch_anm_state = 3
+					
+				elseif (torch_anm_state == 3) and (time_g > torch_anm_start + torch_anm_time + 1) then
+					disable_nvg = false
+					update_nvgs()
+					activate_nvg_weather()
+					utils_obj.play_sound("interface\\inv_nv_start")
+					item_device.nv_state = true
+					torch_anm_state = 0
+					torch_anm_start = 0
+					game.only_allow_movekeys(false)
+					game.set_actor_allow_ladder(true)
+					RemoveTimeEvent(0, "play_torch_toggle")
+				end
+								
+				return false
+			end
+			
+			local function torch_toggle_anim()
+				local time_g = time_global()
+				
+				if (torch_anm_state == 1) then
+					if (det_active) then
+						det_active:switch_state(3)
+						db.actor:force_hide_detector()
+					else
+						game.play_hud_anm(anm_name, 0, 1, 1, false)
+					end
+						
+					game.play_hud_motion(1, mc_anm_sec, "anm_hide_hand", true, hide_hand_speed)
+					new_speed = game.set_hud_anm_time(anm_name, ((torch_anm_time + mc_anm_time_1) / 1000) + anm_additional_length)
+					torch_anm_start = time_g
+					torch_anm_state = 2
+					
+				elseif (torch_anm_state == 2) and (time_g > torch_anm_start + mc_anm_time_1 - 10) then
+					game.play_hud_motion(1, torch_anm_sec, "anm_switch", true, 1)
+					level.add_cam_effector("camera_effects\\headlamp\\headlamp.anm", 7539, false, "", 0, false)
+					torch_anm_state = 3
+					
+				elseif (torch_anm_state == 3) and (time_g > torch_anm_start + mc_anm_time_1 + torch_anm_time - 550) then
+					torch_anm_state = 4
+					
+				elseif (torch_anm_state == 4) and (time_g > torch_anm_start + mc_anm_time_1 + torch_anm_time + 15) then
+					disable_nvg = false
+					update_nvgs()
+					activate_nvg_weather()
+					utils_obj.play_sound("interface\\inv_nv_start")
+					item_device.nv_state = true
+					if (new_speed) then game.play_hud_anm(anm_name, 2, new_speed, 1, false, true) end
+					if (det_active) then db.actor:show_detector(true) end
+					torch_anm_state = 5
+					
+				elseif (torch_anm_state == 5) and (time_g > torch_anm_start + mc_anm_time_1 + torch_anm_time + (anm_additional_length * 1000 + 100)) then
+					torch_anm_state = 0
+					torch_anm_start = 0
+					game.only_allow_movekeys(false)
+					game.set_actor_allow_ladder(true)
+					RemoveTimeEvent(0, "play_torch_toggle")
+				end
+				
+				return false
+			end
+			
+			torch_anm_state = 1
+			game.only_allow_movekeys(true)
+			game.set_actor_allow_ladder(false)
+			
+			if (not db.actor:active_item() and not det_active) then
+				CreateTimeEvent(0, "play_torch_toggle", det_hide_time, torch_toggle_anim_fast)
+			else
+				CreateTimeEvent(0, "play_torch_toggle", det_hide_time, torch_toggle_anim)
+			end
+
+		elseif (not state) and item_device.nv_state then
+			deactivate_nvg_weather()
+			
+			vignette_current = 1.0
+			update_nvgs()
+			
+			CreateTimeEvent("nvg_shutdown_delay", "nvg_shutdown_delay", 0.06, function()
+				force_reset_nvg_console()
+				return true
+			end)
+			
+			if saved_nvg_mode ~= nil then
+				nvg_mode = saved_nvg_mode
+				saved_nvg_mode = nil
+			end
+
+			crt_latch = false
+			flip_latch = false
+			flip_down = 1
+			nvg_radius = 0.5
+			disable_nvg = false
+			utils_obj.play_sound("interface\\inv_nv_off")
+			item_device.nv_state = false
+		end
+	end
+end
+
+
+-----------------------------------------------------------------------------
+-- NVG BRIGHTNESS ADJUSTMENT FUNCTION & NIGHT SCOPE SYSTEM
+-----------------------------------------------------------------------------
+local nv_scope_active = false
+local saved_real_nv_state = nil
+local saved_real_gen = nil
+local saved_real_tubes = nil
+local saved_real_mode = nil
+local saved_real_radius = nil
+
+local function clear_scope_ppe()
+	local ppe_ids = { 3301, 3302, 3303, 3304, 2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010, 2500, 3000, 3001, 3002, 3003, 10001, 10002 }
+	for i = 1, #ppe_ids do
+		level.remove_pp_effector(ppe_ids[i])
+	end
+end
+
+local function is_nv_scope(wpn)
+	if not (wpn and IsWeapon(wpn)) then 
+		return false 
+	end
+
+	if wpn.weapon_scope_status and wpn:weapon_scope_status() == 2 then
+		local scope = utils_item.get_attached_scope(wpn)
+		if scope then
+			local s_name = string.lower(scope)
+			if string.find(s_name, "1pn93") or string.find(s_name, "pn23") or string.find(s_name, "pnv") then
+				return true
+			end
+			local nv_sec = ini_sys:r_string_ex(scope, "scope_nightvision")
+			if nv_sec and nv_sec ~= "" then
+				return true
+			end
+		end
+	end
+
+	local sec = string.lower(wpn:section())
+	if string.find(sec, "1pn93") or string.find(sec, "pn23") or string.find(sec, "pnv") then
+		return true
+	end
+
+	local nv_sec = ini_sys:r_string_ex(wpn:section(), "scope_nightvision")
+	if nv_sec and nv_sec ~= "" then
+		return true
+	end
+
+	return false
+end
+
+function brightness_adjust()
+	if (item_device.nv_state or nv_scope_active) and (not disable_nvg) then
+		local step_size = (nvg_gain_max - nvg_gain_min) / 3
+		if gain_directionality and nvg_gain_current <= nvg_gain_max then
+			nvg_gain_current = nvg_gain_current + step_size
+			if nvg_gain_current >= nvg_gain_max then
+				nvg_gain_current = nvg_gain_max
+				gain_directionality = not gain_directionality
+			end
+		elseif not gain_directionality and nvg_gain_current >= nvg_gain_min then
+			nvg_gain_current = nvg_gain_current - step_size
+			if nvg_gain_current <= nvg_gain_min then
+				nvg_gain_current = nvg_gain_min
+				gain_directionality = not gain_directionality
+			end
+		end
+		local snd_adjust = sound_object('interface\\inv_nvg')
+		snd_adjust:play(db.actor, 0, sound_object.s2d)
+		update_nvgs()
+	end
+end
+
+-----------------------------------------------------------------------------
+-- NVG STATE CHANGE EFFECT
+-----------------------------------------------------------------------------
+function state_change_effect()
+	if not flip_latch and (item_device.nv_state or nv_scope_active) then
+		if flip_down < 100 then
+			flip_down = flip_down * flip_speed
+		end
+		if flip_down >= 100 then
+			flip_down = 100
+			flip_latch = true
+		end	
+	end
+	
+	if flip_latch and not crt_latch and (item_device.nv_state or nv_scope_active) then
+		if vignette_current > vignette_amount then
+			vignette_current = vignette_current * (1 / vignette_speed)
+		end
+		if vignette_current <= vignette_amount then
+			vignette_current = vignette_amount
+			crt_latch = true
+		end
+	end
+end
+
+-----------------------------------------------------------------------------
+-- NVG GLITCH EFFECT
+-----------------------------------------------------------------------------
+function nvg_glitch(power)
+	if (item_device.nv_state or nv_scope_active) and (not disable_nvg) then
+		if glitch_power ~= power then
+			glitch_power = power
+			if not zoomed_in then
+				update_nvgs()
+			end
+		end
+	end
+end
+
+function actor_on_weapon_zoom_in()
+	get_console():execute("scope_blur_outer 0")
+
+	local wpn = db.actor:active_item()
+	if not wpn then return end
+
+	zoom = true
+	local alt_wpn = SYS_GetParam(0, wpn:section(), "use_alt_aim_hud")
+	local has_nv_scope = is_nv_scope(wpn)
+
+	if has_nv_scope then
+		nv_scope_active = true
+		saved_real_nv_state = item_device.nv_state
+
+		if saved_real_nv_state then
+			saved_real_gen = nvg_generation
+			saved_real_tubes = nvg_num_tubes
+			saved_real_mode = nvg_mode
+			saved_real_radius = nvg_radius
+		end
+
+		nvg_generation = 1
+		nvg_num_tubes = 1.0
+		nvg_mode = 1.0
+		vignette_current = vignette_amount
+		flip_down = 100
+		flip_latch = true
+		crt_latch = true
+		disable_nvg = false
+
+		if shader_scope_compat then
+			local scopeName = nil
+			if wpn:weapon_scope_status() == 2 then
+				local scope = utils_item.get_attached_scope(wpn)
+				scopeName = utils_item.get_param(scope, wpn:id(), "scope_texture", "string")
+			else
+				scopeName = utils_item.get_param(wpn:section(), wpn:id(), "scope_texture", "string")
+			end
+
+			if scopeName and scopeRadii and scopeRadii.scopeRadii and scopeRadii.scopeRadii[scopeName] then
+				scope_blur_temp = get_console():get_float("scope_blur_inner")
+				get_console():execute("scope_blur_inner 0")
+				get_console():execute("scope_blur_outer 0")
+				nvg_radius = math.min(scopeRadii.scopeRadii[scopeName], 0.9)
+				shader_scope_flag = true
+			else
+				nvg_radius = 0.5
+			end
+		else
+			nvg_radius = 0.5
+		end
+
+		update_nvgs()
+		activate_nvg_weather()
+
+		clear_scope_ppe()
+		CreateTimeEvent("clear_nv_scope_ppe_1", "clear_nv_scope_ppe_1", 0.05, function()
+			clear_scope_ppe()
+			return true
+		end)
+		CreateTimeEvent("clear_nv_scope_ppe_2", "clear_nv_scope_ppe_2", 0.15, function()
+			clear_scope_ppe()
+			return true
+		end)
+
+		utils_obj.play_sound("interface\\inv_nv_start")
+		return
+	end
+
+	if item_device.nv_state and wpn:weapon_is_scope() then
+		if saved_nvg_mode == nil then
+			saved_nvg_mode = nvg_mode
+		end
+		nvg_mode = 1
+	end
+
+	if ((not nvg_view_through_scope) or axr_main.binoc_is_zoomed) and item_device.nv_state then
+		zoomed_in = true
+		if wpn:weapon_is_scope() and not alt_wpn then
+			force_reset_nvg_console()
+			deactivate_nvg_weather()
+		elseif wpn:weapon_is_scope() and alt_wpn then
+			CreateTimeEvent("iron_sight_checker_nvg", "iron_sight_checker_nvg", 0.4, function()
+				local current_fov = device().fov
+				if current_fov <= base_fov - 15 then
+					force_reset_nvg_console()
+					deactivate_nvg_weather()
+					using_scope = true
+				else
+					using_scope = false
+					if saved_nvg_mode ~= nil then
+						nvg_mode = saved_nvg_mode
+						saved_nvg_mode = nil
+					end
+					update_nvgs()
+				end
+				return true 
+			end)
+		end
+	elseif (shader_scope_compat and item_device.nv_state) then
+		local scopeName = nil
+		if wpn:weapon_scope_status() == 2 then
+			if wpn:weapon_is_scope() then
+				local scope = utils_item.get_attached_scope(wpn)
+				scopeName = utils_item.get_param(scope, wpn:id(), "scope_texture", "string")
+			end
+		else
+			scopeName = utils_item.get_param(wpn:section(), wpn:id(), "scope_texture", "string")
+		end
+
+		if scopeName and scopeRadii and scopeRadii.scopeRadii and scopeRadii.scopeRadii[scopeName] then
+			scope_blur_temp = get_console():get_float("scope_blur_inner")
+			tube_count_temp = nvg_num_tubes
+			radius_temp = nvg_radius
+			nvg_num_tubes = 1
+			get_console():execute("scope_blur_inner 0")
+			get_console():execute("scope_blur_outer 0")
+			nvg_radius = math.min(scopeRadii.scopeRadii[scopeName], 0.9)
+			
+			update_nvgs()
+			shader_scope_flag = true
+		end
+	else
+		if item_device.nv_state then
+			update_nvgs()
+		end
+	end
+end
+
+function on_func_wpn_key(key)
+	if key == bind_to_dik(key_bindings.kWPN_FUNC) then
+		local wpn = db.actor:active_item()
+		if wpn ~= nil then
+			local alt_wpn = SYS_GetParam(0, wpn:section(), "use_alt_aim_hud")
+			if wpn:weapon_is_scope() and alt_wpn and zoomed_in == true and wpn:weapon_is_grenadelauncher() then
+				CreateTimeEvent("grenade_launcher_checker_nvg_1", "grenade_launcher_checker_nvg_1", 0.35, function()
+					local current_fov = device().fov
+					if current_fov <= base_fov - 15 then
+						using_scope = true
+					else
+						using_scope = false
+					end
+					return true 
+				end)
+				CreateTimeEvent("grenade_launcher_checker_nvg_2", "grenade_launcher_checker_nvg_2", 0.4, function()
+					if using_scope == false then
+						if saved_nvg_mode ~= nil then
+							nvg_mode = saved_nvg_mode
+							saved_nvg_mode = nil
+						end
+						update_nvgs()
+						activate_nvg_weather()
+					elseif using_scope == true then
+						force_reset_nvg_console()
+						deactivate_nvg_weather()
+					end
+					return true 
+				end)
+			elseif wpn:weapon_is_scope() and alt_wpn and zoomed_in == true and not wpn:weapon_is_grenadelauncher() then
+				if using_scope == true then
+					if saved_nvg_mode ~= nil then
+						nvg_mode = saved_nvg_mode
+						saved_nvg_mode = nil
+					end
+					update_nvgs()
+					activate_nvg_weather()
+					using_scope = false
+				elseif using_scope == false then
+					force_reset_nvg_console()
+					deactivate_nvg_weather()
+					using_scope = true
+				end
+			end
+		end
+	end
+end
+
+function actor_on_weapon_zoom_out()
+	zoom = false
+
+	if nv_scope_active then
+		nv_scope_active = false
+		clear_scope_ppe()
+
+		if shader_scope_flag then
+			get_console():execute("scope_blur_inner " .. (scope_blur_temp or 0))
+			RemoveTimeEvent("nvg_scope", "nvg_scope")
+			shader_scope_flag = false
+		end
+
+		if saved_real_nv_state then
+			nvg_generation = saved_real_gen or 1
+			nvg_num_tubes = saved_real_tubes or 1.0
+			nvg_mode = saved_real_mode or 0.0
+			nvg_radius = saved_real_radius or 0.5
+			saved_real_nv_state = nil
+			saved_real_gen = nil
+			saved_real_tubes = nil
+			saved_real_mode = nil
+			saved_real_radius = nil
+
+			update_nvgs()
+			activate_nvg_weather()
+		else
+			force_reset_nvg_console()
+			deactivate_nvg_weather()
+			nvg_radius = 0.5
+			disable_nvg = false
+			utils_obj.play_sound("interface\\inv_nv_off")
+		end
+		return
+	end
+	
+	if saved_nvg_mode ~= nil then
+		nvg_mode = saved_nvg_mode
+		saved_nvg_mode = nil
+	end
+
+	if (not nvg_view_through_scope and item_device.nv_state and zoomed_in) then
+		zoomed_in = false
+		update_nvgs()
+		activate_nvg_weather()
+	elseif (shader_scope_compat and item_device.nv_state and shader_scope_flag) then
+		nvg_num_tubes = tube_count_temp
+		nvg_radius = 0.5
+		get_console():execute("scope_blur_inner " .. scope_blur_temp)
+		RemoveTimeEvent("nvg_scope", "nvg_scope")
+		shader_scope_flag = false
+		update_nvgs()
+	else
+		if item_device.nv_state then
+			update_nvgs()
+		end
+	end
+end
+
+function pda_check(npc, info_id)
+	local actor = db.actor
+	if actor and (item_device.nv_state or nv_scope_active) then
+		if info_id == "ui_pda" and not nvg_stays_pda then
+			if not disable_nvg then
+				force_reset_nvg_console()
+				deactivate_nvg_weather()
+				disable_nvg = true
+			end
+		elseif info_id == "ui_pda_hide" and not nvg_stays_pda then
+			if disable_nvg then
+				disable_nvg = false
+				update_nvgs()
+				activate_nvg_weather()
+			end
+		end
+	end
+end
+
+local function is_pda_active()
+	if db.actor:has_info("ui_pda") then return true end
+
+	local pda_menu = ActorMenu and ActorMenu.get_pda_menu and ActorMenu.get_pda_menu()
+	if pda_menu and pda_menu:IsShown() then return true end
+
+	local itm = db.actor:active_item()
+	if itm then
+		local sec = itm:section():lower()
+		if sec:find("pda") then return true end
+	end
+
+	local pda_slot = db.actor:item_in_slot(8)
+	if pda_slot and itm and (itm:id() == pda_slot:id()) then return true end
+
+	if db.actor:active_slot() == 8 then return true end
+
+	return false
+end
+
+local tmr = 0
+local tmr_step = 100
+function actor_on_update()
+	if (item_device.nv_state or nv_scope_active) and zoom then
+        get_console():execute("scope_blur_outer 0")
+    end
+
+	if not item_device.nv_state and not nv_scope_active then
+		if nvg_weather_active or (level.get_weather() == nvg_weather_preset) then
+			deactivate_nvg_weather()
+		end
+	end
+
+	if (not crt_latch or not flip_latch) and (item_device.nv_state or nv_scope_active) then
+		state_change_effect()
+		update_nvgs()
+	end
+	
+	if (item_device.nv_state or nv_scope_active) and (not nvg_stays_pda) then
+		local pda_open = is_pda_active()
+		if pda_open and (not disable_nvg) then
+			force_reset_nvg_console()
+			deactivate_nvg_weather()
+			disable_nvg = true
+		elseif (not pda_open) and disable_nvg then
+			disable_nvg = false
+			update_nvgs()
+			activate_nvg_weather()
+		end
+	end
+
+	if nv_scope_active then
+		clear_scope_ppe()
+		local wpn = db.actor:active_item()
+		local is_zoomed = (axr_main and axr_main.weapon_is_zoomed)
+		if (not zoom) or (not is_zoomed) or (not wpn) or (not is_nv_scope(wpn)) then
+			actor_on_weapon_zoom_out()
+		end
+	end
+	
+	local tg = time_global()
+	if tg < tmr then return end
+	tmr = tg + tmr_step
+
+	if (not zoom) and (zoomed_in or shader_scope_flag) and (not nv_scope_active) then
+		if saved_nvg_mode ~= nil then
+			nvg_mode = saved_nvg_mode
+			saved_nvg_mode = nil
+		end
+		if (not nvg_view_through_scope and item_device.nv_state and zoomed_in) then
+			zoomed_in = false
+			update_nvgs()
+			activate_nvg_weather()
+		elseif (shader_scope_compat and item_device.nv_state and shader_scope_flag) then
+			nvg_num_tubes = tube_count_temp
+			nvg_radius = 0.5
+			get_console():execute("scope_blur_inner " .. scope_blur_temp)
+			RemoveTimeEvent("nvg_scope", "nvg_scope")
+			shader_scope_flag = false
+			update_nvgs()
+		end
+	end
+end
+
+-----------------------------------------------------------------------------
+-- Keybinding & LifeCycle Callbacks
+-----------------------------------------------------------------------------
+function on_key_press()
+	return
+end
+
+function on_key_release(key)
+	return
+end
+
+local function actor_on_first_update()
+	get_console():execute("scope_blur_outer 0") 
+
+	normal_fov = device().fov * 0.7
+	base_fov = get_console():get_float("fov")
+
+	if not item_device.nv_state and not nv_scope_active then
+		force_reset_nvg_console()
+		
+		if level.get_weather() == nvg_weather_preset then
+			local wm = level_weathers and level_weathers.get_weather_manager and level_weathers.get_weather_manager()
+			local target = (wm and wm.weather_file and wm.weather_file ~= nvg_weather_preset) and wm.weather_file or "w_reality1"
+			level.set_weather(target, true)
+			if wm then
+				wm.weather_file = target
+				if wm.set_brightness_boosts then
+					wm:set_brightness_boosts()
+				end
+			end
+		end
+	end
+end
+
+local function on_before_save()
+	if not item_device.nv_state and not nv_scope_active then
+		force_reset_nvg_console()
+	end
+end
+
+local function on_game_end()
+	force_reset_nvg_console()
+	deactivate_nvg_weather()
+end
+
+local function actor_on_before_death()
+	deactivate_nvg_weather()
+end
+
+local function on_level_changing()
+	deactivate_nvg_weather()
+end
+
+local function actor_on_sleep()
+	deactivate_nvg_weather()
+end
+
+local function hook_weather_and_news()
+	if db.actor and db.actor.give_game_news then
+		local orig_give_game_news = db.actor.give_game_news
+		db.actor.give_game_news = function(self, caption, msg, texture, delay, show_time)
+			if (last_weather_switch and time_global() < last_weather_switch + 2500) then
+				local text_to_check = tostring(caption) .. " " .. tostring(msg)
+				if string.find(text_to_check, "reality1_nvg") 
+				or string.find(text_to_check, "_nvg")
+				or string.find(text_to_check, "weather")
+				or string.find(text_to_check, "Погода")
+				or string.find(text_to_check, "погод") then
+					return false
+				end
+			end
+			return orig_give_game_news(self, caption, msg, texture, delay, show_time)
+		end
+	end
+
+	if dynamic_news_helper and dynamic_news_helper.send_tip then
+		local orig_dyn_send_tip = dynamic_news_helper.send_tip
+		dynamic_news_helper.send_tip = function(msg, sender_name, timeout, show_time, icon, sound, icon_type)
+			if (last_weather_switch and time_global() < last_weather_switch + 2500) then
+				local text_to_check = tostring(msg) .. " " .. tostring(sender_name)
+				if string.find(text_to_check, "reality1_nvg") 
+				or string.find(text_to_check, "_nvg")
+				or string.find(text_to_check, "weather")
+				or string.find(text_to_check, "Погода")
+				or string.find(text_to_check, "погод") then
+					return false
+				end
+			end
+			return orig_dyn_send_tip(msg, sender_name, timeout, show_time, icon, sound, icon_type)
+		end
+	end
+
+	if level_weathers and level_weathers.WeatherManager then
+		local orig_select_weather = level_weathers.WeatherManager.select_weather
+		level_weathers.WeatherManager.select_weather = function(self, now)
+			orig_select_weather(self, now)
+			if nvg_weather_active then
+				self.weather_file = nvg_weather_preset
+				level.set_weather(nvg_weather_preset, true)
+			end
+		end
+	end
+end
+
+function on_game_start()
+	RegisterScriptCallback("on_option_change", on_option_change)
+	RegisterScriptCallback("on_key_press", on_key_press)
+	RegisterScriptCallback("on_key_press", on_func_wpn_key)
+	RegisterScriptCallback("on_key_release", on_key_release)
+	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+	RegisterScriptCallback("actor_on_update", actor_on_update)
+	RegisterScriptCallback("actor_on_before_death", actor_on_before_death)
+	RegisterScriptCallback("on_level_changing", on_level_changing)
+	RegisterScriptCallback("actor_on_sleep", actor_on_sleep)
+	RegisterScriptCallback("save_state", on_before_save)
+	RegisterScriptCallback("actor_on_net_destroy", on_game_end)
+	RegisterScriptCallback("actor_on_weapon_zoom_in", actor_on_weapon_zoom_in)
+	RegisterScriptCallback("actor_on_weapon_zoom_out", actor_on_weapon_zoom_out)
+	RegisterScriptCallback("actor_on_info_callback", pda_check)
+	
+	if not item_device.nv_state and not nv_scope_active then
+		force_reset_nvg_console()
+	end
+	
+	hook_weather_and_news()
+	on_option_change()
+end
