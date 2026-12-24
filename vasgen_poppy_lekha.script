@@ -1,0 +1,537 @@
+-- ======================================================================
+-- VAsgen's Cozy Spots Red Flowers -- Лёха Сказочник, квест на памятные вещи (02.10.2026)
+-- ======================================================================
+-- Лёха сидит на кушетке в доме у Макового поля (там же укрытие от выброса) и просит найти вещи
+-- семьи из Иловницы: фото, рисунок, дневник Маши, записку солдата, семейное древо
+-- (их раскладывает vasgen_poppy_notes). За каждую -- 4000, за древо -- 10000; приносить можно
+-- по одной и в любом порядке, на каждую свой ответ (script_text).
+--  * Посадка: схема beh, точка pos -- узел перед кушеткой, animpoint -- точка юзера из SDK
+--    (поворот -169.95 -> направление setHP). АИ-узлов под самой кушеткой нет -- так и задумано.
+--  * Сквад нацелен сам на себя (scripted_target = свой id): симуляция считает, что он уже
+--    пришёл, и никуда его не ведёт. common = false -- офлайн-бои его не трогают.
+--  * Бессмертен для всех, кроме игрока: npc_on_before_hit гасит любой урон не от игрока.
+--  * Всё сдано -> когда игрок уйдёт с Кордона: 50/50 исчезает либо лежит мёртвым у сарая, где
+--    звучат голоса v_shoot (vasgen_poppy_voices), с КПК (квестовый -- тело не уберут) и вещами.
+-- Тексты -- configs\text\*\vasgen_lekha.xml; генератор -- _dev\poppy_lekha\build_lekha.py.
+-- ======================================================================
+
+local LOG = false
+local _printf = printf
+local function printf(fmt, ...)
+    if LOG or (type(fmt) == "string" and (string.sub(fmt, 1, 1) == "!" or string.find(fmt, "!!!", 1, true))) then
+        _printf(fmt, ...)
+    end
+end
+
+local LEVEL          = "l01_escape"
+local SQUAD          = "vasgen_lekha_squad"
+local NPC            = "vasgen_lekha"
+local PDA            = "vasgen_lekha_pda"
+local NOTE           = "encyclopedia__notes_vasgen_lekha"
+local POS            = vector():set(-120.4, 6.6264, 536.9)        -- узел 137745 перед кушеткой
+local LVID           = 137745
+local GVID           = 578
+local SHED_POS       = vector():set(-150.3977, 6.60, 531.3473)    -- голоса v_shoot у сарая
+local SHED_LVID      = 120368
+local SHED_GVID      = 366
+local SPAWN_MIN_DIST = 60
+local CHECK_MS       = 5000
+local HEAL_MAX       = 3
+local LOGIC_VER      = 5       -- поднимать при правке lekha.ltx: Лёха пересоздастся с новой логикой
+
+-- ключ: секция предмета и награда; порядок -- порядок пунктов в диалоге
+local ITEMS = {
+    { k = "photo",   sec = "vasgen_note_photo",   pay = 4000 },
+    { k = "drawing", sec = "vasgen_note_drawing", pay = 4000 },
+    { k = "diary",   sec = "vasgen_note_diary",   pay = 4000 },
+    { k = "soldier", sec = "vasgen_note_soldier", pay = 4000 },
+    { k = "tree",    sec = "vasgen_note_tree",    pay = 10000 },
+}
+local BY_KEY = {}
+for _, it in ipairs(ITEMS) do BY_KEY[it.k] = it end
+
+local INFO_MET      = "vasgen_lekha_met"
+local INFO_ACCEPTED = "vasgen_lekha_accepted"
+local INFO_DONE     = "vasgen_lekha_done"
+local INFO_SPAWNED  = "vasgen_lekha_spawned"
+local INFO_FINAL    = "vasgen_lekha_final"
+local INFO_PDA      = "vasgen_lekha_pda_taken"
+
+local TASK     = "vasgen_lekha_task"      -- задание: метка на Лёхе, пока не сданы все вещи
+local SOS_SPOT = "red_location"           -- метка на трупе: «Сигнал SOS. Отправитель: Лёха Сказочник»
+
+local last_check = 0
+local task_checked = false
+
+local function has(info) return db.actor and db.actor:has_info(info) end
+local function give(info) if db.actor and not db.actor:has_info(info) then db.actor:give_info_portion(info) end end
+local function var(name) return db.actor and load_var(db.actor, name) end
+local function set_var(name, v) if db.actor then save_var(db.actor, name, v) end end
+local function got(k) return has("vasgen_lekha_got_" .. k) end
+
+-- ------------------------------------------------------------------ спавн
+-- Сквад Лёхи всегда «нацелен на себя» -- симуляция считает, что он пришёл, и никуда его не
+-- ведёт (am_i_reached у сквада: self.id == squad.id). Через scripted_target = id так сделать
+-- se_target -- и вылет «attempt to index global 'obj'» (02.10.2026). Поэтому обёртка метода
+-- класса только для нашего сквада.
+local function patch_squad_target()
+    local cls = sim_squad_scripted and sim_squad_scripted.sim_squad_scripted
+    if not (cls and cls.get_script_target) then return end
+    local orig = cls.get_script_target
+    -- зовётся в циклах по всем отрядам: секцию запоминаем на самом отряде
+    cls.get_script_target = function(self, ...)
+        local s = self.vlk_sec
+        if s == nil then s = self:section_name(); self.vlk_sec = s end
+        if s == SQUAD then return self.id end
+        return orig(self, ...)
+    end
+end
+
+local function pin_squad(sq)
+    if not sq then return end
+    -- старый сейв: числовая цель роняла смарт (костёр) забирал Лёху на свою работу
+    if sq.scripted_target then sq.scripted_target = nil end
+    if sq.smart_id and sq.smart_id ~= 65535 then
+        pcall(function() SIMBOARD:assign_squad_to_smart(sq, nil) end)
+    end
+end
+
+local function spawn(sim)
+    local ok, sq = pcall(function() return sim:create(SQUAD, POS, LVID, GVID) end)
+    if not (ok and sq) then
+        printf("!!! [poppy_lekha] сквад не создался: %s", tostring(sq))
+        return
+    end
+    local npc_id
+    pcall(function()
+        npc_id = sq:add_squad_member(NPC, POS, LVID, GVID)
+        local se = npc_id and sim:object(npc_id)
+        if se then se.angle = vector():set(0, math.rad(-169.95), 0) end
+    end)
+    local board = sim_board.get_sim_board()
+    for m in sq:squad_members() do
+        local se = m.object or (m.id and sim:object(m.id))
+        if se then pcall(function() board:setup_squad_and_group(se) end) end
+    end
+    pin_squad(sq)
+    set_var("vasgen_lekha_logic", LOGIC_VER)
+    set_var("vasgen_lekha_squad", sq.id)
+    set_var("vasgen_lekha_npc", npc_id or 0)
+    printf("[poppy_lekha] Лёха на месте (сквад %s, НПС %s)", tostring(sq.id), tostring(npc_id))
+end
+
+local function squad_obj(sim)
+    local sid = tonumber(var("vasgen_lekha_squad") or 0) or 0
+    local sq = sid > 0 and sim:object(sid)
+    if sq and sq:section_name() == SQUAD then return sq end
+end
+
+local function npc_obj(sim)
+    local nid = tonumber(var("vasgen_lekha_npc") or 0) or 0
+    local se = nid > 0 and sim:object(nid)
+    if se and se:section_name() == NPC then return se end
+end
+
+local function heal(sim)
+    local sq = squad_obj(sim)
+    if sq then pin_squad(sq) end
+    local npc = npc_obj(sim)
+    if npc then
+        -- увели с кушетки (старый сейв: ушёл к костру) или логика старой версии (custom_data
+        -- запекается в объект при создании) -- пока игрок далеко, пересоздаём на месте
+        local stale = tonumber(var("vasgen_lekha_logic") or 0) ~= LOGIC_VER
+        if not npc.online and (stale or npc.position:distance_to(POS) > 10)
+           and db.actor:position():distance_to(POS) >= SPAWN_MIN_DIST then
+            pcall(function() sim:release(npc, true) end)
+            if sq then pcall(function() sim:release(sq, true) end) end
+            spawn(sim)
+            printf("! [poppy_lekha] Лёха был не на месте -- возвращён на кушетку")
+        end
+        return
+    end
+    local n = tonumber(var("vasgen_lekha_heal") or 0) or 0
+    if n >= HEAL_MAX then return end
+    if db.actor:position():distance_to(POS) < SPAWN_MIN_DIST then return end
+    set_var("vasgen_lekha_heal", n + 1)
+    if sq then pcall(function() sim:release(sq, true) end) end
+    spawn(sim)
+    printf("! [poppy_lekha] Лёха пропал -- создан заново (%s)", tostring(n + 1))
+end
+
+-- ------------------------------------------------------------------ задание
+local function tm() return task_manager and task_manager.get_task_manager() end
+
+local function task_active()
+    local t = tm()
+    return t ~= nil and t.task_info ~= nil and t.task_info[TASK] ~= nil
+end
+
+local function give_task()
+    if task_active() then return end
+    pcall(function() tm():give_task(TASK) end)
+end
+
+local function complete_task()
+    if not task_active() then return end
+    pcall(function() tm():set_task_completed(TASK) end)
+end
+
+-- цель задания -- сам Лёха (метка на нём), пока не сдано всё
+local function target_impl(task_id, field, p, tsk)
+    local nid = tonumber(var("vasgen_lekha_npc") or 0) or 0
+    if nid > 0 and alife():object(nid) then return nid end
+    return nil
+end
+
+local function descr_impl(task_id, field, p, tsk)
+    local n = 0
+    for _, it in ipairs(ITEMS) do if got(it.k) then n = n + 1 end end
+    return game.translate_string("st_vlk_task_descr") .. "\\n\\n"
+        .. string.format(game.translate_string("st_vlk_task_progress"), n, #ITEMS)
+end
+
+-- согласие в диалоге
+function accept(a, b)
+    give(INFO_ACCEPTED)
+    give_task()
+end
+
+-- ------------------------------------------------------------------ финал
+local function corpse(sim)
+    local ok, se = pcall(function() return sim:create(NPC, SHED_POS, SHED_LVID, SHED_GVID) end)
+    if not (ok and se) then
+        printf("!!! [poppy_lekha] труп не создался: %s", tostring(se))
+        return
+    end
+    pcall(function() sim:create(PDA, SHED_POS, SHED_LVID, SHED_GVID, se.id) end)
+    for _, it in ipairs(ITEMS) do
+        pcall(function() sim:create(it.sec, SHED_POS, SHED_LVID, SHED_GVID, se.id) end)
+    end
+    pcall(function() se:kill() end)
+    set_var("vasgen_lekha_corpse", se.id)
+    pcall(function()
+        level.map_add_object_spot_ser(se.id, SOS_SPOT, game.translate_string("st_vlk_sos"))
+    end)
+    printf("[poppy_lekha] труп Лёхи у сарая (id %s), метка SOS", tostring(se.id))
+end
+
+local function finale(sim)
+    local npc = npc_obj(sim)
+    if npc then pcall(function() sim:release(npc, true) end) end
+    local sq = squad_obj(sim)
+    if sq then pcall(function() sim:release(sq, true) end) end
+    if var("vasgen_lekha_fate") == "corpse" then corpse(sim) end
+    give(INFO_FINAL)
+    printf("[poppy_lekha] финал: %s", tostring(var("vasgen_lekha_fate")))
+end
+
+local function update()
+    if not db.actor then return end
+    local tg = time_global()
+    if tg < last_check + CHECK_MS then return end
+    last_check = tg
+    if has(INFO_FINAL) then return end
+    local sim = alife()
+    if not sim then return end
+    -- задание: согласие было (в т.ч. в сейве до появления задания), а задания нет -- выдаём
+    if not task_checked then
+        task_checked = true
+        if has(INFO_ACCEPTED) and not has(INFO_DONE) then give_task() end
+    end
+    if has(INFO_DONE) then
+        if level.name() ~= LEVEL then finale(sim) end
+        return
+    end
+    if level.name() ~= LEVEL then return end
+    if not has(INFO_SPAWNED) then
+        if db.actor:position():distance_to(POS) < SPAWN_MIN_DIST then return end
+        spawn(sim)
+        give(INFO_SPAWNED)
+        return
+    end
+    heal(sim)
+end
+
+-- Враги: Лёха воюет только с игроком, и для других НПС он не враг. Иначе бессмертный Лёха и
+-- ренегат стреляли друг в друга бесконечно (02.10.2026).
+-- on_enemy_eval -- самый горячий колбэк игры (на каждую пару НПС), поэтому id Лёхи в
+-- онлайне держим заранее и, пока его нет, выходим сразу, ничего не спрашивая у движка.
+local lekha_id = nil
+local function on_npc_spawn(npc)
+    if npc and npc:section() == NPC then lekha_id = npc:id() end
+end
+local function on_npc_destroy(npc)
+    if npc and lekha_id and npc:id() == lekha_id then lekha_id = nil end
+end
+local function on_enemy_eval(obj, enemy, flags)
+    if not lekha_id then return end
+    local oid, eid = obj:id(), enemy:id()
+    if (oid == lekha_id and eid ~= AC_ID) or (eid == lekha_id and oid ~= AC_ID) then
+        flags.override = true
+        flags.result = false
+    end
+end
+
+-- бессмертен для всех, кроме игрока (бандиты, мутанты, аномалии)
+local function on_before_hit(npc, shit, bone_id, flags)
+    if not (lekha_id and npc and npc:id() == lekha_id and npc:alive()) then return end
+    local who = shit and shit.draftsman
+    if who and who:id() == AC_ID then return end
+    flags.ret_value = false
+end
+
+-- взял КПК из трупа -- запись в «Заметки»
+local function on_item_take(obj)
+    if obj and obj:section() == PDA then
+        give(INFO_PDA)
+        pcall(function() ui_pda_encyclopedia_tab.unlock_note(NOTE) end)
+        -- сигнал SOS найден -- метку снимаем
+        local cid = tonumber(var("vasgen_lekha_corpse") or 0) or 0
+        if cid > 0 then
+            pcall(function() level.map_remove_object_spot(cid, SOS_SPOT) end)
+        end
+    end
+end
+
+-- ------------------------------------------------------------------ диалоги
+local function tr(id) return game.translate_string(id) end
+
+local function left_after(k)
+    local n = 0
+    for _, it in ipairs(ITEMS) do
+        if it.k ~= k and not got(it.k) then n = n + 1 end
+    end
+    return n
+end
+
+local function reply(k)
+    local tail = left_after(k) > 0 and "st_vlk_more" or "st_vlk_last"
+    return tr("st_vlk_give_" .. k .. "_reply") .. " " .. tr(tail)
+end
+
+local function hand_over(k)
+    local it = BY_KEY[k]
+    local o = db.actor and db.actor:object(it.sec)
+    if not o then return end
+    pcall(function() news_manager.relocate_item(db.actor, "out", it.sec) end)
+    alife_release_id(o:id())
+    db.actor:give_money(it.pay)
+    pcall(function() news_manager.relocate_money(db.actor, "in", it.pay) end)
+    give("vasgen_lekha_got_" .. k)
+    if left_after(nil) == 0 then
+        set_var("vasgen_lekha_fate", math.random() < 0.5 and "corpse" or "gone")
+        give(INFO_DONE)
+        complete_task()
+    end
+    printf("[poppy_lekha] сдано: %s (+%s)", k, tostring(it.pay))
+end
+
+-- функции диалогов на каждую вещь: has_<k>, txt_<k>, give_<k>
+for _, it in ipairs(ITEMS) do
+    local k = it.k
+    getfenv(1)["has_" .. k]  = function(a, b) return db.actor and db.actor:object(it.sec) ~= nil end
+    getfenv(1)["txt_" .. k]  = function() return reply(k) end
+    getfenv(1)["give_" .. k] = function(a, b) hand_over(k) end
+end
+
+-- ------------------------------------------------------------------ посылка родне
+-- Лёха погиб (а это бывает, только когда ему сданы все пять вещей -- они и КПК в трупе) -> у
+-- Фаната или Волка пункт «Есть одно дело...»: посылка -- КПК и все пять вещей, без полного
+-- комплекта пункта нет. Сидорович берёт посылку, только если Фанат и Волк оба мертвы (свои
+-- реплики, в его духе). Через PARCEL_HOURS игровых часов у ТОГО ЖЕ НПС -- 30000 и письмо сестры
+-- Лёхи (в «Заметки»); если тот за это время погиб -- письмо отдаёт Сидорович.
+local INFO_PARCEL  = "vasgen_lekha_parcel"
+local INFO_LETTER  = "vasgen_lekha_letter_given"
+local LETTER       = "vasgen_lekha_letter"
+local LETTER_NOTE  = "encyclopedia__notes_vasgen_lekha_letter"
+local PARCEL_HOURS = 48
+local PARCEL_PAY   = 30000
+local KEEPERS      = { "fanat", "wolf", "sid" }
+local STORY        = { fanat = "esc_2_12_stalker_fanat", wolf = "esc_2_12_stalker_wolf",
+                       sid = "esc_2_12_stalker_trader" }
+
+local PARCEL_SECS = { [PDA] = true }
+for _, it in ipairs(ITEMS) do PARCEL_SECS[it.sec] = true end
+
+-- жив ли НПС по story id; пропал с карты -- считаем погибшим
+local function keeper_alive(who)
+    local ok, alive = pcall(function()
+        local id = get_story_object_id(STORY[who])
+        local se = id and alife():object(id)
+        return se ~= nil and se:alive()
+    end)
+    return ok and alive == true
+end
+
+local function full_parcel()
+    if not (db.actor and db.actor:object(PDA)) then return false end
+    for _, it in ipairs(ITEMS) do
+        if not db.actor:object(it.sec) then return false end
+    end
+    return true
+end
+
+-- кто может принять посылку: Фанат и Волк -- всегда, Сидорович -- только когда оба мертвы
+local function can_keep(who)
+    if who == "sid" then return not keeper_alive("fanat") and not keeper_alive("wolf") end
+    return true
+end
+
+local function hand_parcel(who)
+    if not db.actor then return end
+    local ids = {}
+    db.actor:iterate_inventory(function(_, o)
+        if o and PARCEL_SECS[o:section()] then ids[#ids + 1] = { o:id(), o:section() } end
+    end, db.actor)
+    for _, v in ipairs(ids) do
+        pcall(function() news_manager.relocate_item(db.actor, "out", v[2]) end)
+        alife_release_id(v[1])
+    end
+    give(INFO_PARCEL)
+    set_var("vasgen_lekha_parcel_npc", who)
+    save_ctime(db.actor, "vasgen_lekha_parcel_time", game.get_game_time())
+    printf("[poppy_lekha] посылка отдана: %s, вещей %s", who, tostring(#ids))
+end
+
+local function parcel_ready(who)
+    local keeper = var("vasgen_lekha_parcel_npc")
+    -- письмо у того, кто взял посылку; погиб за эти дни -- у Сидоровича
+    if keeper ~= who and not (who == "sid" and keeper ~= "sid" and not keeper_alive(keeper)) then
+        return false
+    end
+    local t = load_ctime(db.actor, "vasgen_lekha_parcel_time")
+    return t ~= nil and game.get_game_time():diffSec(t) >= PARCEL_HOURS * 3600
+end
+
+local function give_letter()
+    db.actor:give_money(PARCEL_PAY)
+    pcall(function() news_manager.relocate_money(db.actor, "in", PARCEL_PAY) end)
+    pcall(function() alife_create_item(LETTER, db.actor) end)
+    pcall(function() news_manager.relocate_item(db.actor, "in", LETTER) end)
+    pcall(function() ui_pda_encyclopedia_tab.unlock_note(LETTER_NOTE) end)
+    give(INFO_LETTER)
+end
+
+-- pre_parcel_<who>, give_parcel_<who>, pre_letter_<who>, give_letter_<who>
+-- 16.10.2026: условие -- КПК и пять вещей на руках; отметка «КПК взят» (INFO_PDA) больше не обязательна --
+-- колбэк поднятия мог не сработать (подписчик: всё на руках, пункта нет). Отказ при КПК на руках пишется
+-- в лог («!» проходит всегда) -- раз за сессию на каждого.
+local parcel_logged = {}
+for _, who in ipairs(KEEPERS) do
+    getfenv(1)["pre_parcel_" .. who]  = function(a, b)
+        local full = full_parcel()
+        if full and not has(INFO_PDA) then give(INFO_PDA) end
+        local ok = full and not has(INFO_PARCEL) and can_keep(who)
+        if not ok and not parcel_logged[who] and db.actor and db.actor:object(PDA) then
+            parcel_logged[who] = true
+            local miss = {}
+            for _, it in ipairs(ITEMS) do
+                if not db.actor:object(it.sec) then miss[#miss + 1] = it.sec end
+            end
+            printf("! [poppy_lekha] посылка у %s недоступна: pda_info=%s parcel=%s полный=%s can_keep=%s нет=[%s]",
+                who, tostring(has(INFO_PDA)), tostring(has(INFO_PARCEL)), tostring(full),
+                tostring(can_keep(who)), table.concat(miss, ","))
+        end
+        return ok
+    end
+    getfenv(1)["give_parcel_" .. who] = function(a, b) hand_parcel(who) end
+    getfenv(1)["pre_letter_" .. who]  = function(a, b)
+        return has(INFO_PARCEL) and not has(INFO_LETTER) and parcel_ready(who)
+    end
+    getfenv(1)["give_letter_" .. who] = function(a, b) give_letter() end
+end
+
+-- Посылка неполная, а КПК уже взят: вещи с трупа растащили сталкеры (до 16.10.2026 они были
+-- торгуемыми, и xr_corpse_detection их забирал, пока игрок ходил по другим локациям). Раз за
+-- загрузку: недостающие вещи забираются у НПС (или создаются заново, если их нет нигде) и кладутся
+-- в труп Лёхи; на трупе снова метка SOS, пока у игрока не будет полного комплекта. Вещи на земле
+-- (выронил сам игрок) не трогаются. Полный обход alife -- только здесь и только раз.
+local restore_checked = false
+
+local function restore_parcel()
+    if not db.actor then return end
+    if not (has(INFO_PDA) or db.actor:object(PDA)) or has(INFO_PARCEL) or full_parcel() then return end
+    local sim = alife()
+    local cid = tonumber(var("vasgen_lekha_corpse") or 0) or 0
+    local corpse_se = cid > 0 and sim:object(cid)
+    if corpse_se and corpse_se:section_name() ~= NPC then corpse_se = nil end
+    local missing = {}
+    for _, it in ipairs(ITEMS) do
+        if not db.actor:object(it.sec) then missing[it.sec] = true end
+    end
+    local found, steal = {}, {}
+    for id = 1, 65534 do
+        local se = sim:object(id)
+        if se then
+            local s = se:section_name()
+            if missing[s] then
+                local par = se.parent_id
+                if par == AC_ID or (corpse_se and par == cid) or par == 65535 then
+                    found[s] = true            -- у игрока, уже в трупе или лежит на земле
+                else
+                    steal[#steal + 1] = id     -- в инвентаре НПС или в ящике
+                end
+            end
+        end
+    end
+    for _, id in ipairs(steal) do pcall(function() alife_release_id(id) end) end
+    local put = 0
+    for s in pairs(missing) do
+        if not found[s] then
+            local ok = pcall(function()
+                if corpse_se then
+                    alife_create_item(s, corpse_se)
+                else
+                    alife_create_item(s, { SHED_POS, SHED_LVID, SHED_GVID })
+                end
+            end)
+            if ok then put = put + 1 end
+        end
+    end
+    if put > 0 and corpse_se then
+        pcall(function() level.map_add_object_spot_ser(cid, SOS_SPOT, game.translate_string("st_vlk_sos")) end)
+        set_var("vasgen_lekha_sos_again", true)
+    end
+    printf("! [poppy_lekha] посылка неполная: забрано у НПС %s, возвращено в труп %s", tostring(#steal), tostring(put))
+end
+
+-- полный комплект снова на руках -- метку SOS снимаем
+local function on_note_take(obj)
+    if not (obj and PARCEL_SECS[obj:section()]) then return end
+    -- КПК только что взят: проверить комплект сразу, не дожидаясь следующей загрузки
+    if obj:section() == PDA then restore_checked = false end
+    if var("vasgen_lekha_sos_again") and full_parcel() then
+        local cid = tonumber(var("vasgen_lekha_corpse") or 0) or 0
+        if cid > 0 then pcall(function() level.map_remove_object_spot(cid, SOS_SPOT) end) end
+        set_var("vasgen_lekha_sos_again", nil)
+    end
+end
+
+local function restore_update()
+    if restore_checked or not db.actor then return end
+    restore_checked = true
+    restore_parcel()
+end
+
+local function on_letter_take(obj)
+    if obj and obj:section() == LETTER then
+        pcall(function() ui_pda_encyclopedia_tab.unlock_note(LETTER_NOTE) end)
+    end
+end
+
+function on_game_start()
+    pcall(patch_squad_target)
+    task_functor.vasgen_lekha_target = target_impl
+    task_functor.vasgen_lekha_descr = descr_impl
+    RegisterScriptCallback("actor_on_net_destroy", function() task_checked = false end)
+    RegisterScriptCallback("npc_on_net_spawn", on_npc_spawn)
+    RegisterScriptCallback("npc_on_net_destroy", on_npc_destroy)
+    RegisterScriptCallback("on_enemy_eval", on_enemy_eval)
+    RegisterScriptCallback("actor_on_update", update)
+    RegisterScriptCallback("npc_on_before_hit", on_before_hit)
+    RegisterScriptCallback("actor_on_item_take", on_item_take)
+    RegisterScriptCallback("actor_on_item_take", on_letter_take)
+    RegisterScriptCallback("actor_on_item_take", on_note_take)
+    RegisterScriptCallback("actor_on_update", restore_update)
+    RegisterScriptCallback("actor_on_net_destroy", function() restore_checked = false end)
+end
