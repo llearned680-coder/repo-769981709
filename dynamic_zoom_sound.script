@@ -1,0 +1,157 @@
+--==================================
+--
+-- Private Pirate
+--
+-- Dynamic Zoom Sound Script v1.3.2
+--
+--==================================
+
+
+local tref = 0
+local actor
+local wpn
+local wpn_obj
+local has_scope
+local is_zoomed
+local other_aim_first
+local zoom_type
+local zoom_factor_buffer
+
+local click_sound_mode = dynamic_zoom_sound_mcm.get_config("dzs_mode")
+local click_sound_type = dynamic_zoom_sound_mcm.get_config("dzs_sound_type")
+local dyn_zoom_sound = sound_object("scope_sound\\dyn_zoom_sound_" .. click_sound_type)
+local click_volume = dynamic_zoom_sound_mcm.get_config("dzs_volume")
+local scope_types = ini_file_ex("plugins\\dynamic_zoom_scope_sounds.ltx")
+local scope_sounds = utils_data.collect_section(scope_types, "scope_types", true)
+local string_find = string.find
+
+
+---------------------------------------------------------------------------------------------------
+
+function on_game_start()
+	RegisterScriptCallback("on_option_change", on_option_change)
+	RegisterScriptCallback("actor_item_to_slot", actor_item_to_slot)
+	RegisterScriptCallback("actor_on_changed_slot", actor_on_changed_slot)
+	RegisterScriptCallback("actor_on_weapon_zoom_in", actor_on_weapon_zoom_in)
+	RegisterScriptCallback("actor_on_weapon_zoom_out", actor_on_weapon_zoom_out)
+end
+
+
+function on_option_change()
+	click_sound_mode = dynamic_zoom_sound_mcm.get_config("dzs_mode")
+	click_volume = dynamic_zoom_sound_mcm.get_config("dzs_volume")
+	
+	if (click_sound_mode == 1) then
+		click_sound_type = dynamic_zoom_sound_mcm.get_config("dzs_sound_type")
+		dyn_zoom_sound = sound_object("scope_sound\\dyn_zoom_sound_" .. click_sound_type)
+	else
+		get_scope_sound()
+	end
+end
+
+
+-- account for putting new obj in active slot
+function actor_item_to_slot(obj)
+	actor_on_changed_slot(nil, obj, nil, nil)
+end
+
+
+function actor_on_changed_slot(new_slot, new_obj, prev_slot, prev_obj)
+
+	if (not new_obj) then
+		UnregisterScriptCallback("actor_on_update", actor_on_update)
+		wpn = nil
+		return
+	end
+	
+	-- we cannot use new_obj here due to actor_item_to_slot callback!
+	actor = db.actor
+	local active_item = actor and actor:active_item()
+	
+	local is_wpn = active_item and IsWeapon(active_item) and not IsMelee(active_item)
+	if (not is_wpn) then
+		UnregisterScriptCallback("actor_on_update", actor_on_update)
+		wpn = nil
+		return
+	end
+	
+	wpn = active_item
+	wpn_obj = wpn and wpn:cast_Weapon()
+	has_scope =  wpn_obj and wpn_obj:IsScopeAttached()
+	
+	if (has_scope) then
+		RegisterScriptCallback("actor_on_update", actor_on_update)
+	end
+end
+
+
+function actor_on_weapon_zoom_in()
+	
+	if (has_scope) then
+		is_zoomed = true
+		
+		if (zoom_type == 0) then
+			zoom_factor_buffer = wpn_obj:GetZoomFactor()
+		else
+			other_aim_first = true
+		end
+		
+		if (click_sound_mode == 2) then
+			get_scope_sound()
+		end
+	end
+end
+
+
+function actor_on_weapon_zoom_out()
+	is_zoomed = false
+end
+
+
+function actor_on_update()
+
+	local tstart = time_global()
+	if tref > tstart then return end
+	tref = tstart + 30
+
+	zoom_type = wpn_obj:GetZoomType()
+
+	if (is_zoomed and zoom_type == 0) then
+		play_click_sound()
+	end
+end
+
+
+function get_scope_sound()
+
+	if (not wpn) then return end
+	
+	local sec = wpn:section()
+	local scope = ini_sys:r_string_ex(sec, "scope_texture", sec)
+	local scope_name = tostring(scope) -- keep this!
+
+	for k,v in pairs(scope_sounds) do
+		if (string_find(scope_name, tostring(k))) then
+			dyn_zoom_sound = sound_object("scope_sound\\dyn_zoom_sound_" .. v)
+			return true
+		end
+	end
+end	
+
+
+function play_click_sound()
+	
+	local current_zoom = wpn_obj:GetZoomFactor()
+	
+	if (other_aim_first) then
+		zoom_factor_buffer = current_zoom
+		other_aim_first = false
+		return
+	end
+
+	if (current_zoom ~= zoom_factor_buffer) then
+		dyn_zoom_sound:play(actor, 0, sound_object.s2d)
+		dyn_zoom_sound.volume = click_volume
+		zoom_factor_buffer = current_zoom
+	end
+end

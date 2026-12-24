@@ -1,0 +1,138 @@
+-- One render-only world attachment. No A-Life preview actors or per-frame spawns.
+api={}
+local P=api
+local A=edt_map_editor.api
+local K=edt_map_catalog.api
+local C=edt_world_common.api
+local ghost='edt_map_preview_v114'
+local box='edt_map_bounds_v114'
+local mode=nil
+local model=nil
+local hooks={}
+local held={}
+local next_update=0
+local reopen=false
+local last_pose=nil
+local slot=nil
+local function tr(k) return C.tr('edt_map_'..k,k) end
+function P.active() return mode~=nil end
+local function dialog()
+ for key in pairs(_GUIs or {}) do if not (_GUIs_keyfree and _GUIs_keyfree[key]) then return true end end
+ return actor_menu and actor_menu.is_hud_free and not actor_menu.is_hud_free()
+end
+function P.clear(return_ui)
+ if model and level.remove_attachment then pcall(level.remove_attachment,ghost) end
+ if debug_render and debug_render.remove_object then pcall(debug_render.remove_object,box) end
+ model=nil;mode=nil;last_pose=nil;held={};reopen=return_ui or false
+ if slot and edt_actor_tools then edt_actor_tools.api.restore_slot(slot) end;slot=nil
+end
+local function attachment(asset,p)
+ if not (level.add_attachment and level.get_attachment and level.remove_attachment) then return false end
+ if model~=asset.key then
+  if model then level.remove_attachment(ghost) end
+  local a=level.add_attachment(ghost,asset.visual)
+  if not a then mode.no_attachment=true;return false end
+  if not (a.set_type and a.set_position and a.set_rotation) then level.remove_attachment(ghost);mode.no_attachment=true;return false end
+  a:set_type(script_attachment_type and script_attachment_type.World or 1)
+  model=asset.key
+ end
+ local a=level.get_attachment(ghost);if not a then model=nil;mode.no_attachment=true;return false end
+ a:set_position(p.x,p.y,p.z)
+ -- Attachment rotation uses DEGREES; physical ForceSetRotation uses radians.
+ a:set_rotation(p.h,p.p,p.b)
+ return true
+end
+local function bounds(p,valid)
+ if not (debug_render and debug_render.add_object and debug_render.get_object and DBG_ScriptObject and matrix and fcolor) then return end
+ local b=debug_render.get_object(box)
+ if not b then b=debug_render.add_object(box,DBG_ScriptObject.box) end
+ b=b:cast_dbg_box();b.visible=true;b.hud=false
+ b.size=vector():set(.5,.5,.5);b.matrix=matrix():identity():translate(p.x,p.y+.5,p.z)
+ b.color=fcolor():set(valid and .4 or 1,valid and 1 or .25,.3,.8)
+end
+function P.info()
+ if not mode then return nil end
+ return {select=mode.select,pose=last_pose and edt_map_storage.api.copy(last_pose),grid=mode.grid,height=mode.height,yaw=mode.pose and mode.pose.h,valid=mode.valid,model=model~=nil}
+end
+local function use_key(dik,bind)
+ if dik_to_bind then bind=dik_to_bind(dik) end
+ if key_bindings and key_bindings.kUSE and bind~=nil then return bind==key_bindings.kUSE end
+ return dik==(DIK_keys and DIK_keys.DIK_F or 33)
+end
+function P.input(dik,bind,event,disabled)
+ if not mode or disabled or not db.actor or dialog() or device():is_paused() then return false end
+ if dik==42 or dik==54 then held[dik]=event~='release' and true or nil;return false end
+ if event=='release' then return false end
+ if dik_to_bind then bind=dik_to_bind(dik) end
+ if key_bindings and key_bindings.kWPN_FIRE~=nil and bind==key_bindings.kWPN_FIRE and event~='release' then return true end
+ local use=use_key(dik,bind)
+ if event=='hold' then return use or dik==19 or dik==34 or dik==201 or dik==209 end
+ if dik==1 then P.clear(true);return true end
+ if use then
+  local ok,why
+  if mode.select then
+   local obj=level.get_target_obj and level.get_target_obj();ok,why=A.adopt(obj)
+  elseif mode.valid and last_pose then
+   if mode.uid then ok,why=A.set_pose(mode.uid,last_pose,true)
+   else ok,why=A.spawn({{asset=mode.asset,pose=last_pose}}) end
+  else ok=false;why='ground' end
+  if ok then P.clear(true) else C.say(tr(why or 'operation_failed')) end
+  return true
+ end
+ if mode.select then return false end
+ if dik==19 then mode.pose.h=(mode.pose.h+((held[42] or held[54]) and -15 or 15)+180)%360-180;return true end
+ if dik==201 or dik==209 then mode.height=math.max(-20,math.min(20,mode.height+(dik==201 and 1 or -1)*((held[42] or held[54]) and .05 or .25)));return true end
+ if dik==34 then mode.grid=mode.grid==0 and .5 or 0;return true end
+ return false
+end
+local function install_hooks()
+ if type(level_input)~='table' then return false end
+ for _,kind in ipairs({'press','hold','release'}) do
+  local name='on_key_'..kind
+  if level_input[name]~=hooks[name] then
+   local previous=level_input[name]
+   local event=kind
+   local hook=function(dik,bind,disabled,...)
+    if P.input(dik,bind,event,disabled) then return true end
+    return previous and previous(dik,bind,disabled,...) or false
+   end
+   hooks[name]=hook;level_input[name]=hook
+  end
+ end
+ return true
+end
+function P.start(asset,pose,uid,select,fixed_pose)
+ if A.status().busy then return false,'busy' end
+ if not install_hooks() then return false,'input_missing' end
+ if not select and (not K.find(asset) or not edt_map_storage.api.pose(pose)) then return false,'asset_missing' end
+ P.clear(false);next_update=0
+ mode={asset=asset,pose=pose and edt_map_storage.api.copy(pose),uid=uid,select=select,height=0,grid=fixed_pose and 0 or .5,fixed_pose=fixed_pose,level=level.name()}
+ if edt_actor_tools then slot=edt_actor_tools.api.stow() end
+ return true
+end
+function P.update()
+ if reopen then reopen=false;if edt_map_ui then edt_map_ui.open() end end
+ if not mode then return end
+ if not db.actor or not db.actor:alive() or level.name()~=mode.level then P.clear(false);return end
+ if time_global()<next_update or dialog() or device():is_paused() then return end
+ next_update=time_global()+50
+ if mode.select then return end
+ local p=mode.fixed_pose and edt_map_storage.api.copy(mode.pose) or A.aim()
+ if not p then mode.valid=false;return end
+ p.h=mode.pose.h;p.p=mode.pose.p;p.b=mode.pose.b;p.y=p.y+mode.height
+ if mode.grid>0 then p.x=math.floor(p.x/mode.grid+.5)*mode.grid;p.z=math.floor(p.z/mode.grid+.5)*mode.grid end
+ last_pose=p;mode.valid=A.ground(p)~=nil
+ local asset=K.find(mode.asset)
+ if asset then
+  if not mode.no_attachment then attachment(asset,p) end
+  if not mode.no_bounds then local ok=pcall(bounds,p,mode.valid);if not ok then mode.no_bounds=true end end
+ end
+end
+function on_game_start()
+ P.clear(false)
+ RegisterScriptCallback('actor_on_update',function()
+  local ok,why=pcall(P.update)
+  if not ok then P.clear(false);printf('[EDT][MAP-PREVIEW] %s',tostring(why));C.say(tr('preview_failed')) end
+ end)
+ for _,key in ipairs({'actor_on_first_update','on_before_load_input','on_before_level_changing','actor_on_net_destroy'}) do RegisterScriptCallback(key,function() P.clear(false) end) end
+end

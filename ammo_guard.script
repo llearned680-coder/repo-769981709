@@ -1,0 +1,163 @@
+--[[
+================================================================================
+ ammo_guard.script  v1.0.0
+ S.T.A.L.K.E.R. Anomaly 1.5.x  (X-Ray 1.6, LuaJIT 2.x)
+
+ PERMANENT "missing section" safety net. No hotkey, no scan, no UI - nothing to
+ crash. It is independent from ammo_doctor.script: the diagnostics can be
+ deleted, the guard stays.
+
+ Why a separate script?
+   _g.script / magazines.script are often overwritten by other mods (a mod that
+   ships its own _g.script silently removes the fixes). This script re-installs
+   the wrappers on game start and again on the first actor update, so the
+   protection survives such conflicts.
+
+ What it blocks (instead of "FATAL ERROR: Can't open section 'xxx'"):
+   * create_ammo(section, ...)       - section missing or box_size < 1
+                                       (box_size < 1 = endless loop in the original)
+   * alife_create_item(section, ...) - section missing
+   * alife_create(section, ...)      - section missing
+   * magazines.fast_unload_magazine  - any Lua error inside is caught (pcall)
+
+ Every blocked call is logged ONCE per section:  [AMMO_GUARD] blocked ...
+ Install: gamedata\scripts\ammo_guard.script
+ NOTE: pure ASCII on purpose (X-Ray logs use cp1251).
+================================================================================
+--]]
+
+VERSION = "1.0.0"
+local TAG = "[AMMO_GUARD] "
+
+local reported = {}
+local stats = { create_ammo = 0, alife_create_item = 0, alife_create = 0, errors = 0 }
+local installed = false
+
+local wrapped = setmetatable({}, { __mode = "k" })
+
+-------------------------------------------------------------------------------
+-- helpers
+-------------------------------------------------------------------------------
+local function note(kind, section, why)
+	stats[kind] = (stats[kind] or 0) + 1
+	local key = kind .. ":" .. tostring(section)
+	if not reported[key] then
+		reported[key] = true
+		printf("%sblocked %s('%s'): %s", TAG, kind, tostring(section), tostring(why))
+	end
+end
+
+function section_exists(sec)
+	return type(sec) == "string" and sec ~= "" and ini_sys:section_exist(sec)
+end
+
+-- an ammo section is spawnable only if it exists and has box_size >= 1
+function is_valid_ammo(sec)
+	if not section_exists(sec) then return false end
+	if not ini_sys:line_exist(sec, "box_size") then return false end
+	local bs = tonumber(ini_sys:r_string(sec, "box_size"))
+	if bs and bs >= 1 then return true end
+	return false
+end
+
+function is_installed()
+	return installed
+end
+
+function get_stats()
+	return stats
+end
+
+-------------------------------------------------------------------------------
+-- wrappers
+-------------------------------------------------------------------------------
+local function wrap_global(name, builder)
+	local orig = _G[name]
+	if type(orig) ~= "function" then return false end
+	if wrapped[orig] then return false end
+	local fn = builder(orig)
+	wrapped[fn] = true
+	_G[name] = fn
+	return true
+end
+
+local function wrap_create_ammo()
+	return wrap_global("create_ammo", function(orig)
+		return function(section, ...)
+			if not is_valid_ammo(section) then
+				note("create_ammo", section, section_exists(section) and "box_size missing or < 1" or "section does not exist")
+				return {}
+			end
+			return orig(section, ...)
+		end
+	end)
+end
+
+local function wrap_alife_create_item()
+	return wrap_global("alife_create_item", function(orig)
+		return function(section, ...)
+			if not section_exists(section) then
+				note("alife_create_item", section, "section does not exist")
+				return nil
+			end
+			return orig(section, ...)
+		end
+	end)
+end
+
+local function wrap_alife_create()
+	return wrap_global("alife_create", function(orig)
+		return function(section, ...)
+			if not section_exists(section) then
+				note("alife_create", section, "section does not exist")
+				return nil
+			end
+			return orig(section, ...)
+		end
+	end)
+end
+
+-- Lua errors in the corpse unload path must never kill the game
+local function wrap_fast_unload()
+	local ok, mags = pcall(function() return magazines end)
+	if not ok or type(mags) ~= "table" then return false end
+	local orig = mags.fast_unload_magazine
+	if type(orig) ~= "function" or wrapped[orig] then return false end
+	local fn = function(...)
+		local ok2, err = pcall(orig, ...)
+		if not ok2 then
+			stats.errors = stats.errors + 1
+			printf("%sfast_unload_magazine error caught: %s", TAG, tostring(err))
+			pcall(function() mags.timed_refresh() end)
+		end
+	end
+	wrapped[fn] = true
+	mags.fast_unload_magazine = fn
+	return true
+end
+
+-------------------------------------------------------------------------------
+-- install
+-------------------------------------------------------------------------------
+function install()
+	local a = wrap_create_ammo()
+	local b = wrap_alife_create_item()
+	local c = wrap_alife_create()
+	local d = false
+	pcall(function() d = wrap_fast_unload() end)
+	if a or b or c or d then
+		printf("%sinstalled v%s (create_ammo=%s, alife_create_item=%s, alife_create=%s, fast_unload=%s)",
+			TAG, VERSION, tostring(a), tostring(b), tostring(c), tostring(d))
+	end
+	installed = true
+end
+
+local function on_first_update()
+	-- re-check: another mod may have replaced the functions after on_game_start
+	pcall(install)
+end
+
+function on_game_start()
+	pcall(install)
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+end
