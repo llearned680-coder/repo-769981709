@@ -1,0 +1,185 @@
+--[[
+	axr_npc_move_fix.script
+	Moonwalk / twisted-torso watchdog for stalkers (S.T.A.L.K.E.R. Anomaly, X-Ray 1.6, LuaJIT).
+
+	WHAT IT DOES
+	  The REAL fix lives in the engine (see npc_moonwalk_engine.patch):
+	    * CStalkerAnimationManager::legs_move_animation used GetDirectionAngles() without checking
+	      the result -> yaw/pitch were uninitialized stack garbage -> legs direction random.
+	    * CStalkerAnimationManager::m_previous_speed_direction was never initialized.
+	    * CSightManager::GetDirectionAngles returned yaw = 0 for zero-length path segments.
+	  This script is a SAFETY NET for players who still run an old xrGame.dll and a DIAGNOSTIC TOOL
+	  that proves the fix works:
+	    1. Every CHECK_PERIOD ms it compares the real movement vector of an NPC with the direction
+	       the body is facing.
+	    2. If a calm (non-combat) NPC keeps moving "backwards" or "sideways" for STRIKES_TO_FIX samples
+	       in a row, it is logged and - if the state manager has no explicit look target -
+	       its sight is reset to look.path_dir so torso and legs line up again.
+
+	No MCM is required. Tweak the constants below.
+	Install: gamedata/scripts/axr_npc_move_fix.script (it auto-loads through on_game_start).
+--]]
+
+-----------------------------------------------------------------------------------------------
+-- Settings
+-----------------------------------------------------------------------------------------------
+local ENABLED          = true
+local AUTO_REPAIR      = true     -- reset sight to path_dir when a moonwalk is confirmed
+local LOG_TO_CONSOLE   = true     -- write detections into the log
+local CHECK_PERIOD     = 250      -- ms between two samples of one NPC
+local MIN_SPEED        = 0.55     -- m/s, slower movement is ignored
+local MAX_SPEED        = 9.0      -- m/s, faster movement means teleport / fast travel - ignored
+local DOT_BACKWARD     = -0.55    -- cos(angle) between body direction and real movement (about 123 deg)
+local DOT_SIDEWAYS     = 0.20     -- |cos| lower than this = walking sideways (about 78..102 deg)
+local STRIKES_TO_FIX   = 5        -- consecutive bad samples (5 * 250ms = 1.25 s)
+local REPAIR_COOLDOWN  = 4000     -- ms between two repairs of the same NPC
+local MAX_LOG_LINES    = 60       -- do not spam the log forever
+
+-----------------------------------------------------------------------------------------------
+-- Internal state
+-----------------------------------------------------------------------------------------------
+local data = {}        -- [npc_id] = {t, x, z, strikes, last_fix}
+local stats = { detected = 0, repaired = 0, logged = 0 }
+
+local sqrt = math.sqrt
+local abs = math.abs
+
+local function log(fmt, ...)
+	if not LOG_TO_CONSOLE then return end
+	if stats.logged >= MAX_LOG_LINES then return end
+	stats.logged = stats.logged + 1
+	local ok, msg = pcall(string.format, fmt, ...)
+	if ok then
+		printf("[axr_npc_move_fix] %s", msg)
+	end
+end
+
+local function has_look_target(npc)
+	local st = db.storage[npc:id()]
+	local mgr = st and st.state_mgr
+	if not mgr then
+		return false
+	end
+	return (mgr.look_position ~= nil) or (mgr.look_object ~= nil) or (mgr.look_dir ~= nil)
+end
+
+local function is_calm(npc)
+	-- legitimate back-pedalling happens in combat: never touch it
+	if npc:best_enemy() then
+		return false
+	end
+	if npc:in_smart_cover() then
+		return false
+	end
+	if npc:movement_type() == move.stand then
+		return false
+	end
+	return true
+end
+
+local function repair(npc, d, tg, kind, dot)
+	stats.detected = stats.detected + 1
+
+	local mgr_state = "?"
+	local st = db.storage[npc:id()]
+	if st and st.state_mgr and st.state_mgr.target_state then
+		mgr_state = tostring(st.state_mgr.target_state)
+	end
+
+	log("%s detected: %s [%s] dot=%.2f state=%s", kind, npc:name(), npc:section(), dot, mgr_state)
+
+	if not AUTO_REPAIR then return end
+	if d.last_fix and (tg - d.last_fix) < REPAIR_COOLDOWN then return end
+	if has_look_target(npc) then return end -- the logic wants this look direction, do not fight it
+
+	d.last_fix = tg
+	stats.repaired = stats.repaired + 1
+	-- the state manager re-applies its own sight on the next update if it really needs another one
+	npc:set_sight(look.path_dir, nil, 0)
+end
+
+-----------------------------------------------------------------------------------------------
+-- Callbacks
+-----------------------------------------------------------------------------------------------
+local function npc_on_update(npc, st)
+	if not ENABLED then return end
+	if not npc or not npc:alive() then return end
+
+	local id = npc:id()
+	local tg = time_global()
+	local pos = npc:position()
+	local d = data[id]
+
+	if not d then
+		data[id] = { t = tg, x = pos.x, z = pos.z, strikes = 0 }
+		return
+	end
+
+	local elapsed = tg - d.t
+	if elapsed < CHECK_PERIOD then return end
+
+	local dx, dz = pos.x - d.x, pos.z - d.z
+	d.t, d.x, d.z = tg, pos.x, pos.z
+
+	local dist = sqrt(dx * dx + dz * dz)
+	local speed = dist / (elapsed / 1000)
+
+	if speed < MIN_SPEED or speed > MAX_SPEED or not is_calm(npc) then
+		d.strikes = 0
+		return
+	end
+
+	local dir = npc:direction()
+	local dl = sqrt(dir.x * dir.x + dir.z * dir.z)
+	if dl < 0.001 then
+		d.strikes = 0
+		return
+	end
+
+	local dot = (dx * dir.x + dz * dir.z) / (dist * dl)
+
+	local kind
+	if dot < DOT_BACKWARD then
+		kind = "MOONWALK"
+	elseif abs(dot) < DOT_SIDEWAYS then
+		kind = "SIDEWAYS"
+	end
+
+	if not kind then
+		d.strikes = 0
+		return
+	end
+
+	d.strikes = d.strikes + 1
+	if d.strikes >= STRIKES_TO_FIX then
+		d.strikes = 0
+		repair(npc, d, tg, kind, dot)
+	end
+end
+
+local function npc_on_net_destroy(npc)
+	if npc then
+		data[npc:id()] = nil
+	end
+end
+
+local function npc_on_death_callback(npc)
+	if npc then
+		data[npc:id()] = nil
+	end
+end
+
+local function on_before_level_changing()
+	data = {}
+end
+
+function get_stats()
+	return stats
+end
+
+function on_game_start()
+	RegisterScriptCallback("npc_on_update", npc_on_update)
+	RegisterScriptCallback("npc_on_net_destroy", npc_on_net_destroy)
+	RegisterScriptCallback("npc_on_death_callback", npc_on_death_callback)
+	RegisterScriptCallback("on_before_level_changing", on_before_level_changing)
+end

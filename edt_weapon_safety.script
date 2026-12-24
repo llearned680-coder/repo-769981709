@@ -1,0 +1,86 @@
+-- RG-6 compatibility policy for the stock six-chamber model. Never synthesize
+-- live grenade cartridges: SetAmmoElapsed does not create CRocketLauncher children.
+api={}
+local S=api
+local queued={}
+local in_flight=nil
+local next_tick=0
+local function read(sec,key)
+ local ok,v=pcall(function()
+  local ini=system_ini()
+  if ini:section_exist(sec) and ini:line_exist(sec,key) then return ini:r_string(sec,key) end
+ end)
+ return ok and v or nil
+end
+function S.is_rg6(obj,reader)
+ local sec=type(obj)=='string' and obj or obj and obj:section()
+ if type(sec)~='string' then return false end
+ if sec=='wpn_rg-6' or sec=='wpn_rg6' then return true end
+ return tostring((reader or read)(sec,'class') or ''):gsub('%s',''):upper()=='WP_RG6'
+end
+local function say(key)
+ local message=game.translate_string(key)
+ printf('[EDT][RG6] %s',message)
+ if actor_menu and actor_menu.set_msg then pcall(actor_menu.set_msg,1,message,8) end
+end
+function S.needs_repair(obj)
+ return S.is_rg6(obj) and (tonumber(obj:get_ammo_in_magazine())>6 or (tonumber(read(obj:section(),'ammo_mag_size')) or 0)>6)
+end
+local function owned(obj,row)
+ if not obj or not db.actor or row and (obj:name()~=row.name or obj:section()~=row.section) then return false end
+ local owner=obj:parent()
+ return owner and owner:id()==db.actor:id()
+end
+function S.queue(obj)
+ if not owned(obj) or not S.needs_repair(obj) then return end
+ local id=obj:id()
+ if in_flight and in_flight.id==id then return end
+ queued[id]={id=id,name=obj:name(),section=obj:section(),started=time_global(),attempts=0}
+end
+function S.scan()
+ if not db.actor then return end
+ db.actor:iterate_inventory(function(_,obj) S.queue(obj) end,db.actor)
+end
+function S.update()
+ if not db.actor or not db.actor:alive() then queued={};in_flight=nil;return end
+ local B=edt_item_editor_backend.api
+ if in_flight and not B.is_busy() then
+  local result=B.result()
+  if result and result.section==in_flight.section then
+   if result.ok then say('edt_rg6_recovered') else say('edt_rg6_recovery_failed') end
+  end
+  in_flight=nil
+ end
+ if time_global()<next_tick or B.is_busy() then return end
+ next_tick=time_global()+250
+ for id,row in pairs(queued) do
+  local obj=level.object_by_id(id)
+  if not owned(obj,row) or not S.needs_repair(obj) then queued[id]=nil
+  elseif time_global()-row.started>30000 then queued[id]=nil;say('edt_rg6_recovery_failed')
+  else
+   -- The normal verified transaction unloads the original magazine with native
+   -- per-ammo refunds, clones an EMPTY server weapon and retains metadata. No
+   -- live SetAmmoElapsed(250 -> 6), discarded rounds or blind deletion.
+   local ok,why=B.apply(obj,'weapon',{ammo_mag_size='6',ammo_elapsed='0'})
+   if ok then queued[id]=nil;in_flight=row
+   elseif why~='weapon_busy' and why~='transaction_busy' then
+    row.attempts=row.attempts+1
+    printf('[EDT][RG6] repair failed section=%s id=%s reason=%s',row.section,id,tostring(why))
+    if row.attempts>=3 then queued[id]=nil;say('edt_rg6_recovery_failed') end
+   end
+   return
+  end
+ end
+end
+function on_game_start()
+ queued={};in_flight=nil;next_tick=0
+ local function clear() queued={};in_flight=nil;next_tick=0 end
+ RegisterScriptCallback('actor_on_first_update',function() clear();S.scan();S.update() end)
+ RegisterScriptCallback('actor_on_update',S.update)
+ RegisterScriptCallback('actor_on_item_take',S.queue)
+ RegisterScriptCallback('actor_item_to_slot',S.queue)
+ RegisterScriptCallback('on_before_load_input',clear)
+ RegisterScriptCallback('on_before_level_changing',clear)
+ RegisterScriptCallback('actor_on_net_destroy',clear)
+ printf('[EDT][RG6] v1.14.1-rc1 six_chambers=true live_refill=false recovery=verified_empty_clone')
+end

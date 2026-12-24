@@ -1,0 +1,123 @@
+-- ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+-- ФИНАЛЬНЫЙ СКРИПТ: САРКОФАГ (NET SPAWN INTERCEPTOR V12)
+-- ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+local purge_active = false
+local inventory_wipe_done = false
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    -- Перехватываем появление ЛЮБОГО существа в мире
+    RegisterScriptCallback("npc_on_net_spawn", entity_net_spawn_check)
+    RegisterScriptCallback("monster_on_net_spawn", entity_net_spawn_check)
+end
+
+-- 1. ДЕБАГ ФУНКЦИЯ
+function debug_sarcofag_jump()
+    if not db.actor then return end
+    db.actor:give_info_portion("ms_sarcofag_arrival")
+    trigger_sarcofag_move()
+end
+
+-- 2. ПЕРЕХВАТ И МГНОВЕННОЕ УНИЧТОЖЕНИЕ ПРИ СПАВНЕ
+function entity_net_spawn_check(obj)
+    if level.name() == "l12u_sarcofag" then
+        local sim = alife()
+        if sim and obj:id() ~= 0 then -- Не удаляем актера
+            local se_obj = sim:object(obj:id())
+            if se_obj then
+                printf("!!! [MS_MOD] Intercepted and Released entity: %s", obj:name())
+                sim:release(se_obj, true)
+            end
+        end
+    end
+end
+
+-- 3. ТОТАЛЬНАЯ ЗАЧИСТКА ИНВЕНТАРЯ (С ЗАДЕРЖКОЙ)
+function hard_inventory_wipe()
+    local sim = alife()
+    if not (sim and db.actor) then return end
+
+    -- Очистка через системный перебор (включая болты и нож)
+    db.actor:inventory_for_each(function(item)
+        if item then
+            local se_obj = sim:object(item:id())
+            if se_obj then sim:release(se_obj, true) end
+        end
+    end)
+    
+    -- Прямая зачистка слотов (на случай если итератор блокируется itms_manager)
+    for i=1, 13 do
+        local itm = db.actor:item_in_slot(i)
+        if itm then
+            local se_itm = sim:object(itm:id())
+            if se_itm then sim:release(se_itm, true) end
+        end
+    end
+end
+
+function actor_on_update()
+    if not db.actor then return end
+
+    -- ФИКС КРИТИЧЕСКОГО ВЫЛЕТА 255 (bind_stalker.script)
+    -- Подсовываем число 0 вместо nil для переменной disable_input_idle
+    if db.storage[0] then
+        if db.storage[0].disable_input_idle == nil then
+            db.storage[0].disable_input_idle = 0
+        end
+        if db.storage[0].pstor and db.storage[0].pstor.disable_input_idle == nil then
+            db.storage[0].pstor.disable_input_idle = 0
+        end
+    end
+
+    if level.name() ~= "l12u_sarcofag" or not has_alife_info("ms_sarcofag_arrival") then return end
+
+    -- 4. ЛОГИКА ОЧИСТКИ ПОСЛЕ ЗАГРУЗКИ
+    if not inventory_wipe_done then
+        -- Ждем 1 секунду после загрузки, чтобы itms_manager успел выдать стартовый набор
+        CreateTimeEvent("ms_total_wipe", "start", 1.0, function()
+            hard_inventory_wipe()
+            
+            -- Удаляем всех, кто УЖЕ был на локации в all.spawn
+            local sim = alife()
+            for i=1, 65534 do
+                local se_obj = sim:object(i)
+                if se_obj and se_obj.id ~= 0 then
+                    local cls = se_obj:clsid()
+                    if IsStalker(nil, cls) or IsMonster(nil, cls) or cls == clsid.online_offline_group_s then
+                        local m_level = sim:level_name(game_graph():vertex(se_obj.m_game_vertex_id):level_id())
+                        if m_level == "l12u_sarcofag" then
+                            sim:release(se_obj, true)
+                        end
+                    end
+                end
+            end
+
+            -- Телепортация в финальную точку
+            db.actor:set_actor_position(vector():set(2.9314, -34.5784, -6.0841))
+            local dir = vector():set(-0.305, -0.950, -0.070)
+            db.actor:set_actor_direction(-dir:getH())
+            
+            inventory_wipe_done = true
+            db.actor:disable_info_portion("ms_sarcofag_arrival")
+            return true
+        end)
+    end
+end
+
+function trigger_sarcofag_move()
+    if db.actor then
+        save_var(db.actor, "disable_input_time", nil)
+        save_var(db.actor, "disable_input_idle", 0)
+    end
+    
+    db.actor:give_info_portion("ms_sarcofag_arrival")
+    inventory_wipe_done = false
+
+    local pos = vector():set(2.9314, -34.5784, -6.0841)
+    if _G.ChangeLevel then
+        _G.ChangeLevel(pos, 2272, 4028, vector():set(0,0,0))
+    else
+        get_console():execute("jump_to_level l12u_sarcofag")
+    end
+end

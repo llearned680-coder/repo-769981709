@@ -1,0 +1,192 @@
+-- RC9 world-space labels. No dialog focus and no changes to NPC simulation.
+local C=edt_world_common.api
+local M={};api=M
+local enabled=false
+local root=nil
+local labels={}
+local identities={}
+local xml=nil
+local ids={}
+local next_roster=0
+local next_project=0
+local marker_level=nil
+local server_ids={}
+local scan_at=0
+local parent=nil
+local summary=nil
+local stats={total=0,visible=0,projection="none"}
+function M.stats() return stats end
+function M.active() return enabled end
+function M.stop()
+    enabled=false;ids={};next_roster=0;next_project=0
+    if root then local w=root;root=nil;pcall(function() if parent then parent:DetachChild(w) else get_hud():RemoveDialogToRender(w) end end);w:Show(false) end
+    parent=nil;summary=nil;stats={total=0,visible=0,projection="none"}
+    labels={};identities={};xml=nil;marker_level=nil;server_ids={};scan_at=0
+end
+local function short(value,n)
+    value=tostring(value or "");return #value>n and value:sub(1,n-2)..".." or value
+end
+function M.target(obj)
+    if not obj:alive() then return C.tr("edt_marker_target","Target")..": "..C.tr("edt_marker_dead","dead") end
+    local goal=obj.best_enemy and obj:best_enemy()
+    local kind="edt_marker_enemy"
+    if not goal and obj.best_item then goal=obj:best_item();kind="edt_marker_item" end
+    if goal then return C.tr(kind,"Target")..": "..short(C.name(goal),20).." #"..goal:id() end
+    local st=db.storage[obj:id()]
+    return C.tr("edt_marker_target","Target")..": "..C.tr("edt_marker_none","none")..(st and st.active_scheme and (" / "..C.tr("edt_scheme_"..st.active_scheme,st.active_scheme)) or "")
+end
+local function text(obj)
+    local hp=math.max(0,math.floor(obj.health*100+0.5))
+    local lines={short(C.name(obj),24).." #"..obj:id(),C.tr("edt_marker_health","Health")..": "..hp.."%"}
+    if IsStalker(obj) then lines[2]=lines[2].." | "..obj:character_community()
+        lines[3]=C.tr("edt_world_rank_short","Rank")..": "..obj:character_rank().." | "..short(C.tr("edt_role_"..edt_world_ops.api.role(obj),"normal"),16)
+    else lines[3]=C.tr("edt_marker_mutant","Mutant") end
+    lines[4]=M.target(obj)
+    -- X-Ray text controls use a literal backslash-n, not ASCII LF.
+    return table.concat(lines,"\\n")
+end
+function M.toggle(value)
+    if enabled and value~=true or value==false then M.stop();C.say(C.tr("edt_world_markers_off","NPC markers disabled."));return false end
+    if enabled then return true end
+    if not db.actor or not get_hud or not get_hud() then C.say(C.tr("edt_world_marker_failed","NPC markers: HUD unavailable."));return false end
+    local ok,err=pcall(function()
+        root=CUIScriptWnd();root:SetWndRect(Frect():set(0,0,1024,768));root:Show(true)
+        if root.Enable then root:Enable(true) end
+        if root.SetAutoDelete then root:SetAutoDelete(false) end
+        local hud=get_hud()
+        -- The normal HUD window is rendered every frame, independent of the
+        -- dialog stack/focus and third-party dialog cleanup.
+        parent=hud.GetWindow and hud:GetWindow() or nil
+        if parent then parent:AttachChild(root) else hud:AddDialogToRender(root) end
+        xml=CScriptXmlInit();xml:ParseFile("ui_edt_npc_markers.xml");summary=xml:InitTextWnd("summary",root);summary:Show(false)
+        marker_level=level.name();enabled=true;next_roster=0;scan_at=0;next_project=0
+        M.update()
+    end)
+    if not ok then M.stop();printf("[EDT][MARKERS] enable failed: %s",tostring(err));C.say(C.tr("edt_world_marker_failed","NPC marker initialization failed."));return false end
+    printf(string.format("[EDT][MARKERS] enabled total=%d visible=%d parent=%s projection=%s",stats.total,stats.visible,parent and 'HUD' or 'dialogs',stats.projection))
+    C.say(string.format(C.tr("edt_world_marker_count","NPC markers enabled: %d found, %d in view."),stats.total,stats.visible))
+    return true
+end
+local function scan_level()
+    local lid=C.level_id();server_ids={}
+    alife():iterate_objects(function(se)
+        if se.id~=db.actor:id() and (IsStalker(se) or IsMonster(se)) and C.server_here(se,lid) then
+            server_ids[#server_ids+1]=se.id
+        end
+        return false
+    end)
+end
+local function offline_text(se)
+    local name=se:name();local extra=""
+    if IsStalker(se) then
+        local ok,actual,rank,faction=pcall(function() return se:character_name(),se:rank(),se:community() end)
+        if ok then
+            if actual and actual~="" then name=actual end
+            extra=" | "..tostring(faction).." | "..C.tr("edt_world_rank_short","Rank")..": "..tostring(rank)
+        end
+    elseif IsMonster(se) then
+        local ini=system_ini();local sec=se:section_name()
+        name=C.tr(ini:r_string_ex(sec,"inv_name") or sec,sec)
+    end
+    local health=se:health()
+    return short(name,24).." #"..se.id.."\\n"..C.tr("edt_marker_health","Health")..": "..math.max(0,math.floor(health*100+0.5)).."%"
+        .."\\n"..short(extra,40).."\\n"..C.tr("edt_marker_target","Target")..": "..C.tr("edt_world_offline","Offline")
+end
+-- Older/overridden level tables can lack world2ui. Project from the exported
+-- render_device camera basis instead of silently refusing the entire feature.
+function M.project(p)
+    if level.world2ui then
+        local ok,u=pcall(level.world2ui,p,false,false)
+        if ok and u and C.finite(u.x) and C.finite(u.y) then stats.projection="native";return u end
+    end
+    local d=device();local pos,dir,right,top=d.cam_pos,d.cam_dir,d.cam_right,d.cam_top
+    local dx,dy,dz=p.x-pos.x,p.y-pos.y,p.z-pos.z
+    local z=dx*dir.x+dy*dir.y+dz*dir.z
+    if z<=0.001 then return nil end
+    local fov=tonumber(d.fov);local aspect=tonumber(d.aspect_ratio)
+    if not C.finite(fov) or fov<=1 or fov>=179 then return nil end
+    if not C.finite(aspect) or aspect<=0 then aspect=d.height/d.width end
+    local tangent=math.tan(math.rad(fov)/2)
+    local x=(dx*right.x+dy*right.y+dz*right.z)/(z*tangent)
+    local y=(dx*top.x+dy*top.y+dz*top.z)/(z*tangent*aspect)
+    stats.projection="camera"
+    if math.abs(x)>1 or math.abs(y)>1 then return nil end
+    return vector2():set((1+x)*512,(1-y)*384)
+end
+-- Preserve the world anchor even in a crowd. Relocating labels to a screen
+-- grid makes a name appear to belong to another NPC.
+function M.layout(candidates)
+    local placed={}
+    for _,candidate in ipairs(candidates) do
+        placed[candidate.index]={x=candidate.x-120,y=candidate.y-80}
+    end
+    return placed
+end
+function M.anchor(obj,se)
+    -- Check the bone before querying it: custom models can lack bip01_head.
+    if obj and obj.get_bone_id and obj.bone_position then
+        local ok,id=pcall(obj.get_bone_id,obj,"bip01_head")
+        if ok and type(id)=="number" and id>=0 and id<65535 then
+            local read,head=pcall(obj.bone_position,obj,"bip01_head")
+            if read and head and C.finite(head.x) and C.finite(head.y) and C.finite(head.z) then
+                local p=vector():set(head);p.y=p.y+0.25;return p
+            end
+        end
+    end
+    local p=vector():set(obj and obj:position() or se.position)
+    p.y=p.y+((obj and IsStalker(obj) or se and IsStalker(se)) and 2 or 1.2)
+    return p
+end
+function M.update()
+    if not enabled then return end
+    if not db.actor or not db.actor:alive() or marker_level~=level.name() then M.stop();return end
+    local now=time_global()
+    if now>=scan_at then scan_at=now+10000;scan_level() end
+    if now>=next_roster then
+        next_roster=now+1000;ids=C.roster()
+        local seen={};for _,id in ipairs(ids) do seen[id]=true end
+        local lid=C.level_id()
+        for _,id in ipairs(server_ids) do local se=not seen[id] and alife_object(id)
+            if se and (IsStalker(se) or IsMonster(se)) and C.server_here(se,lid) then ids[#ids+1]=id;seen[id]=true end
+        end
+        table.sort(ids)
+        for i,id in ipairs(ids) do
+            if not labels[i] then labels[i]=xml:InitTextWnd("marker",root);if labels[i].SetTextComplexMode then labels[i]:SetTextComplexMode(true) end;if labels[i].SetTextColor and GetARGB then labels[i]:SetTextColor(GetARGB(255,180,255,155)) end end
+            local obj=C.resolve(id);local se=not obj and alife_object(id)
+            identities[i]=obj and obj:name() or se and se:name() or nil
+            labels[i]:SetText(obj and text(obj) or se and offline_text(se) or "")
+        end
+        for i=#ids+1,#labels do labels[i]:Show(false) end
+    end
+    if now<next_project then return end;next_project=now+33
+    stats.total=#ids;stats.visible=0
+    local candidates={}
+    for i,id in ipairs(ids) do
+        local obj=C.resolve(id);local se=not obj and alife_object(id);local label=labels[i]
+        local visible=false
+        if obj and (IsStalker(obj) or IsMonster(obj)) or se and (IsStalker(se) or IsMonster(se)) then
+            local identity=obj and obj:name() or se:name()
+            if identities[i]~=identity then identities[i]=identity;label:SetText(obj and text(obj) or offline_text(se)) end
+            local p=M.anchor(obj,se)
+            local u=M.project(p)
+            -- Engine returns sentinel coordinates for points behind the camera.
+            if u and C.finite(u.x) and C.finite(u.y) and u.x>=0 and u.x<=1024 and u.y>=0 and u.y<=768 then
+                candidates[#candidates+1]={index=i,id=id,x=u.x,y=u.y,distance=db.actor:position():distance_to_sqr(p)};visible=true
+            end
+        end
+        label:Show(false)
+    end
+    local placed=M.layout(candidates)
+    for index,at in pairs(placed) do labels[index]:SetWndPos(vector2():set(at.x,at.y));labels[index]:Show(true);stats.visible=stats.visible+1 end
+    stats.crowded=#candidates-stats.visible
+    if summary then summary:Show(stats.crowded>0);if stats.crowded>0 then summary:SetText(C.tr("edt_marker_crowded","More NPCs outside label capacity: ")..stats.crowded) end end
+end
+function on_game_start()
+    M.stop()
+    RegisterScriptCallback("actor_on_update",function()
+        local ok,err=pcall(M.update)
+        if not ok then printf("[EDT][MARKERS] update failed: %s",tostring(err));M.stop();C.say(C.tr("edt_world_marker_failed","NPC markers failed; check the log.")) end
+    end)
+    RegisterScriptCallback("on_before_load_input",M.stop)
+    RegisterScriptCallback("on_before_level_changing",M.stop)
+end

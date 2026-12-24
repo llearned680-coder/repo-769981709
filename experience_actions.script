@@ -1,0 +1,394 @@
+---------------------------------------------------------------------------------------
+-- Experience Framework
+-- Actions for which the player gains experience
+---------------------------------------------------------------------------------------
+
+
+local function get_npc_multiplier(exp, rank_mult, killer)
+	if killer == "actor" then
+		return exp * rank_mult
+	elseif killer == "companion" then
+		if not experience_options.Get("Main/ENABLE_COMP_XP") then
+			return exp * rank_mult
+		end
+
+		local companions_count = 0
+		for id, squad in pairs(axr_companions.companion_squads) do
+			if (squad and squad.commander_id) then
+				for k in squad:squad_members() do
+					companions_count = companions_count + 1
+				end
+			end
+		end
+
+		if companions_count > 0 then
+			local comp_mult = 1 - companions_count * (experience_options.Get("Main/REDUCE_COMP_XP") / 100)
+			return (exp * rank_mult) * (comp_mult < 0.05 and 0.05 or comp_mult)
+		else
+			return exp * rank_mult
+		end
+	elseif killer == "assist" then
+		return (exp * rank_mult) / 2
+	end
+end
+
+----------------------------------------------------
+-- Action Functions
+----------------------------------------------------
+function GetStalkerXP(faction, rank, killer_type, victim_id)
+	local exp = experience_options.Get("XP/" .. faction)
+	if not exp then
+		experience_dbg.Write(1, "experience_actions.GetStalkerXP | Error: Unknown Faction! | Faction: %s", faction)
+		return
+	end
+
+	local victim_lvl = experience_npcs.get_npc_level(victim_id)
+	if (killer_type == "actor" and experience_options.Get("NLS/ENABLE_EXP_SYS") and victim_lvl) then
+		exp = exp * experience_npcs.GetDifferenceEXPMultiplier(experience_utils.GetActorLevel(), victim_lvl)
+		experience_utils.IncreaseExperience(exp, "killed_npc")
+	else
+		local rank_mult = experience_options.Get("XP/" .. rank, 1)
+		exp = get_npc_multiplier(exp, rank_mult, killer_type)
+		experience_utils.IncreaseExperience(exp, "killed_npc")
+	end
+
+	local tsk = experience_tasks.GetXPTasks()
+	tsk:SendEvent("kill_stalkers")
+	if (rank == "experienced")
+	or (rank == "professional")
+	or (rank == "veteran")
+	or (rank == "expert")
+	or (rank == "master")
+	or (rank == "legend")
+	then
+		tsk:SendEvent("kill_exp_stalkers")
+	end
+	if faction == "zombied" then
+		tsk:SendEvent("kill_zombie")
+	end
+	if (victim_lvl and victim_lvl >= 45) then
+		tsk:SendEvent("kill_high_level_stalkers")
+	end
+end
+
+function GetMutantXP(mutant_name, rank, killer_type, victim_id)
+	local exp = experience_options.Get("XP/" .. mutant_name)
+	if not exp then
+		experience_dbg.Write(1, "experience_actions.GetMutantXP | Error: Unknown Mutant! | Mutant: %s", mutant_name)
+		return
+	end
+
+	local victim_lvl = experience_npcs.get_npc_level(victim_id)
+	if (killer_type == "actor" and experience_options.Get("NLS/ENABLE_EXP_SYS") and victim_lvl) then
+		exp = exp * experience_npcs.GetDifferenceEXPMultiplier(experience_utils.GetActorLevel(), victim_lvl)
+		experience_utils.IncreaseExperience(exp, "killed_mutant")
+	else
+		local rank_mult = experience_options.Get("XP/" .. rank, 1)
+		exp = get_npc_multiplier(exp, rank_mult, killer_type)
+		experience_utils.IncreaseExperience(exp, "killed_mutant")
+	end
+
+	local tsk = experience_tasks.GetXPTasks()
+	tsk:SendEvent("kill_mutants")
+	if mutant_name == "gigant" then
+		tsk:SendEvent("kill_gigant")
+
+	elseif mutant_name == "chimera" then
+		tsk:SendEvent("kill_chimera")
+
+	elseif mutant_name == "burer" then
+		tsk:SendEvent("kill_burer")
+
+	elseif mutant_name == "poltergeist" or mutant_name == "pyrogeist" or mutant_name == "pseudogeist" then
+		tsk:SendEvent("kill_poltergeist")
+
+	elseif mutant_name == "zombie" then
+		tsk:SendEvent("kill_zombie")
+
+	elseif mutant_name == "controller" then
+		tsk:SendEvent("kill_controller")
+	end
+	if (victim_lvl and victim_lvl >= 45) then
+		tsk:SendEvent("kill_high_level_mutants")
+	end
+end
+
+function GetTaskXP(storyline)
+	local exp = experience_options.Get("XP/TASK_XP")
+	if storyline then
+		exp = exp * experience_options.Get("XP/TASK_XP_MULT")
+	end
+	experience_utils.IncreaseExperience(exp, "task_completed")
+	experience_tasks.GetXPTasks():SendEvent("complete_tasks")
+end
+
+function GetStashXP()
+	local exp = experience_options.Get("XP/STASH_XP")
+	experience_utils.IncreaseExperience(exp, "finded_stash")
+	experience_tasks.GetXPTasks():SendEvent("find_stashes")
+end
+
+function GetDiscoverSpotXP()
+	local exp = experience_options.Get("XP/DISCOVER_SPOT_XP")
+	experience_utils.IncreaseExperience(exp, "discovered_spot")
+end
+
+function GetDisassemblyItemsXP(obj)
+	local exp
+	if IsWeapon(obj) then
+		exp = experience_options.Get("XP/DISASSEMBLY_WPN_XP")
+	elseif IsOutfit(obj) or IsHeadgear(obj) then
+		exp = experience_options.Get("XP/DISASSEMBLY_OUT_XP")
+	else
+		exp = experience_options.Get("XP/DISASSEMBLY_ITM_XP")
+	end
+	experience_utils.IncreaseExperience(exp, "disassemble_item")
+	experience_tasks.GetXPTasks():SendEvent("disassembly_items")
+end
+
+function GetMutantLootXP(loot_count)
+	if loot_count == 0 then
+		return
+	end
+	local exp = experience_options.Get("XP/MUTANT_LOOT_XP") * loot_count
+	experience_utils.IncreaseExperience(exp, "looted_mutant")
+	experience_tasks.GetXPTasks():SendEvent("looting_mutants", loot_count)
+end
+
+function GetRepairItemXP(add_condition)
+	local cond_mult = add_condition and add_condition > 0 and add_condition or 1
+	local exp = experience_options.Get("XP/REPAIR_ITM_XP") * cond_mult
+	experience_utils.IncreaseExperience(exp, "repaired_item")
+	experience_tasks.GetXPTasks():SendEvent("repair_items")
+end
+
+function GetCookingXP()
+	local exp = experience_options.Get("XP/COOKING_XP")
+	experience_utils.IncreaseExperience(exp, "cooking")
+	experience_tasks.GetXPTasks():SendEvent("cooking_foods")
+end
+
+function GetWorkshopXP(work_type, count)
+	if count == 0 then
+		return
+	end
+
+	local exp
+	if work_type == "craft" then
+		exp = experience_options.Get("XP/WORKSHOP_CRAFT_XP") * count
+		experience_tasks.GetXPTasks():SendEvent("craft_items")
+	elseif work_type == "repair" then
+		exp = experience_options.Get("XP/WORKSHOP_REPAIR_XP") * count
+	elseif work_type == "upgrade" then
+		exp = experience_options.Get("XP/WORKSHOP_UPGRADE_XP") * count
+	end
+	experience_utils.IncreaseExperience(exp, "workshop")
+end
+
+function GetArtefactXP(af_rank)
+	local af_rank = af_rank or 1
+	local exp = experience_options.Get("XP/ART_XP") * experience_options.Get("XP/ART_XP_MULT_RANK_" .. af_rank)
+	experience_utils.IncreaseExperience(exp, "finded_artefact")
+	experience_tasks.GetXPTasks():SendEvent("find_artefacts")
+end
+
+function GetHarukaSkillXP(skill_level)
+	local skill_level = skill_level or 1
+	local exp = experience_options.Get("XP/HARU_SKILLS_XP") * skill_level
+	experience_utils.IncreaseExperience(exp, "haru_skill_up")
+end
+
+----------------------------------------------------
+-- Callbacks
+----------------------------------------------------
+-- Stalker's Best Friend Patch
+local function is_actors_best_friend(who_id)
+	if not leer_personal_pet then
+		return false
+	end
+
+	local npc = level.object_by_id(who_id)
+	return npc and leer_personal_pet.is_personal_pet_section(npc:section()) or false
+end
+-- Stalker's Best Friend Patch --
+
+local function who_is_killer(who_id, assist_timer)
+	if who_id == 0 then											-- The killer is the player
+		return "actor"
+	elseif alife():has_info(who_id, "npcx_is_companion") then	-- The killer is the player's companions
+		return "companion"
+	elseif is_actors_best_friend(who_id) then					-- Stalker's Best Friend Patch
+		return "companion"
+	elseif assist_timer > 0 then								-- The killer is not a player, but he helped in killing
+		return "assist"
+	end
+	return nil													-- The player is not involved in the murder
+end
+
+local enemy_last_hits = {}
+
+local function check_enemy_last_hits()
+    for victim_id, v in pairs(enemy_last_hits) do
+        local enemy = level.object_by_id(victim_id)
+
+        if not enemy then
+			if v.is_polter then
+				local polter_is_alive = alife_object(victim_id)		-- If nil, then poltergeist is dead. Otherwise poltergeist in offline.
+				local actor_relevant = who_is_killer(v.who_id, v.assist_tmr)
+				if (not polter_is_alive and actor_relevant) then
+					GetMutantXP(v.is_polter, "normal", actor_relevant, victim_id)
+				end
+			end
+			enemy_last_hits[victim_id] = nil
+        else
+            if not enemy:alive() then
+				local actor_relevant = who_is_killer(v.who_id, v.assist_tmr)
+				if actor_relevant then
+					if v.is_polter then	-- A special check for poltergeists, if after death, at the time of checking the table, he has not yet managed to disappear from the game world.
+						GetMutantXP(v.is_polter, "normal", actor_relevant, victim_id)
+						
+					elseif IsStalker(enemy) then
+						local npc_comm = character_community(enemy)
+						local npc_rank = ranks.get_obj_rank_name(enemy)
+						GetStalkerXP(npc_comm, npc_rank, actor_relevant, victim_id)
+						
+					elseif IsMonster(enemy) then
+						local mutant = experience_utils.GetMutantName(enemy)
+						local rank = SYS_GetParam(0, enemy:section(), "spec_rank") or "normal"
+						if mutant then
+							GetMutantXP(mutant, rank, actor_relevant, victim_id)
+						end
+					end
+				end
+				enemy_last_hits[victim_id] = nil
+				
+			elseif v.assist_tmr > 0 then
+				enemy_last_hits[victim_id].assist_tmr = enemy_last_hits[victim_id].assist_tmr - 1
+			end
+        end
+    end
+end
+
+----------------------------------------------------
+-- Callbacks
+----------------------------------------------------
+local is_poltergeists = {
+	["poltergeist"]		= true,
+	["pyrogeist"]		= true,
+	["pseudogeist"]		= true
+}
+local function enemy_hit_registrator(enemy, shit)
+	local attacker_id = shit.draftsman and shit.draftsman:id()
+	local enemy_id = enemy:id()
+	local enemy_alive = enemy.health > -1
+	
+	if not (attacker_id and attacker_id ~= enemy_id and enemy_alive) then
+        return
+    end
+
+    if not enemy_last_hits[enemy_id] then
+        enemy_last_hits[enemy_id] = { who_id = attacker_id, assist_tmr = 0 }
+
+		local name = experience_utils.GetMutantName(enemy)
+		if (name and is_poltergeists[name]) then
+			enemy_last_hits[enemy_id].is_polter = name
+		end
+    else
+        enemy_last_hits[enemy_id].who_id = attacker_id
+    end
+
+    -- assign an actor as the attacker if his weapon is draftsman
+    local wpn = db.actor:active_item()
+    if wpn and wpn:id() == attacker_id then
+		enemy_last_hits[enemy_id].who_id = 0
+	end
+
+    -- register a kill assist timer if the killer is not an actor
+	if enemy_last_hits[enemy_id].who_id == 0 then
+		enemy_last_hits[enemy_id].assist_tmr = 41	-- 40 ticks = 20 seconds (one tick every 500ms)
+	end
+end
+
+local time_g
+local on_update = 0
+local function actor_on_update()
+    time_g = time_global()
+    if time_g <= on_update then
+		return
+    end
+	on_update = time_g + 500
+
+	check_enemy_last_hits()
+end
+
+local last_art_ids = {}
+function actor_on_item_before_pickup(obj, flags)
+	if not IsArtefact(obj) then
+		return
+	end
+	
+	local id = obj:id()
+	if last_art_ids[id] then
+		return
+	end
+	
+	if bind_anomaly_zone.artefact_ways_by_id[id] then
+		last_art_ids[id] = true
+	elseif drx_da_main then
+        local level_name = level.name()
+        if drx_da_main.updated_anomaly_levels[level_name] and drx_da_main.updated_anomaly_levels[level_name].artefacts and drx_da_main.updated_anomaly_levels[level_name].artefacts[id] then
+		    last_art_ids[id] = true
+        end
+	end
+end
+
+function actor_on_item_take(obj)
+	local id = obj:id()
+	if last_art_ids[id] then
+		GetArtefactXP(SYS_GetParam(2, obj:section(), "af_rank"))
+		last_art_ids[id] = nil
+	end
+end
+
+function actor_on_spot_discovered(target, hint)
+	GetDiscoverSpotXP()
+end
+
+local function save_state(m_data)
+	if not m_data.experience_framework_savedata then
+		m_data.experience_framework_savedata = {}
+	end
+	
+	m_data.experience_framework_savedata.enemy_last_hits = enemy_last_hits
+end
+
+local function load_state(m_data)
+	if m_data.experience_framework_savedata then
+		enemy_last_hits = m_data.experience_framework_savedata.enemy_last_hits or {}
+	end
+end
+
+local function experience_on_destroy()
+	UnregisterScriptCallback("save_state", save_state)
+	UnregisterScriptCallback("load_state", load_state)
+	UnregisterScriptCallback("actor_on_item_before_pickup", actor_on_item_before_pickup)
+	UnregisterScriptCallback("actor_on_item_take", actor_on_item_take)
+	UnregisterScriptCallback("actor_on_update", actor_on_update)
+	UnregisterScriptCallback("npc_on_before_hit", enemy_hit_registrator)
+	UnregisterScriptCallback("monster_on_before_hit", enemy_hit_registrator)
+	UnregisterScriptCallback("actor_on_spot_discovered", actor_on_spot_discovered)
+end
+
+function on_game_start()
+    if experience_utils.CanStartFramework() then
+        RegisterScriptCallback("save_state", save_state)
+        RegisterScriptCallback("load_state", load_state)
+	    RegisterScriptCallback("actor_on_item_before_pickup", actor_on_item_before_pickup)
+	    RegisterScriptCallback("actor_on_item_take", actor_on_item_take)
+	    RegisterScriptCallback("actor_on_update", actor_on_update)
+        RegisterScriptCallback("npc_on_before_hit", enemy_hit_registrator)
+	    RegisterScriptCallback("monster_on_before_hit", enemy_hit_registrator)
+		RegisterScriptCallback("actor_on_spot_discovered", actor_on_spot_discovered)
+		experience_error.SetRemover(experience_on_destroy)
+    end
+end
