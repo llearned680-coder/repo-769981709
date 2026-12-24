@@ -1,0 +1,273 @@
+-- = ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+-- СЮЖЕТНЫЙ МОД: КЛАДБИЩЕ ТЕХНИКИ (STAGE 5: FINAL FIX - V38)
+-- = ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+local FIXED_POS = vector():set(74.0343, 19.4861, 261.8602)
+local FIXED_YAW = 2.89 
+local SCENE_DURATION = 42.0 
+local STASH_POS = vector():set(73.0888, 19.4858, 262.0759)
+local STASH_LVID = 540187
+local STASH_GVID = 5154
+local TUSHKANO_SPAWN_POS = vector():set(74.9866, 8.0579, 260.6347)
+local TUSHKANO_LVID = 542753
+local TUSHKANO_GVID = 5154
+
+local THOUGHT_DATA = {
+    snd = "scripts\\my_story\\ms_actor_reaction_thought",
+    duration = 10,
+    phrases = {
+        {t = 0, id = "st_ms_actor_thought_1"}, 
+        {t = 7, id = "st_ms_actor_thought_2"}  
+    }
+}
+
+local scene_active = false
+local ui_vision = nil 
+local ms_save_warn_ui = nil
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("on_before_save_input", on_before_save_input)
+end
+
+function on_before_save_input(flags, type, name)
+    if db.actor and load_var(db.actor, "ms_block_saves_active") then
+        ms_show_save_block_subtitle()
+        if flags then flags.ret = true end
+        return true
+    end
+end
+
+function ms_show_save_block_subtitle()
+    local hud = get_hud()
+    if not hud then return end
+    if not ms_save_warn_ui then
+        ms_save_warn_ui = CUITextWnd()
+        ms_save_warn_ui:SetWndRect(Frect():set(0, 550, 1024, 60)) 
+        ms_save_warn_ui:SetFont(GetFontLetterica18Russian())
+        ms_save_warn_ui:SetTextColor(GetARGB(255, 255, 255, 255))
+        ms_save_warn_ui:SetTextAlignment(2) 
+        ms_save_warn_ui:SetTextComplexMode(true)
+    end
+    ms_save_warn_ui:SetText(game.translate_string("st_ms_save_disabled"))
+    hud:AddDialogToRender(ms_save_warn_ui)
+    CreateTimeEvent("ms_save_block_warn", "clear", 3, function()
+        hud:RemoveDialogToRender(ms_save_warn_ui)
+        return true
+    end)
+end
+
+function ms_drain_all_electronics()
+    if gui_pda and gui_pda.get_pda() then gui_pda.get_pda():hide_pda() end
+    get_hud():HidePdaMenu()
+    get_hud():HideActorMenu()
+    db.actor:activate_slot(0)
+    local items_to_drain = {}
+    db.actor:iterate_inventory(function(owner, item)
+        if not item then return end
+        local sec = item:section()
+        if string.find(sec, "battery") or string.find(sec, "power_unit") or 
+           string.find(sec, "detector") or string.find(sec, "device_pda") or 
+           string.find(sec, "device_torch") or string.find(sec, "device_nvg") or 
+           string.find(sec, "dosimeter") or string.find(sec, "flashlight") 
+        then table.insert(items_to_drain, item) end
+    end, db.actor)
+    for _, item in ipairs(items_to_drain) do
+        local sec = item:section()
+        if string.find(sec, "device_pda") then item:set_condition(0.03) else item:set_condition(0.0) end
+    end
+    local snd = sound_object([[device\pda\pda_reset]])
+    if snd then snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+end
+
+function force_remove_scientists()
+    local steiner_id = load_var(db.actor, "ms_steiner_id")
+    local colleague_id = load_var(db.actor, "ms_colleague_id")
+    if not steiner_id and not colleague_id then return end
+    
+    local void_pos = vector():set(0, -100, 0)
+    local ids = {steiner_id, colleague_id}
+    for _, id in ipairs(ids) do
+        if id then
+            local obj = level.object_by_id(id)
+            local se_obj = alife_object(id)
+            if se_obj then
+                if obj then obj:set_npc_position(void_pos) end
+                -- Используем CreateTimeEvent чтобы не удалять объект в момент когда ИИ может его обрабатывать (предотвращает вылет)
+                CreateTimeEvent("ms_cleanup_delay", "rel_"..id, 0.1, function()
+                    alife_release(se_obj)
+                    return true
+                end)
+            end
+        end
+    end
+    save_var(db.actor, "ms_steiner_id", nil)
+    save_var(db.actor, "ms_colleague_id", nil)
+end
+
+function unlock_ms_encyclopedia()
+    CreateTimeEvent("ms_surge_safe_start", "execute", 1.0, function()
+        if xr_effects then xr_effects.start_surge(db.actor, nil) end
+        save_var(db.actor, "ms_surge_for_block_active", true)
+        
+        if ui_pda_encyclopedia_tab then
+            ui_pda_encyclopedia_tab.unlock_note("encyclopedia__notes_ms_extra1")
+            ui_pda_encyclopedia_tab.unlock_note("encyclopedia__notes_ms_extra")
+        end
+        
+        xr_sound.set_sound_play(db.actor:id(), "pda_alarm")
+        db.actor:give_game_news(game.translate_string("st_ms_system_sender"), game.translate_string("st_ms_file_downloaded"), "ui_inGame2_Radiopomehi", 0, 8000)
+
+        CreateTimeEvent("ms_sci_delayed_removal", "cleanup", 180, function()
+            force_remove_scientists()
+            return true
+        end)
+        return true
+    end)
+end
+
+function actor_on_update()
+    if not db.actor then return end
+    if level.name() ~= "k02_trucks_cemetery" then return end
+
+    if not has_alife_info("st_ms_tower_access_granted") then return end
+
+    if not has_alife_info("st_ms_tower_stash_spawned") then spawn_tower_stash() end
+    if not scene_active and db.actor:position():distance_to(FIXED_POS) < 1.5 then
+        if not has_alife_info("st_ms_tower_cutscene_done") then start_tower_cutscene() end
+    end
+
+    if load_var(db.actor, "ms_block_saves_active") then exec_console_cmd("hide") end
+
+    -- [ПРОВЕРКА КОНЦА ВЫБРОСА]
+    if load_var(db.actor, "ms_surge_for_block_active") then
+        local sm = surge_manager.get_surge_manager()
+        -- Если выброс не начался или закончился (проверка через started флаг менеджера)
+        if not sm.started then
+            save_var(db.actor, "ms_block_saves_active", nil)
+            save_var(db.actor, "ms_surge_for_block_active", nil)
+            force_remove_scientists()
+        end
+    end
+
+    local download_time = load_var(db.actor, "st_ms_pda_download_timer")
+    if download_time and time_global() >= download_time then
+        unlock_ms_encyclopedia()
+        save_var(db.actor, "st_ms_pda_download_timer", nil) 
+    end
+end
+
+function spawn_tower_stash()
+    local se_obj = alife_create("inv_backpack", STASH_POS, STASH_LVID, STASH_GVID)
+    if se_obj then
+        db.actor:give_info_portion("st_ms_tower_stash_spawned")
+        alife_create_item("trenchcoat_outfit", se_obj)    
+        alife_create_item("kolbasa", se_obj)              
+        alife_create_item("analgetic", se_obj)           
+        alife_create_item("rebirth", se_obj)
+    end
+end
+
+function spawn_horror_tushkanos()
+    for i = 1, 20 do
+        local pos = vector():set(TUSHKANO_SPAWN_POS.x + math.random(-40, 40)/10, TUSHKANO_SPAWN_POS.y, TUSHKANO_SPAWN_POS.z + math.random(-40, 40)/10)
+        alife_create("tushkano_normal", pos, TUSHKANO_LVID, TUSHKANO_GVID)
+    end
+end
+
+function start_tower_cutscene()
+    RemoveTimeEvent("ms_beacon_logic", "initial_wait")
+    for i=1, 3 do 
+        RemoveTimeEvent("ms_beacon_logic", "repeat_wait_" .. i) 
+    end
+
+    save_var(db.actor, "ms_block_saves_active", true) 
+    scene_active = true
+    level.disable_input()
+    level.show_weapon(false)
+    level.show_indicators(false)
+    db.actor:set_actor_position(FIXED_POS)
+    db.actor:set_actor_direction(FIXED_YAW)
+    if not ui_vision then ui_vision = mirage_ui() end
+    ui_vision:ShowDialog(true)
+    local snd1 = sound_object("scripts\\my_story\\ms_whitewater_full_monologue")
+    if snd1 then snd1:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+    ui_vision:UpdateSubtitle("st_ms_monologue_1")
+    CreateTimeEvent("ms_scene", "phrase_2", 9.0, function() if ui_vision then ui_vision:UpdateSubtitle("st_ms_monologue_2") end return true end)
+    CreateTimeEvent("ms_scene", "phrase_3", 18.0, function() if ui_vision then ui_vision:UpdateSubtitle("st_ms_monologue_3") end return true end)
+    CreateTimeEvent("ms_scene", "phrase_4", 27.0, function() if ui_vision then ui_vision:UpdateSubtitle("st_ms_monologue_4") end return true end)
+    CreateTimeEvent("ms_scene", "finale_start", 33.0, function()
+        if ui_vision then 
+            ui_vision:UpdateSubtitle("st_ms_monologue_5") 
+            local snd2 = sound_object("scripts\\my_story\\ms_whitewater_finale")
+            if snd2 then snd2:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+        end
+        return true
+    end)
+    CreateTimeEvent("ms_scene", "phrase_6", 43.0, function() if ui_vision then ui_vision:UpdateSubtitle("st_ms_monologue_6") end return true end)
+    CreateTimeEvent("ms_tower_scene", "release_actor", SCENE_DURATION, function() stop_tower_cutscene() return true end)
+end
+
+function stop_tower_cutscene()
+    if ui_vision then ui_vision:HideDialog() end
+    ms_drain_all_electronics() 
+    level.add_cam_effector("camera_effects\\head_shot.anm", 8064, false, "")
+    level.show_indicators(true)
+    level.show_weapon(true)
+    level.enable_input()
+    db.actor:give_info_portion("st_ms_tower_cutscene_done")
+    scene_active = false
+    CreateTimeEvent("ms_actor_reaction", "thought_delay", 1.5, function() play_actor_thought() return true end)
+end
+
+function play_actor_thought()
+    local hud = get_hud()
+    if not hud then return end
+    spawn_horror_tushkanos()
+    local st_thought_ui = CUITextWnd()
+    st_thought_ui:SetWndRect(Frect():set(20, 600, 900, 60))
+    st_thought_ui:SetFont(GetFontLetterica18Russian())
+    st_thought_ui:SetTextColor(GetARGB(255, 255, 255, 255))
+    st_thought_ui:SetTextAlignment(2) 
+    st_thought_ui:SetTextComplexMode(true)
+    local snd = sound_object(THOUGHT_DATA.snd)
+    if snd then snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+    for _, phrase in ipairs(THOUGHT_DATA.phrases) do
+        CreateTimeEvent("ms_thought_sync", "p_" .. phrase.id, phrase.t, function()
+            st_thought_ui:SetText(game.translate_string(phrase.id))
+            hud:AddDialogToRender(st_thought_ui)
+            return true
+        end)
+    end
+    CreateTimeEvent("ms_thought_sync", "clear", THOUGHT_DATA.duration, function()
+        hud:RemoveDialogToRender(st_thought_ui)
+        return true
+    end)
+    save_var(db.actor, "st_ms_pda_download_timer", time_global() + 40000)
+end
+
+class "mirage_ui" (CUIScriptWnd)
+function mirage_ui:__init() super()
+    self:InitControls()
+end
+function mirage_ui:InitControls()
+    self:SetWndRect(Frect():set(0, 0, 1024, 1200))
+    self.img = CUIStatic()
+    self.img:SetAutoDelete(true)
+    self.img:SetWndRect(Frect():set(212, 80, 600, 450)) 
+    self.img:InitTexture("ui\\slides\\ms_slide_1")
+    self.img:SetStretchTexture(true)
+    self.img:SetTextureColor(GetARGB(80, 255, 255, 255))
+    self:AttachChild(self.img)
+    self.subs = CUITextWnd()
+    self.subs:SetAutoDelete(true)
+    self.subs:SetWndRect(Frect():set(62, 560, 900, 40)) 
+    self.subs:SetFont(GetFontLetterica18Russian()) 
+    self.subs:SetTextColor(GetARGB(255, 255, 255, 255))
+    self.subs:SetTextComplexMode(true)
+    self.subs:SetTextAlignment(1) 
+    self:AttachChild(self.subs)
+end
+function mirage_ui:UpdateSubtitle(text_id)
+    if self.subs then self.subs:SetText(game.translate_string(text_id)) end
+end

@@ -1,0 +1,72 @@
+local C=edt_world_common.api
+local B=edt_vehicle_backend.api
+local T=edt_vehicle_dynamics.api
+local window
+class 'EDTVehicleWorkshop' (CUIScriptWnd)
+function EDTVehicleWorkshop:__init(obj) super()
+ self.id=obj:id();self.identity=obj:name();self.level_name=level.name()
+ self:SetWndRect(Frect():set(0,0,1024,768));self:AllowMovement(false)
+ self.xml=CScriptXmlInit();self.xml:ParseFile('ui_edt_vehicle_workshop.xml');local x=self.xml
+ self.panel=x:InitStatic('panel',self);x:InitStatic('panel:frame',self.panel)
+ self.title=x:InitTextWnd('panel:title',self.panel);self.title:SetText(C.tr('edt_car_workshop','Vehicle upgrades'))
+ self.info=x:InitTextWnd('panel:info',self.panel);self.status=x:InitTextWnd('panel:status',self.panel)
+ x:InitTextWnd('panel:help',self.panel)
+ self.labels={};self.buttons={}
+ for i,key in ipairs(T.branches) do
+  self.labels[i]=x:InitTextWnd('panel:label'..i,self.panel)
+  local b=x:Init3tButton('panel:buy'..i,self.panel);self.buttons[i]=b
+  self:Register(b,'buy'..i);self:AddCallback('buy'..i,ui_events.BUTTON_CLICKED,function() self:Buy(key) end,self)
+ end
+ for _,name in ipairs({'refresh','close'}) do
+  local b=x:Init3tButton('panel:'..name,self.panel);self:Register(b,name)
+  self:AddCallback(name,ui_events.BUTTON_CLICKED,name=='close' and self.Close or self.Refresh,self)
+ end
+ self:Refresh()
+end
+function EDTVehicleWorkshop:Subject()
+ if self.level_name~=level.name() then return end
+ local obj=C.resolve(self.id)
+ if B.managed(obj) and obj:name()==self.identity then return obj end
+end
+function EDTVehicleWorkshop:Refresh()
+ local obj=self:Subject();if not obj then self:Close();return end
+ local car=B.interface(obj);if not car then self:Close();return end
+ local p=B.profile(obj);local s=T.settings(obj,p);local u=s.upgrades
+ self.info:SetText(C.name(obj)..' # '..self.id..' | '..p.spec.name..' | '..string.format(C.tr('edt_car_specs','Limit %.1f km/h; turbo %d s; recharge %d s'),s.max*3.6,s.turbo_seconds,s.cooldown)..'\\n'..C.tr('edt_car_balance','Balance: ')..db.actor:money())
+ for i,key in ipairs(T.branches) do
+  local cost=T.quote(obj,key)
+  self.labels[i]:SetText(C.tr('edt_car_upgrade_'..key,key)..' ['..u[key]..'/3]\\n'..C.tr('edt_car_effect_'..key,key))
+  self.buttons[i]:TextControl():SetText(cost and (C.tr('edt_car_buy','Upgrade: ')..cost..' '..C.tr('edt_car_currency','RU')) or C.tr('edt_car_maximum','Maximum'))
+  self.buttons[i]:Enable(cost~=nil)
+ end
+end
+function EDTVehicleWorkshop:Buy(branch)
+ local obj=self:Subject();if not obj then self:Close();return end
+ local safe,ok,err=pcall(T.buy,obj,branch)
+ if not safe then err=ok;ok=false end
+ self:Refresh()
+ self.status:SetText(C.tr(ok and 'edt_car_upgrade_done' or ('edt_car_'..tostring(err)),ok and 'Upgrade installed.' or tostring(err)))
+end
+function EDTVehicleWorkshop:Close()
+ if Unregister_UI then Unregister_UI('EDTVehicleWorkshop') end
+ self:HideDialog();self:Show(false);window=nil;GUI=nil
+end
+function EDTVehicleWorkshop:OnKeyboard(k,event)
+ if event==ui_events.WINDOW_KEY_PRESSED and k==DIK_keys.DIK_ESCAPE then self:Close();return true end
+ return CUIScriptWnd.OnKeyboard(self,k,event)
+end
+function open()
+ if not (edt_release_config and edt_release_config.transport_enabled()) then return false end
+ if edt_vehicle_pilot.api.active() then C.say(C.tr('edt_car_workshop_stop','Stop and leave the vehicle first.'));return false end
+ local obj=B.nearest(8)
+ if not obj then C.say(C.tr('edt_world_err_fuel_no_vehicle','No vehicle nearby.'));return false end
+ local ok,err=B.initialize(obj);if not ok then C.say(tostring(err));return false end
+ if window then window:Close() end
+ window=EDTVehicleWorkshop(obj);GUI=window;window:ShowDialog(true)
+ if Register_UI then Register_UI('EDTVehicleWorkshop','edt_vehicle_workshop','GUI') end
+ return true
+end
+function on_game_start()
+ RegisterScriptCallback('on_before_load_input',function() if window then window:Close() end end)
+ RegisterScriptCallback('on_before_level_changing',function() if window then window:Close() end end)
+end
