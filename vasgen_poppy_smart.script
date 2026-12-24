@@ -1,0 +1,697 @@
+-- ======================================================================
+-- VAsgen's Cozy Spots: свои смарт-террейны на Кордоне
+-- ======================================================================
+-- Их два, и они про разное:
+--
+--   1) «костёр» — стоит у макового костра. Симуляция водит отряды не от костра
+--      к костру, а от смарта к смарту, поэтому без своего смарта случайные НПС
+--      к огню не заходили: у ближайших смартов 5_4 и 5_2 рабочие точки в
+--      167-195 м. Работы из его [exclusive] сажают пришедших к огню.
+--
+--   2) «укрытие» — стоит внутри дома, того же, что накрыт рестриктором укрытия
+--      (vasgen_poppy_shelter.script). Отвечает на вопрос «куда бежать от
+--      выброса». Это ванильный механизм, к моду 265 отношения не имеющий:
+--        * пока идёт выброс, se_smart_terrain:target_precondition пускает
+--          отряды ТОЛЬКО в смарты с props.surge > 0, и вес этого свойства в
+--          simulation_objects самый высокий (3) — отряды сами туда бегут;
+--        * CSurgeManager:kill_objects_at_pos щадит НПС, если у смарта его
+--          отряда props.surge > 0 либо если он внутри укрытия.
+--      Вне выброса этот смарт целью не является: все свойства кроме surge нули,
+--      а его работы годны только пока идёт выброс (suitable = surge_started).
+--
+-- Что разобрано по ванильному коду (gulag_general.script, smart_terrain.script
+-- в редакции ZCP, sim_board.script, simulation_objects.script, xr_cover.script):
+--   * настройки смарта лежат не в секции спавна, а в файле, на который
+--     указывает custom_data: [smart_terrain] cfg = ...;
+--   * работы из [exclusive] читаются из своего ltx, имя секции — logic@<ключ>,
+--     приоритет задаёт поле prior. У авторабот приоритеты такие: cover 3,
+--     campfire_point 10, walker 15, sleep 20, collector/guard/patrol 25,
+--     beh/sniper 30, camper 45, surge/beh_surge 60;
+--   * работам типа point_job alife_task ставят по самому смарту, поэтому смарт
+--     создаём на узле АИ-сетки в нужном месте;
+--   * путевые работы (walker, camper, patrol) требуют путей обхода из
+--     level.game, которых у нового смарта нет. В лог при загрузке уйдёт пачка
+--     строк «There is no such patrol path …» — это нормально;
+--   * targetable ли смарт, решает таблица se_obj.props. Её заполняет
+--     simulation_objects.get_props по ИМЕНИ объекта из
+--     misc\simulation_objects_props.ltx, а имя динамического объекта — секция
+--     плюс id, заранее в конфиг его не впишешь, и без своей секции достаётся
+--     [default] из одних нулей. Поэтому props ставит скрипт, и таблица
+--     заполнена ЦЕЛИКОМ: в target_precondition для монстров props[фракция]
+--     читается без проверки на nil, и пропущенный ключ это краш;
+--   * read_params (он читает cfg, max_population и [exclusive]) зовут ТОЛЬКО из
+--     STATE_Read, то есть при разборе сохранённого пакета. У созданного
+--     скриптом объекта on_register бежит сразу внутри sim:create и тянет
+--     load_jobs, где настройки уже нужны, — поэтому дочитываем их сами, ДО
+--     штатной регистрации;
+--   * схема cover ищет свой смарт по ИМЕНИ через SIMBOARD:get_smart_by_name, а
+--     имя у нас динамическое. Поэтому кладём смарт в SIMBOARD.smarts_by_names
+--     ещё и под постоянным псевдонимом, на который и ссылается конфиг работы.
+-- Ни game.graph, ни all.spawn при этом не нужны.
+-- ======================================================================
+
+-- Лог выключен: printf в этом файле молчит, пока LOG = false. Аварийные строки
+-- (начинаются с «!» или содержат «!!!») проходят всегда.
+local LOG = false
+local _printf = printf
+local function printf(fmt, ...)
+    if LOG or (type(fmt) == "string" and (string.sub(fmt, 1, 1) == "!" or string.find(fmt, "!!!", 1, true))) then
+        _printf(fmt, ...)
+    end
+end
+
+
+local LEVEL = "l01_escape"
+
+-- Выключатели. Общие: ENABLED = false — новые смарты не создаются; вместе с
+-- REMOVE = true скрипт снимает с регистрации и удаляет уже созданные.
+-- У каждого смарта есть ещё свои: on (создавать ли) и kill (удалить ли) — можно
+-- отключить, скажем, только укрытие, не трогая костёр.
+local ENABLED = true
+local REMOVE  = false
+
+local CHECK_MS = 1000
+
+-- Свойства цели. territory — «территория», занимать её может любой, чья фракция
+-- смарту не враг; surge — «укрытие на выброс». Дальше по строке на фракцию:
+-- люди ходят, монстры нет. Всё остальное нули, но выписано явно: движок читает
+-- эти ключи без проверки.
+--
+-- Насколько охотно отряды идут именно сюда, считает simulation_objects:
+--   prior = 5 + props[фракция] + сумма(вес свойства * значение), где веса
+--   territory 1, base 1, all 1, resource 2, surge 3,
+-- а потом всё умножается на множитель по расстоянию. У ванильной базы Кордона
+-- выходит около 7, у нас с фракцией 1 было ровно столько же — то есть шанс
+-- зависел только от расстояния, и нас часто обходили. Двойка по фракции давала 8,
+-- лучших целей, а смарты Кордона с пометкой surge дают сталкерам 9 (фракция 1 +
+-- surge 3): пятёрку забирали они, и за много дней промотки к костру не пришёл
+-- никто (27.09.2026). Тройка даёт 9 -- наравне, дальше решает расстояние.
+-- Хочешь ещё людней -- добавь resource = 1 (это плюс два).
+local PROPS_BASE = {
+    base = 0, territory = 0, resource = 0, surge = 0, lair = 0, actor = 0, squad = 0,
+    stalker = 3, csky = 3, ecolog = 3, freedom = 3, dolg = 3, army = 3,
+    -- Наёмники (killer) к костру не ходят: об этом была отдельная просьба.
+    -- Бандиты и отступники остаются -- они нужны.
+    bandit = 3, killer = 0, renegade = 3,
+    monolith = 0, zombied = 0, greh = 0, isg = 0,
+    greh_npc = 0, army_npc = 0,
+    zoo_monster = 0, monster = 0,
+    monster_predatory_day = 0, monster_predatory_night = 0,
+    monster_vegetarian = 0, monster_zombied_day = 0, monster_zombied_night = 0,
+    monster_special = 0,
+    army_heli = 0, monolith_heli = 0, killer_heli = 0, stalker_heli = 0,
+    bandit_heli = 0, csky_heli = 0, freedom_heli = 0, dolg_heli = 0,
+    ecolog_heli = 0, renegade_heli = 0, greh_heli = 0, isg_heli = 0,
+    all = 0, all_stalker = 0, all_monster = 0,
+}
+
+local SMARTS = {
+    {
+        what    = "костёр",
+        section = "poppy_smart",
+        cfg     = [[scripts\vasgen\poppy_smart.ltx]],
+        pos     = vector():set(-113.6509, 6.515, 523.0530),  -- костровище
+        node_r  = 3.5,
+        alias   = "poppy_camp_smart",
+        job     = "logic@poppy_fire_1",
+        pop     = 1,          -- одна компания у огня (03.10.2026)
+        arrive  = 25,
+        props   = { territory = 1 },
+        name_st = "st_poppy_campfire_name",
+        spawn_ring = true,   -- бойцы появляются не на костре, а в 45 м
+        on      = true,
+        kill    = false,
+    },
+    {
+        what    = "укрытие",
+        section = "poppy_hide",
+        cfg     = [[scripts\vasgen\poppy_hide.ltx]],
+        pos     = vector():set(-117.5, 6.6, 534.5),          -- внутри дома
+        node_r  = 2.5,
+        alias   = "poppy_hide_smart",
+        job     = "logic@poppy_hide_1",
+        pop     = 3,
+        arrive  = 20,
+        props   = { surge = 1 },
+        name_st = "st_poppy_shelter",
+        -- Нужен, если хочется, чтобы дом был убежищем и для ОФФЛАЙНОВЫХ отрядов
+        -- (их спасает только пометка surge у смарта их отряда) и чтобы укрытие
+        -- работало без мода 265. Онлайновых НПС при включённом 265 и так уводит
+        -- в наш дом схема бегства — по рестриктору. Не нужен — поставь on =
+        -- false и kill = true, костёр это не затронет.
+        on      = true,
+        kill    = false,
+    },
+}
+
+local by_section = {}
+for _, s in ipairs(SMARTS) do
+    by_section[s.section] = s
+end
+
+local function say(fmt, ...)
+    printf("[poppy_smart] " .. string.format(fmt, ...))
+end
+
+local cur_level = nil
+local function here()
+    if cur_level == nil then cur_level = level.name() end
+    return cur_level == LEVEL
+end
+
+local scanned    = false
+local last_check = 0
+
+-- Ближайший к точке узел АИ-сетки: клетка ровно под точкой может быть пуста.
+local function find_node(center, max_r)
+    local step = 0.7
+    local best, bestd = nil, nil
+    local dx = -max_r
+    while dx <= max_r do
+        local dz = -max_r
+        while dz <= max_r do
+            -- сетка Кордона пересобрана 19.09.2026: движковый поиск находит все
+            -- клетки, подпорка vasgen_vertex_fix больше не нужна и удалена
+            local v = level.vertex_id(vector():set(center.x + dx, center.y, center.z + dz))
+            if v and v < 4294967295 then
+                local p = level.vertex_position(v)
+                local d = math.sqrt((p.x - center.x) ^ 2 + (p.z - center.z) ^ 2)
+                if bestd == nil or d < bestd then best, bestd = v, d end
+            end
+            dz = dz + step
+        end
+        dx = dx + step
+    end
+    return best, bestd
+end
+
+-- Дочитать настройки смарта вместо STATE_Read (см. шапку файла).
+local function prepare(se, spec)
+    pcall(function() se:read_params() end)
+    if se.ini and se.max_population then return true end
+    se.ini                = ini_file(spec.cfg)
+    se.fname              = spec.cfg
+    se.arrive_dist        = spec.arrive
+    se.death_idle_time    = 600
+    se.max_population     = spec.pop
+    se.min_population     = 0
+    se.respawn_idle       = 43200
+    se.respawn_only_level = false
+    se.respawn_only_smart = false
+    se.respawn_point      = false
+    se.respawn_radius     = 150
+    se.squad_id           = 1
+    se.alarm_length       = 30000
+    se.disabled           = nil     -- read_params, не найдя cfg, выключает смарт
+    return false
+end
+
+-- Обёртка над регистрацией: наши смарты получают настройки до того, как штатная
+-- регистрация полезет собирать работы. Опоздать здесь значит уронить игру.
+local reg_patched = false
+local function patch_register()
+    if reg_patched then return end
+    local cls = smart_terrain and smart_terrain.se_smart_terrain
+    if not (cls and cls.on_register) then return end
+    reg_patched = true
+    local orig = cls.on_register
+    cls.on_register = function(self)
+        local ok, sec = pcall(function() return self:section_name() end)
+        local spec = ok and by_section[sec]
+        if spec then
+            local by_engine = prepare(self, spec)
+            printf("[poppy_smart] %s: настройки перед регистрацией %s", spec.what,
+                   by_engine and "прочитаны движком" or "выставлены скриптом")
+        end
+        return orig(self)
+    end
+    say("регистрация смартов обёрнута")
+end
+
+-- Кого не пускаем к маковому костру. На Кордоне этих фракций не водится, и
+-- компания у огня из них смотрится дико: Долг, наёмники, военные, Монолит, Грех и
+-- ИИГ. Проверка стоит на target_precondition -- том самом методе, которым смарт
+-- отвечает симуляции «гожусь ли я тебе целью». Отряд разворачивается ещё на
+-- подходе и занимается своими делами, а не приходит и встаёт столбом.
+--
+-- Запрет только для КОСТРА. Укрытие от выброса пускает всех: прятаться должны и
+-- те, кому у огня не рады.
+local FIRE_CLOSED = {
+    dolg = true, killer = true, army = true,
+    monolith = true, greh = true, isg = true,
+    -- отдельные общины тех же: в списке фракций игры они идут своими строками
+    army_npc = true, greh_npc = true,
+}
+local tp_patched = false
+local function patch_target()
+    if tp_patched then return end
+    local cls = smart_terrain and smart_terrain.se_smart_terrain
+    if not (cls and cls.target_precondition) then return end
+    tp_patched = true
+    local orig = cls.target_precondition
+    -- Горячий путь: зовётся на каждую пару «отряд -- смарт» при выборе целей
+    -- симуляции. Поэтому без замыканий и pcall: сначала дешёвая проверка фракции,
+    -- имя секции спрашиваем только у закрытых фракций.
+    cls.target_precondition = function(self, squad, ignore_population, skip_props)
+        local pid = squad and squad.player_id
+        if pid and FIRE_CLOSED[pid] and self:section_name() == "poppy_smart" then
+            return false
+        end
+        return orig(self, squad, ignore_population, skip_props)
+    end
+    local names = {}
+    for k in pairs(FIRE_CLOSED) do names[#names + 1] = k end
+    table.sort(names)
+    say("костёр закрыт для фракций: %s", table.concat(names, ", "))
+end
+
+-- Вторая линия: не даём gulag_general упасть, если у смарта нет настроек.
+local job_patched = false
+local function patch_load_job()
+    if job_patched then return end
+    if not (gulag_general and gulag_general.load_job) then return end
+    job_patched = true
+    local orig = gulag_general.load_job
+    gulag_general.load_job = function(smart, dbg)
+        if smart and (smart.max_population == nil or smart.ini == nil) then
+            local ok, sec = pcall(function() return smart:section_name() end)
+            local spec = ok and by_section[sec]
+            if spec then
+                prepare(smart, spec)
+            else
+                local nm = "?"
+                pcall(function() nm = smart:name() end)
+                printf("[poppy_smart] !!! у смарта %s нет настроек, работы не собираю", nm)
+                if smart.max_population == nil then smart.max_population = 0 end
+                if smart.ini == nil then return end
+            end
+        end
+        return orig(smart, dbg)
+    end
+    say("сборка работ обёрнута")
+end
+
+-- id смартов кладём в сейв: при загрузке находим по ним без полного перебора alife.
+-- Безопасно спросить у серверного объекта секцию / имя: битый объект в alife (бывает в
+-- больших сборках) не должен ронять перебор -- его просто пропускаем (09.10.2026).
+local function sec_of(se) local ok, s = pcall(se.section_name, se) return ok and s or nil end
+local function name_of(se) local ok, s = pcall(se.name, se) return ok and s or nil end
+
+local SAVE_IDS = "vasgen_poppy_smart_id_"
+local function remember_id(s)
+    if db.actor then save_var(db.actor, SAVE_IDS .. s.section, s.id) end
+end
+
+-- id своего смарта по секции (для меток заданий и т.п.) -- без перебора alife.
+function get_id(section)
+    local s = by_section[section]
+    if not s then return nil end
+    if s.id then return s.id end
+    -- до первого тика этого модуля (actor_on_first_update других скриптов) -- id из сейва
+    local id = db.actor and load_var(db.actor, SAVE_IDS .. section, nil)
+    local sim = alife()
+    local se = id and sim and sim:object(id)
+    if se and se:section_name() == section then return id end
+    return nil
+end
+
+-- Ищем свои смарты: после первого создания они живут в сейве.
+local function scan_once(sim)
+    if scanned then return end
+    scanned = true
+    -- Сначала id из сейва: полный перебор alife -- заметная заминка при загрузке.
+    local left = 0
+    for _, s in ipairs(SMARTS) do
+        local id = load_var(db.actor, SAVE_IDS .. s.section, nil)
+        local se = id and sim:object(id)
+        if se and sec_of(se) == s.section then
+            s.id, s.name = se.id, name_of(se)
+        else
+            left = left + 1
+        end
+    end
+    if left > 0 then
+        for i = 1, 65534 do
+            local se = sim:object(i)
+            if se then
+                local sn = sec_of(se)
+                local spec = sn and by_section[sn]
+                if spec and not spec.id then
+                    spec.id, spec.name = se.id, name_of(se)
+                end
+            end
+        end
+    end
+    for _, s in ipairs(SMARTS) do remember_id(s) end
+end
+
+-- Гейм-вершина для точки. По ней оффлайновые отряды идут к смарту, поэтому она
+-- обязана быть своя, а не позаимствованная у игрока: иначе отряд приходит «не
+-- туда», топчется и уходит.
+--
+-- Прямого перевода позиции в гейм-вершину в скриптах нет, но в биндингах
+-- CGameGraph есть valid_vertex_id и vertex, а у вершины — level_id и
+-- level_point. Значит перебираем вершины своего уровня (номер уровня даёт
+-- alife():level_id(), игрок не нужен) и берём ближайшую. Результат кешируем:
+-- перебор идёт по всему графу игры.
+-- Функция глобальная: ею пользуется и скрипт укрытия.
+local gvid_cache = {}
+-- Вершины своего уровня собираются ОДИН раз за сессию (на уровень): обход всего
+-- графа игры -- тысячи вызовов движка, а зовут нас пачками (поле аномалий после
+-- выброса -- по два раза за кадр). Дальше поиск ближайшей -- чистый Lua.
+local lvl_verts, lvl_verts_lid = nil, nil
+local function level_vertices(gg, lid)
+    if lvl_verts and lvl_verts_lid == lid then return lvl_verts end
+    local out = {}
+    local ok = pcall(function()
+        local i = 0
+        while i < 65535 and gg:valid_vertex_id(i) do
+            local v = gg:vertex(i)
+            if v and v:level_id() == lid then
+                local p = v:level_point()
+                out[#out + 1] = { i, p.x, p.y, p.z }
+            end
+            i = i + 1
+        end
+    end)
+    if not ok or #out == 0 then return nil end
+    lvl_verts, lvl_verts_lid = out, lid
+    return out
+end
+
+function nearest_gvid(pos)
+    local key = string.format("%.0f_%.0f", pos.x, pos.z)
+    local hit = gvid_cache[key]
+    if hit then return hit[1], hit[2] end
+    local gg = game_graph()
+    local lid = nil
+    pcall(function() lid = alife():level_id() end)
+    if not (gg and lid) then return nil end
+    local verts = level_vertices(gg, lid)
+    if not verts then
+        say("!!! гейм-вершину посчитать не вышло: вершин уровня не найдено")
+        return nil
+    end
+    local best, bestd = nil, nil
+    local px, py, pz = pos.x, pos.y, pos.z
+    for n = 1, #verts do
+        local e = verts[n]
+        local dx, dy, dz = e[2] - px, e[3] - py, e[4] - pz
+        local d = dx * dx + dy * dy + dz * dz
+        if bestd == nil or d < bestd then best, bestd = e[1], d end
+    end
+    local dist = math.sqrt(bestd)
+    gvid_cache[key] = { best, dist }
+    return best, dist
+end
+
+-- Насколько далеко от объекта оказалась его гейм-вершина.
+local function gvid_miss(se, pos)
+    local d = nil
+    pcall(function()
+        d = game_graph():vertex(se.m_game_vertex_id):level_point():distance_to(pos)
+    end)
+    return d
+end
+
+
+-- Откуда приходят к костру.
+--
+-- Почему это вообще нужно. Движок сажает пришедшего НПС не в позицию отряда, а
+-- В ТОЧКУ ЕГО РАБОТЫ: smart_terrain.setup_gulag_and_logic_on_spawn пишет
+-- db.spawned_vertex_by_id[id] = job.alife_task:level_vertex_id(), и боец
+-- появляется именно там. А точку работе выдаёт load_jobs: работе с путём
+-- (path_walk, path_main, path_home, center_point, path_move) достаётся
+-- CALifeSmartTerrainTask(имя_пути), а ВСЕМ ОСТАЛЬНЫМ -- smart_alife_task, то
+-- есть сам смарт. У ванильных смартов работы путевые, точки разбросаны вокруг,
+-- поэтому НПС появляется в стороне и идёт пешком. Наши работы -- campfire_point,
+-- пути у них нет, и все шестеро получали точку смарта, то есть костровище: отряд
+-- материализовался ровно в огне, на глазах у игрока.
+--
+-- Лечим там же, где болезнь: после load_jobs подменяем нашим работам alife_task
+-- на узлы в 45 м вокруг костра. Смарт остаётся на костровище и служит
+-- симуляции обычной целью -- оффлайновые отряды выбирают его как любой другой
+-- смарт, -- но бойцы теперь появляются на подходах и доходят до огня ногами: у
+-- работ как раз reach_movement = walk, а место у костра схема campfire_point
+-- ищет от самого костра, а не от смарта.
+--
+-- Точки подобраны по level.ai: живые узлы (3-4 связи), достижимы от костра
+-- обходом в ширину, по одной на сторону. Юго-запад пропущен -- живых узлов там
+-- в радиусе 80 м нет.
+local FIRE_SPAWNS = {
+    { -70.000, 6.514, 534.100 },   -- узел 209299, 45 м, восток
+    { -121.100, 8.722, 567.700 },  -- узел 306828, 45 м, север
+    { -152.600, 6.434, 500.500 },  -- узел 305887, 45 м, юго-запад
+    { -69.300, 6.514, 518.000 },   -- узел 210394, 45 м, восток-юго-восток
+}
+local spawn_tasks = nil
+local function build_spawn_tasks()
+    if spawn_tasks then return spawn_tasks end
+    local out = {}
+    for i = 1, #FIRE_SPAWNS do
+        local p = FIRE_SPAWNS[i]
+        local v = find_node(vector():set(p[1], p[2], p[3]), 2.1)
+        if v then
+            local pos = level.vertex_position(v)
+            local gvid = nearest_gvid(pos)
+            if gvid then
+                local ok, task = pcall(function()
+                    return CALifeSmartTerrainTask(gvid, v)
+                end)
+                if ok and task then
+                    out[#out + 1] = task
+                end
+            end
+        end
+    end
+    if #out == 0 then
+        say("!!! костёр: точек прихода построить не вышло, работы оставляю как есть")
+        return nil
+    end
+    spawn_tasks = out
+    say("костёр: точек прихода построено %s из %s", tostring(#out), tostring(#FIRE_SPAWNS))
+    return spawn_tasks
+end
+
+-- Раздать работам костра точки прихода. Идемпотентно: если у работы уже стоит
+-- наша задача, не трогаем. Гоняем каждый тик -- работы пересобираются при
+-- каждом load_jobs, и подмену надо ставить заново.
+local function spread_job_tasks(se, spec)
+    if not spec.spawn_ring then return end
+    local t = build_spawn_tasks()
+    if not t then return end
+    local total, moved = 0, 0
+    pcall(function()
+        local jobs = se.stalker_jobs
+        for i = 1, (jobs and #jobs or 0) do
+            local j = jobs[i]
+            if j.section and string.find(j.section, "poppy_fire", 1, true) then
+                total = total + 1
+                local task = t[(total - 1) % #t + 1]
+                if j.alife_task ~= task then
+                    j.alife_task      = task
+                    j.game_vertex_id  = task:game_vertex_id()
+                    j.position        = task:position()
+                    moved = moved + 1
+                end
+            end
+        end
+    end)
+    if moved > 0 then
+        say("%s: работам у огня роздано точек прихода %s (наших работ %s)",
+            spec.what, tostring(moved), tostring(total))
+    end
+end
+
+local function ensure(sim, spec)
+    if spec.id and sim:object(spec.id) then return end
+    spec.id, spec.name, spec.done = nil, nil, false
+    if not (ENABLED and spec.on) then return end
+    local v, d = find_node(spec.pos, spec.node_r)
+    if not v then return end                 -- сетка ещё не отвечает
+    local pos = level.vertex_position(v)
+    local gvid, gd = nearest_gvid(pos)
+    if not gvid then
+        -- граф почему-то не отвечает: берём вершину игрока, лучше так, чем никак
+        gvid = db.actor:game_vertex_id()
+        say("%s: гейм-вершину посчитать не удалось, беру вершину игрока", spec.what)
+    end
+    local ok, se = pcall(function() return sim:create(spec.section, pos, v, gvid) end)
+    if not (ok and se) then
+        say("!!! %s: смарт не создался: %s", spec.what, tostring(se))
+        return
+    end
+    spec.id = se.id
+    pcall(function() spec.name = se:name() end)
+    remember_id(spec)
+    local miss = gvid_miss(se, pos)
+    say("%s: смарт создан id=%s, имя %s, узел %s в %s м от заданной точки, гейм-вершина в %s м",
+        spec.what, tostring(spec.id), tostring(spec.name), tostring(v),
+        string.format("%.1f", d or -1),
+        miss and string.format("%.0f", miss) or "?")
+    if miss and miss > 120 then
+        say("!!! %s: гейм-вершина далеко (%s м) — оффлайновые отряды будут приходить не туда",
+            spec.what, string.format("%.0f", miss))
+    end
+end
+
+local function drop(sim, spec)
+    if not spec.id then return end
+    local se = sim:object(spec.id)
+    if not se then spec.id = nil; return end
+    local ok = pcall(function() sim:release(se, true) end)
+    say("%s: смарт удалён по REMOVE: %s", spec.what, tostring(ok))
+    spec.id, spec.name, spec.done = nil, nil, false
+end
+
+local function has_our_job(se, section)
+    local found = false
+    pcall(function()
+        local t = se.stalker_jobs
+        for i = 1, (t and #t or 0) do
+            if t[i].section == section then found = true; return end
+        end
+    end)
+    return found
+end
+
+local function job_count(se)
+    local n = 0
+    pcall(function() n = se.stalker_jobs and #se.stalker_jobs or 0 end)
+    return n
+end
+
+-- Настройка смарта: делаем в каждой сессии, потому что props движок каждый раз
+-- заполняет нулями из [default].
+local function apply(sim, spec)
+    if spec.done or not spec.id then return end
+    local se = sim:object(spec.id)
+    if not se then return end
+
+    -- Смарт из сейва мог получить далёкую гейм-вершину (например если создался,
+    -- когда игрок только вошёл на Кордон со Свалки). Тогда оффлайновые отряды
+    -- будут ходить не туда: пересоздаём, раз игрок всё равно рядом.
+    local miss = gvid_miss(se, spec.pos)
+    if miss and miss > 120 then
+        if here() and not spec.recreated then
+            spec.recreated = true            -- раз за сессию: вершина могла и не стать ближе
+            say("%s: гейм-вершина в %s м от места — пересоздаю смарт", spec.what,
+                string.format("%.0f", miss))
+            pcall(function() sim:release(se, true) end)
+            spec.id, spec.name = nil, nil
+            return
+        end
+        say("%s: гейм-вершина в %s м от места, пересоздам на Кордоне", spec.what,
+            string.format("%.0f", miss))
+    end
+
+    spec.done = true
+
+    local p = {}
+    for k, v in pairs(PROPS_BASE) do p[k] = v end
+    for k, v in pairs(spec.props) do p[k] = v end
+    se.props = p
+
+    -- Флажок «цель годится»: sim_board.get_squad_target перебирает цели только
+    -- по нему, а при регистрации без condlist sim_avail туда попадает false.
+    pcall(function() simulation_objects.available_by_id[spec.id] = true end)
+
+    -- Постоянный псевдоним: по нему конфиги работ находят смарт, чьё настоящее
+    -- имя содержит id и заранее неизвестно.
+    pcall(function() SIMBOARD.smarts_by_names[spec.alias] = se end)
+
+    -- Работы смарта собираются только для своего уровня (штатный load_jobs
+    -- выходит сразу, если игрок не здесь), поэтому проверяем их лишь на Кордоне.
+    local check_jobs = here()
+    if not (se.max_population and se.max_population > 0)
+       or (check_jobs and not has_our_job(se, spec.job)) then
+        say("%s: настройки не прочитались сами (max_population %s, свои работы %s), дочитываю",
+            spec.what, tostring(se.max_population), tostring(has_our_job(se, spec.job)))
+        prepare(se, spec)
+        if check_jobs then pcall(function() se:load_jobs() end) end
+    end
+
+    if not (se.max_population and se.max_population > 0) then
+        se.max_population = spec.pop
+        se.min_population = 0
+        se.arrive_dist = spec.arrive
+        se.death_idle_time = 600
+        se.respawn_point = false
+        say("!!! %s: max_population выставлен вручную, проверь его ltx", spec.what)
+    end
+
+    local pop = "?"
+    pcall(function() pop = SIMBOARD.smarts[spec.id].population end)
+    local avail = nil
+    pcall(function() avail = simulation_objects.available_by_id[spec.id] end)
+    say("%s: настроен, max_population %s, отрядов %s, работ всего %s, свои работы %s, годен как цель %s, свойства territory=%s surge=%s",
+        spec.what, tostring(se.max_population), tostring(pop), tostring(job_count(se)),
+        tostring(has_our_job(se, spec.job)), tostring(avail),
+        tostring(p.territory), tostring(p.surge))
+    if check_jobs and not has_our_job(se, spec.job) then
+        say("!!! %s: своих работ нет — пришедшие НПС займут автоработы", spec.what)
+    end
+end
+
+-- Название для интерфейса: get_smart_terrain_name ищет его в
+-- misc\smart_names.ltx по имени объекта и в итоге возвращает само имя, то есть
+-- в новостях всплыло бы «poppy_smart26719».
+local name_patched = false
+local function patch_name()
+    if name_patched then return end
+    if not (smart_terrain and smart_terrain.get_smart_terrain_name) then return end
+    name_patched = true
+    local orig = smart_terrain.get_smart_terrain_name
+    smart_terrain.get_smart_terrain_name = function(smart)
+        if smart then
+            for _, s in ipairs(SMARTS) do
+                if s.id and smart.id == s.id then
+                    return game.translate_string(s.name_st)
+                end
+            end
+        end
+        return orig(smart)
+    end
+    say("названия смартов в интерфейсе подменены")
+end
+
+-- Настройка и наблюдение идут на любой локации: алайф общий, и пока игрок,
+-- скажем, на Свалке, отряды на Кордоне всё равно должны собираться у костра и
+-- уходить в укрытие при выбросе. На Кордоне остаётся только создание объектов —
+-- для него нужна АИ-сетка уровня (level.vertex_id).
+local function on_update()
+    if not (db.actor and db.actor:alive()) then return end
+    local tg = time_global()
+    if tg < last_check + CHECK_MS then return end
+    last_check = tg
+    local sim = alife()
+    if not sim then return end
+    -- Патчи ставим раньше всего: on_register бежит внутри sim:create.
+    patch_register()
+    patch_load_job()
+    patch_target()
+    scan_once(sim)
+    for _, spec in ipairs(SMARTS) do
+        if REMOVE or spec.kill then
+            drop(sim, spec)
+        else
+            if here() then ensure(sim, spec) end
+            apply(sim, spec)
+            if here() and spec.id then
+                local se = sim:object(spec.id)
+                if se then spread_job_tasks(se, spec) end
+            end
+        end
+    end
+    patch_name()
+end
+
+function on_game_start()
+    cur_level  = nil
+    scanned    = false
+    last_check = 0
+    for _, s in ipairs(SMARTS) do
+        s.id, s.name, s.done, s.recreated = nil, nil, false, false
+    end
+    RegisterScriptCallback("actor_on_update", on_update)
+end

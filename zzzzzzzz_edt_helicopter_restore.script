@@ -1,0 +1,805 @@
+-- Extended Debug Tools v1.11.0-RC3 helicopter restore and mouse pilot controller.
+-- Helicopters remain in the dedicated F7 category. Two EDT transport sections
+-- support remote-style piloting with a custom camera that never follows actor physics.
+
+local VERSION = "1.11.0-RC3"
+local HELI_CATEGORY = "Helicopters"
+
+local AI_SECTIONS = {
+    "simulation_helicopter_weak",
+    "simulation_helicopter_strong",
+    "simulation_mono_helicopter_weak",
+    "simulation_mono_helicopter_strong",
+    "edt_helicopter_monolith_experimental",
+    "simulation_stalker_helicopter_weak",
+    "simulation_stalker_helicopter_strong",
+    "simulation_bandit_helicopter_weak",
+    "simulation_bandit_helicopter_strong",
+    "simulation_csky_helicopter_weak",
+    "simulation_csky_helicopter_strong",
+    "simulation_army_helicopter_weak",
+    "simulation_army_helicopter_strong",
+    "simulation_freedom_helicopter_weak",
+    "simulation_freedom_helicopter_strong",
+    "simulation_dolg_helicopter_weak",
+    "simulation_dolg_helicopter_strong",
+    "simulation_ecolog_helicopter_weak",
+    "simulation_ecolog_helicopter_strong",
+    "simulation_killer_helicopter_weak",
+    "simulation_killer_helicopter_strong",
+    "simulation_monolith_helicopter_weak",
+    "simulation_monolith_helicopter_strong",
+    "simulation_renegade_helicopter_weak",
+    "simulation_renegade_helicopter_strong",
+    "simulation_greh_helicopter_weak",
+    "simulation_greh_helicopter_strong",
+    "simulation_isg_helicopter_weak",
+    "simulation_isg_helicopter_strong",
+    "edt_helicopter_mi2_uncut"
+}
+
+-- Dedicated player-pilot sections. They appear only in the Helicopters category.
+local LEGACY_TRANSPORT_SECTIONS = {
+    "edt_helicopter_transport_mi2",
+    "edt_helicopter_transport_mi24"
+}
+
+local BLOCKED_LIVE_SECTIONS = {
+    edt_helicopter_mi24_u02_uncut = "archive_visual_not_live_helicopter"
+}
+
+local HELI_SECTIONS = {}
+local LEGACY_TRANSPORT_LOOKUP = {}
+for _, sec in ipairs(AI_SECTIONS) do HELI_SECTIONS[sec] = true end
+for _, sec in ipairs(LEGACY_TRANSPORT_SECTIONS) do
+    HELI_SECTIONS[sec] = true
+    LEGACY_TRANSPORT_LOOKUP[sec] = true
+end
+for sec, _ in pairs(BLOCKED_LIVE_SECTIONS) do HELI_SECTIONS[sec] = true end
+
+local ui_patched = false
+local launcher_patched = false
+
+local function log(fmt, ...)
+    local msg = tostring(fmt or "")
+    if select('#', ...) > 0 then
+        local ok, formatted = pcall(string.format, msg, ...)
+        if ok then msg = formatted end
+    end
+    printf("[EDT][HELI] %s", msg)
+end
+
+local function copy_list(src)
+    local out = {}
+    for i, v in ipairs(src or {}) do out[i] = v end
+    return out
+end
+
+function get_ai_sections() return copy_list(AI_SECTIONS) end
+function get_transport_sections() return copy_list(LEGACY_TRANSPORT_SECTIONS) end
+function get_all_sections()
+    local out = copy_list(AI_SECTIONS)
+    for _,sec in ipairs(LEGACY_TRANSPORT_SECTIONS) do out[#out+1]=sec end
+    return out
+end
+function is_helicopter_section(sec) return HELI_SECTIONS[tostring(sec or "")] == true end
+
+local function section_exists(sec)
+    return ini_sys and sec and ini_sys:section_exist(sec)
+end
+
+local function is_heli_class(sec)
+    sec = tostring(sec or "")
+    if sec == "" then return false end
+    if HELI_SECTIONS[sec] then return true end
+    if not section_exists(sec) then return false end
+    local class = tostring(ini_sys:r_string_ex(sec, "class") or "")
+    return class == "C_HLCP_S"
+end
+
+local function count_existing(list)
+    local n = 0
+    for _, sec in ipairs(list or {}) do
+        if section_exists(sec) then n = n + 1 end
+    end
+    return n
+end
+
+local function append_unique(t, value)
+    for i = 1, #t do
+        if t[i] == value then return end
+    end
+    t[#t + 1] = value
+end
+
+local function get_visual(sec)
+    if section_exists(sec) then return ini_sys:r_string_ex(sec, "visual") end
+    return nil
+end
+
+local function setup_heli_packet(se_obj, sec)
+    if not se_obj then return false, "no_server_object" end
+    if not (utils_stpk and utils_stpk.get_heli_data and utils_stpk.set_heli_data) then
+        return false, "utils_stpk_unavailable"
+    end
+
+    local ok, data = pcall(function() return utils_stpk.get_heli_data(se_obj) end)
+    if not ok or not data then return false, "get_heli_data_failed" end
+
+    local visual = get_visual(sec)
+    data.visual_name = visual and visual ~= "" and visual or [[dynamics\vehicles\mi2\veh_mi2_01]]
+    data.motion_name = [[helicopter\aaa.anm]]
+    data.startup_animation = "idle"
+    data.skeleton_name = "idle"
+    data.engine_sound = [[vehicles\helicopter\helicopter]]
+
+    local ok_write, err = pcall(function() utils_stpk.set_heli_data(data, se_obj) end)
+    if not ok_write then return false, "set_heli_data_failed:" .. tostring(err) end
+    return true
+end
+
+local function delayed_online_init(id, sec, center)
+    if not CreateTimeEvent then return end
+    CreateTimeEvent("edt_heli_online_init", id, 0, function()
+        local obj = level.object_by_id(id)
+        if not obj then return false end
+        local ok, heli = pcall(function() return obj:get_helicopter() end)
+        if not ok or not heli then
+            log("online init failed id=%s sec=%s reason=no_helicopter_interface", tostring(id), tostring(sec))
+            return true
+        end
+
+        if LEGACY_TRANSPORT_LOOKUP[sec] then
+            pcall(function() heli:ClearEnemy() end)
+            pcall(function() heli:SetLinearAcc(28, 24) end)
+            pcall(function() heli:SetMaxVelocity(42) end)
+            pcall(function() heli:SetDestPosition(obj:position()) end)
+            pcall(function() heli:SetSpeedInDestPoint(2) end)
+            pcall(function() heli:TurnEngineSound(true) end)
+            local se = alife_object(id)
+            if se then pcall(function() se.force_online = true end) end
+            log("pilot heli ready id=%s sec=%s controls=F/WASD/SPACE/CTRL", tostring(id), tostring(sec))
+        else
+            local p = center or obj:position()
+            local patrol_center = vector():set(p.x, p.y, p.z)
+            pcall(function() heli:SetMaxVelocity(ini_sys:r_float_ex(sec, "velocity") or 25) end)
+            local ok_patrol = pcall(function() heli:GoPatrolByRoundPath(patrol_center, 35, true) end)
+            if not ok_patrol then pcall(function() heli:SetDestPosition(patrol_center) end) end
+            log("AI ready id=%s sec=%s visual=%s", tostring(id), tostring(sec), tostring(get_visual(sec)))
+        end
+        return true
+    end)
+end
+
+function spawn_helicopter(sec, pos, lvid, gvid)
+    sec = tostring(sec or "")
+    if not HELI_SECTIONS[sec] then return nil, "not_edt_heli" end
+    if BLOCKED_LIVE_SECTIONS[sec] then
+        log("spawn blocked sec=%s reason=%s", sec, tostring(BLOCKED_LIVE_SECTIONS[sec]))
+        return nil, BLOCKED_LIVE_SECTIONS[sec]
+    end
+    if not section_exists(sec) then return nil, "section_missing" end
+
+    pos = pos or db.actor:position()
+    lvid = lvid or db.actor:level_vertex_id()
+    gvid = gvid or db.actor:game_vertex_id()
+
+    local spawn_height = LEGACY_TRANSPORT_LOOKUP[sec] and 5.0 or 25.0
+    local spawn_pos = vector():set(pos.x, pos.y + spawn_height, pos.z)
+    local se_obj = alife_create(sec, spawn_pos, lvid, gvid)
+    if not se_obj then return nil, "alife_create_failed" end
+
+    local ok, reason = setup_heli_packet(se_obj, sec)
+    if not ok then
+        if safe_release_manager and safe_release_manager.release then
+            pcall(function() safe_release_manager.release(se_obj) end)
+        else
+            pcall(function() alife():release(se_obj, true) end)
+        end
+        return nil, reason
+    end
+
+    delayed_online_init(se_obj.id, sec, spawn_pos)
+    log("spawned sec=%s id=%s pos=%.1f,%.1f,%.1f", sec, tostring(se_obj.id), spawn_pos.x, spawn_pos.y, spawn_pos.z)
+    return se_obj
+end
+
+local function visible_sections()
+    local out = {}
+    for _, sec in ipairs(AI_SECTIONS) do
+        if section_exists(sec) then append_unique(out, sec) end
+    end
+    for _, sec in ipairs(LEGACY_TRANSPORT_SECTIONS) do
+        if section_exists(sec) then append_unique(out, sec) end
+    end
+    table.sort(out)
+    return out
+end
+
+local function filter_non_helicopters(src)
+    local out = {}
+    for _, row in ipairs(src or {}) do
+        local sec = type(row) == "table" and (row.sec or row.section or row[1]) or row
+        if not is_heli_class(sec) then out[#out + 1] = row end
+    end
+    return out
+end
+
+local function add_spawn_row(self, sec)
+    if not (self and self.spawn_list and section_exists(sec)) then return false end
+    if not (ui_debug_main and ui_debug_main.set_list_text) then return false end
+    local ok, item = pcall(function() return ui_debug_main.set_list_text(22) end)
+    if not ok or not item or not item.sect then return false end
+    item.sect:SetText(sec)
+    item.no_id = true
+    item.spawn_at_look = true
+    item._edt_heli = true
+    self.spawn_list:AddExistingItem(item)
+    return true
+end
+
+local function ensure_legacy_category_registered()
+    if not (ui_debug_main and type(ui_debug_main.id_to_spawn_table) == "table") then return false end
+    for _, name in ipairs(ui_debug_main.id_to_spawn_table) do
+        if name == HELI_CATEGORY then return true end
+    end
+    ui_debug_main.id_to_spawn_table[#ui_debug_main.id_to_spawn_table + 1] = HELI_CATEGORY
+    return true
+end
+
+local function patch_legacy_spawner()
+    if ui_patched then return true end
+    if type(ui_debug_main) ~= "table" then return false end
+    local cls = ui_debug_main.debug_ui
+    if not cls then return false end
+
+    ensure_legacy_category_registered()
+
+    -- If this build exposes get_spawn_table(), strip every C_HLCP_S from the
+    -- stock Vehicles category. Helicopters live only in the dedicated category.
+    if type(ui_debug_main.get_spawn_table) == "function" and not ui_debug_main._edt_v171_orig_get_spawn_table then
+        ui_debug_main._edt_v171_orig_get_spawn_table = ui_debug_main.get_spawn_table
+        ui_debug_main.get_spawn_table = function(name)
+            local out = ui_debug_main._edt_v171_orig_get_spawn_table(name)
+            if name == "Vehicles" then return filter_non_helicopters(out) end
+            return out
+        end
+    end
+
+    if type(cls.FillList) == "function" and not cls._edt_v171_orig_fill_list then
+        cls._edt_v171_orig_fill_list = cls.FillList
+        cls.FillList = function(self, name)
+            if name == HELI_CATEGORY then
+                if self.spawn_list then self.spawn_list:Clear() end
+                local n = 0
+                for _, sec in ipairs(visible_sections()) do
+                    if add_spawn_row(self, sec) then n = n + 1 end
+                end
+                log("FillList category=%s visible=%s dedicated=true", HELI_CATEGORY, tostring(n))
+                return
+            end
+            return cls._edt_v171_orig_fill_list(self, name)
+        end
+    end
+
+    if type(cls.FillEditorList) == "function" and not cls._edt_v171_orig_fill_editor_list then
+        cls._edt_v171_orig_fill_editor_list = cls.FillEditorList
+        cls.FillEditorList = function(self, name)
+            if name == HELI_CATEGORY then
+                if self.editor_spawn_list then self.editor_spawn_list:Clear() end
+                for _, sec in ipairs(visible_sections()) do
+                    if self.editor_spawn_list and ui_debug_main.set_list_text then
+                        local ok, item = pcall(function() return ui_debug_main.set_list_text(22) end)
+                        if ok and item and item.sect then
+                            item.sect:SetText(sec)
+                            self.editor_spawn_list:AddExistingItem(item)
+                        end
+                    end
+                end
+                return
+            end
+            return cls._edt_v171_orig_fill_editor_list(self, name)
+        end
+    end
+
+    if type(cls.OnButton_create_clicked) == "function" and not cls._edt_v171_orig_create then
+        cls._edt_v171_orig_create = cls.OnButton_create_clicked
+        cls.OnButton_create_clicked = function(self)
+            local item = self.spawn_list and self.spawn_list:GetSelectedItem()
+            local sec = item and item.sect and item.sect:GetText()
+            if not (sec and HELI_SECTIONS[sec]) then return cls._edt_v171_orig_create(self) end
+
+            local r = level.get_target_dist and level.get_target_dist() or 8
+            if r < 5 then r = 8 end
+            local base = vector():set(db.actor:position())
+            base:add(vector():set(device().cam_dir):mul(r))
+            base.y = db.actor:position().y
+            local lvid = level.vertex_id(base)
+            local gvid = db.actor:game_vertex_id()
+            local se_obj, reason = spawn_helicopter(sec, base, lvid, gvid)
+            if self.SendOutput then
+                if se_obj then
+                    self:SendOutput("UISpawner: Helicopter %s spawned as id %s.", sec, se_obj.id)
+                else
+                    self:SendOutput("UISpawner: Helicopter spawn failed %s (%s).", sec, tostring(reason))
+                end
+            end
+            return
+        end
+    end
+
+    ui_patched = true
+    log("legacy Object Spawner patched v%s visible=%s vehicles_clean=true pilot=true", VERSION, tostring(count_existing(AI_SECTIONS)+count_existing(LEGACY_TRANSPORT_SECTIONS)))
+    return true
+end
+
+local function patch_launcher_spawner()
+    if launcher_patched then return true end
+    if type(ui_debug_launcher) ~= "table" then return false end
+    if type(ui_debug_launcher.obj_to_spawn_table) ~= "table" then return false end
+    if type(ui_debug_launcher.get_obj_spawn_table) ~= "function" then return false end
+    local cls = ui_debug_launcher.UIDebug_ObjSpawn
+    if not cls then return false end
+
+    local has_cat = false
+    for _, name in ipairs(ui_debug_launcher.obj_to_spawn_table) do
+        if name == HELI_CATEGORY then has_cat = true; break end
+    end
+    if not has_cat then ui_debug_launcher.obj_to_spawn_table[#ui_debug_launcher.obj_to_spawn_table + 1] = HELI_CATEGORY end
+
+    if not ui_debug_launcher._edt_v171_orig_get_obj_spawn_table then
+        ui_debug_launcher._edt_v171_orig_get_obj_spawn_table = ui_debug_launcher.get_obj_spawn_table
+        ui_debug_launcher.get_obj_spawn_table = function(name)
+            if name == HELI_CATEGORY then return visible_sections() end
+            local out = ui_debug_launcher._edt_v171_orig_get_obj_spawn_table(name)
+            if name == "Vehicles" then
+                -- Release cleanup: no helicopters in Vehicles/Transport.
+                return filter_non_helicopters(out)
+            end
+            return out
+        end
+    end
+
+    if type(cls.Spawn) == "function" and not cls._edt_v171_orig_spawn then
+        cls._edt_v171_orig_spawn = cls.Spawn
+        cls.Spawn = function(self, section)
+            section = tostring(section or "")
+            if not HELI_SECTIONS[section] then return cls._edt_v171_orig_spawn(self, section) end
+
+            local pos, lvid, gvid
+            local ext = "near actor"
+            local chk_smart = self.d14_chk_s and self.d14_chk_s:GetCheck() or false
+            local chk_point = self.d15_chk_p and self.d15_chk_p:GetCheck() or false
+            local smart_name = self.d14_list_smrt and string.sub(self.d14_list_smrt:GetText() or "", 1, -2) or ""
+            if smart_name == "" or not (SIMBOARD and SIMBOARD.smarts_by_names and SIMBOARD.smarts_by_names[smart_name]) then chk_smart = false end
+
+            if chk_smart then
+                local smrt = SIMBOARD.smarts_by_names[smart_name]
+                local se_smart = smrt and alife_object(smrt.id) or nil
+                if se_smart then
+                    pos = vector():set(se_smart.position)
+                    lvid = se_smart.m_level_vertex_id
+                    gvid = se_smart.m_game_vertex_id
+                    ext = "at smart " .. tostring(smart_name)
+                end
+            elseif chk_point then
+                gvid = db.actor:game_vertex_id()
+                local r = level.get_target_dist and level.get_target_dist() or 8
+                if r < 5 then r = 8 end
+                pos = vector():set(db.actor:position())
+                pos:add(vector():set(device().cam_dir):mul(r))
+                pos = vector():set(pos.x, db.actor:position().y, pos.z)
+                lvid = level.vertex_id(pos)
+                ext = "at cursor"
+            end
+            if not pos then
+                pos = vector():set(db.actor:position())
+                lvid = db.actor:level_vertex_id()
+                gvid = db.actor:game_vertex_id()
+            end
+
+            local se_obj, why = spawn_helicopter(section, pos, lvid, gvid)
+            if self.SetMsg then
+                if se_obj then
+                    self:SetMsg(string.format("Spawned EDT helicopter [%s] (%s) %s", section, tostring(se_obj.id), ext), "-")
+                else
+                    self:SetMsg(string.format("EDT helicopter spawn failed [%s]: %s", section, tostring(why)), "!")
+                end
+            end
+            if se_obj then
+                log("launcher spawn ok sec=%s id=%s mode=%s", section, tostring(se_obj.id), ext)
+            else
+                log("launcher spawn failed sec=%s reason=%s", section, tostring(why))
+            end
+            return
+        end
+    end
+
+    launcher_patched = true
+    log("F7 launcher patched v%s category=%s visible=%s vehicles_clean=true pilot_sections=%s",
+        VERSION, HELI_CATEGORY, tostring(count_existing(AI_SECTIONS)+count_existing(LEGACY_TRANSPORT_SECTIONS)), tostring(count_existing(LEGACY_TRANSPORT_SECTIONS)))
+    return true
+end
+
+-- Detached pilot controller ----------------------------------------------------
+local pilot_id=nil
+local pilot_keys={}
+local pilot_heading=nil
+local pilot_ai_patched=false
+local pilot_prev_invis=nil
+local pilot_prev_god=nil
+local pilot_cam_active=false
+local pilot_anchor=nil
+local pilot_cam_pos=nil
+local pilot_view_dir=nil
+local pilot_last_t=nil
+local pilot_motion_last_t=nil
+local pilot_forward_speed=0
+local pilot_vertical_speed=0
+local pilot_turn_rate=0
+local pilot_altitude_goal=nil
+local pilot_hover_point=nil
+local pilot_fire_mode=nil
+local pilot_last_log=0
+local pilot_controls={}
+local pilot_view_yaw=nil
+local pilot_view_pitch=-0.12
+local pilot_cockpit=false
+local pilot_entry_held=false
+local PILOT_ACCEL=8.0
+local PILOT_BRAKE=10.0
+local PILOT_VERTICAL_ACCEL=4.0
+local PILOT_TURN_ACCEL=0.85
+local CAM_RESPONSE_ANCHOR=2.8
+local CAM_RESPONSE_POS=4.0
+local CAM_BACK=15.0
+
+local KEY_W=(DIK_keys and DIK_keys.DIK_W) or 17
+local KEY_S=(DIK_keys and DIK_keys.DIK_S) or 31
+local KEY_A=(DIK_keys and DIK_keys.DIK_A) or 30
+local KEY_D=(DIK_keys and DIK_keys.DIK_D) or 32
+local KEY_SPACE=(DIK_keys and DIK_keys.DIK_SPACE) or 57
+local KEY_LCTRL=(DIK_keys and DIK_keys.DIK_LCONTROL) or 29
+local KEY_RCTRL=(DIK_keys and DIK_keys.DIK_RCONTROL) or 157
+local KEY_LSHIFT=(DIK_keys and DIK_keys.DIK_LSHIFT) or 42
+local KEY_F=(DIK_keys and DIK_keys.DIK_F) or 33
+local KEY_MOUSE1=(DIK_keys and DIK_keys.MOUSE_1) or 337
+local KEY_MOUSE2=(DIK_keys and DIK_keys.MOUSE_2) or 338
+local KEY_C=(DIK_keys and DIK_keys.DIK_C) or 46
+local KEY_V=(DIK_keys and DIK_keys.DIK_V) or 47
+local KEY_ESC=(DIK_keys and DIK_keys.DIK_ESCAPE) or 1
+
+local function finite_number(n) return type(n)=="number" and n==n and n>-math.huge and n<math.huge end
+local function valid_vector(v) return v and finite_number(v.x) and finite_number(v.y) and finite_number(v.z) end
+
+local function section_is_transport(sec) return LEGACY_TRANSPORT_LOOKUP[tostring(sec or "")]==true end
+local function get_pilot_obj() return pilot_id and level.object_by_id(pilot_id) or nil end
+local function forward_from_heading(h) return vector():set(math.sin(h or 0),0,math.cos(h or 0)) end
+local function right_from_heading(h) return vector():set(math.cos(h or 0),0,-math.sin(h or 0)) end
+local function heading_from_dir(d) return d and math.atan2(tonumber(d.x) or 0,tonumber(d.z) or 1) or 0 end
+local function view_forward()
+    if not finite_number(pilot_view_yaw) or not finite_number(pilot_view_pitch) then return forward_from_heading(pilot_heading or 0) end
+    return vector():set(math.sin(pilot_view_yaw)*math.cos(pilot_view_pitch),math.sin(pilot_view_pitch),math.cos(pilot_view_yaw)*math.cos(pilot_view_pitch))
+end
+local function camera_hpb(d)
+    local y=math.max(-0.9999,math.min(0.9999,tonumber(d.y) or 0))
+    -- Match Fvector::getH/getP and Fmatrix::setHPB: heading is -atan2(x,z),
+    -- pitch is +asin(y). Flight/world yaw uses the opposite heading sign.
+    return vector():set(-math.atan2(tonumber(d.x) or 0,tonumber(d.z) or 1),math.asin(y),0)
+end
+local function lerp_vec(cur,tgt,a)
+    if not cur then return vector():set(tgt) end
+    local o=vector():set(cur)
+    o.x=o.x+(tgt.x-o.x)*a; o.y=o.y+(tgt.y-o.y)*a; o.z=o.z+(tgt.z-o.z)*a
+    return o
+end
+
+local function remove_camera()
+    if level and level.remove_cam_custom_position_direction then pcall(function() level.remove_cam_custom_position_direction() end) end
+    pilot_cam_active=false; pilot_anchor=nil; pilot_cam_pos=nil; pilot_view_dir=nil; pilot_last_t=nil
+end
+
+local function set_protection(on)
+    if xrs_debug_tools then
+        if on then
+            pilot_prev_invis=xrs_debug_tools.debug_invis; pilot_prev_god=xrs_debug_tools.debug_god
+            xrs_debug_tools.debug_invis=true; xrs_debug_tools.debug_god=true
+        else
+            xrs_debug_tools.debug_invis=pilot_prev_invis; xrs_debug_tools.debug_god=pilot_prev_god
+            pilot_prev_invis=nil; pilot_prev_god=nil
+        end
+    end
+    if db and db.actor then
+        if on then pcall(function() db.actor:hide_weapon() end)
+        else pcall(function() db.actor:restore_weapon() end) end
+    end
+    pcall(function() level.show_weapon(not on) end)
+end
+
+local function patch_heli_ai()
+    if pilot_ai_patched then return true end
+    if type(heli_alife)~="table" or type(heli_alife.update)~="function" then return false end
+    if not heli_alife._edt_v18_orig_update then
+        heli_alife._edt_v18_orig_update=heli_alife.update
+        heli_alife.update=function(heli,se_obj,heliObject)
+            local sec=nil
+            if heli then pcall(function() sec=heli:section() end) end
+            if section_is_transport(sec) then return end
+            if pilot_id and se_obj and tonumber(se_obj.id)==tonumber(pilot_id) then return end
+            return heli_alife._edt_v18_orig_update(heli,se_obj,heliObject)
+        end
+    end
+    pilot_ai_patched=true
+    log("heli_alife player-section driver suspended=true")
+    return true
+end
+
+local function clear_keys() pilot_keys={}; pilot_fire_mode=nil end
+local function movement_key(k) return k==KEY_W or k==KEY_S or k==KEY_A or k==KEY_D or k==KEY_SPACE or k==KEY_LCTRL or k==KEY_RCTRL or k==KEY_LSHIFT end
+local function fire_key(k) return k==KEY_MOUSE1 or k==KEY_MOUSE2 end
+
+local function update_camera(obj,reset)
+    if not (obj and level and level.set_cam_custom_position_direction) then return false end
+    local now=time_global and time_global() or 0
+    local last=pilot_last_t or now
+    local dt=math.max(0.001,math.min(0.08,(now-last)/1000)); pilot_last_t=now
+    local p=obj:position()
+    if not valid_vector(p) or not finite_number(pilot_view_yaw) or not finite_number(pilot_view_pitch) then remove_camera(); return false end
+    local raw=vector():set(p.x,p.y+1.5,p.z)
+    if reset or not pilot_anchor then pilot_anchor=vector():set(raw) else pilot_anchor=lerp_vec(pilot_anchor,raw,1-math.exp(-CAM_RESPONSE_ANCHOR*dt)) end
+    local fwd=view_forward()
+    local cam_target
+    if pilot_cockpit then
+        local nose=forward_from_heading(pilot_heading or 0)
+        cam_target=vector():set(pilot_anchor.x,pilot_anchor.y+1.4,pilot_anchor.z); cam_target:add(nose:mul(4.5))
+    else
+        cam_target=vector():set(pilot_anchor); cam_target:add(vector():set(fwd):mul(-CAM_BACK))
+        cam_target.y=cam_target.y+2.0
+    end
+    if reset or not pilot_cam_pos then pilot_cam_pos=vector():set(cam_target)
+    else
+        local a=1-math.exp(-CAM_RESPONSE_POS*dt)
+        pilot_cam_pos=lerp_vec(pilot_cam_pos,cam_target,a)
+    end
+    -- Orientation belongs to the mouse, independently of the smoothed position.
+    -- Looking from a lagging camera at an unsmoothed world point used to steer
+    -- the view during sideways travel, acceleration and firing-related hitches.
+    local dir=vector():set(fwd)
+    if not valid_vector(dir) or not valid_vector(pilot_cam_pos) then remove_camera(); return false end
+    if dir:magnitude()<0.001 then dir=vector():set(fwd) else dir:normalize() end
+    pilot_view_dir=vector():set(dir)
+    -- The actor stays parked while piloting. Nearby rocket explosions still
+    -- install its native effExplodeHit camera animation (50 + 4), even in god
+    -- mode. Keep that actor-local shake out of the remote helicopter view.
+    -- Do not remove unrelated effects or alter any global explosion settings.
+    if pilot_id and level.remove_cam_effector then pcall(function() level.remove_cam_effector(54) end) end
+    -- Lua smooths the anchor/position. Do not stack another engine smoothing
+    -- layer on the mouse-controlled orientation; it creates input lag.
+    local ok=pcall(function() level.set_cam_custom_position_direction(pilot_cam_pos,camera_hpb(dir),0,false,false) end)
+    pilot_cam_active=ok==true
+    return pilot_cam_active
+end
+
+local function set_weapon_mode(heli,mode)
+    pilot_fire_mode=mode
+    if not heli then return end
+    pcall(function() heli.m_use_mgun_on_attack=(mode=="mgun") end)
+    pcall(function() heli.m_use_rocket_on_attack=(mode=="rocket") end)
+end
+
+local function update_fire(obj,heli)
+    if not pilot_fire_mode then return end
+    -- Raw mouse input may arrive before the next actor/camera update.
+    -- Use its current angles instead of the previous rendered camera ray.
+    local fwd=view_forward()
+    if fwd:magnitude()<0.001 then fwd=forward_from_heading(pilot_heading or 0) else fwd:normalize() end
+    local max_range=nil; local min_range=nil
+    if pilot_fire_mode=="rocket" then
+        pcall(function() max_range=tonumber(heli.m_max_rocket_dist); min_range=tonumber(heli.m_min_rocket_dist) end)
+    else
+        pcall(function() max_range=tonumber(heli.m_max_mgun_dist); min_range=tonumber(heli.m_min_mgun_dist) end)
+    end
+    local fire_range=(max_range and max_range>25) and math.min(max_range-5,600) or 300
+    if min_range and fire_range<min_range+10 then fire_range=min_range+10 end
+    local p=obj:position(); local target=vector():set(p.x,p.y+1.5,p.z); target:add(fwd:mul(fire_range))
+    pcall(function() heli:SetEnemy(target) end)
+    -- update_motion owns body heading. Firing only assigns the weapon target;
+    -- LookAtPoint(...,false) would cancel the pilot's heading hold every frame.
+end
+
+local function enter_pilot(obj)
+    if not obj then return false end
+    local sec=nil; pcall(function() sec=obj:section() end)
+    if not section_is_transport(sec) then return false end
+    if db.actor:position():distance_to_sqr(obj:position())>225 then log("pilot enter rejected reason=too_far"); return false end
+    local ok_h,heli=pcall(function() return obj:get_helicopter() end); if not ok_h or not heli then return false end
+    pilot_id=obj:id(); pilot_entry_held=true; clear_keys(); remove_camera(); patch_heli_ai()
+    local dir=nil; pcall(function() dir=obj:direction() end); pilot_heading=heading_from_dir(dir)
+    pilot_view_yaw=pilot_heading; pilot_view_pitch=-0.12; pilot_cockpit=false
+    local se=alife_object(pilot_id); if se then pcall(function() se.force_online=true end) end
+    pcall(function() heli:ClearEnemy() end); set_weapon_mode(heli,nil)
+    pilot_motion_last_t=time_global and time_global() or 0
+    pilot_forward_speed=0; pilot_vertical_speed=0; pilot_turn_rate=0
+    pilot_altitude_goal=obj:position().y; pilot_hover_point=vector():set(obj:position())
+    pcall(function() heli:SetLinearAcc(PILOT_ACCEL,PILOT_BRAKE) end)
+    pcall(function() heli:SetMaxVelocity(46) end); pcall(function() heli:SetOnPointRangeDist(0.7) end)
+    pcall(function() heli:SetDestPosition(vector():set(pilot_hover_point)) end); pcall(function() heli:SetSpeedInDestPoint(0) end)
+    pcall(function() heli:TurnEngineSound(true) end)
+    set_protection(true); update_camera(obj,true)
+    local opened,good=pcall(function() return edt_helicopter_input.open(pilot_controls) end)
+    if not opened or not good then
+        pcall(function() edt_helicopter_input.close() end)
+        remove_camera(); set_protection(false); pilot_id=nil
+        log("pilot entry rejected: input dialog unavailable"); return false
+    end
+    log("pilot enter id=%s sec=%s mode=detached_remote camera=no_actor_sync controls=W/S A/D SPACE/CTRL SHIFT F LMB/RMB",tostring(pilot_id),tostring(sec))
+    return true
+end
+
+local function exit_pilot(force)
+    pcall(function() edt_helicopter_input.close() end)
+    local obj=get_pilot_obj(); remove_camera(); set_protection(false)
+    if obj then
+        local heli=nil; pcall(function() heli=obj:get_helicopter() end)
+        if heli then set_weapon_mode(heli,nil); pcall(function() heli:ClearEnemy() end); pcall(function() heli:SetSpeedInDestPoint(0) end) end
+        if db.actor and not force then
+            local p=obj:position(); local right=right_from_heading(pilot_heading or 0); local out=vector():set(p.x,p.y,p.z); out:add(right:mul(7))
+            local lvid=level.vertex_id(out); if lvid then local g=level.vertex_position(lvid); if g then out.y=g.y+0.25 end end
+            pcall(function() db.actor:set_actor_position(out) end)
+        end
+    end
+    log("pilot exit id=%s forced=%s",tostring(pilot_id),tostring(force==true))
+    pilot_id=nil; pilot_heading=nil; pilot_view_yaw=nil; pilot_entry_held=false
+    pilot_motion_last_t=nil; pilot_hover_point=nil; pilot_altitude_goal=nil
+    pilot_forward_speed=0; pilot_vertical_speed=0; pilot_turn_rate=0
+    clear_keys(); return true
+end
+
+local function motion_input()
+    local f=(pilot_keys[KEY_W] and 1 or 0)-(pilot_keys[KEY_S] and 1 or 0)
+    local turn=(pilot_keys[KEY_D] and 1 or 0)-(pilot_keys[KEY_A] and 1 or 0)
+    local down=(pilot_keys[KEY_LCTRL] or pilot_keys[KEY_RCTRL]) and 1 or 0
+    local up=(pilot_keys[KEY_SPACE] and 1 or 0)-down
+    return f,turn,up,pilot_keys[KEY_LSHIFT]==true
+end
+
+local function update_motion(obj,heli,dt)
+    local f,turn,up,boost=motion_input()
+    if not finite_number(dt) or dt<=0 then return end
+    dt=math.min(0.08,dt)
+    local pos=obj:position(); if not valid_vector(pos) then return end
+    local function approach(value,wanted,rate)
+        local delta=math.max(-rate*dt,math.min(rate*dt,wanted-value))
+        return value+delta
+    end
+    local wanted=f*(f<0 and (boost and 16 or 10) or (boost and 42 or 28))
+    local rate=(f==0 or pilot_forward_speed*wanted<0 or math.abs(wanted)<math.abs(pilot_forward_speed)) and PILOT_BRAKE or PILOT_ACCEL
+    pilot_forward_speed=approach(pilot_forward_speed,wanted,rate)
+    pilot_vertical_speed=approach(pilot_vertical_speed,up*(boost and 8 or 5),PILOT_VERTICAL_ACCEL)
+    pilot_turn_rate=approach(pilot_turn_rate,turn*(boost and 0.6 or 0.42),PILOT_TURN_ACCEL)
+    pilot_heading=((pilot_heading or 0)+pilot_turn_rate*dt+math.pi)%(2*math.pi)-math.pi
+    pilot_altitude_goal=pilot_altitude_goal or pos.y
+    pilot_altitude_goal=pilot_altitude_goal+pilot_vertical_speed*dt
+    -- Keep a stalled native path follower from accumulating an unreachable
+    -- vertical command. Released keys keep a fixed altitude, not +0.35/frame.
+    pilot_altitude_goal=math.max(pos.y-12,math.min(pos.y+12,pilot_altitude_goal))
+    local now=time_global and time_global() or 0
+    local fwd=forward_from_heading(pilot_heading or 0)
+    local moving=math.abs(pilot_forward_speed)>0.05 or math.abs(pilot_vertical_speed)>0.05
+    local speed=math.sqrt(pilot_forward_speed^2+pilot_vertical_speed^2)
+    local target
+    if moving then
+        -- A short continuously updated lead replaces 80/125m goal jumps.
+        target=vector():set(pos)
+        target:add(vector():set(fwd):mul(pilot_forward_speed*1.4))
+        target.y=pilot_altitude_goal+pilot_vertical_speed*0.8
+        pilot_hover_point=nil
+    else
+        if not pilot_hover_point then
+            pilot_hover_point=vector():set(pos)
+            local actual_speed=0; local direction=nil
+            pcall(function() actual_speed=heli:GetCurrVelocity(); direction=heli:GetCurrVelocityVec() end)
+            -- GetCurrVelocityVec returns a UNIT direction in X-Ray, not m/s.
+            if finite_number(actual_speed) and actual_speed>0.1 and valid_vector(direction) then
+                local stopping=math.min(120,actual_speed*actual_speed/(2*PILOT_BRAKE))
+                pilot_hover_point.x=pos.x+direction.x*stopping
+                pilot_hover_point.z=pos.z+direction.z*stopping
+            end
+        end
+        target=vector():set(pilot_hover_point); target.y=pilot_altitude_goal
+    end
+    -- The native altitude ray reports 1000 on a miss. Do not treat that as a
+    -- real floor or pull the helicopter toward a remote ground nav vertex.
+    local altitude=nil; pcall(function() altitude=heli:GetRealAltitude() end)
+    if finite_number(altitude) and altitude>=0 and altitude<999 then
+        local floor=pos.y-altitude+4.5
+        target.y=math.max(target.y,floor); pilot_altitude_goal=math.max(pilot_altitude_goal,floor)
+    end
+    if not valid_vector(target) then return end
+    -- A receding destination alone keeps the native planner accelerating.
+    -- Its speed cap must follow the smooth command as well as arrival speed.
+    pcall(function() heli:SetMaxVelocity(math.max(0.5,speed)) end)
+    pcall(function() heli:SetDestPosition(target) end)
+    pcall(function() heli:SetSpeedInDestPoint(moving and speed or 0) end)
+    local look=vector():set(pos); look:add(vector():set(fwd):mul(120)); pcall(function() heli:LookAtPoint(look,true) end)
+    if now-pilot_last_log>2500 then
+        pilot_last_log=now
+        local alt=-1; pcall(function() alt=heli:GetRealAltitude() end)
+        log("pilot control id=%s forward=%s turn=%s vertical=%s boost=%s altitude=%.1f",tostring(pilot_id),tostring(f),tostring(turn),tostring(up),tostring(boost),tonumber(alt) or -1)
+    end
+end
+
+local function on_key_press(key)
+    -- The entry F can reach the newly opened dialog during the same engine
+    -- event. Require its release before accepting F as an exit command.
+    if pilot_id and key==KEY_F and pilot_entry_held then return end
+    if pilot_id and (key==KEY_ESC or key==KEY_F) then exit_pilot(false); return end
+    if pilot_id and key==KEY_C then pilot_view_yaw=pilot_heading; pilot_view_pitch=-0.12; return end
+    if pilot_id and key==KEY_V then pilot_cockpit=not pilot_cockpit; pilot_cam_pos=nil; return end
+    if key==KEY_F then
+        if pilot_id then exit_pilot(false); return end
+        local obj=level.get_target_obj and level.get_target_obj() or nil
+        if obj then local sec=nil; pcall(function() sec=obj:section() end); if section_is_transport(sec) then enter_pilot(obj) end end
+        return
+    end
+    if not pilot_id then return end
+    if movement_key(key) then pilot_keys[key]=true; return end
+    if fire_key(key) then
+        local obj=get_pilot_obj(); local heli=obj and obj:get_helicopter() or nil
+        local mode=(key==KEY_MOUSE2) and "rocket" or "mgun"
+        if obj and mode=="rocket" and obj:section()=="edt_helicopter_transport_mi2" then return end
+        if heli then set_weapon_mode(heli,mode); update_fire(obj,heli) end
+    end
+end
+local function on_key_hold(key)
+    if not pilot_id then return end
+    if movement_key(key) then pilot_keys[key]=true end
+end
+local function on_key_release(key)
+    if key==KEY_F then pilot_entry_held=false end
+    if not pilot_id then return end
+    if movement_key(key) then pilot_keys[key]=nil; return end
+    if fire_key(key) then local obj=get_pilot_obj(); local heli=obj and obj:get_helicopter() or nil; if heli then set_weapon_mode(heli,nil); pcall(function() heli:ClearEnemy() end) end end
+end
+
+local function actor_on_update()
+    if not ui_patched then patch_legacy_spawner() end
+    if not launcher_patched then patch_launcher_spawner() end
+    if not pilot_ai_patched then patch_heli_ai() end
+    if not pilot_id then return end
+    if not (db and db.actor and db.actor:alive()) then exit_pilot(true); return end
+    if not edt_helicopter_input.active() then exit_pilot(true); return end
+    local obj=get_pilot_obj(); if not obj then exit_pilot(true); return end
+    local heli=nil; pcall(function() heli=obj:get_helicopter() end); if not heli then exit_pilot(true); return end
+    local hp=1; pcall(function() hp=heli:GetfHealth() end); if hp and hp<=0.005 then exit_pilot(true); return end
+    local now=time_global and time_global() or 0
+    local motion_dt=math.max(0,math.min(0.08,(now-(pilot_motion_last_t or now))/1000)); pilot_motion_last_t=now
+    update_motion(obj,heli,motion_dt); update_fire(obj,heli); update_camera(obj,false)
+    if not pilot_cam_active then exit_pilot(true) end
+end
+
+local function actor_on_first_update()
+    if pilot_id then exit_pilot(true) end
+    pcall(function() edt_helicopter_input.close() end)
+    remove_camera(); pilot_id=nil; pilot_heading=nil; clear_keys()
+    patch_heli_ai(); patch_legacy_spawner(); patch_launcher_spawner()
+end
+
+function on_game_start()
+    pilot_controls={press=on_key_press,release=on_key_release,hold=on_key_hold,cancel=function() if pilot_id then exit_pilot(true) end end,mouse=function(dx,dy)
+        if not pilot_id or not finite_number(dx) or not finite_number(dy) then return end
+        pilot_view_yaw=((pilot_view_yaw or pilot_heading or 0)+dx*0.003+math.pi)%(2*math.pi)-math.pi
+        pilot_view_pitch=math.max(-1.35,math.min(1.35,pilot_view_pitch-dy*0.003))
+    end}
+    RegisterScriptCallback("actor_on_first_update",actor_on_first_update)
+    RegisterScriptCallback("actor_on_update",actor_on_update)
+    RegisterScriptCallback("on_before_level_changing",function() if pilot_id then exit_pilot(true) end end)
+    RegisterScriptCallback("actor_on_net_destroy",function() if pilot_id then exit_pilot(true) end end)
+    -- Actor callbacks precede UI dispatch on some Modded Exes builds. While
+    -- the dialog is active it owns keyboard input, so do not dispatch twice.
+    local function input_active() return edt_helicopter_input and edt_helicopter_input.active and edt_helicopter_input.active() end
+    RegisterScriptCallback("on_key_press",function(key) if not input_active() then on_key_press(key) end end)
+    RegisterScriptCallback("on_key_hold",function(key) if not input_active() then on_key_hold(key) end end)
+    RegisterScriptCallback("on_key_release",function(key) if not input_active() then on_key_release(key) end end)
+    log("module loaded v%s mode=pilot_v9 smooth_thrust=true hover_hold=true mouse_view=true input_capture=true camera_modes=chase+cockpit finite_guard=true actor_sync=false stable_view=true current_aim=true",VERSION)
+end

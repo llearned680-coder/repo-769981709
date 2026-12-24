@@ -1,0 +1,563 @@
+-- ======================================================================
+-- VAsgen's Cozy Spots Red Flowers -- адаптация под Dynamic Zone Transitions
+-- ======================================================================
+-- DZT после выброса перекрывает аномалиями случайные маршруты между картами.
+-- Маршруты он берёт из ванильной таблицы txr_routes.routes, а метки переходов --
+-- из sr_teleport_sections.ltx. Наших переходов (мод 159 «Extra level
+-- transitions») нет ни там, ни там, поэтому без адаптации DZT о них не знает:
+-- перекрытый маршрут Кордон <-> Свалка или Кордон <-> Болота обходился бы через
+-- нашу трубу или западный вход.
+--
+-- Что здесь делается:
+--  1. txr_routes.routes: старый ванильный переход на Свалку
+--     (esc_space_restrictor_to_garbage_2) наш мод удаляет -- в маршруте на его
+--     место встаёт труба (пара с gar_space_restrictor_to_escape_2, который ведёт
+--     туда же). Западный вход на Болота и обратный переход -- третьей парой
+--     маршрута Кордон <-> Болота. Аномалий у старого перехода больше нет.
+--  2. Метку и подсказку наших переходов DZT и txr_routes берут из секций мода 159
+--     (spot, hint) -- через обёртки txr_routes.get_route_info и функций DZT.
+--  0. Сюжетные id наших переходов заносим в реестр сами (register_ours): мод 159
+--     их не регистрирует, а DZT находит переходы только по сюжетному id.
+--  3. Маршруты DZT лежат в сохранении, а на новой игре он регистрирует их раньше,
+--     чем мод 159 создаёт наши переходы, -- поэтому вписываем наши переходы в его
+--     маршруты сами: через несколько секунд после загрузки и после каждой
+--     регистрации DZT, ничего не сбрасывая (ensure_routes).
+--  4. У западного входа нет узлов АИ-сетки: если DZT создаёт аномалию с неверным
+--     узлом, подставляем узел игрока (положение аномалии от этого не меняется).
+--  5. Переход через наш переход по перекрытому маршруту DZT должен запомнить, как
+--     свой ванильный (окно подтверждения), -- тогда на прибытии он уберёт аномалии
+--     вокруг игрока (безопасная зона).
+--  6. Сообщения сталкеров о перекрытии и открытии маршрутов Макового поля -- свои
+--     (st_vasgen_poppy_dzt_news.xml, генератор _dev\poppy_dzt\build_dzt_news.py):
+--     отправителя, время и звук выбирает DZT, мы подменяем только текст.
+--
+-- Параметры аномалий -- configs\plugins\dynamic_zone\anomalies\
+-- transition_settings_vasgen_poppy.ltx и static_spawns_vasgen_poppy.ltx.
+-- Без DZT скрипт ничего не делает.
+-- ======================================================================
+
+-- Лог выключен: printf в этом файле молчит, пока LOG = false. Аварийные строки
+-- (начинаются с «!» или содержат «!!!») проходят всегда.
+local LOG = false    -- 01.10.2026: разбор DZT закончен, лог выключен к релизу 0.8
+local _printf = printf
+local function printf(fmt, ...)
+    if LOG or (type(fmt) == "string" and (string.sub(fmt, 1, 1) == "!" or string.find(fmt, "!!!", 1, true))) then
+        _printf(fmt, ...)
+    end
+end
+
+local PIPE  = "lc_poppy_cordon_pipe_garbage"   -- Кордон -> Свалка, труба
+local WEST  = "lc_poppy_cordon_marsh_west"     -- Кордон -> Болота
+local MARSH = "lc_poppy_marsh_to_poppy"        -- Болота -> Кордон
+local OLD   = "esc_space_restrictor_to_garbage_2"
+local OURS  = { [PIPE] = true, [WEST] = true, [MARSH] = true }
+local MAX_LVID = 4294967294                    -- как CONST_MAX_VALID_LVID в DZT
+
+local function say(fmt, ...)
+    printf("[poppy_dzt] " .. fmt, ...)
+end
+
+local function dzt_present()
+    local ok, res = pcall(function()
+        return getFS():exist("$game_scripts$", "dynamic_zone.script") ~= nil
+    end)
+    return ok and res
+end
+
+local function has(t, v)
+    for _, x in ipairs(t) do if x == v then return true end end
+    return false
+end
+
+-- метка и подсказка наших переходов -- из их секций мода 159
+local function our_marker(section)
+    local spot = ini_sys:r_string_ex(section, "spot")
+    local hint = ini_sys:r_string_ex(section, "hint")
+    return get_story_object_id(section), spot, hint
+end
+
+-- ----------------------------------------------------------------- 1. маршруты
+local function patch_routes()
+    local r = txr_routes and txr_routes.routes
+    if not r then return end
+    local eg = r.esc and r.esc.gar
+    if eg then
+        for i, v in ipairs(eg) do
+            if v == OLD then eg[i] = PIPE end
+        end
+    end
+    -- DZT парует [esc][mar][i] с [mar][esc][i] -- дописываем одним индексом
+    local em, me = r.esc and r.esc.mar, r.mar and r.mar.esc
+    if em and me and not has(em, WEST) and #em == #me then
+        table.insert(em, WEST)
+        table.insert(me, MARSH)
+    end
+end
+
+-- ----------------------------------------------------------------- 2. метки
+local function patch_markers()
+    local orig_info = txr_routes.get_route_info
+    txr_routes.get_route_info = function(sr_name)
+        if OURS[sr_name] then return our_marker(sr_name) end
+        return orig_info(sr_name)
+    end
+
+    local orig_valid = dynamic_zone.contains_valid_transition_sections
+    dynamic_zone.contains_valid_transition_sections = function(tbl)
+        if type(tbl) ~= "table" then return orig_valid(tbl) end
+        local rest = {}
+        for _, s in pairs(tbl) do
+            if not OURS[s] then rest[#rest + 1] = s end
+        end
+        return orig_valid(rest)
+    end
+
+    local orig_marker = dynamic_zone.get_transition_marker_info
+    dynamic_zone.get_transition_marker_info = function(section)
+        if OURS[section] then return our_marker(section) end
+        return orig_marker(section)
+    end
+end
+
+-- ----------------------------------------------------------------- 4. узел
+local function patch_spawn()
+    local orig = dynamic_zone_anomalies.drx_da_spawn_anomaly
+    dynamic_zone_anomalies.drx_da_spawn_anomaly = function(anomaly_type, pos, lvid, gvid)
+        if not (lvid and lvid >= 0 and lvid < MAX_LVID) and db.actor then
+            local ok, alv = pcall(function() return db.actor:level_vertex_id() end)
+            if ok and alv then
+                say("аномалия %s вне сетки -- узел игрока %s", tostring(anomaly_type), tostring(alv))
+                lvid = alv
+            end
+        end
+        return orig(anomaly_type, pos, lvid, gvid)
+    end
+end
+
+-- ----------------------------------------------------------------- 5. безопасная зона
+local function patch_teleport()
+    if not (vasgen_poppy_spots and vasgen_poppy_spots.lc_teleport) then return end
+    local orig = vasgen_poppy_spots.lc_teleport
+    vasgen_poppy_spots.lc_teleport = function(actor, obj)
+        pcall(function()
+            local sec = obj and obj:section()
+            if not OURS[sec] then return end
+            local route = dynamic_zone_routes.get_route_by_transition(sec)
+            if not (route and route.blocked) then return end
+            local m = alife_storage_manager.get_state()
+            local d = m and m[dynamic_zone.data_key]
+            if d then
+                d[dynamic_zone_anomalies.CONST_MDATA_KEY_USED_TRANSITION] = sec
+                say("переход %s по перекрытому маршруту -- на прибытии безопасная зона", sec)
+            end
+        end)
+        return orig(actor, obj)
+    end
+end
+
+-- ----------------------------------------------------------------- 6. сообщения
+-- DZT после выброса рассылает сообщения о маршрутах: propagate_route_state_change
+-- выбирает отправителя и зовёт send_route_news_tip. Для маршрутов Макового поля текст
+-- берём свой: ключ st_vasgen_poppy_dzt_news_<группировка|персонаж>_<blocked|opened>_<N>,
+-- как у DZT (персонажи -- его special_characters). $FROM/$TO у DZT дают только
+-- «Кордон» и второй уровень в именительном, поэтому у нас $OTHER -- второй конец
+-- маршрута в падежах ($OTHER, $OTHER_GEN/_DAT/_ACC/_INS). Нет строк для группировки --
+-- наш запасной текст. Сбой -- сообщение DZT, как было.
+local NEWS = "st_vasgen_poppy_dzt_news"
+local NEWS_CASES = { "GEN", "DAT", "ACC", "INS" }      -- длинные метки раньше $OTHER
+
+local function our_route(route_id)
+    local route = dynamic_zone_routes.get_route(route_id)
+    if not (route and route.members) then return nil end
+    for _, m in ipairs(route.members) do
+        if OURS[m] then return route end
+    end
+    return nil
+end
+
+local function has_text(id)
+    local s = game.translate_string(id)
+    return s ~= nil and s ~= "" and s ~= id
+end
+
+local function other_level(route)
+    for _, lv in ipairs(route.connects or {}) do
+        if lv ~= "l01_escape" then return lv end
+    end
+    return nil
+end
+
+local function send_news(route, reveal_type, sender_id, theme, no_tip_sound)
+    local npc = alife():object(sender_id)
+    if not npc then return end
+    local special = dynamic_zone_news.special_characters or {}
+    local who = special[get_object_story_id(npc.id)] or npc:community()
+    local key = string.format("%s_%s_%s_", NEWS, who, reveal_type)
+    local found = {}
+    for i = 1, 20 do
+        if has_text(key .. i) then found[#found + 1] = i end
+    end
+    key = (#found > 0) and (key .. found[math.random(1, #found)]) or (NEWS .. "_fallback_" .. reveal_type)
+
+    local text = game.translate_string(key)
+    local lv = other_level(route) or "l02_garbage"
+    for _, c in ipairs(NEWS_CASES) do
+        local w = game.translate_string(string.format("%s_lvl_%s_%s", NEWS, lv, string.lower(c)))
+        text = text:gsub("%$OTHER_" .. c, function() return w end)
+    end
+    local nom = game.translate_string(string.format("%s_lvl_%s_nom", NEWS, lv))
+    text = text:gsub("%$OTHER", function() return nom end)
+    local name = npc.character_name and npc:character_name()
+    text = text:gsub("%$SENDER_NAME", function() return name or "Bratan" end)
+    local th = game.translate_string(dynamic_zone_anomalies.get_theme_string(theme) or "")
+    text = text:gsub("%$ANOM_THEME", function() return th end)
+
+    local icon = npc.character_icon and npc:character_icon() or "ui_iconsTotal_grouping"
+    db.actor:give_game_news(name or game.translate_string("st_tip"), text, icon, 0, 10000, 0)
+    if not no_tip_sound then xr_sound.set_sound_play(AC_ID, "pda_tips") end
+    say("сообщение %s о маршруте %s", key, tostring(lv))
+end
+
+local function patch_news()
+    local dn = dynamic_zone_news
+    if not (dn and dn.propagate_route_state_change and dn.send_route_news_tip) then return end
+    local cur = nil
+    -- внутри модуля DZT обе функции зовутся через его таблицу -- обёртки видны
+    local orig_prop = dn.propagate_route_state_change
+    dn.propagate_route_state_change = function(route_id, ...)
+        local ok, r = pcall(our_route, route_id)
+        cur = ok and r or nil
+        local res = { pcall(orig_prop, route_id, ...) }
+        cur = nil
+        if not res[1] then error(res[2], 0) end
+        return unpack(res, 2)
+    end
+    local orig_send = dn.send_route_news_tip
+    dn.send_route_news_tip = function(reveal_type, timeout, sender_id, showtime, levels, theme, no_tip_sound, ...)
+        if cur then
+            local ok, err = pcall(send_news, cur, reveal_type, sender_id, theme, no_tip_sound)
+            if ok then return end
+            printf("! [poppy_dzt] своё сообщение не ушло: %s", tostring(err))
+        end
+        return orig_send(reveal_type, timeout, sender_id, showtime, levels, theme, no_tip_sound, ...)
+    end
+end
+
+-- ----------------------------------------------------------------- 3. маршруты DZT
+-- Вписываем наши переходы в маршруты DZT, как бы ни сложилась регистрация.
+-- Проверено в игре 30.09.2026: на новой игре DZT регистрирует маршруты через 0.6 с
+-- после первого апдейта, а объекты наших переходов мод 159 создаёт позже -- DZT их
+-- отбрасывает (не сюжетные объекты). Старый переход на Свалку к тому времени уже
+-- удалён нашим модом, так что и его в маршруте нет. Поэтому:
+--  * труба встаёт в маршрут, где стоит gar_space_restrictor_to_escape_2 (он ведёт
+--    к трубе), старый переход из маршрута убирается, если он там есть;
+--  * западный вход и обратный переход -- в один маршрут Кордон <-> Болота: в тот,
+--    где уже есть один из них, иначе в новый;
+--  * если маршрут уже перекрыт -- сразу аномалии у нашего перехода на этом уровне;
+--  * метки наших переходов -- как у остальных (DZT: «неизвестное состояние»).
+-- Запускается через ENSURE_DELAY_MS после загрузки и сразу после каждой
+-- регистрации маршрутов DZT. Повторный вызов ничего не дублирует.
+local GAR_PARTNER     = "gar_space_restrictor_to_escape_2"
+local ENSURE_DELAY_MS = 3000
+
+local function remove_member(rm, name)
+    local t = rm.registered_transitions[name]
+    if not t then return end
+    local route = rm.get_route(t.route)
+    if route then
+        for i = #route.members, 1, -1 do
+            if route.members[i] == name then table.remove(route.members, i) end
+        end
+    end
+    rm.registered_transitions[name] = nil
+end
+
+-- Сюжетные id наших переходов. Мод 159 пишет в секции story_id = <имя секции>, но
+-- ванильный story_objects регистрирует его только у классов, чей серверный объект
+-- при регистрации зовёт check_spawn_ini_for_story_id, -- у переходов мода 159 этого
+-- нет: get_story_object_id давал nil (лог, 30.09.2026), и DZT их не видел. Сам мод
+-- 159 находит свои объекты перебором по имени секции (get_story_se_item) -- тем же
+-- способом находим и заносим в реестр. Реестр живёт до конца сессии -- делаем на
+-- каждой загрузке.
+local function register_ours()
+    for name, _ in pairs(OURS) do
+        if not get_story_object_id(name) then
+            local se = get_story_se_item(name)
+            if se then
+                story_objects.register(se.id, name)
+                say("сюжетный id %s = объект %s", name, tostring(se.id))
+            end
+        end
+    end
+end
+
+local function ensure_routes()
+    register_ours()
+    local rm = dynamic_zone_routes
+    say("ensure: маршрутов %s; сюжетные id: труба %s, запад %s, болота %s, старый %s",
+        tostring(rm and rm.route_count()), tostring(get_story_object_id(PIPE)),
+        tostring(get_story_object_id(WEST)), tostring(get_story_object_id(MARSH)),
+        tostring(get_story_object_id(OLD)))
+    if not rm or rm.route_count() < 1 then return end      -- DZT ещё не регистрировал
+    local rt = rm.registered_transitions
+    say("ensure: в DZT уже есть: труба %s, запад %s, болота %s, старый %s, свалочный %s",
+        tostring(rt[PIPE] and rt[PIPE].route), tostring(rt[WEST] and rt[WEST].route),
+        tostring(rt[MARSH] and rt[MARSH].route), tostring(rt[OLD] and rt[OLD].route),
+        tostring(rt[GAR_PARTNER] and rt[GAR_PARTNER].route))
+    local touched = {}
+
+    -- Кордон <-> Свалка: труба вместо старого перехода
+    if rt[OLD] then
+        remove_member(rm, OLD)
+        say("старый переход на Свалку убран из маршрутов")
+    end
+    if not rt[PIPE] and get_story_object_id(PIPE) then
+        local partner = rt[GAR_PARTNER]
+        local route_id = partner and partner.route
+        if not route_id then
+            route_id = rm.route_create()
+            rm.set_route_property(route_id, "connects", { "l01_escape", "l02_garbage" })
+        end
+        if rm.transition_register(PIPE, route_id) then
+            touched[route_id] = true
+            say("труба вписана в маршрут %s", tostring(route_id))
+        end
+    end
+
+    -- Кордон <-> Болота: западный вход и обратный переход
+    if get_story_object_id(WEST) and get_story_object_id(MARSH) and not (rt[WEST] and rt[MARSH]) then
+        local route_id = (rt[WEST] and rt[WEST].route) or (rt[MARSH] and rt[MARSH].route)
+        if not route_id then
+            route_id = rm.route_create()
+            rm.set_route_property(route_id, "connects", { "l01_escape", "k00_marsh" })
+        end
+        for _, name in ipairs({ WEST, MARSH }) do
+            if not rt[name] and rm.transition_register(name, route_id) then
+                touched[route_id] = true
+                say("%s вписан в маршрут %s", name, tostring(route_id))
+            end
+        end
+    end
+
+    -- метки на карте и аномалии на перекрытых маршрутах
+    for name, _ in pairs(OURS) do
+        if rt[name] then
+            pcall(dynamic_zone_discovery.update_transition_mapspot, name)
+        end
+    end
+    for route_id, _ in pairs(touched) do
+        local route = rm.get_route(route_id)
+        if route and route.blocked then
+            local ok, err = pcall(dynamic_zone_anomalies.spawn_for_route_on_current_level, route_id)
+            say("маршрут %s перекрыт -- аномалии у наших переходов: %s", tostring(route_id),
+                ok and "да" or tostring(err))
+        end
+    end
+end
+
+local function safe_ensure()
+    local ok, err = pcall(ensure_routes)
+    if not ok then printf("! [poppy_dzt] поправка маршрутов не удалась: %s", tostring(err)) end
+end
+
+local function patch_register()
+    local orig = dynamic_zone.register_game_routes
+    dynamic_zone.register_game_routes = function(...)
+        local r = { orig(...) }
+        safe_ensure()
+        return unpack(r)
+    end
+end
+
+-- ВРЕМЕННО (30.09.2026): пометки в лог вокруг работы DZT с метками НАШИХ переходов.
+-- Вылет «C++ exception» без имени скрипта: если он в этих функциях, последней
+-- строкой в логе будет «>>» без парного «<<».
+local function trace_discovery()
+    local d = dynamic_zone_discovery
+    local function wrap(name, key_of)
+        local orig = d[name]
+        if type(orig) ~= "function" then return end
+        d[name] = function(...)
+            local key = key_of(...)
+            if not key then return orig(...) end
+            printf("!poppy_dzt >> %s(%s)", name, tostring(key))
+            local r = { orig(...) }
+            printf("!poppy_dzt << %s(%s)", name, tostring(key))
+            return unpack(r)
+        end
+    end
+    local function by_name(n) return OURS[n] and n or nil end
+    local function by_id(id)
+        local n = type(id) == "number" and get_object_story_id(id)
+        return n and OURS[n] and (n .. "#" .. tostring(id)) or nil
+    end
+    wrap("update_transition_mapspot", function(n) return by_name(n) end)
+    wrap("mapspots_blip_update_for", function(id) return by_id(id) end)
+    wrap("init_mapspot_blip", function(id) return by_id(id) end)
+    wrap("change_mapspot_marker", function(id) return by_id(id) end)
+end
+
+local ensure_at = nil
+local function actor_on_update()
+    if ensure_at and time_global() >= ensure_at then
+        ensure_at = nil
+        safe_ensure()
+        UnregisterScriptCallback("actor_on_update", actor_on_update)
+    end
+end
+
+local function actor_on_first_update()
+    -- сюжетные id -- сразу, до регистрации маршрутов DZT (через 0.6 с на новой игре)
+    local ok, err = pcall(register_ours)
+    if not ok then printf("! [poppy_dzt] сюжетные id не встали: %s", tostring(err)) end
+    ensure_at = time_global() + ENSURE_DELAY_MS
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+end
+
+-- ----------------------------------------------------------------------
+-- Дом у Макового поля (укрытие от выброса, там сидит Лёха Сказочник). Поле DZT у
+-- перехода в трубу (центр в 23 м, радиус 30-40 м) -- аномалия-шар zone_field_*, ей стены не
+-- преграда, и оно накрывало дом целиком. Радиус юзера устраивает, поэтому урон полей
+-- просто гасится внутри дома -- коробка та же, что у рестриктора укрытия
+-- (vasgen_poppy_shelter: центр -114, 7.8, 534.6, размер 15 x 3.6 x 7.6), 03.10.2026.
+local HOUSE_LEVEL = "l01_escape"
+local HOUSE_MIN   = vector():set(-121.5, 6.0, 530.8)
+local HOUSE_MAX   = vector():set(-106.5, 9.6, 538.4)
+
+local function in_house(p)
+    return p ~= nil and p.x >= HOUSE_MIN.x and p.x <= HOUSE_MAX.x and p.y >= HOUSE_MIN.y and p.y <= HOUSE_MAX.y
+        and p.z >= HOUSE_MIN.z and p.z <= HOUSE_MAX.z
+end
+
+local function field_hit(shit)
+    local z = shit and shit.draftsman
+    if not z then return false end
+    local ok, sec = pcall(z.section, z)
+    return ok and type(sec) == "string" and string.find(sec, "^zone_field_") ~= nil
+end
+
+-- Уровень запоминаем один раз на загрузку: обёртки ниже бегут на КАЖДЫЙ хит любого
+-- существа, а level.name() -- строка из движка на каждый вызов.
+local house_lvl = nil
+local function on_house_level()
+    if house_lvl == nil then house_lvl = (level.name() == HOUSE_LEVEL) end
+    return house_lvl
+end
+
+-- обработчике сам снимает пси-здоровье и здоровье за пси, химию, огонь и ток (psi_damage,
+-- elemental_damage), на flags.ret_value не глядя, а ABF psy_damage добивает своим хитом. Поэтому
+-- обёрнуты функции, которые движок зовёт по имени перед хитом: false -- хит отброшен целиком,
+-- и до чужих колбэков он не доходит. (Первая версия через колбэки не помогла, 03.10.2026.)
+local function wrap_before_hit(name)
+    local orig = _G[name]
+    if type(orig) ~= "function" then return end
+    _G[name] = function(obj, shit, ...)
+        if obj and on_house_level() and field_hit(shit) then
+            local ok, inside = pcall(function() return in_house(obj:position()) end)
+            if ok and inside then return false end
+        end
+        return orig(obj, shit, ...)
+    end
+end
+
+-- Экранные эффекты полей (постэффект пси/радиации/химии/жара, звук поля) движок ведёт,
+-- пока зона включена и игрок внутри её шара, -- обёртки хитов их не трогают. Поэтому,
+-- пока игрок в доме, ближние поля DZT выключены (disable_anomaly), на выходе включаются
+-- снова (08.10.2026). DZT свои поля только создаёт и удаляет, сам их не выключает, так что
+-- включаем ровно те, что выключили сами. Пока поле выключено, оно не бьёт и тех, кто снаружи
+-- в его шаре, -- только на время, пока игрок в доме. Список выключенных -- в сейве: если
+-- сохраниться в доме, после загрузки снаружи поля включатся.
+local HOUSE_C        = vector():set(-114.0, 7.8, 534.6)
+local FIELD_SCAN_R   = 80        -- м от центра дома: центры полей у трубы в ~23 м
+local FIELD_TICK_MS  = 250
+local FIELD_SCAN_MS  = 10000     -- в доме пересматриваем: после выброса DZT ставит новые поля
+local SV_FIELDS_OFF  = "vasgen_dzt_house_fields_off"
+local fields_off, field_tick, field_scan = {}, 0, 0
+
+local function is_field(o)
+    local ok, sec = pcall(o.section, o)
+    return ok and type(sec) == "string" and string.find(sec, "^zone_field_") ~= nil
+end
+
+local function fields_save()
+    local t = {}
+    for id in pairs(fields_off) do t[#t + 1] = tostring(id) end
+    save_var(db.actor, SV_FIELDS_OFF, #t > 0 and table.concat(t, ",") or nil)
+end
+
+local function fields_on()
+    for id in pairs(fields_off) do
+        local o = level.object_by_id(id)
+        if o then pcall(function() o:enable_anomaly() end) end
+    end
+    fields_off = {}
+    fields_save()
+end
+
+local function fields_off_near()
+    local changed = false
+    pcall(function()
+        level.iterate_nearest(HOUSE_C, FIELD_SCAN_R, function(o)
+            if o and not fields_off[o:id()] and is_field(o) then
+                pcall(function() o:disable_anomaly() end)
+                fields_off[o:id()] = true
+                changed = true
+            end
+            return false
+        end)
+    end)
+    if changed then fields_save() end
+end
+
+local function house_fields_update()
+    local tg = time_global()
+    if tg < field_tick + FIELD_TICK_MS then return end
+    field_tick = tg
+    if not (db.actor and on_house_level()) then return end
+    if in_house(db.actor:position()) then
+        if tg >= field_scan then
+            field_scan = tg + FIELD_SCAN_MS
+            fields_off_near()
+        end
+    elseif next(fields_off) then
+        fields_on()
+    end
+end
+
+local function house_fields_first_update()
+    fields_off, field_tick, field_scan, house_lvl = {}, 0, 0, nil
+    for id in string.gmatch(load_var(db.actor, SV_FIELDS_OFF, "") or "", "%d+") do
+        fields_off[tonumber(id)] = true
+    end
+    -- загрузились в доме: выключаем заново, сохраняет ли движок выключенность зоны --
+    -- не проверено; повторный disable_anomaly безвреден
+    if next(fields_off) and on_house_level() and in_house(db.actor:position()) then
+        for id in pairs(fields_off) do
+            local o = level.object_by_id(id)
+            if o then pcall(o.disable_anomaly, o) end
+        end
+    end
+end
+
+function on_game_start()
+    if not dzt_present() then return end
+    wrap_before_hit("CActor__BeforeHitCallback")
+    wrap_before_hit("CAI_Stalker__BeforeHitCallback")
+    wrap_before_hit("CBaseMonster__BeforeHitCallback")
+    RegisterScriptCallback("actor_on_first_update", house_fields_first_update)
+    RegisterScriptCallback("actor_on_update", house_fields_update)
+    local ok, err = pcall(function()
+        patch_routes()
+        patch_markers()
+        patch_spawn()
+        patch_teleport()
+        patch_register()
+        patch_news()
+        if LOG then trace_discovery() end
+    end)
+    if not ok then
+        printf("! [poppy_dzt] адаптация под Dynamic Zone Transitions не встала: %s", tostring(err))
+        return
+    end
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+end
