@@ -1,0 +1,263 @@
+-- ======================================================================
+-- VAsgen's Cozy Spots Red Flowers -- точка быстрого перемещения «Маковое поле» (02.10.2026)
+-- ======================================================================
+-- Точка быстрого перемещения в Anomaly -- это смарт-террейн из списка
+-- pluginsaction_quick_travel.ltx, у которого стоит метка карты «fast_travel» (домик); метка
+-- ставится, когда игрок побывал рядом. Точкой служит наше укрытие от выброса (смарт poppy_hide,
+-- создаёт vasgen_poppy_smart), а прибытие -- на точку юзера у дома, а не внутрь.
+--
+-- Имя созданного скриптом объекта -- секция плюс id («poppy_hide12345»), а Fair Fast Travel
+-- (Catspaw) ищет точку в списке и пишет её название по ИМЕНИ смарта. Поэтому:
+--  * имя смарта дописывается в его список tsmarts при каждой пересборке
+--    (обёртка над update_travel_markers и utils_data.collect_section на время её работы);
+--  * название в подписи домика и в пункте меню подменяется на «Маковое поле»
+--    (обёртки get_travel_spot_name и generate_mapspot_text; новый текст пункта меню
+--    регистрируется заново через set_menu_option, иначе клик не найдёт его);
+--  * место прибытия -- обёртка validate_dest_position;
+--  * домик ставим сами раньше штатного обработчика визита (тот срабатывает в 50 м и написал бы
+--    сырое имя): в VISIT_DIST отмечаем визит, ставим метку и показываем сообщение.
+-- Первая версия создавала отдельный смарт poppy_ft и падала в его регистрации (работы
+-- собирались до чтения настроек). Секция poppy_ft оставлена, чтобы не упасть на сейве с ним;
+-- такой объект, если найдётся, удаляется.
+-- ======================================================================
+
+local LOG = false
+local _printf = printf
+local function printf(fmt, ...)
+    if LOG or (type(fmt) == "string" and (string.sub(fmt, 1, 1) == "!" or string.find(fmt, "!!!", 1, true))) then
+        _printf(fmt, ...)
+    end
+end
+
+local LEVEL      = "l01_escape"
+local SECTION    = "poppy_hide"                         -- укрытие от выброса (vasgen_poppy_smart)
+local OLD_SEC    = "poppy_ft"                           -- отдельный смарт первой версии
+local POS        = vector():set(-108.45, 6.63, 535.70)    -- точка юзера #2 (02.10.2026): прибытие и визит
+local TITLE      = "st_poppy_ft_name"
+local SPOT       = "fast_travel"
+local VISIT_DIST = 60
+local CHECK_MS   = 1000
+local RESCAN_MS  = 10000
+
+local ft = { id = nil, name = nil }
+local scanned, last_check, rescan_at = false, 0, 0
+
+local function here() return level.name() == LEVEL end
+local function title() return game.translate_string(TITLE) end
+
+-- подстановка без шаблонов Lua: в имени смарта могут быть «магические» символы
+local function swap(s, from, to)
+    if type(s) ~= "string" or not from then return s end
+    local i, j = string.find(s, from, 1, true)
+    while i do
+        s = s:sub(1, i - 1) .. to .. s:sub(j + 1)
+        i, j = string.find(s, from, i + #to, true)
+    end
+    return s
+end
+
+-- ------------------------------------------------------------------ смарт
+-- Безопасно спросить у серверного объекта секцию / имя: битый объект в alife (бывает в
+-- больших сборках) не должен ронять перебор -- его просто пропускаем (09.10.2026).
+local function sec_of(se) local ok, s = pcall(se.section_name, se) return ok and s or nil end
+local function name_of(se) local ok, s = pcall(se.name, se) return ok and s or nil end
+
+local function find(sim)
+    if ft.id then
+        local se = sim:object(ft.id)
+        if se and se:section_name() == SECTION then return se end
+        ft.id, ft.name = nil, nil
+    end
+    -- укрытие создаёт и помнит vasgen_poppy_smart -- спрашиваем у него, без перебора alife
+    local ok, sid = pcall(function() return vasgen_poppy_smart.get_id(SECTION) end)
+    local sse = ok and sid and sim:object(sid)
+    if sse and sse:section_name() == SECTION then
+        ft.id, ft.name = sse.id, sse:name()
+    end
+    -- полный перебор -- один раз на сейв: заодно убирает смарт первой версии
+    if scanned then return ft.id and sim:object(ft.id) or nil end
+    scanned = true
+    if load_var(db.actor, "vasgen_poppy_ft_swept", false) then return ft.id and sim:object(ft.id) or nil end
+    save_var(db.actor, "vasgen_poppy_ft_swept", true)
+    for i = 1, 65534 do
+        local o = sim:object(i)
+        if o then
+            local s = sec_of(o)
+            if s == SECTION and not ft.id then
+                ft.id, ft.name = i, name_of(o)
+            elseif s == OLD_SEC then
+                pcall(function() sim:release(o, true) end)
+                printf("! [poppy_ft] удалён смарт первой версии (id %s)", tostring(i))
+            end
+        end
+    end
+    return ft.id and sim:object(ft.id) or nil
+end
+
+-- ------------------------------------------------------------------ метка
+local function has_spot(id)
+    local n = 0
+    pcall(function() n = level.map_has_object_spot(id, SPOT) end)
+    return n ~= nil and n ~= 0
+end
+
+local function spot_hint(se)
+    local g = game_fast_travel
+    if g and g.get_travel_spot_name then
+        local ok, s = pcall(g.get_travel_spot_name, se)
+        if ok and s and s ~= "" then return s end
+    end
+    return title()
+end
+
+local function visited()
+    local ok, v = pcall(function() return game_statistics.has_actor_visited_smart(ft.name) end)
+    return ok and v == true
+end
+
+-- режим быстрого перемещения: 0 выкл, 1 только посещённые точки, 2 все точки из списка
+local function ft_state()
+    local s
+    pcall(function() s = game_fast_travel.basecfg["ft"].state end)
+    if s == nil then pcall(function() s = ui_options.get("gameplay/fast_travel/state") end) end
+    return tonumber(s) or 1
+end
+
+-- домик на месте, если точка доступна; announce -- первое открытие рядом с ней
+local function spot_text(id)
+    local txt = nil
+    pcall(function()
+        for _, s in ipairs(level.map_get_object_spots_by_id(id) or {}) do
+            if s.spot_type == SPOT then txt = s.text end
+        end
+    end)
+    return txt
+end
+
+local function ensure_spot(se, announce)
+    local hint = spot_hint(se)
+    if has_spot(se.id) then
+        -- стоит с чужой подписью (штатный обработчик визита пишет сырое имя смарта) -- переставляем
+        local cur = spot_text(se.id)
+        if cur == nil or cur == hint then return end
+        pcall(function() level.map_remove_object_spot(se.id, SPOT) end)
+        announce = false
+    end
+    pcall(function() level.map_add_object_spot_ser(se.id, SPOT, hint) end)
+    if announce then
+        pcall(function()
+            actor_menu.set_msg(1, hint .. game.translate_string("st_fast_travel_discovered"), 4)   -- строка сама начинается с « : »
+        end)
+    end
+    printf("[poppy_ft] домик поставлен: %s", hint)
+end
+
+local function update()
+    if not db.actor then return end
+    local tg = time_global()
+    if tg < last_check + CHECK_MS then return end
+    last_check = tg
+    local sim = alife()
+    if not sim then return end
+    local se = find(sim)
+    if not se then
+        -- укрытие создаёт vasgen_poppy_smart на Кордоне -- там ищем снова, но не чаще RESCAN_MS
+        if here() and tg >= rescan_at then
+            rescan_at = tg + RESCAN_MS
+            scanned = false
+        end
+        return
+    end
+    -- Проверка каждый раз, а не только при загрузке или первом подходе: само укрытие
+    -- засчитывает визит в 50 м и может опередить нас (первая версия из-за этого домик не
+    -- ставила), а в режиме «все точки» домик нужен сразу, без похода.
+    local state = ft_state()
+    if state <= 0 then return end
+    local near = here() and db.actor:position():distance_to(POS) <= VISIT_DIST
+    if near and not visited() then
+        pcall(function() game_statistics.actor_visited_smarts[ft.name] = true end)
+    end
+    if state >= 2 or visited() then
+        ensure_spot(se, near and state == 1)
+    end
+end
+
+-- ------------------------------------------------------------------ Fair Fast Travel
+local function patch_fft()
+    local g = game_fast_travel
+    if not (g and g.update_travel_markers) then return end
+
+    -- список точек: tsmarts пересобирается из faction_quick_travel.ltx внутри
+    -- update_travel_markers -- на это время дописываем в него имя нашего смарта
+    local injecting = false
+    local orig_cs = utils_data.collect_section
+    utils_data.collect_section = function(ini, sec, ...)
+        local t = orig_cs(ini, sec, ...)
+        if injecting and ft.name and type(t) == "table" then t[ft.name] = true end
+        return t
+    end
+    local orig_upd = g.update_travel_markers
+    g.update_travel_markers = function(...)
+        injecting = true
+        local r = { pcall(orig_upd, ...) }
+        injecting = false
+        if not r[1] then error(r[2], 0) end
+        if ft.name and type(g.tsmarts) == "table" then g.tsmarts[ft.name] = true end
+        return unpack(r, 2)
+    end
+    -- если список уже собран до нас
+    if ft.name and type(g.tsmarts) == "table" then g.tsmarts[ft.name] = true end
+
+    -- прибытие: на точку у дома, а не в позицию смарта (внутри дома)
+    if g.validate_dest_position then
+        local orig_pos = g.validate_dest_position
+        g.validate_dest_position = function(dest, ...)
+            if dest and ft.id and dest.id == ft.id then return vector():set(POS) end
+            return orig_pos(dest, ...)
+        end
+    end
+
+    -- название
+    if g.get_travel_spot_name then
+        local orig_name = g.get_travel_spot_name
+        g.get_travel_spot_name = function(smart)
+            local s = orig_name(smart)
+            if smart and ft.id and smart.id == ft.id then s = swap(s, ft.name, title()) end
+            return s
+        end
+    end
+    if g.generate_mapspot_text and g.set_menu_option then
+        local orig_gen = g.generate_mapspot_text
+        g.generate_mapspot_text = function(id, level_name, travel_type, parse_string, ...)
+            local s = orig_gen(id, level_name, travel_type, parse_string, ...)
+            if ft.id and id == ft.id and ft.name and type(s) == "string" then
+                local s2 = swap(s, ft.name, title())
+                if s2 ~= s then
+                    local tt = (type(g.all_travel_types) == "table" and g.all_travel_types[travel_type]) and travel_type or "ft"
+                    pcall(g.set_menu_option, s2, tt, true)
+                    s = s2
+                end
+            end
+            return s
+        end
+    end
+end
+
+local function actor_on_first_update()
+    -- имя смарта нужно обёрткам раньше, чем FFT пересоберёт список
+    local sim = alife()
+    if sim then pcall(find, sim) end
+    local g = game_fast_travel
+    if ft.name and g and type(g.tsmarts) == "table" then g.tsmarts[ft.name] = true end
+end
+
+local function reset()
+    scanned = false
+end
+
+function on_game_start()
+    pcall(patch_fft)
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    RegisterScriptCallback("actor_on_update", update)
+    RegisterScriptCallback("actor_on_net_destroy", reset)
+end
