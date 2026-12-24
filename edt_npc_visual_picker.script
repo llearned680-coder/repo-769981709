@@ -1,0 +1,417 @@
+edt_npc_visual_picker = edt_npc_visual_picker or {}
+local picker = edt_npc_visual_picker
+
+local registered = false
+local retry_at = 0
+local row = nil
+local picker_ref = nil
+
+local function tr(id, fallback)
+    if game and game.translate_string then
+        local ok, v = pcall(game.translate_string, id)
+        if ok and v and v ~= "" and v ~= id then return v end
+    end
+    return fallback or id
+end
+
+local function say(msg)
+    if ui_debug_launcher and ui_debug_launcher.send_output then pcall(ui_debug_launcher.send_output, "~[EDT] " .. tostring(msg)) end
+    printf("[EDT][VISUAL_EDITOR] %s", tostring(msg))
+end
+
+local function api() return edt_npc_appearance end
+
+local function short_visual(v)
+    v = tostring(v or "-")
+    return v:match("([^\\/]+)$") or v
+end
+
+local function nice_item_name(sec)
+    if not sec or sec == "" then return "-" end
+    if ui_item and ui_item.get_sec_name then
+        local ok, v = pcall(ui_item.get_sec_name, sec)
+        if ok and v and v ~= "" then return tostring(v) end
+    end
+    return tostring(sec)
+end
+
+local function portrait_for_visual(visual)
+    -- X-Ray scripts are lazy modules. Access the script by FILE name first so
+    -- its table is actually loaded; the generated data table lives inside it.
+    local mod = edt_npc_01_visual_portraits
+    local t = nil
+    if type(mod) == "table" then
+        t = mod.edt_npc_visual_portraits or mod.portraits or mod
+    end
+    if type(t) ~= "table" then
+        t = edt_npc_visual_portraits
+    end
+    if type(t) ~= "table" then return nil end
+    return t[tostring(visual or ""):lower()]
+end
+
+local function reason_text(reason)
+    local map = {
+        busy = "edt_vp_err_busy", already_selected = "edt_vp_err_same", mesh_missing = "edt_vp_err_mesh",
+        not_in_same_faction_catalog = "edt_vp_err_catalog", no_original = "edt_vp_err_original",
+        target = "edt_na_need_target", clone_requires_standalone = "edt_vp_err_standalone",
+        squad_missing = "edt_vp_err_squad", squad_member_missing = "edt_vp_err_squad",
+        squad_leader_unknown = "edt_vp_err_squad", companion_without_squad = "edt_vp_err_companion_squad",
+    }
+    local id = map[tostring(reason)]
+    return id and tr(id, tostring(reason)) or tostring(reason or "unknown")
+end
+
+class "EDTNPCVisualEditorItem" (CUIListBoxItem)
+function EDTNPCVisualEditorItem:__init(index, width, height, entry, label, selected) super(index, width, height, 0, "", nil, false)
+    self.entry = entry
+    self.text = self:GetTextItem()
+    self.text:SetWndRect(Frect():set(0, 0, width, height))
+    self.text:SetWndSize(vector2():set(width - 10, height))
+    self.text:SetWndPos(vector2():set(5, 0))
+    self.text:SetFont(GetFontLetterica16Russian())
+    self.text:SetTextColor(selected and GetARGB(255, 140, 225, 155) or GetARGB(255, 215, 215, 215))
+    self.text:SetEllipsis(true)
+    self.text:SetText(tostring(label or "-"))
+end
+
+class "EDTNPCVisualEditor" (CUIScriptWnd)
+function EDTNPCVisualEditor:__init(target_id) super()
+    self.name = "EDTNPCVisualEditor"
+    self.target_id = target_id
+    self.community = nil
+    self.current_tier = nil
+    self.current_variant = nil
+    self.selected_armor_tier = nil
+    self.selected_appearance_variant = nil
+    self.preview_entry = nil
+    self.preview_mode = nil
+    self.pending_visual = nil
+    self.pending_started = nil
+    self.last_phase = nil
+    self:SetWndRect(Frect():set(0, 0, 1024, 768))
+    self:Enable(true)
+
+    self.xml = CScriptXmlInit()
+    self.xml:ParseFile("ui_edt_npc_visual_picker.xml")
+    local xml = self.xml
+    self.dialog = xml:InitStatic("picker_main", self)
+    xml:InitStatic("picker_main:frame", self.dialog)
+    xml:InitStatic("picker_main:title", self.dialog)
+    xml:InitStatic("picker_main:help", self.dialog)
+    self.target_text = xml:InitTextWnd("picker_main:target", self.dialog)
+    self.current_text = xml:InitTextWnd("picker_main:current", self.dialog)
+
+    xml:InitStatic("picker_main:armor_cap", self.dialog)
+    xml:InitStatic("picker_main:armor_frame", self.dialog)
+    self.armor_list = xml:InitListBox("picker_main:armor_list", self.dialog)
+    self.armor_list:ShowSelectedItem(true); self.armor_list:Show(true); self:Register(self.armor_list, "vp_armor_list")
+
+    xml:InitStatic("picker_main:appearance_cap", self.dialog)
+    xml:InitStatic("picker_main:appearance_frame", self.dialog)
+    self.appearance_list = xml:InitListBox("picker_main:appearance_list", self.dialog)
+    self.appearance_list:ShowSelectedItem(true); self.appearance_list:Show(true); self:Register(self.appearance_list, "vp_appearance_list")
+
+    xml:InitStatic("picker_main:preview_cap", self.dialog)
+    self.preview_frame = xml:InitStatic("picker_main:preview_frame", self.dialog)
+    self.preview_portrait = xml:InitStatic("picker_main:preview_portrait", self.dialog)
+    self.preview_note = xml:InitTextWnd("picker_main:preview_note", self.dialog)
+    self.selected_name = xml:InitTextWnd("picker_main:selected_name", self.dialog)
+    self.selected_path = xml:InitTextWnd("picker_main:selected_path", self.dialog)
+
+    xml:InitStatic("picker_main:outfit_cap", self.dialog)
+    self.outfit_slot = xml:InitStatic("picker_main:outfit_slot", self.dialog)
+    self.outfit_icon = xml:InitStatic("picker_main:outfit_icon", self.dialog)
+    self.outfit_text = xml:InitTextWnd("picker_main:outfit_text", self.dialog)
+    xml:InitStatic("picker_main:helmet_cap", self.dialog)
+    self.helmet_slot = xml:InitStatic("picker_main:helmet_slot", self.dialog)
+    self.helmet_icon = xml:InitStatic("picker_main:helmet_icon", self.dialog)
+    self.helmet_text = xml:InitTextWnd("picker_main:helmet_text", self.dialog)
+
+    xml:InitStatic("picker_main:status_frame", self.dialog)
+    self.status = xml:InitTextWnd("picker_main:status", self.dialog)
+
+    self.btn_apply_armor = xml:Init3tButton("picker_main:btn_apply_armor", self.dialog); self:Register(self.btn_apply_armor, "vp_apply_armor")
+    self.btn_apply_appearance = xml:Init3tButton("picker_main:btn_apply_appearance", self.dialog); self:Register(self.btn_apply_appearance, "vp_apply_appearance")
+    self.btn_reset = xml:Init3tButton("picker_main:btn_reset", self.dialog); self:Register(self.btn_reset, "vp_reset")
+    self.btn_refresh = xml:Init3tButton("picker_main:btn_refresh", self.dialog); self:Register(self.btn_refresh, "vp_refresh")
+    self.btn_close = xml:Init3tButton("picker_main:btn_close", self.dialog); self:Register(self.btn_close, "vp_close")
+
+    self:AddCallback("vp_armor_list", ui_events.LIST_ITEM_SELECT, self.OnArmorSelect, self)
+    self:AddCallback("vp_appearance_list", ui_events.LIST_ITEM_SELECT, self.OnAppearanceSelect, self)
+    self:AddCallback("vp_armor_list", ui_events.WINDOW_LBUTTON_DB_CLICK, self.OnApplyArmor, self)
+    self:AddCallback("vp_appearance_list", ui_events.WINDOW_LBUTTON_DB_CLICK, self.OnApplyAppearance, self)
+    self:AddCallback("vp_apply_armor", ui_events.BUTTON_CLICKED, self.OnApplyArmor, self)
+    self:AddCallback("vp_apply_appearance", ui_events.BUTTON_CLICKED, self.OnApplyAppearance, self)
+    self:AddCallback("vp_reset", ui_events.BUTTON_CLICKED, self.OnReset, self)
+    self:AddCallback("vp_refresh", ui_events.BUTTON_CLICKED, self.OnRefresh, self)
+    self:AddCallback("vp_close", ui_events.BUTTON_CLICKED, self.OnClose, self)
+
+    self:Refresh()
+end
+
+function EDTNPCVisualEditor:SetStatus(txt)
+    if self.status then self.status:SetText(tostring(txt or "")) end
+end
+
+function EDTNPCVisualEditor:GetLive()
+    local a = api()
+    return a and a.get_live_npc and a.get_live_npc(self.target_id) or nil
+end
+
+function EDTNPCVisualEditor:ClearIcon(icon)
+    if icon then icon:Show(false) end
+end
+
+function EDTNPCVisualEditor:SetIcon(sec, slot, icon)
+    self:ClearIcon(icon)
+    if not (sec and sec ~= "" and ini_sys and ini_sys:section_exist(sec)) then return end
+    if utils_xml and utils_xml.set_icon then pcall(utils_xml.set_icon, sec, false, slot, icon) end
+end
+
+function EDTNPCVisualEditor:SetPortrait(info)
+    if self.preview_portrait then self.preview_portrait:Show(false) end
+    if not (info and self.preview_portrait and info.id) then return false end
+    -- Use the registered texture id from textures_descr. This is safer than
+    -- binding the raw atlas and changing its UV rectangle from Lua.
+    local ok = pcall(function()
+        self.preview_portrait:InitTexture(tostring(info.id))
+        self.preview_portrait:SetStretchTexture(true)
+        self.preview_portrait:Show(true)
+    end)
+    return ok
+end
+
+function EDTNPCVisualEditor:ShowPreview(entry, mode)
+    self.preview_entry = entry
+    self.preview_mode = mode
+    self:ClearIcon(self.outfit_icon); self:ClearIcon(self.helmet_icon)
+    if not entry then
+        self.selected_name:SetText(tr("edt_vp_no_selection", "No model selected.")); self.selected_path:SetText("")
+        self.outfit_text:SetText("-"); self.helmet_text:SetText("-"); self:SetPortrait(nil)
+        if self.preview_note then self.preview_note:SetText(tr("edt_vp_preview_missing", "Preview unavailable.")) end
+        return
+    end
+    local prefix = mode == "armor" and tr("edt_vp_preview_armor", "Armor preview") or tr("edt_vp_preview_appearance", "Appearance preview")
+    self.selected_name:SetText(string.format("%s | T%d V%d | %s", prefix, tonumber(entry.tier) or 0, tonumber(entry.variant) or 1, short_visual(entry.visual)))
+    self.selected_path:SetText(tostring(entry.visual))
+    self.outfit_text:SetText(nice_item_name(entry.outfit)); self.helmet_text:SetText(nice_item_name(entry.helmet))
+    self:SetIcon(entry.outfit, self.outfit_slot, self.outfit_icon); self:SetIcon(entry.helmet, self.helmet_slot, self.helmet_icon)
+    local pinfo = portrait_for_visual(entry.visual)
+    if self:SetPortrait(pinfo) then
+        if self.preview_note then self.preview_note:SetText(tr("edt_vp_preview_note2", "Portrait + equipment preview. Live NPC changes only after Apply.")) end
+        printf("[EDT][VISUAL_EDITOR] preview visual=%s portrait=%s mode=named_texture", tostring(entry.visual), tostring(pinfo and pinfo.id or "-"))
+    else
+        if self.preview_note then self.preview_note:SetText(tr("edt_vp_preview_missing", "Preview unavailable.")) end
+        printf("! [EDT][VISUAL_EDITOR] preview missing visual=%s", tostring(entry.visual))
+    end
+end
+
+function EDTNPCVisualEditor:PopulateArmorList(a)
+    self.armor_list:RemoveAll()
+    local options = a.get_armor_options and a.get_armor_options(self.community) or {}
+    local selected_index = 0
+    local current_outfit = a.get_equipment_signature and a.get_equipment_signature(self.current_visual) or nil
+    local current_key = current_outfit and ("outfit:" .. current_outfit) or ("tier:" .. tostring(self.current_tier))
+    for i, entry in ipairs(options) do
+        local label = entry.outfit and nice_item_name(entry.outfit) or ("T" .. tostring(entry.tier) .. " / " .. short_visual(entry.visual))
+        local selected = entry.armor_key == current_key
+        local item = EDTNPCVisualEditorItem(i, self.armor_list:GetWidth(), 22, entry, label, selected)
+        self.armor_list:AddExistingItem(item)
+        if selected then selected_index = i - 1 end
+    end
+    if #options > 0 then self.armor_list:SetSelectedIndex(selected_index) end
+    local pick = self.armor_list:GetSelectedItem()
+    self.selected_armor_entry = pick and pick.entry or nil
+end
+
+function EDTNPCVisualEditor:PopulateAppearanceList(a)
+    self.appearance_list:RemoveAll()
+    local armor = self.selected_armor_entry
+    local variants = armor and a.get_appearance_options and a.get_appearance_options(self.community, armor.armor_key) or {}
+    local selected_index = 0
+    for i, entry in ipairs(variants) do
+        local label = string.format("%d  %s", i, short_visual(entry.visual))
+        local selected = tostring(entry.visual):lower() == tostring(self.current_visual or ""):lower()
+        local item = EDTNPCVisualEditorItem(i, self.appearance_list:GetWidth(), 22, entry, label, selected)
+        self.appearance_list:AddExistingItem(item)
+        if selected then selected_index = i - 1 end
+    end
+    if #variants > 0 then self.appearance_list:SetSelectedIndex(selected_index) end
+    local pick = self.appearance_list:GetSelectedItem()
+    self.selected_appearance_entry = pick and pick.entry or nil
+end
+
+function EDTNPCVisualEditor:Refresh()
+    local a = api()
+    if not a then self:SetStatus(tr("edt_na_api_missing", "Visual editor API is unavailable.")); return end
+    local npc = self:GetLive()
+    if not npc then self:SetStatus(tr("edt_vp_target_offline", "Target NPC is currently offline or unavailable.")); return end
+    local ok_edit, comm_or_reason = a.is_editable(npc)
+    local comm = a.get_npc_community and a.get_npc_community(npc) or nil
+    if not comm then self:SetStatus(tr("edt_na_no_catalog", "No same-faction visual catalog is available for this NPC.")); return end
+    self.community = comm
+    self.can_apply = ok_edit == true
+    self.protection_reason = ok_edit and nil or tostring(comm_or_reason)
+    local current = a.get_npc_visual(npc) or "-"
+    local ct, cv = nil, nil
+    if a.get_current_tier_variant then ct, cv = a.get_current_tier_variant(npc) end
+    local tiers = a.get_tiers and a.get_tiers(comm) or {}
+    self.current_tier = ct or tiers[1]
+    self.current_variant = cv or 1
+    self.current_visual = current
+    self.target_text:SetText(string.format("%s  (#%s)  [%s]", tostring(a.get_npc_name(npc) or "NPC"), tostring(self.target_id), tostring(comm)))
+    self.current_text:SetText(string.format("%s: T%s V%s | %s", tr("edt_vp_current", "Current"), tostring(self.current_tier or "?"), tostring(self.current_variant or "?"), short_visual(current)))
+    self:PopulateArmorList(a)
+    self:PopulateAppearanceList(a)
+    local entry = self.selected_appearance_entry
+    self:ShowPreview(entry, "appearance")
+    if self.protection_reason then self:SetStatus(string.format(tr("edt_vp_preview_only", "Preview only: %s"), reason_text(self.protection_reason)))
+    else self:SetStatus(tr("edt_vp_ready2", "Armor and appearance are edited separately. Select an entry, inspect preview, then apply.")) end
+end
+
+function EDTNPCVisualEditor:OnArmorSelect()
+    local a = api(); if not a then return end
+    local pick = self.armor_list:GetSelectedItem()
+    if not (pick and pick.entry) then return end
+    self.selected_armor_entry = pick.entry
+    self:PopulateAppearanceList(a)
+    self:ShowPreview(self.selected_appearance_entry or self.selected_armor_entry, "armor")
+end
+
+function EDTNPCVisualEditor:OnAppearanceSelect()
+    local a = api(); if not a then return end
+    local pick = self.appearance_list:GetSelectedItem()
+    if not (pick and pick.entry) then return end
+    self.selected_appearance_entry = pick.entry
+    self:ShowPreview(pick.entry, "appearance")
+end
+
+function EDTNPCVisualEditor:CanApplyNow()
+    local a = api(); local npc = self:GetLive()
+    if not (a and npc and a.is_editable) then return false, "target_offline" end
+    local ok, why = a.is_editable(npc)
+    return ok == true, why or (ok and "ok" or "protected")
+end
+
+function EDTNPCVisualEditor:BeginApply(entry, kind)
+    local a = api()
+    if not (a and entry) then self:SetStatus(tr("edt_vp_no_selection", "No model selected.")); return end
+    local can, why = self:CanApplyNow()
+    if not can then self:SetStatus(string.format(tr("edt_vp_preview_only", "Preview only: %s"), reason_text(why))); return end
+    local old_id = self.target_id
+    printf("[EDT][VISUAL_EDITOR] apply kind=%s id=%s visual=%s tier=%s variant=%s", tostring(kind), tostring(old_id), tostring(entry.visual), tostring(entry.tier), tostring(entry.variant))
+    local ok, reason, replacement_id = a.apply_exact_visual(old_id, entry.visual, entry.tier, entry.variant)
+    if not ok then self:SetStatus(string.format(tr("edt_vp_apply_blocked", "Model was not applied: %s"), reason_text(reason))); return end
+    if replacement_id then self.target_id = replacement_id end
+    self.pending_visual = entry.visual; self.pending_started = time_global and time_global() or 0; self.last_phase = nil
+    self:SetStatus(kind == "armor" and tr("edt_vp_applying_armor", "Applying armor while preserving this stalker's identity...") or tr("edt_vp_applying_appearance", "Applying appearance while preserving this stalker's identity..."))
+end
+
+function EDTNPCVisualEditor:OnApplyArmor()
+    self:BeginApply(self.selected_appearance_entry or self.selected_armor_entry, "armor")
+end
+
+function EDTNPCVisualEditor:OnApplyAppearance()
+    self:BeginApply(self.selected_appearance_entry, "appearance")
+end
+
+function EDTNPCVisualEditor:OnReset()
+    local a = api(); if not a then return end
+    local can, why = self:CanApplyNow()
+    if not can then self:SetStatus(string.format(tr("edt_vp_preview_only", "Preview only: %s"), reason_text(why))); return end
+    local old_id = self.target_id
+    local ok, reason, replacement_id = a.reset_by_id(old_id)
+    if not ok then self:SetStatus(string.format(tr("edt_vp_reset_blocked", "Original model was not restored: %s"), reason_text(reason))); return end
+    if replacement_id then self.target_id = replacement_id end
+    self.pending_visual = "__RESET__"; self.pending_started = time_global and time_global() or 0; self.last_phase = nil
+    self:SetStatus(tr("edt_vp_resetting", "Restoring the original appearance..."))
+end
+
+function EDTNPCVisualEditor:OnRefresh()
+    local a = api()
+    if a and a.has_active_transaction and a.has_active_transaction(self.target_id) then self:SetStatus(tr("edt_vp_busy_refresh", "Wait for the current appearance transaction to finish.")); return end
+    self:Refresh(); self:SetStatus(tr("edt_vp_refreshed", "Visual editor refreshed."))
+end
+
+function EDTNPCVisualEditor:Update()
+    CUIScriptWnd.Update(self)
+    local a = api()
+    if not (a and self.pending_visual) then return end
+    if a.has_active_transaction(self.target_id) then
+        local phase = a.get_transaction_phase(self.target_id) or "..."
+        if phase ~= self.last_phase then self.last_phase = phase; self:SetStatus(string.format(tr("edt_vp_phase_fmt", "Appearance transaction: %s"), tostring(phase))) end
+        return
+    end
+    local npc = self:GetLive()
+    if not npc then
+        local now = time_global and time_global() or 0
+        if self.pending_started and now - self.pending_started < 3000 then return end
+        self:SetStatus(tr("edt_vp_result_missing", "Transaction ended, but the stalker is not online. Check xray log.")); self.pending_visual=nil; return
+    end
+    if self.pending_visual == "__RESET__" then self:SetStatus(tr("edt_vp_reset_done", "Original appearance restored."))
+    else
+        local actual = a.get_npc_visual(npc)
+        if actual and tostring(actual):lower() == tostring(self.pending_visual):lower() then self:SetStatus(tr("edt_vp_apply_done2", "Change applied; stalker identity data was preserved."))
+        else self:SetStatus(tr("edt_vp_apply_failed", "Change did not verify. Check xray log.")) end
+    end
+    self.pending_visual=nil; self.pending_started=nil; self.last_phase=nil
+    self:Refresh()
+end
+
+function EDTNPCVisualEditor:OnClose()
+    self:HideDialog(); self:Show(false); picker_ref=nil
+end
+
+function EDTNPCVisualEditor:OnKeyboard(dik, keyboard_action)
+    local res = CUIScriptWnd.OnKeyboard(self, dik, keyboard_action)
+    if res == false and keyboard_action == ui_events.WINDOW_KEY_PRESSED then
+        if DIK_keys and dik == DIK_keys.DIK_ESCAPE then self:OnClose(); return true end
+        if DIK_keys and dik == DIK_keys.DIK_F5 then self:OnRefresh(); return true end
+    end
+    return res
+end
+
+local function open_picker()
+    local a = api()
+    if not a then say(tr("edt_na_api_missing", "Visual editor API is unavailable.")); return end
+    local npc = a.get_selected_npc and a.get_selected_npc() or nil
+    if not npc then say(tr("edt_na_need_target", "Aim at a living stalker or remember one first.")); return end
+    local id = a.get_npc_id and a.get_npc_id(npc) or nil
+    local comm = a.get_npc_community and a.get_npc_community(npc) or nil
+    if not id or not comm or #(a.get_tiers(comm) or {}) == 0 then say(tr("edt_na_no_catalog", "No same-faction visual catalog is available for this NPC.")); return end
+    if picker_ref and picker_ref:IsShown() then picker_ref:HideDialog(); picker_ref:Show(false) end
+    picker_ref = EDTNPCVisualEditor(id); picker_ref:ShowDialog(true)
+    local ok_edit, why_edit = false, "api_missing"
+    if a.is_editable then ok_edit, why_edit = a.is_editable(npc) end
+    printf("[EDT][VISUAL_EDITOR] opened id=%s faction=%s tiers=%s preview=named_texture editable=%s reason=%s", tostring(id), tostring(comm), tostring(#(a.get_tiers(comm) or {})), tostring(ok_edit == true), tostring(ok_edit and "ok" or why_edit))
+end
+
+function picker.open() open_picker() end
+
+local function register_row()
+    if registered then return true end
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return false end
+    if not ui_debug_launcher.content.target and ui_debug_launcher.prepare then pcall(ui_debug_launcher.prepare) end
+    if not ui_debug_launcher.content.target then return false end
+    row = {name=tr("edt_vp_open2", "NPC: armor / appearance editor"), functor={open_picker}, hide_ui=1, _edt_ext_id="npc_visual_picker"}
+    local exists=false
+    for _,e in ipairs(ui_debug_launcher.content.target) do if e and e._edt_ext_id=="npc_visual_picker" then e.name=row.name; e.functor={open_picker}; e.func=nil; e.hide_ui=1; row=e; exists=true; break end end
+    if not exists then table.insert(ui_debug_launcher.content.target,row) end
+    registered=true
+    if edt_debug_tools and edt_debug_tools.rebuild_unified_menu then pcall(edt_debug_tools.rebuild_unified_menu) end
+    printf("[EDT][VISUAL_EDITOR] v1.7 release row injected (split armor/appearance + preview + stability guards)")
+    return true
+end
+
+function on_game_start()
+    registered=false; retry_at=0
+    RegisterScriptCallback("actor_on_update", function()
+        if registered then return end
+        local now=time_global and time_global() or 0
+        if now < retry_at then return end
+        retry_at=now+1000
+        register_row()
+    end)
+    printf("[EDT][VISUAL_EDITOR] initialized mode=split-editor preview=named-texture identity_preserve=true execute_contract=functor")
+end
