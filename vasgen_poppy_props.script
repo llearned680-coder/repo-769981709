@@ -1,0 +1,961 @@
+-- ======================================================================
+-- VAsgen's Cozy Spots: Poppy Field — лампа с мотыльками и радиоприёмник
+-- ======================================================================
+-- Спавн по образцу vasgen_fairy_spawn из SFT Optimization: таблица точек,
+-- sim:create, затем se.angle. Координаты и повороты сняты в SDK Level Editor,
+-- там повороты в ГРАДУСАХ, а движку нужны радианы — переводим math.rad.
+--
+-- КОЛЛИЗИЯ. Лампа — SO_HLAMP, скелетный визуал вообще без физшелла: ни
+-- коллизии, ни дребезга, сдвинуть нельзя. Радио так сделать нельзя: у SO_HLAMP
+-- нет движкового «use», а без него нет ни руки с подсказкой, ни точки DotMarks
+-- (проверено на fairy_radio2, который из-за этого и стал legacy). Поэтому радио
+-- остаётся physic_destroyable_object, но его физшелл замораживается.
+--
+-- СВЕТ ЛАМПЫ. Устроено как в S2 Wormhole: свет идёт не от объекта лампы, а от
+-- отдельной зоны-костра poppy_lamp_flame у самой лампы. У наследника [campfire]
+-- есть управляемый свет (радиус, анимация, объёмность), включение игроком и
+-- движковые партиклы. Движковый свет самого SO_HLAMP при этом гасим — он
+-- неуправляемый, и рядом с зонным давал бы вторую засветку.
+--
+-- Живой огонёк зона нарисовать не может: у зонных партиклов позиционный домен
+-- эффекта движок игнорирует. Поэтому огонёк спавним скриптом через
+-- particles_object, ему можно задать точную координату.
+--
+-- Объекты держим онлайн принудительно: у скелетной лампы мотив idle крутится
+-- только в онлайне, а переключение в оффлайн по switch_distance его гасит.
+-- Освобождать онлайновый объект нельзя (release давал 'pure virtual function
+-- call'), поэтому ничего и не удаляем — объекты постоянные.
+--
+-- Звук радио пока не играет: список треков пуст. Как появятся файлы, вписать
+-- их в TRACKS — остальное готово.
+-- ======================================================================
+
+-- Лог выключен: printf в этом файле молчит, пока LOG = false. Аварийные строки
+-- (начинаются с «!» или содержат «!!!») проходят всегда.
+local LOG = false
+local _printf = printf
+local function printf(fmt, ...)
+    if LOG or (type(fmt) == "string" and (string.sub(fmt, 1, 1) == "!" or string.find(fmt, "!!!", 1, true))) then
+        _printf(fmt, ...)
+    end
+end
+
+
+local LEVEL = "l01_escape"
+
+-- Координаты из Level Editor. Повороты в градусах, как их показывает редактор.
+local LAMP_POS = vector():set(-78.0206, 11.1500, 509.4701)
+
+local SPAWN_DATA = {
+    { key = "lamp",  section = "poppy_lamp_msc",
+      pos = LAMP_POS, rot = { -0.21, -0.00, -0.27 } },
+    -- зона света и огонька — в той же точке, что лампа
+    { key = "flame", section = "poppy_lamp_flame",
+      pos = LAMP_POS, is_zone = true, shape_radius = 0.05, ignite = true },
+    { key = "radio", section = "poppy_radio",
+      pos = vector():set(-77.9993, 10.7792, 510.2278),
+      rot = { -2.15, 134.95, -2.27 } },
+    -- светящиеся столбики у упавшей вышки: центр контура на земле, без поворота
+    -- (лента выгружена из Блендера в осях уровня). Всё движение -- в шейдере.
+    { key = "tower_glow", section = "poppy_tower_glow",
+      pos = vector():set(-100.780, 6.515, 485.155) },
+    -- облака лепестков на пружине вокруг вышки: три части одной модели в одной
+    -- точке -- начале петли, где у моделей ноль. Без поворота: выгружены в осях уровня.
+    { key = "spiral_a", section = "poppy_spiral_a",
+      pos = vector():set(-94.644, 9.756, 472.775) },
+    { key = "spiral_b", section = "poppy_spiral_b",
+      pos = vector():set(-94.644, 9.756, 472.775) },
+    { key = "spiral_c", section = "poppy_spiral_c",
+      pos = vector():set(-94.644, 9.756, 472.775) },
+    -- газовая горелка в доме Лёхи (08.10.2026): точка и поворот модели из SDK
+    -- (light_gas_1_00); зона огня -- на верхе горелки, см. HOUSE_FLAME_UP
+    -- наклон модели из SDK (-0.32 и 3.09 градуса) убран: на столе его не видно, а знак
+    -- поворота в движке угадывать не пришлось -- огонь ставится ровно в осях модели
+    { key = "house_lamp", section = "poppy_house_lamp",
+      pos = vector():set(-121.0405, 7.8146, 536.2095), rot = { 0, 0.02, 0 }, relocate = true },
+    { key = "house_flame", section = "poppy_house_lamp_flame",
+      pos = vector():set(-121.0405, 7.8146 + 0.16, 536.2095),
+      is_zone = true, shape_radius = 0.05, ignite = true, relocate = true },
+}
+-- Огонь -- на верхушке купола по центру (юзер, 08.10.2026: не на шестиграннике сбоку).
+-- Верх купола -- кружок r 1.4 см на высоте 0.1505 м строго над началом модели (сверено
+-- по вершинам OGF); лампа стоит без наклона, поэтому смещение только по высоте. Огонёк
+-- (bar_cozy\house_burner, 0.05 x 0.10 м) рисуется центром в точке зоны, видимое пламя
+-- начинается чуть ниже центра спрайта -- поэтому +0.01 над куполом.
+-- Крутилка: огонёк висит или утоплен -- 0.16 в строке house_flame выше.
+
+-- Высота огонька относительно точки зоны. Габарит модели по вертикали
+-- -0.37..+0.47 от её начала, центр примерно +0.05 — отсюда и значение. Это
+-- крутилка: если огонёк окажется не на фитиле, менять здесь.
+-- Огонёк пока выключен: форма не та, вернёмся к нему отдельно. Газовая
+-- горелка из зоны (idle_particles) при этом работает и остаётся.
+local FIRE_ENABLED  = false
+local FIRE_OFFSET_Y = 0.05
+local FIRE_PARTICLE = [[bar_cozy\gas_fire]]
+local FIRE_PE       = [[particles\bar_cozy\gas_fire.pe]]
+
+-- Источник звука радио поднимаем над корпусом: низкий источник у неровного
+-- грунта движок глушит неравномерно, и громкость «гуляет» даже когда стоишь на
+-- месте. В SFT поднято на 0.7 м, у бара объект на 4.39, а звук на 4.70.
+local SOUND_UP = 0.7
+
+-- Треки радио: 51 файл в $game_sounds$\vasgen\poppy_radio\Mus_01..26.
+-- Своя папка, а не vasgen\radio как в SFT, чтобы аддоны не перекрывали друг
+-- другу музыку.
+local N_TRACKS = 51   -- 02.10.2026: 27..29 перекидки с Бара, 30..51 новые
+local TRACKS = {}
+for i = 1, N_TRACKS do
+    TRACKS[#TRACKS + 1] = [[vasgen\poppy_radio\Mus_]] .. string.format("%02d", i)
+end
+
+-- Отсутствующий ogg даёт спам «File not found», а игроки удаляют часть треков
+-- или ставят мод не целиком. Один раз лениво отфильтровываем список по реально
+-- существующим файлам. Точечный getFS():exist безопасен: usvfs в MO2 ломает
+-- только ПЕРЕЧИСЛЕНИЕ каталогов, из-за него потом падают чужие звуки.
+local valid_tracks = nil
+local function get_tracks()
+    if valid_tracks then return valid_tracks end
+    valid_tracks = {}
+    local function exists(t)
+        local ok, res = pcall(function()
+            return getFS():exist("$game_sounds$", t .. ".ogg") ~= nil
+        end)
+        return ok and res
+    end
+    for _, t in ipairs(TRACKS) do
+        if exists(t) then valid_tracks[#valid_tracks + 1] = t end
+    end
+    local own = #valid_tracks
+    -- 20.10.2026: плюс музыка игрока -- user_1..user_1000.ogg в той же папке (кладёт батник
+    -- комплекта «VAsgen Radio Music»); номера могут идти с дырами, проверяется каждый
+    for n = 1, 1000 do
+        local t = [[vasgen\poppy_radio\user_]] .. n
+        if exists(t) then valid_tracks[#valid_tracks + 1] = t end
+    end
+    if #valid_tracks == 0 then valid_tracks = TRACKS end
+    printf("[poppy_props] треков доступно: %s из %s, своих у игрока: %s",
+           tostring(own), tostring(#TRACKS), tostring(#valid_tracks - own))
+    return valid_tracks
+end
+
+local CHECK_MS  = 1000
+local TOGGLE_MS = 300     -- защита от двойного переключения радио
+local FREEZE_MS = 1000    -- сколько дать радио улечься до заморозки физики
+local WATCH_MS  = 300     -- как часто следим за состоянием горелки
+local ANIM      = "idle"
+
+local function say(fmt, ...)
+    printf("[poppy_props] " .. string.format(fmt, ...))
+end
+
+local cur_level = nil
+local function here()
+    if cur_level == nil then cur_level = level.name() end
+    return cur_level == LEVEL
+end
+
+local ids        = {}      -- key -> id
+local scanned    = false
+local last_check = 0
+
+local lamp_off   = false
+local lamp_anim  = false
+local lamp_try   = 0
+local radio_seen_at = nil
+local ignite_try = {}      -- key -> число попыток розжига
+local relocated  = {}      -- key -> уже переносили в этой сессии
+local create_fail = {}     -- key -> неудачных sim:create (после 5 бросаем)
+-- горелка в доме Лёхи: розжиг один раз за сессию, звуки на смену состояния
+local house = { lit_once = false, try = 0, prev_on = nil, last = 0 }
+local flame_lit_once = false   -- горелку зажигаем один раз за сессию
+
+-- Ближайший узел АИ-сетки: клетка ровно под точкой может быть пуста, а
+-- level_vertex_id объекту нужен корректный. Лампа висит высоко над землёй,
+-- поэтому узел ищем не по её высоте, а по земле под ней.
+local GROUND = 6.55
+local function find_node(x, z, max_r, step)
+    step = step or 0.7
+    local dx = -max_r
+    while dx <= max_r do
+        local dz = -max_r
+        while dz <= max_r do
+            local v = level.vertex_id(vector():set(x + dx, GROUND, z + dz))
+            if v and v < 4294967295 then return v end
+            dz = dz + step
+        end
+        dx = dx + step
+    end
+    return nil
+end
+
+-- Динамически созданной зоне нужна форма, иначе она ничего не накрывает.
+local function inject_sphere_shape(se, radius)
+    local data = utils_stpk.get_anom_zone_data(se)
+    if not data then return false end
+    data.shapes = { { shtype = 0, offset = vector():set(0, 0, 0),
+                      center = vector():set(0, 0, 0), radius = radius or 1.0 } }
+    utils_stpk.set_anom_zone_data(data, se)
+    return true
+end
+
+-- id объектов кладём в сейв: при загрузке находим их без полного перебора alife
+-- (65534 вызова в одном кадре -- заметная заминка). Перебор -- только если чего-то
+-- в сейве нет (первый заход, старый сейв).
+-- Безопасно спросить у серверного объекта секцию / имя: битый объект в alife (бывает в
+-- больших сборках) не должен ронять перебор -- его просто пропускаем (09.10.2026).
+local function sec_of(se) local ok, s = pcall(se.section_name, se) return ok and s or nil end
+local function name_of(se) local ok, s = pcall(se.name, se) return ok and s or nil end
+
+local SAVE_IDS = "vasgen_poppy_props_ids"
+local function save_ids()
+    if not db.actor then return end
+    local t = {}
+    for k, id in pairs(ids) do t[#t + 1] = k .. "=" .. tostring(id) end
+    save_var(db.actor, SAVE_IDS, table.concat(t, ","))
+end
+
+local function scan_once(sim)
+    if scanned then return end
+    scanned = true
+    local want, missing = {}, 0
+    for _, d in ipairs(SPAWN_DATA) do want[d.section] = d.key end
+    for k, id in string.gmatch(load_var(db.actor, SAVE_IDS, "") or "", "([%w_]+)=(%d+)") do
+        local se = sim:object(tonumber(id))
+        local s = se and sec_of(se)
+        if s and want[s] == k then ids[k] = se.id end
+    end
+    for _, d in ipairs(SPAWN_DATA) do
+        if not ids[d.key] then missing = missing + 1 end
+    end
+    if missing > 0 then
+        for i = 1, 65534 do
+            local se = sim:object(i)
+            if se then
+                local s = sec_of(se)
+                local key = s and want[s]
+                if key and not ids[key] then ids[key] = se.id end
+            end
+        end
+        save_ids()
+    end
+    say("поиск в alife: лампа %s, огонь %s, радио %s, горелка в доме %s/%s",
+        tostring(ids.lamp), tostring(ids.flame), tostring(ids.radio),
+        tostring(ids.house_lamp), tostring(ids.house_flame))
+end
+
+local function ensure(sim)
+    for _, d in ipairs(SPAWN_DATA) do
+        -- relocate: объект из сейва стоит не там, где задано (точку поправили) -- уводим
+        -- в оффлайн и освобождаем, ниже он создастся заново. Онлайн-объект освобождать
+        -- нельзя: release давал 'pure virtual function call' (08.10.2026).
+        local old = d.relocate and not relocated[d.key] and ids[d.key] and sim:object(ids[d.key])
+        local moved = old and old.position:distance_to(d.pos) > 0.003
+        if old and not moved and d.rot and old.angle then
+            local want = vector():set(math.rad(d.rot[1]), math.rad(d.rot[2]), math.rad(d.rot[3]))
+            moved = old.angle:distance_to(want) > 0.001
+        end
+        if moved then
+            if old.online then
+                pcall(function() sim:set_switch_online(old.id, false) end)
+                pcall(function() sim:set_switch_offline(old.id, true) end)
+            else
+                say("%s перенесён: старый id=%s освобождён", d.section, tostring(old.id))
+                pcall(function() sim:release(old, true) end)
+                ids[d.key] = nil
+                relocated[d.key] = true      -- раз за сессию: не зациклиться, если физика сдвинет
+            end
+        end
+        local id = ids[d.key]
+        if not (id and sim:object(id)) and (create_fail[d.key] or 0) < 5 then
+            ids[d.key] = nil
+            -- Узел нужен только как level_vertex_id для sim:create. Предмет
+            -- стоит там, где задано, и в хождении НПС не участвует. Раньше
+            -- здесь стояло жёсткое требование узла в 4 м, и после перерисовки
+            -- аи-сетки лампа перестала появляться: узлы под ней сняты намеренно.
+            local v = find_node(d.pos.x, d.pos.z, 4.0)
+            if not v then v = find_node(d.pos.x, d.pos.z, 16.0, 1.4) end
+            if not v and db.actor then
+                local ok_v, av = pcall(function() return db.actor:level_vertex_id() end)
+                if ok_v then v = av end
+            end
+            if v then
+                local gv = nil
+                pcall(function() gv = vasgen_poppy_smart.nearest_gvid(d.pos) end)
+                gv = gv or db.actor:game_vertex_id()
+                local ok, se = pcall(function()
+                    return sim:create(d.section, d.pos, v, gv)
+                end)
+                if ok and se then
+                    ids[d.key] = se.id
+                    save_ids()
+                    if d.rot then
+                        se.angle = vector():set(math.rad(d.rot[1]),
+                                                math.rad(d.rot[2]),
+                                                math.rad(d.rot[3]))
+                    end
+                    if d.is_zone then
+                        pcall(function() inject_sphere_shape(se, d.shape_radius) end)
+                    end
+                    pcall(function() sim:set_switch_offline(se.id, false) end)
+                    pcall(function() sim:set_switch_online(se.id, true) end)
+                    if d.key == "lamp" then
+                        lamp_off, lamp_anim, lamp_try = false, false, 0
+                    elseif d.key == "radio" then
+                        radio_seen_at = nil
+                    elseif d.key == "house_flame" then
+                        house.lit_once, house.try = false, 0
+                    elseif d.is_zone then
+                        ignite_try[d.key] = 0
+                        flame_lit_once = false
+                    end
+                    say("создан %s id=%s в %s", d.section, tostring(se.id),
+                        string.format("%.2f %.2f %.2f", d.pos.x, d.pos.y, d.pos.z))
+                else
+                    create_fail[d.key] = (create_fail[d.key] or 0) + 1
+                    say("!!! %s не создался: %s", d.section, tostring(se))
+                end
+            end
+        end
+    end
+end
+
+-- ----------------------------------------------------------------------
+-- Лампа: гасим неуправляемый движковый свет и дожимаем мотив
+-- ----------------------------------------------------------------------
+local function lamp_update()
+    local id = ids.lamp
+    if not id then return end
+    local obj = level.object_by_id(id)
+    if not obj then return end
+    -- гасим на каждой проверке: движок может зажечь фонарь снова (30.09.2026)
+    do
+        local ok, lamp = pcall(function() return obj:get_hanging_lamp() end)
+        if ok and lamp then
+            local on = true
+            pcall(function() on = lamp:is_on() end)
+            if on then
+                local done = pcall(function() lamp:turn_off() end)
+                say("движковый свет SO_HLAMP погашен: %s (светит зона)",
+                    tostring(done))
+            end
+            lamp_off = true
+        end
+    end
+    -- startup_animation движок подхватывает не всегда, поэтому дожимаем сами
+    if not lamp_anim then
+        lamp_try = lamp_try + 1
+        if pcall(function() obj:play_cycle(ANIM) end) then
+            lamp_anim = true
+            say("мотив %s лампы запущен (с попытки %s)", ANIM, tostring(lamp_try))
+        elseif lamp_try % 20 == 0 then
+            say("мотив лампы пока не пошёл, попыток %s", tostring(lamp_try))
+        end
+    end
+end
+
+-- ----------------------------------------------------------------------
+-- Горелка лампы: розжиг при загрузке, звуки вкл/выкл, живой огонёк
+-- ----------------------------------------------------------------------
+local flame_prev_on   = nil
+local flame_fire    = nil     -- активный particles_object
+local watch_last    = 0
+
+-- Партикл из распакованного .pe: если файла нет (кривая установка, движок без
+-- поддержки loose-партиклов), движок ФАТАЛИТСЯ на particles_object
+-- («Particle effect doesn't exist»), и pcall не спасает. Проверяем файл заранее.
+local fire_ok = nil
+local function fire_available()
+    if fire_ok == nil then
+        local ok, res = pcall(function()
+            return getFS():exist("$game_data$", FIRE_PE) ~= nil
+        end)
+        fire_ok = (ok and res) and true or false
+        if not fire_ok then
+            say("! %s не найден — огонёк отключён, свет останется", FIRE_PE)
+        end
+    end
+    return fire_ok
+end
+
+local function fire_stop()
+    if flame_fire then
+        pcall(function() if flame_fire:playing() then flame_fire:stop() end end)
+        flame_fire = nil
+    end
+end
+
+local function flame_update(tg)
+    local id = ids.flame
+    if not id then return end
+    if tg < watch_last + WATCH_MS then return end
+    watch_last = tg
+    local obj = level.object_by_id(id)
+    if not obj then return end
+    local ok, cf = pcall(function() return obj:get_campfire() end)
+    if not (ok and cf) then return end
+
+    -- Розжиг РОВНО ОДИН РАЗ за сессию, как once_done в S2. Если зажигать в
+    -- вотчере постоянно, лампу невозможно потушить: игрок гасит, а скрипт тут
+    -- же возвращает огонь, и смена состояния не доживает до звука.
+    local on = cf:is_on()
+    if not flame_lit_once then
+        ignite_try.flame = (ignite_try.flame or 0) + 1
+        if not on then pcall(function() cf:turn_on() end) end
+        on = cf:is_on()
+        if on then
+            flame_lit_once = true
+            say("лампа зажжена (с попытки %s), дальше выключателем",
+                tostring(ignite_try.flame))
+        elseif ignite_try.flame >= 40 then
+            flame_lit_once = true
+            say("!!! лампу зажечь не удалось за %s попыток",
+                tostring(ignite_try.flame))
+        end
+    end
+
+    -- звуки вкл/выкл: движковый disabled_sound не годится, он зациклен на весь
+    -- период «выключено», поэтому играем сами на смену состояния
+    if flame_prev_on ~= nil and on ~= flame_prev_on then
+        local snd = sound_object(on and [[ambient\gas_lamp\turn_on]]
+                                    or [[ambient\gas_lamp\turn_off]])
+        if snd then snd:play_at_pos(db.actor, obj:position(), 0, sound_object.s3d) end
+    end
+    flame_prev_on = on
+
+    -- огонёк следует за состоянием горелки
+    if on and FIRE_ENABLED and fire_available() then
+        if not flame_fire or not flame_fire:playing() then
+            flame_fire = particles_object(FIRE_PARTICLE)
+            if flame_fire then
+                local p = obj:position()
+                flame_fire:play_at_pos(
+                    vector():set(p.x, p.y + FIRE_OFFSET_Y, p.z))
+            end
+        end
+    else
+        fire_stop()
+    end
+end
+
+-- Горелка в доме Лёхи: то же, что у лампы с мотыльками, без огонька-партикла
+-- (огонь даёт сама зона). Зажигаем один раз за сессию, дальше -- игроком.
+local function house_flame_update(tg)
+    local id = ids.house_flame
+    if not id or tg < house.last + WATCH_MS then return end
+    house.last = tg
+    local obj = level.object_by_id(id)
+    if not obj then return end
+    local ok, cf = pcall(function() return obj:get_campfire() end)
+    if not (ok and cf) then return end
+    local on = cf:is_on()
+    if not house.lit_once then
+        house.try = house.try + 1
+        if not on then pcall(function() cf:turn_on() end) end
+        on = cf:is_on()
+        if on or house.try >= 40 then
+            house.lit_once = true
+            if not on then say("!!! горелку в доме зажечь не удалось за %s попыток", tostring(house.try)) end
+        end
+    end
+    if house.prev_on ~= nil and on ~= house.prev_on then
+        local snd = sound_object(on and [[ambient\gas_lamp\turn_on]]
+                                    or [[ambient\gas_lamp\turn_off]])
+        if snd then snd:play_at_pos(db.actor, obj:position(), 0, sound_object.s3d) end
+    end
+    house.prev_on = on
+end
+
+-- ----------------------------------------------------------------------
+-- Радио: включение по «use», звук над корпусом, замороженная физика
+-- ----------------------------------------------------------------------
+local radio_on    = false
+local radio_snd   = nil
+local tip_time    = 0
+local last_toggle = 0
+
+function is_radio_enabled()
+    return radio_on
+end
+
+local function radio_pos()
+    local id = ids.radio
+    local obj = id and level.object_by_id(id)
+    local p = obj and obj:position() or SPAWN_DATA[3].pos
+    return vector():set(p.x, p.y + SOUND_UP, p.z)
+end
+
+local function radio_tip(on)
+    local key = on and "st_poppy_radio_off" or "st_poppy_radio_on"
+    local s = game.translate_string(key)
+    if not s or s == "" or s == key then
+        s = on and "Turn off the radio ($$ACTION_USE$$)"
+               or "Turn on the radio ($$ACTION_USE$$)"
+    end
+    return s
+end
+
+local function pick_track()
+    local t = get_tracks()
+    if #t == 0 then return nil end
+    return t[math.random(1, #t)]
+end
+
+-- DotMarks-func, и обработчик клавиши (грабли из SFT).
+-- Громкость (01.10.2026): удержание «использовать» на радио -- окно с ползунком
+-- (vasgen_radio_volume.script, общий для трёх аддонов). Короткое нажатие -- вкл/выкл.
+local function volume_module()
+    local ok, m = pcall(function() return vasgen_radio_volume end)
+    return ok and m and m.on_use and m or nil
+end
+
+local radio_volume = 1.0
+
+local function toggle_radio()
+    local tg = time_global()
+    if tg < last_toggle + TOGGLE_MS then return end
+    last_toggle = tg
+    radio_on = not radio_on
+    -- звук не останавливаем, а глушим: трек продолжает идти в реальном времени,
+    -- как у бара, иначе при каждом включении он начинался бы заново
+    if radio_snd then radio_snd.volume = radio_on and radio_volume or 0.0 end
+    local id = ids.radio
+    local obj = id and level.object_by_id(id)
+    local p = obj and obj:position() or SPAWN_DATA[3].pos
+    local snd = sound_object(radio_on and "radio_on" or "radio_off")
+    if snd then snd:play_at_pos(db.actor, p, 0, sound_object.s3d) end
+    say("радио %s", radio_on and "включено" or "выключено")
+end
+
+local function on_radio_use(obj, who)
+    if not (ids.radio and obj and obj:id() == ids.radio) then return end
+    local function tap()
+        toggle_radio()
+        local o = ids.radio and level.object_by_id(ids.radio)
+        if o then pcall(function() o:set_tip_text(radio_tip(radio_on)) end) end
+    end
+    local vm = volume_module()
+    if not vm then tap() return end
+    vm.on_use(tap, function() return radio_volume end, function(v)
+        radio_volume = v
+        if radio_snd then radio_snd.volume = radio_on and radio_volume or 0.0 end
+    end)
+end
+
+-- Радио -- «кнопка», а не поднимаемый предмет (01.10.2026). DotMarks делит объекты по схеме
+-- логики (dotmarks_main, тип Quest): ph_idle/ph_button/ph_code -- кнопка, жмётся движковым use
+-- без анимации; без схемы -- «квестовый предмет», и DotMarks/FDDA Redone тянут руку, как при
+-- подборе. Логика радио пустая, поэтому подставляем схему в хранилище объекта: действий у неё
+-- нет (xr_logic.issue_event молчит), а on_use нужен DotMarks, иначе точка прячется как
+-- «неактивная кнопка». Хранилище пересоздаётся при каждом выходе в онлайн -- ставим каждый раз.
+local function radio_as_button(obj)
+    local st = obj and db.storage[obj:id()]
+    if not st then return end
+    if not st.active_scheme then
+        st.active_scheme = "ph_idle"
+        st.ph_idle = { on_use = true }
+    end
+    -- DotMarks мог разобрать радио раньше нас и запомнить как «предмет» (рука тянулась до
+    -- перезахода на уровень): снимаем его метку -- он соберёт её заново, уже как кнопку
+    pcall(function()
+        local mark = ui_hud_dotmarks.get_mark(obj:id())
+        if mark and not mark.is_button then mark:Destroy(nil, "vasgen: radio is a button") end
+    end)
+end
+
+local function radio_update(tg)
+    local id = ids.radio
+    if not id then return end
+    local obj = level.object_by_id(id)
+    if not obj then
+        if radio_snd then pcall(function() radio_snd:stop() end); radio_snd = nil end
+        return
+    end
+    if tg > tip_time + 500 then
+        tip_time = tg
+        radio_as_button(obj)
+        pcall(function() obj:set_tip_text(radio_tip(radio_on)) end)
+    end
+    -- Заморозка физики (паттерн Hideout Furniture, взят из SFT): через секунду
+    -- после появления — дать упасть на опору, — и дальше каждый тик
+    -- идемпотентно. Без этого касания раскачивают приёмник и он «левитирует».
+    if not radio_seen_at then radio_seen_at = tg end
+    if tg > radio_seen_at + FREEZE_MS then
+        pcall(function()
+            local sh = obj:get_physics_shell()
+            if sh then sh:freeze() end
+        end)
+    end
+    if not radio_snd or not radio_snd:playing() then
+        local t = pick_track()
+        if t then
+            radio_snd = sound_object(t)
+            if radio_snd then
+                radio_snd:play_at_pos(obj, radio_pos(), 0, sound_object.s3d)
+                -- громкость ставим ПОСЛЕ play, иначе движок её сбрасывает
+                radio_snd.volume = radio_on and radio_volume or 0.0
+            end
+        end
+    end
+end
+
+-- интеракт это движковый use, и func дал бы второе срабатывание.
+-- DotMarks сам подставляет клавишу, поэтому токен $$ACTION_USE$$ из строки
+-- надо вырезать, иначе она показывается дважды (приём из zzz_bar_radio_dotmarks).
+local function strip_action_use(s)
+    if not s then return "" end
+    return (s:gsub("%s*%(?%$%$ACTION_USE%$%$%)?", ""))
+end
+
+function poppy_radio_dotmarks(args, mark)
+    if not (args and args.id) then return end
+    local obj = level.object_by_id(args.id)
+    if not (obj and obj:section() == "poppy_radio") then return end
+    local nm = game.translate_string("st_poppy_radio_name")
+    if not nm or nm == "" or nm == "st_poppy_radio_name" then nm = "Radio" end
+    args.name = nm
+    local txt = game.translate_string("st_poppy_radio_toggle")
+    if not txt or txt == "" or txt == "st_poppy_radio_toggle" then
+        txt = "On/Off radio"
+    end
+    args.text = strip_action_use(txt)
+end
+
+-- ----------------------------------------------------------------------
+-- Свет лужицы у упавшей вышки (30.09.2026)
+-- ----------------------------------------------------------------------
+-- Лужа рисуется шейдером и сама ничего не освещает. Бело-красный свет вокруг неё
+-- -- скриптовый источник, как грибные огни в Scary Fairy Tales: цвет зоны-костра
+-- задаёт только готовая анимация из общего lanims.xr, свою туда без конфликтов не
+-- положить. Цвет плавно переливается от красного к бело-розовому, яркость дышит с
+-- лёгким мерцанием -- как костёр, только другого цвета. Без теней и объёма.
+local PUDDLE_LIGHT_POS = vector():set(-100.780, 6.515 + 0.9, 485.155)
+local PUDDLE_RANGE     = 7.5      -- м
+local PUDDLE_BRIGHT    = 1.4      -- общий множитель яркости
+local PUDDLE_ON_DIST   = 120      -- м от игрока, дальше -- гасим
+local puddle_light     = nil
+
+local function puddle_light_off()
+    if puddle_light then
+        pcall(function() puddle_light.enabled = false; puddle_light:update() end)
+    end
+    puddle_light = nil
+end
+
+local puddle_col = fcolor()
+local function puddle_light_set(r, g, b)
+    puddle_light.color = puddle_col:set(r, g, b, 1)
+    puddle_light:update()
+end
+
+local function puddle_light_update()
+    local ap = db.actor:position()
+    if ap:distance_to(PUDDLE_LIGHT_POS) > PUDDLE_ON_DIST then
+        puddle_light_off()
+        return
+    end
+    if not puddle_light then
+        local ok = pcall(function()
+            local l = script_light()
+            l.type       = 1          -- точечный
+            l.range      = PUDDLE_RANGE
+            l.shadow     = false
+            l.volumetric = false
+            l.hud_mode   = false
+            l:set_position(PUDDLE_LIGHT_POS)
+            l.enabled    = true
+            puddle_light = l
+        end)
+        if not ok then
+            printf("! [poppy_props] script_light лужицы не создался")
+            return
+        end
+    end
+    local t   = time_global() / 1000
+    local tau = 2 * math.pi
+    local w   = 0.20 + 0.40 * (0.5 + 0.5 * math.sin(tau * t / 11))        -- доля белого
+    local k   = PUDDLE_BRIGHT * (1 + 0.07 * math.sin(tau * t / 3.7)
+                                   + 0.04 * math.sin(tau * t / 1.3 + 0.7)
+                                   + 0.03 * math.sin(tau * t / 0.47 + 2.1))
+    pcall(puddle_light_set, k, (0.14 + 0.66 * w) * k, (0.10 + 0.65 * w) * k)
+end
+
+-- ======================================================================
+-- СВЕТ ГОРЕЛКИ -- скриптовый (01.10.2026). Свет зоны-костра движок каждый кадр
+-- дёргает по радиусу на +-0.25 м случайно (CustomZone.cpp, UpdateIdleLight;
+-- idle_light_range_delta не читается). У костра на 8 м это незаметно, у лампы на
+-- 2.5 м ореол мерцал «до эпилепсии». Поэтому у зоны idle_light = off, а свет свой:
+-- с тенями -- без них движок не рисует объёмный ореол (объём включает SSS, его
+-- ореол меньше и реже, чем был: лампа -- не костёр.
+-- ======================================================================
+local LAMP_LIGHT_H     = 0.3        -- м над точкой зоны, как было idle_light_height
+local LAMP_LIGHT_RANGE = 2.0        -- м (у зоны было 2.5)
+local LAMP_LIGHT_COL   = { 0.639, 0.475, 0.341 }   -- цвет light\omni_02
+local LAMP_LIGHT_K     = 0.8        -- общая яркость: ореол реже
+local LAMP_LIGHT_FADE  = 0.8        -- с, разгорание и угасание при щелчке горелкой
+local LAMP_LIGHT_DIST  = 100        -- м от игрока, дальше свет снимаем
+-- Горелка в доме Лёхи (08.10.2026): свет ниже над огнём (зона уже на горелке) и
+-- дальше -- он должен осветить НПС на кушетке в 1.5 м.
+local HOUSE_LIGHT_H     = 0.12
+local HOUSE_LIGHT_RANGE = 3.0
+local HOUSE_LIGHT_K     = 0.9
+
+-- Свет одной горелки. step -- каждый кадр; on -- горит ли горелка (из вотчера),
+-- obj -- зона-горелка.
+local function new_burner_light(h, range, kk)
+    local st = { light = nil, lvl = 0, t = nil, v = vector(), c = fcolor() }
+    local function apply(l, x, y, z, r, k)
+        l:set_position(st.v:set(x, y, z))
+        l.range = r
+        l.color = st.c:set(LAMP_LIGHT_COL[1] * k, LAMP_LIGHT_COL[2] * k, LAMP_LIGHT_COL[3] * k, 1)
+        l.enabled = true
+        l:update()
+    end
+    -- погасшая горелка: свет освобождаем, а время шага (st.t) не трогаем -- иначе
+    -- при новом розжиге dt всё время был бы 0 и свет бы не разгорался
+    local function free()
+        if st.light then
+            pcall(function() st.light.enabled = false; st.light:update() end)
+            st.light = nil
+        end
+    end
+    function st.off()
+        if st.light then
+            pcall(function() st.light.enabled = false; st.light:update() end)
+        end
+        st.light, st.lvl, st.t = nil, 0, nil
+    end
+    function st.step(obj, on)
+        local p = obj and obj:position()
+        if not p or db.actor:position():distance_to(p) > LAMP_LIGHT_DIST then
+            st.off()
+            return
+        end
+        local now = time_global() / 1000
+        local dt = st.t and math.min(0.1, math.max(0, now - st.t)) or 0
+        st.t = now
+        local target = on and 1 or 0
+        if st.lvl < target then
+            st.lvl = math.min(target, st.lvl + dt / LAMP_LIGHT_FADE)
+        elseif st.lvl > target then
+            st.lvl = math.max(target, st.lvl - dt / LAMP_LIGHT_FADE)
+        end
+        if st.lvl <= 0 then
+            free()
+            return
+        end
+        if not st.light then
+            local ok = pcall(function()
+                local l = script_light()
+                l.type       = 1          -- точечный
+                l.range      = range
+                l.shadow     = true       -- без теней не будет объёмного ореола
+                l.volumetric = false      -- как было у зоны: объём включает SSS
+                l.hud_mode   = false
+                st.light = l
+            end)
+            if not ok then
+                printf("! [poppy_props] script_light горелки не создался")
+                return
+            end
+        end
+        local tau = 2 * math.pi
+        -- дыхание: медленная волна ~3 с (как mrwhite_campfire) и две мелкие, всё плавное
+        local b = 1 + 0.10 * math.sin(tau * now / 3.0)
+                    + 0.05 * math.sin(tau * now / 1.7 + 1.0)
+                    + 0.03 * math.sin(tau * now / 0.9 + 2.0)
+        local k = kk * st.lvl * b
+        pcall(apply, st.light, p.x, p.y + h, p.z,
+              range * (0.85 + 0.15 * st.lvl) * (1 + 0.04 * math.sin(tau * now / 3.0)), k)
+    end
+    return st
+end
+
+local lamp_burner  = new_burner_light(LAMP_LIGHT_H, LAMP_LIGHT_RANGE, LAMP_LIGHT_K)
+local house_burner = new_burner_light(HOUSE_LIGHT_H, HOUSE_LIGHT_RANGE, HOUSE_LIGHT_K)
+local function lamp_light_off() lamp_burner.off() end
+local function lamp_light_step(obj, on) lamp_burner.step(obj, on) end
+
+-- ----------------------------------------------------------------------
+-- Звуки у вышки (01.10.2026, _dev\poppy_sounds\make_sounds.py): гул лужицы света и
+-- шелест облаков лепестков, оба -- бесшовные петли s3d. Шелест звучит из ближайшего к
+-- игроку места каждой части облака (кости срезов s### модели), место пересчитывается
+-- SND_STEP_MS раз -- звук едет вместе с лепестками. Дальше SND_ON_DIST от лужи всё снимаем.
+-- ----------------------------------------------------------------------
+local PUDDLE_SND      = "vasgen\\poppy_tower_puddle"
+local PUDDLE_SND_POS  = vector():set(-100.780, 6.515 + 0.4, 485.155)
+local PUDDLE_SND_MIN  = 5.0        -- м: над лужицей в полную силу
+local PUDDLE_SND_MAX  = 16.0       -- юзер: «метров 10-15, чтобы не на всю локацию»
+local PUDDLE_SND_VOL  = 0.9
+local PETAL_SND       = "vasgen\\poppy_petals_rustle"
+local PETAL_SND_MIN   = 3.0
+local PETAL_SND_MAX   = 7.0        -- юзер: «лепесткам метров 5-7»
+local PETAL_SND_VOL   = 0.8        -- юзер: «приглуши» (и в файле -9 дБ)
+local PETAL_KEYS      = { "spiral_a", "spiral_b", "spiral_c" }
+local PETAL_SLICES    = 57         -- срезов на часть облака: s(k*57) .. s(k*57+56)
+local SND_ON_DIST     = 70         -- м от лужи
+local SND_FADE_MS     = 1500
+local SND_STEP_MS     = 250
+local tower_snd       = nil        -- { puddle = snd, petals = {snd...}, t0 = мс, step = мс }
+
+local function tower_sound_stop()
+    if not tower_snd then return end
+    local function stop(s) if s then pcall(function() if s:playing() then s:stop() end end) end end
+    stop(tower_snd.puddle)
+    for _, s in pairs(tower_snd.petals) do stop(s) end
+    tower_snd = nil
+end
+
+local function loop_at(name, pos, mn, mx)
+    local s = nil
+    local ok = pcall(function()
+        s = sound_object(name)
+        s:play_at_pos(db.actor, pos, 0, sound_object.s3d + sound_object.looped)
+        s.min_distance = mn
+        s.max_distance = mx
+        s.volume = 0
+    end)
+    return ok and s or nil
+end
+
+-- ближайший к игроку срез части k облака (каждый 4-й -- хватает, срезы через 0.6 м)
+local petal_bones = {}
+local function petal_point(obj, k, ap)
+    local names = petal_bones[k]
+    if not names then
+        names = {}
+        for j = 0, PETAL_SLICES - 1, 4 do names[#names + 1] = string.format("s%03d", k * PETAL_SLICES + j) end
+        petal_bones[k] = names
+    end
+    local best, bd = nil, 1e9
+    for n = 1, #names do
+        local ok, p = pcall(obj.bone_position, obj, names[n])
+        if ok and p then
+            local d = p:distance_to_sqr(ap)
+            if d < bd then best, bd = p, d end
+        end
+    end
+    return best
+end
+
+local function tower_sound_update()
+    local ap = db.actor:position()
+    if ap:distance_to(PUDDLE_SND_POS) > SND_ON_DIST then
+        tower_sound_stop()
+        return
+    end
+    local tg = time_global()
+    if not tower_snd then
+        tower_snd = { puddle = loop_at(PUDDLE_SND, PUDDLE_SND_POS, PUDDLE_SND_MIN, PUDDLE_SND_MAX),
+                      petals = {}, t0 = tg, step = 0 }
+    end
+    local k = math.min(1, (tg - tower_snd.t0) / SND_FADE_MS)
+    if tower_snd.puddle and not tower_snd.full then
+        pcall(function() tower_snd.puddle.volume = PUDDLE_SND_VOL * k end)
+        tower_snd.full = k >= 1
+    end
+    if tg < tower_snd.step then return end
+    tower_snd.step = tg + SND_STEP_MS
+    for i, key in ipairs(PETAL_KEYS) do
+        local obj = ids[key] and level.object_by_id(ids[key])
+        local p = obj and petal_point(obj, i - 1, ap)
+        if p then
+            local s = tower_snd.petals[i]
+            if not s then
+                s = loop_at(PETAL_SND, p, PETAL_SND_MIN, PETAL_SND_MAX)
+                tower_snd.petals[i] = s
+            end
+            if s then
+                pcall(function()
+                    s:set_position(p)
+                    s.volume = PETAL_SND_VOL * k
+                end)
+            end
+        end
+    end
+end
+
+local function stop_all()
+    if radio_snd then pcall(function() radio_snd:stop() end) end
+    radio_snd, ids = nil, {}
+    fire_stop()
+    puddle_light_off()
+    lamp_light_off()
+    house_burner.off()
+    tower_sound_stop()
+    scanned, radio_seen_at, flame_prev_on = false, nil, nil
+    house.prev_on = nil
+end
+
+-- Облака на пружине и лужица у вышки: если движок дал им фонарь лампы -- гасим
+-- на каждой проверке (30.09.2026, пятно света на земле под облаками).
+local DECOR_KEYS = { "tower_glow", "spiral_a", "spiral_b", "spiral_c", "house_lamp" }
+local function decor_lamps_off()
+    for _, key in ipairs(DECOR_KEYS) do
+        local id = ids[key]
+        local obj = id and level.object_by_id(id)
+        if obj then
+            local ok, lamp = pcall(function() return obj:get_hanging_lamp() end)
+            if ok and lamp then
+                local on = false
+                pcall(function() on = lamp:is_on() end)
+                if on then pcall(function() lamp:turn_off() end) end
+            end
+        end
+    end
+end
+
+local function on_update()
+    if not here() then return end
+    if not (db.actor and db.actor:alive()) then return end
+    local tg = time_global()
+    flame_update(tg)
+    puddle_light_update()             -- каждый кадр: цвет и яркость плавные
+    if ids.flame then lamp_light_step(level.object_by_id(ids.flame), flame_prev_on) end
+    house_flame_update(tg)
+    if ids.house_flame then house_burner.step(level.object_by_id(ids.house_flame), house.prev_on) end
+    tower_sound_update()
+    if tg < last_check + CHECK_MS then return end
+    last_check = tg
+    local sim = alife()
+    if not sim then return end
+    scan_once(sim)
+    ensure(sim)
+    lamp_update()
+    decor_lamps_off()
+    radio_update(tg)
+end
+
+function on_game_start()
+    math.randomseed(device():time_global())
+    cur_level     = nil
+    ids           = {}
+    scanned       = false
+    last_check    = 0
+    lamp_off      = false
+    lamp_anim     = false
+    lamp_try      = 0
+    ignite_try    = {}
+    relocated     = {}
+    create_fail   = {}
+    flame_prev_on  = nil
+    flame_lit_once = false
+    flame_fire     = nil
+    house          = { lit_once = false, try = 0, prev_on = nil, last = 0 }
+    watch_last    = 0
+    radio_on      = false
+    radio_snd     = nil
+    tip_time      = 0
+    last_toggle   = 0
+    radio_seen_at = nil
+    RegisterScriptCallback("actor_on_update", on_update)
+    -- колбэк именно physic_object_on_use_callback: он и у бара, и в Тёмной
+    -- Лощине. Через него движковый «use» физобъекта приходит один раз
+    RegisterScriptCallback("physic_object_on_use_callback", on_radio_use)
+    RegisterScriptCallback("save_state", function(m) m.vasgen_poppy_radio_volume = radio_volume end)
+    RegisterScriptCallback("load_state", function(m)
+        if m.vasgen_poppy_radio_volume then radio_volume = m.vasgen_poppy_radio_volume end
+    end)
+    RegisterScriptCallback("actor_on_net_destroy", stop_all)
+    -- DotMarks, если установлен, вызовет этот колбэк по имени
+    RegisterScriptCallback("dotmarks_on_setup_pri_interact", poppy_radio_dotmarks)
+end
