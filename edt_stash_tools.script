@@ -1,0 +1,221 @@
+-- Save-specific stash selection and an independent deposit filter.
+local categories={"weapons","ammo","grenades","outfits","helmets","backpacks","medical","food","artefacts","tools","parts","other"}
+local selection,job
+local filter={}
+for _,key in ipairs(categories) do filter[key]=true end
+local selection_key="edt_stash_selection_v190"
+local filter_key="edt_stash_filter_v190"
+api={}
+local function tr(key,fallback)
+ local ok,value=pcall(function() return game.translate_string(key) end)
+ return ok and value and value~=key and value~="" and value or fallback
+end
+local function say(key,fallback)
+ local message=tr(key,fallback)
+ if ui_debug_launcher and ui_debug_launcher.send_output then ui_debug_launcher.send_output("~[EDT] "..message)
+ else printf("[EDT][STASH] %s",message) end
+end
+local function now() return time_global() end
+local function actor() return db and db.actor end
+local function current_level() return level.name() end
+local function copy(source)
+ local out={};for k,v in pairs(source or {}) do out[k]=v end;return out
+end
+local function store(key,value)
+ local a=actor();if not a or not save_var or not load_var then return false end
+ local ok=pcall(save_var,a,key,value)
+ local read,actual=pcall(load_var,a,key,nil)
+ return ok and read and actual==value
+end
+local function encode(s)
+ return tostring(s.id).."\t"..s.level.."\t"..s.name.."\t"..s.section
+end
+local function decode(text)
+ if type(text)~="string" then return nil end
+ local id,l,n,s=text:match("^(%d+)\t([^\t]+)\t([^\t]+)\t([^\t]+)$")
+ id=tonumber(id);if not id or id>=65535 then return nil end
+ return {id=id,level=l,name=n,section=s}
+end
+local function identity(box,s)
+ local ok,result=pcall(function() return box and IsInvbox(box) and box:id()==s.id and box:name()==s.name and box:section()==s.section end)
+ return ok and result
+end
+local function resolve(s)
+ if not actor() or not s then return nil,"edt_stash_none" end
+ if s.level~=current_level() then return nil,"edt_stash_other_level" end
+ local box=level.object_by_id(s.id)
+ if not identity(box,s) then return nil,"edt_stash_unavailable" end
+ return box
+end
+function api.selected() return selection and copy(selection) end
+function api.categories() local out={};for i,k in ipairs(categories) do out[i]=k end;return out end
+api.classify=nil -- assigned below
+function api.filter() return copy(filter) end
+function api.set_filter(values)
+ local next_filter,bits={},{}
+ for i,k in ipairs(categories) do next_filter[k]=values[k]==true;bits[i]=next_filter[k] and "1" or "0" end
+ if not store(filter_key,table.concat(bits)) then say("edt_stash_storage","Cannot save stash settings in this save.");return false end
+ filter=next_filter;return true
+end
+function api.load()
+ job=nil;selection=nil
+ for _,k in ipairs(categories) do filter[k]=true end
+ if actor() and load_var then
+  local ok,value=pcall(load_var,actor(),selection_key,"");if ok then selection=decode(value) end
+  ok,value=pcall(load_var,actor(),filter_key,"")
+  if ok and type(value)=="string" and #value==#categories and not value:find("[^01]") then
+   for i,k in ipairs(categories) do filter[k]=value:sub(i,i)=="1" end
+  end
+ end
+end
+function api.select()
+ local ok,box=pcall(level.get_target_obj)
+ if not ok or not box or not IsInvbox(box) then
+  say("edt_lx_stash_aim","Aim at a container. Previous selection is kept.");return false
+ end
+ local next_selection={id=box:id(),name=box:name(),section=box:section(),level=current_level()}
+ for _,k in ipairs({"name","section","level"}) do if next_selection[k]:find("[\t\r\n]") then return false end end
+ if not store(selection_key,encode(next_selection)) then say("edt_stash_storage","Cannot save stash settings in this save.");return false end
+ selection=next_selection
+ if edt_stash_manager then edt_stash_manager.api.remember(selection) end
+ if job then job.stop=true end
+ say("edt_lx_stash_selected","Selected container");printf("[EDT][STASH] selected id=%s name=%s level=%s",selection.id,selection.name,selection.level)
+ return true
+end
+local function classify(obj)
+ if IsGrenade and IsGrenade(obj) then return "grenades" end
+ if IsOutfit and IsOutfit(obj) then return "outfits" end
+ if IsHeadgear and IsHeadgear(obj) then return "helmets" end
+ local sec=obj:section()
+ local kind=ini_sys:r_string_ex(sec,"kind") or ""
+ if kind=="i_backpack" then return "backpacks" end
+ if kind=="i_part" or kind=="i_parts" or sec:find("^prt_") then return "parts" end
+ return edt_loot_extended.classify(obj)
+end
+api.classify=classify
+local function exclusions(a)
+ local set={}
+ for slot=0,16 do local ok,obj=pcall(function() return a:item_in_slot(slot) end);if ok and obj then set[obj:id()]=true end end
+ local ok,obj=pcall(function() return a:active_item() end);if ok and obj then set[obj:id()]=true end
+ local belt_ok,count=pcall(function() return a:belt_count() end)
+ if belt_ok then for i=0,(count or 0)-1 do
+  local item_ok,item=pcall(function() return a:item_on_belt(i) end);if item_ok and item then set[item:id()]=true end
+ end end
+ return set
+end
+local function owned(obj,a)
+ local ok,result=pcall(function() local p=obj and obj:parent();return p and p:id()==a:id() end)
+ return ok and result
+end
+local function same_item(obj,row)
+ return obj and obj:name()==row.name and obj:section()==row.section
+end
+local function eligible(obj,a,blocked,values)
+ if not owned(obj,a) or blocked[obj:id()] then return false end
+ local ok,result=pcall(function() return not edt_loot_extended.protected(obj:section()) and values[classify(obj)]==true end)
+ return ok and result
+end
+local function finish(j)
+ if edt_loot_extended.record then edt_loot_extended.record("stash","transfer",string.format("moved=%d skipped=%d errors=%d cancelled=%d",j.moved,j.skipped,j.failed,j.stop and (#j.ids-j.index+1) or 0)) end
+ local summary=string.format(tr("edt_lx_stash_done","Moved %d, skipped %d, errors %d"),j.moved,j.skipped,j.failed)
+ if ui_debug_launcher and ui_debug_launcher.send_output then ui_debug_launcher.send_output("~[EDT] "..summary) end
+ -- The localized format contains counters, unlike the default message.
+ printf("%s",string.format("[EDT][STASH] confirmed=%d skipped=%d errors=%d remaining=%d",j.moved,j.skipped,j.failed,j.stop and (#j.ids-j.index+1) or 0))
+ job=nil
+end
+function api.transfer()
+ if job or edt_stash_manager and edt_stash_manager.api.busy() then say("edt_stash_busy","Transfer is already running.");return false end
+ local box,reason=resolve(selection)
+ if not box then say(reason,reason);return false end
+ local a=actor();local blocked=exclusions(a);local ids={};local skipped=0
+ a:iterate_inventory(function(_,obj)
+  if eligible(obj,a,blocked,filter) then ids[#ids+1]={id=obj:id(),name=obj:name(),section=obj:section()} else skipped=skipped+1 end
+ end,a)
+ job={actor=a,selection=copy(selection),filter=copy(filter),ids=ids,index=1,pending={},moved=0,skipped=skipped,failed=0}
+ say("edt_stash_started","Transfer started; equipped and quest items remain with you.")
+ return true
+end
+function api.busy() return job~=nil end
+function api.update()
+ local j=job;if not j then return end
+ local timestamp=now();if timestamp<(j.next_update or 0) then return end;j.next_update=timestamp+50
+ if actor()~=j.actor or current_level()~=j.selection.level then job=nil;return end
+ local box=resolve(j.selection);if not box then job=nil;say("edt_stash_unavailable","Container unavailable; selection is kept.");return end
+ local inflight=0
+ for id,sent in pairs(j.pending) do
+  local obj=level.object_by_id(id)
+  if not same_item(obj,sent) then j.pending[id]=nil;j.failed=j.failed+1
+  elseif owned(obj,box) then
+   j.pending[id]=nil;j.moved=j.moved+1
+   if SendScriptCallback then
+    pcall(SendScriptCallback,"ActorMenu_on_item_after_move",box:id(),obj,"loot",(EDDListType and EDDListType.iActorBag) or 1)
+    pcall(SendScriptCallback,"actor_on_item_put_in_box",box,obj)
+   end
+  elseif timestamp-sent.at>=3000 then j.pending[id]=nil;j.failed=j.failed+1
+  else inflight=inflight+1 end
+ end
+ local blocked=(not j.stop and j.index<=#j.ids and inflight<8) and exclusions(j.actor) or {};local attempts=0
+ while not j.stop and j.index<=#j.ids and inflight<8 and attempts<8 do
+  local row=j.ids[j.index];local id=row.id;j.index=j.index+1;attempts=attempts+1
+  local obj=level.object_by_id(id)
+  if not obj and j.actor.object then obj=j.actor:object(id) end
+  if not same_item(obj,row) or not eligible(obj,j.actor,blocked,j.filter) then j.skipped=j.skipped+1
+  else
+   local flags={ret_value=true}
+   if SendScriptCallback and not pcall(SendScriptCallback,"ActorMenu_on_item_before_move",flags,box:id(),obj,"loot",(EDDListType and EDDListType.iActorBag) or 1) then flags.ret_value=false end
+   -- A before-move callback can move/delete the item. Resolve it again before
+   -- passing a native pointer to the queued transfer.
+   local current=level.object_by_id(id)
+   if flags.ret_value==false or not same_item(current,row) or not eligible(current,j.actor,blocked,j.filter) then j.skipped=j.skipped+1
+   else
+    local ok,err=pcall(function() j.actor:transfer_item(current,box) end)
+    if ok then j.pending[id]={at=timestamp,name=row.name,section=row.section};inflight=inflight+1
+    else j.failed=j.failed+1;printf("! [EDT][STASH] transfer id=%s: %s",id,tostring(err)) end
+   end
+  end
+ end
+ if (j.stop or j.index>#j.ids) and next(j.pending)==nil then finish(j) end
+end
+class "EDTStashFilter" (CUIScriptWnd)
+function EDTStashFilter:__init() super()
+ self:SetWndRect(Frect():set(0,0,1024,768));self:AllowMovement(false)
+ local x=CScriptXmlInit();x:ParseFile("ui_edt_stash_filter.xml")
+ local p=x:InitStatic("panel",self);x:InitStatic("panel:frame",p)
+ x:InitTextWnd("panel:title",p):SetText(tr("edt_stash_filter_title","Stash deposit filter"))
+ x:InitTextWnd("panel:hint",p):SetText(tr("edt_stash_filter_hint","Choose categories. Equipped and quest items are excluded."))
+ local s=api.selected()
+ x:InitTextWnd("panel:selection",p):SetText(s and (s.level.." | "..s.name.." | ID "..s.id) or tr("edt_stash_none","Select a container first."))
+ self.checks={}
+ for _,key in ipairs(categories) do
+  local c=x:InitCheck("panel:"..key,p);c:TextControl():SetText(tr("edt_stash_cat_"..key,key));c:SetCheck(filter[key]);self.checks[key]=c
+ end
+ for _,key in ipairs({"all","none","apply","close"}) do
+  local action=key;local b=x:Init3tButton("panel:"..key,p);b:TextControl():SetText(tr("edt_stash_"..(key=="none" and "none_button" or key),key))
+  self:Register(b,key);self:AddCallback(key,ui_events.BUTTON_CLICKED,function() self:Action(action) end,self)
+ end
+end
+function EDTStashFilter:Action(action)
+ if action=="all" or action=="none" then for _,c in pairs(self.checks) do c:SetCheck(action=="all") end
+ elseif action=="apply" then local values={};for k,c in pairs(self.checks) do values[k]=c:GetCheck() end;if api.set_filter(values) then self:OnClose() end
+ else self:OnClose() end
+end
+function EDTStashFilter:OnClose()
+ self:HideDialog();if Unregister_UI then Unregister_UI("EDTStashFilter") end;GUI=nil
+end
+function EDTStashFilter:OnKeyboard(dik,action)
+ if action==ui_events.WINDOW_KEY_PRESSED and dik==DIK_keys.DIK_ESCAPE then self:OnClose();return true end
+ return CUIScriptWnd.OnKeyboard(self,dik,action)
+end
+function api.open()
+ if GUI then GUI:OnClose() end
+ GUI=EDTStashFilter();GUI:ShowDialog(true)
+ if Register_UI then Register_UI("EDTStashFilter","edt_stash_tools","GUI") end
+ return true
+end
+local function reset() job=nil;if GUI then GUI:OnClose() end end
+function on_game_start()
+ RegisterScriptCallback("actor_on_first_update",api.load)
+ RegisterScriptCallback("actor_on_update",api.update)
+ RegisterScriptCallback("on_before_load_input",reset)
+ RegisterScriptCallback("on_before_level_changing",reset)
+end
