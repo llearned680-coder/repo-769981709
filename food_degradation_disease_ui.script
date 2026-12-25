@@ -1,0 +1,299 @@
+--[[
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+-- Author: Orleonn
+-- Last Edit: 08.12.2022
+-- Food Degradation Mod For STALKER Anomaly
+--
+-- Disease information GUI.
+--
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+--]]
+
+GUI = nil
+
+local get_poisoning_status = food_degradation_disease.get_poisoning_status
+local get_healing_time_left = food_degradation_disease.get_healing_time_left
+local get_healing_item_left = food_degradation_disease.get_healing_item_left
+
+local function on_key_release(key)
+	local SETTINGS = food_degradation.SETTINGS
+	if (key == SETTINGS.DISPLAY_UI) then
+		get_disease_ui()
+	end
+end
+
+function on_game_start()
+	RegisterScriptCallback("on_key_release", on_key_release)
+end
+
+function get_disease_ui()
+	if (not GUI) then
+		GUI = UIFoodDisease()
+	end
+	
+	if (GUI) and (not GUI:IsShown()) then
+		GUI:Reset()
+		GUI:ShowDialog(true)
+		Register_UI("UIFoodDisease","food_degradation_disease_ui")
+		return GUI
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Class "UIFoodDisease"
+--------------------------------------------------------------------------------
+class "UIFoodDisease" (CUIScriptWnd)
+
+function UIFoodDisease:__init() super()
+	self:InitControls()
+	self:InitCallBacks()
+end
+
+function UIFoodDisease:__finalize()
+end
+
+function UIFoodDisease:InitControls()
+	self:SetWndRect(Frect():set(0,0,1024,768))
+	
+	local xml
+	
+	self.xml = CScriptXmlInit()
+	xml = self.xml
+	xml:ParseFile("ui_food_degradation.xml")
+	
+	self.dialog	= xml:InitStatic("disease:frame", self)
+	
+	-- Buttons
+	self.btn_tab_stats = self.xml:Init3tButton("disease:btn_tab_stats", self.dialog)
+	self:Register(self.btn_tab_stats, "button_tab_stats")
+	
+	self.btn_tab_info = self.xml:Init3tButton("disease:btn_tab_info", self.dialog)
+	self:Register(self.btn_tab_info, "button_tab_info")
+	
+	self.dlg_stats				= UIFoodDiseaseStats(xml, self, 0, 0)
+	self.dlg_stats:Show			(false)
+	self.dialog:AttachChild		(self.dlg_stats)
+	xml:InitWindow				("tab_size", 0, self.dlg_stats)
+	
+	self.dlg_info				= UIFoodDiseaseInfo(xml, self, 0, 0)
+	self.dlg_info:Show			(false)
+	self.dialog:AttachChild		(self.dlg_info)
+	xml:InitWindow				("tab_size", 0, self.dlg_info)
+	
+	-- Items Tooltip
+	self.item_info = utils_ui.UIInfoItem(self, 500)
+end
+
+function UIFoodDisease:InitCallBacks()
+	self:AddCallback("button_tab_stats",	ui_events.BUTTON_CLICKED,		self.OnButton_UIStats,		self)
+	self:AddCallback("button_tab_info",		ui_events.BUTTON_CLICKED,		self.OnButton_UIInfo,		self)
+end
+
+function UIFoodDisease:Reset()
+	self:OnButton_UIStats()
+end
+
+function UIFoodDisease:OnButton_UIStats()
+	self.dlg_info:Show(false)
+	self.dlg_stats:Reset()
+	self.dlg_stats:Show(true)
+end
+
+function UIFoodDisease:OnButton_UIInfo()
+	self.dlg_stats:Show(false)
+	self.dlg_info:Show(true)
+end
+
+function UIFoodDisease:Close()
+	self.dlg_stats:Show(false)
+	self.dlg_info:Show(false)
+	self:HideDialog()
+	self:Show(false)
+	Unregister_UI("UIFoodDisease")
+end
+
+
+--------------------------------------------------------------------------------
+-- Class "UIFoodDiseaseStats"
+--------------------------------------------------------------------------------
+class "UIFoodDiseaseStats" (CUIScriptWnd)
+
+function UIFoodDiseaseStats:__init(xml, owner, x, y) super(xml, owner, x, y)
+	self.owner = owner
+	self.xml = xml
+	self:SetWndPos(vector2():set(x,y))
+	self.clr = {
+		["red"] = GetARGB(255,204,0,51),
+		["orange"] = GetARGB(255,238,153,26),
+		["green"] = GetARGB(255,51,255,102),
+	}
+	
+	self:InitControls()
+	self:AddHealingItems()
+end
+
+function UIFoodDiseaseStats:__finalize()
+end
+
+function UIFoodDiseaseStats:InitControls()
+	local xml = self.xml
+	
+	self.status_desc					= xml:InitTextWnd("stats:status_desc" , self)
+	
+	self.healing_time_left				= xml:InitTextWnd("stats:healing_time_left" , self)
+	self.healing_time_left:SetText		(game.translate_string("st_food_degradation_gui_healing_time_left"))
+	self.healing_time_left_desc			= xml:InitTextWnd("stats:healing_time_left_desc" , self)
+	
+	self.healing_item_left				= xml:InitTextWnd("stats:healing_item_left" , self)
+	self.healing_item_left:SetText		(game.translate_string("st_food_degradation_gui_healing_item_left"))
+	self.healing_item_left_desc			= xml:InitTextWnd("stats:healing_item_left_desc" , self)
+	
+	self.healing_item_desc				= xml:InitTextWnd("stats:healing_item_desc" , self)
+	self.healing_item_desc:SetText		(game.translate_string("st_food_degradation_gui_healing_item_desc"))
+	
+	-- Healing item Cell Container
+	self.CC = utils_ui.UICellContainer("fd_healing_item", self, nil, "stats:cont_list", self)
+	self.CC.showcase = true
+	self.CC.can_select = false
+	self.CC.disable_drag = true
+	self.CC.disable_stack = true
+	self.CC:SetGridSpecs(35, 2)
+end
+
+function UIFoodDiseaseStats:Reset()
+	self.status_desc:Show(true)
+	self.healing_time_left:Show(false)
+	self.healing_time_left_desc:Show(false)
+	self.healing_item_left:Show(false)
+	self.healing_item_left_desc:Show(false)
+	self.healing_item_desc:Show(false)
+	self.CC:Show(false)
+	
+	if get_poisoning_status() then
+		self.healing_time_left:Show(true)
+		self.healing_time_left_desc:SetText(self:CalcTimeText(get_healing_time_left()))
+		self.healing_time_left_desc:Show(true)
+		self.healing_item_left:Show(true)
+		self.healing_item_desc:Show(true)
+		self.CC:Show(true)
+		if get_healing_item_left() > 0 then
+			self.status_desc:SetText(game.translate_string("st_food_degradation_gui_status_2"))
+			self.status_desc:SetTextColor(self.clr["orange"])
+			self.healing_item_left_desc:SetText(self:CalcTimeText(get_healing_item_left()))
+			self.healing_item_left_desc:Show(true)
+		else
+			self.status_desc:SetText(game.translate_string("st_food_degradation_gui_status_3"))
+			self.status_desc:SetTextColor(self.clr["red"])
+		end
+	else
+		self.status_desc:SetText(game.translate_string("st_food_degradation_gui_status_1"))
+		self.status_desc:SetTextColor(self.clr["green"])
+	end
+end
+
+function UIFoodDiseaseStats:Close()
+	self.owner:Close()
+end
+
+function UIFoodDiseaseStats:CalcTimeText(value)
+	local gc = game.translate_string
+	local str = ""
+	local hrs = 0
+	local min = value
+	
+	while min >= 60 do
+		hrs = hrs + 1
+		min = min - 60
+		if min < 60 then break end
+	end
+	
+	str = hrs .. gc("st_food_degradation_gui_hours") .. " " .. min .. gc("st_food_degradation_gui_minutes")
+	
+	return str
+end
+
+function UIFoodDiseaseStats:AddHealingItems()
+	local healing_items = food_degradation_disease.healing_items
+	local itm,size = {},0
+	
+	for sec, val in pairs(healing_items) do
+		if ini_sys:section_exist(sec) then
+			size = size + 1
+			itm[size] = sec
+		end
+	end
+	
+	self.CC:Reinit(itm)
+end
+
+function UIFoodDiseaseStats:Update()
+	CUIScriptWnd.Update(self)
+	
+	local info_box = self.owner.item_info
+	local found_cell = self.CC:Update(info_box) or false
+	
+	if found_cell then
+		return
+	end
+	
+	info_box:Update()
+end
+
+function UIFoodDiseaseStats:OnKeyboard(dik, keyboard_action)
+	local res = CUIScriptWnd.OnKeyboard(self,dik,keyboard_action)
+	if (res == false) then
+		
+		self.CC:OnKeyboard(dik, keyboard_action)
+		
+		if keyboard_action == ui_events.WINDOW_KEY_RELEASED then
+			if dik == DIK_keys.DIK_ESCAPE then
+				self:Close()
+			end
+		end
+	end
+	return res
+end
+
+
+--------------------------------------------------------------------------------
+-- Class "UIFoodDiseaseInfo"
+--------------------------------------------------------------------------------
+class "UIFoodDiseaseInfo" (CUIScriptWnd)
+
+function UIFoodDiseaseInfo:__init(xml, owner, x, y) super(xml, owner, x, y)
+	self.owner = owner
+	self.xml = xml
+	self:SetWndPos(vector2():set(x,y))
+	
+	self:InitControls()
+end
+
+function UIFoodDiseaseInfo:__finalize()
+end
+
+function UIFoodDiseaseInfo:InitControls()
+	local xml = self.xml
+	self.description_info_text					= xml:InitTextWnd("info:description_info_text" , nil)
+	self.scrollbar								= xml:InitScrollView("info:scrollbar", self)
+	self.scrollbar:AddWindow					(self.description_info_text, true)
+	self.description_info_text:SetAutoDelete	(false)
+	self.description_info_text:SetText			(game.translate_string("st_food_degradation_gui_description_info_text"))
+	self.description_info_text:AdjustHeightToText()
+end
+
+function UIFoodDiseaseInfo:Close()
+	self.owner:Close()
+end
+
+function UIFoodDiseaseInfo:OnKeyboard(dik, keyboard_action)
+	local res = CUIScriptWnd.OnKeyboard(self,dik,keyboard_action)
+	if (res == false) then
+		
+		if keyboard_action == ui_events.WINDOW_KEY_RELEASED then
+			if dik == DIK_keys.DIK_ESCAPE then
+				self:Close()
+			end
+		end
+	end
+	return res
+end

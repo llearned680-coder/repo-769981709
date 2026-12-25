@@ -1,0 +1,119 @@
+-- Scalar-only, non-executable serialization; writes are checked by reading back.
+api={}
+local A=api
+function A.copy(value)
+ if type(value)~='table' then return value end
+ local out={};for k,v in pairs(value) do out[k]=A.copy(v) end;return out
+end
+local function esc(s) return tostring(s or ''):gsub('%%','%%25'):gsub('\t','%%09'):gsub('\r','%%0D'):gsub('\n','%%0A') end
+local function unesc(s) return (s:gsub('%%(%x%x)',function(h) return string.char(tonumber(h,16)) end)) end
+local function fields(line)
+ local out={};for v in (line..'\t'):gmatch('(.-)\t') do out[#out+1]=unesc(v) end;return out
+end
+local function line(values)
+ local out={};for i,v in ipairs(values) do out[i]=esc(v) end;return table.concat(out,'\t')
+end
+function A.read(key)
+ if not db.actor then return '' end
+ local ok,value=pcall(load_var,db.actor,key,'')
+ return ok and type(value)=='string' and value or ''
+end
+function A.write(key,text)
+ if not db.actor or type(text)~='string' then return false end
+ local read,before=pcall(load_var,db.actor,key,'')
+ if not read or type(before)~='string' then return false end
+ local ok=pcall(save_var,db.actor,key,text)
+ local checked,current=pcall(load_var,db.actor,key,nil)
+ if ok and checked and current==text then return true end
+ pcall(save_var,db.actor,key,before);return false
+end
+function A.encode(p)
+ local lines={line({'BATTLE2',p.name,p.level,p.player,p.limit,p.mode or 'battle'})}
+ if p.mode=='defense' and p.defense then
+  local d=p.defense;local pt=d.center or {}
+  lines[#lines+1]=line({'D',d.waves,d.interval,d.radius,d.approach,d.capture,pt.x or '',pt.y or '',pt.z or '',pt.lvid or '',pt.gvid or '',pt.level or '',d.anchor_name or '',d.base_id or '',d.base_name or ''})
+ end
+ for _,g in ipairs(p.groups or {}) do
+  local pt=g.point or {}
+  lines[#lines+1]=line({'G',g.side,g.unit,g.count,g.health,g.spread,g.weapon,g.ammo,pt.x or '',pt.y or '',pt.z or '',pt.lvid or '',pt.gvid or '',pt.level or '',g.armor or ''})
+ end
+ return table.concat(lines,'\n')
+end
+local function number(v)
+ local n=tonumber(v);return n and n==n and math.abs(n)<math.huge and n or nil
+end
+function A.decode(text)
+ if type(text)~='string' or #text>16000 then return nil end
+ local p
+ for raw in text:gmatch('[^\n]+') do
+  local f=fields(raw)
+  if not p then
+   if not (#f==5 and f[1]=='BATTLE1' or #f==6 and f[1]=='BATTLE2') then return nil end
+   p={version=2,name=f[2],level=f[3],player=number(f[4]),limit=number(f[5]),mode=f[6] or 'battle',groups={}}
+   if not p.player or not p.limit then return nil end
+  elseif f[1]=='D' then
+   if #f~=15 or p.defense then return nil end
+   local d={waves=number(f[2]),interval=number(f[3]),radius=number(f[4]),approach=number(f[5]),capture=number(f[6]),anchor_name=f[13],base_id=number(f[14]),base_name=f[15]}
+   if f[7]~='' then d.center={x=number(f[7]),y=number(f[8]),z=number(f[9]),lvid=number(f[10]),gvid=number(f[11]),level=f[12]} end
+   p.defense=d
+  else
+   if (#f~=14 and #f~=15) or f[1]~='G' or #p.groups>=8 then return nil end
+   local g={side=number(f[2]),unit=f[3],count=number(f[4]),health=number(f[5]),spread=number(f[6]),weapon=f[7],ammo=number(f[8]),armor=f[15] or ''}
+   if not g.side or not g.count or not g.health or not g.spread or not g.ammo then return nil end
+   if f[9]~='' then
+    g.point={x=number(f[9]),y=number(f[10]),z=number(f[11]),lvid=number(f[12]),gvid=number(f[13]),level=f[14]}
+    if not g.point.x or not g.point.y or not g.point.z or not g.point.lvid or not g.point.gvid then return nil end
+   end
+   p.groups[#p.groups+1]=g
+  end
+ end
+ return p
+end
+function A.draft(p)
+ if p then return A.write('edt_battle_draft_v112',A.encode(p)) end
+ return A.decode(A.read('edt_battle_draft_v112'))
+end
+function A.book()
+ local rows={}
+ for raw in A.read('edt_battle_book_v112'):gmatch('[^\n]+') do
+  local f=fields(raw);local p=#f==2 and A.decode(f[2])
+  if p and #rows<12 then rows[#rows+1]={name=f[1],plan=p} end
+ end
+ return rows
+end
+function A.save(p)
+ local rows=A.book();local index
+ for i,r in ipairs(rows) do if r.name==p.name then index=i;break end end
+ if not index and #rows>=12 then return false,'book_full' end
+ rows[index or #rows+1]={name=p.name,plan=A.copy(p)}
+ local out={};for _,r in ipairs(rows) do out[#out+1]=line({r.name,A.encode(r.plan)}) end
+ local ok=A.write('edt_battle_book_v112',table.concat(out,'\n'));return ok,ok and 'saved_ok' or 'storage'
+end
+function A.forget(index)
+ local rows=A.book();if not rows[index] then return false,'select_save' end
+ table.remove(rows,index);local out={}
+ for _,r in ipairs(rows) do out[#out+1]=line({r.name,A.encode(r.plan)}) end
+ local ok=A.write('edt_battle_book_v112',table.concat(out,'\n'));return ok,ok and 'forgotten' or 'storage'
+end
+function A.journal(session)
+ if session then
+  local lines={line({'LIVE1',session.token,session.level})}
+  for _,r in ipairs(session.rows) do lines[#lines+1]=line({r.id,r.name,r.section,r.side,r.kind}) end
+  return A.write('edt_battle_live_v112',table.concat(lines,'\n'))
+ end
+ local out
+ local text=A.read('edt_battle_live_v112');if #text>32000 then return nil end
+ for raw in text:gmatch('[^\n]+') do
+  local f=fields(raw)
+  if not out then
+   if #f~=3 or f[1]~='LIVE1' then return nil end
+   out={token=f[2],level=f[3],rows={}}
+  elseif #f==5 and number(f[1]) and #out.rows<64 then
+   local id,side=number(f[1]),number(f[4])
+   if id<0 or id>=65535 or id~=math.floor(id) or not side or side<0 or side>2 or side~=math.floor(side) then return nil end
+   out.rows[#out.rows+1]={id=id,name=f[2],section=f[3],side=side,kind=f[5]}
+  end
+ end
+ return out
+end
+function A.clear_journal() return A.write('edt_battle_live_v112','') end
