@@ -1,0 +1,432 @@
+-- This script was generated with Anomaly Packer v0.4.0 (https://github.com/piscopancer/anomaly-packer)
+-- Author: piscopancer
+-- Version: 1.0.1
+-- Created at: 17.08.2026
+-- Source: https://github.com/piscopancer/stalker-anomaly-task-list-extended
+
+--- [TLE-FIX:tasks-helpers] An object id is a whole number in 0..65534; anything else (nil, table, story-id string, 65535) is not an id.
+INVALID_ID = 65535
+function to_id(value)
+  if type(value) == "string" then
+    value = tonumber(value)
+  end
+  if type(value) ~= "number" or value ~= value then
+    return nil
+  end
+  if value < 0 or value >= INVALID_ID or value % 1 ~= 0 then
+    return nil
+  end
+  return value
+end
+--- Every distinct error is written to the log once.
+reported = {}
+reported_count = 0
+function report_once(where, err)
+  local key = tostring(where) .. "|" .. tostring(err)
+  if reported[key] or reported_count >= 100 then
+    return
+  end
+  reported[key] = true
+  reported_count = reported_count + 1
+  printf("[task_list_extended] %s failed: %s", tostring(where), tostring(err))
+end
+--- Runs fn(...) under pcall; returns its first result, or nil after logging the error.
+function guarded(where, fn, ...)
+  local ok, result = pcall(fn, ...)
+  if ok then
+    return result
+  end
+  report_once(where, result)
+  return nil
+end
+function is_generic_name(name, server_object)
+  --- Compared against the untranslated id too: a missing translation comes back as the id itself or as the English text, which is how a Russian game shows «Stalker».
+  local lowered = string.lower(name)
+  --- Every faction word, not only this object's own — a profile may name a community it does not belong to.
+  local factions = game_relations.factions_table_all or game_relations.factions_table or {} --[TLE-FIX:tasks-factions]
+  do
+    local i = 0
+    while i < #factions do
+      if matches(lowered, factions[i + 1]) then
+        return true
+      end
+      i = i + 1
+    end
+  end
+  local rank = guarded("rank name", ranks.get_se_obj_rank_name, server_object) --[TLE-FIX:tasks-rank]
+  return type(rank) == "string" and matches(lowered, rank)
+end
+function matches(lowered, id)
+  return lowered == string.lower(id) or lowered == string.lower(game.translate_string(id))
+end
+--- Group key for a task whose target level cannot be worked out; not a level name, so it cannot collide with one.
+UNKNOWN_LEVEL = "__tle_unknown"
+--- Ids handed out, kept because the engine cannot list its tasks; an id stays until `get_task` stops returning it.
+noted = {}
+--- Records a task id as it is handed out. Called from the actor's task callback in `index`.
+function note_task(id)
+  noted[id] = true
+end
+--- Drops an id once the engine no longer reports the task.
+function forget_task(id)
+  noted[id] = nil
+end
+function save_state(m_data)
+  m_data.tle_noted = noted
+end
+function load_state(m_data)
+  local stored = m_data.tle_noted
+  noted = stored or ({})
+end
+--- The Lua-side half of a task, holding what the engine object does not expose.
+function general_task(id)
+  local manager = task_manager.get_task_manager()
+  return manager.task_info[id] or nil
+end
+--- The level an object lives on, resolved through its server object's graph vertex.
+--- [TLE-FIX:tasks-level-of] Never throws: an object whose level cannot be worked out simply has none.
+function level_of(object_id)
+  if not to_id(object_id) then
+    return nil
+  end
+  return guarded("level_of", level_of_raw, object_id)
+end
+function level_of_raw(object_id)
+  object_id = to_id(object_id)
+  if not object_id then
+    return nil
+  end
+  local server_object = alife_object(object_id)
+  if not server_object then
+    return nil
+  end
+  --- Engine constructors in the type layer: `new` transpiles to the plain `alife()` / `game_graph()` calls.
+  local simulation = alife()
+  if not simulation then
+    return nil
+  end
+  local vertex = game_graph():vertex(server_object.m_game_vertex_id)
+  if not vertex then
+    return nil
+  end
+  return simulation:level_name(vertex:level_id())
+end
+--- The escort destination of a running guide job, matched by smart terrain id: the job keeps its state in the save (`jobs_guide.curr_guid`), not on the task.
+function guide_level(target)
+  if not target then
+    return nil
+  end
+  local state = alife_storage_manager.get_state()
+  local ____opt_0 = state and state.jobs_guide --[TLE-FIX:tasks-guide-level]
+  local guide = ____opt_0 and ____opt_0.curr_guid
+  if not guide or guide.id_smart ~= target then
+    return nil
+  end
+  return guide.target_level or nil
+end
+--- The person an id stands for. Half the givers a task records are squads, `dialogs.script` preferring the speaker's group over the speaker itself, and a squad's commander is the NPC the actor stood in front of.
+function person_id(id, through_squad)
+  if through_squad == nil then
+    through_squad = true
+  end
+  id = to_id(id) --[TLE-FIX:tasks-person-id]
+  if not id then
+    return nil
+  end
+  local server_object = alife_object(id)
+  if not server_object then
+    return nil
+  end
+  local cls = server_object:clsid()
+  if cls ~= clsid.online_offline_group_s and cls ~= clsid.online_offline_group then
+    return id
+  end
+  if not through_squad then
+    return nil
+  end
+  local commander = server_object:commander_id()
+  return commander and commander ~= 65535 and commander or nil
+end
+--- The object's name, if it is a person with one. The class check is how Anomaly reads an offline NPC's name; it both makes the narrowing to `CseAlifeTraderAbstract` sound and filters out smart terrains, stashes and mutants. Traders are asked for separately because `IsStalker` covers only the stalker classes, and the people who hand out most of the tasks — barmen, mechanics, Sidorovich — are all `script_trader`.
+function person_name(candidate, through_squad)
+  if through_squad == nil then
+    through_squad = true
+  end
+  local id = person_id(candidate, through_squad)
+  if not id then
+    return nil
+  end
+  local server_object = alife_object(id)
+  if not server_object then
+    return nil
+  end
+  local cls = server_object:clsid()
+  if not IsStalker(nil, cls) and not IsTrader(nil, cls) then
+    return nil
+  end
+  local offline = server_object
+  --- The online object first: a personal name is generated on spawn, so the server object may still hold the profile's placeholder.
+  local online = level.object_by_id(id)
+  local ____online_2
+  if online then
+    ____online_2 = online:character_name()
+  else
+    ____online_2 = nil
+  end
+  local name = ____online_2 or offline:character_name()
+  if not name or name == "" then
+    return nil
+  end
+  local ____is_generic_name_result_3
+  if is_generic_name(name, offline) then
+    ____is_generic_name_result_3 = nil
+  else
+    ____is_generic_name_result_3 = name
+  end
+  return ____is_generic_name_result_3
+end
+--- The story object a scripted task is named after: Anomaly names them `<story id>_task_<n>`, and `tasks_fetch.script` recovers a giver the same way.
+function story_giver(id)
+  if type(id) ~= "string" then --[TLE-FIX:tasks-story-giver]
+    return nil
+  end
+  local cut = string.find(id, "_task")
+  if not cut or cut < 2 then
+    return nil
+  end
+  local server_object = get_story_se_object(string.sub(id, 1, cut - 1))
+  return server_object and server_object.id or nil
+end
+--- Every story id a task's `target` line in `tm_*.ltx` can resolve to, in the order written. Scripted tasks are handed out by `mlr_utils.give_task(name)` and its like, which pass no giver id at all, so the section's own condlist is the only record of who the errand belongs to: the one person named among the restrictors and `nil`s is the NPC that gave it. The conditions in braces are cut first, since a `{=actor_has_item(...)}` guard is not a target.
+function target_story_ids(general)
+  local condlist = general and general.target
+  if not condlist or condlist == "" then
+    return {}
+  end
+  local stripped = string.gsub(condlist, "%b{}", " ")
+  local ids = {}
+  for token in string.gmatch(stripped, "[%w_]+") do
+    if token ~= "nil" then
+      ids[#ids + 1] = token
+    end
+  end
+  return ids
+end
+--- The first person a task's `target` condlist names, whatever the game state currently picks out of it.
+function condlist_giver(general)
+  local ids = target_story_ids(general)
+  do
+    local i = 0
+    while i < #ids do
+      local server_object = get_story_se_object(ids[i + 1])
+      if server_object and person_name(server_object.id) then
+        return server_object.id
+      end
+      i = i + 1
+    end
+  end
+  return nil
+end
+--- Whoever handed the task out, or failing that whoever it is about; the candidates below are tried in order of decreasing certainty and the first that is a named person wins, so the name shown and the level fallen back on are the same someone.
+function giver_of(general, id, target)
+  local actor = db.actor
+  local ____actor_6
+  if actor then
+    ____actor_6 = load_var(actor, id .. "_target_id")
+  else
+    ____actor_6 = nil
+  end
+  local saved = ____actor_6
+  local function named(candidate, through_squad)
+    if through_squad == nil then
+      through_squad = true
+    end
+    local person = person_id(candidate, through_squad)
+    return person and person_name(person) and person or nil
+  end
+  return named(general and general.task_giver_id, false) or named(story_giver(id)) or named(saved) or condlist_giver(general) or named(general and general.task_giver_id) or named(target)
+end
+--- The item a collect task wants, as `tasks_fetch.script` saved it on the actor; a task storing none is not one.
+function fetch_stack(id)
+  local actor = db.actor
+  if not actor then
+    return nil
+  end
+  local section = load_var(actor, id .. "_fetch") --[TLE-FIX:tasks-fetch]
+  if type(section) ~= "string" or section == "" or (ini_sys and not ini_sys:section_exist(section)) then
+    return nil
+  end
+  local count = load_var(actor, id .. "_fetch_count")
+  return {section = section, count = type(count) == "number" and count > 1 and count or 1}
+end
+--- The engine's stand-in for a task that names no picture — an overlay frame rather than artwork, so the row leaves its slot empty instead.
+PLACEHOLDER_PICTURE = "ui_pda2_mtask_overlay"
+--- The task's picture, or nothing where the section named none. Of vanilla's 652 task sections, 621 name one.
+function picture_of(general)
+  local icon = general and general.icon
+  if type(icon) ~= "string" or icon == "" or icon == PLACEHOLDER_PICTURE then --[TLE-FIX:tasks-picture]
+    return nil
+  end
+  return icon
+end
+--- [TLE-FIX:tasks-age] Game seconds since the task was issued; an unknown or unreadable issue time sorts oldest.
+function age_of(general)
+  local issued = general and general.inited_time
+  if not issued then
+    return math.huge
+  end
+  local ok, age = pcall(function()
+    return game.get_game_time():diffSec(issued)
+  end)
+  if ok and type(age) == "number" and age == age then
+    return age
+  end
+  return math.huge
+end
+--- Builds the full picture of one task, or `null` when the engine no longer has it in progress.
+function entry_of_raw(id) --[TLE-FIX:tasks-entry-rename]
+  local actor = db.actor
+  if not actor then
+    return nil
+  end
+  local task = actor:get_task(id, true)
+  if not task then
+    return nil
+  end
+  local general = guarded("general_task", general_task, id) --[TLE-FIX:tasks-general]
+  local map_object = task:get_map_object_id()
+  local ____general_15
+  if general then
+    ____general_15 = general.current_target or nil
+  else
+    ____general_15 = map_object and map_object ~= 65535 and map_object or nil
+  end
+  --- The Lua half is asked first and taken at its word, nil included: it recomputes the target every check, while the engine's map object id keeps whatever it was last set to and is never cleared, so a task that has stopped pointing anywhere still answers with the place it pointed at last. Only a task with no Lua half at all is read off the engine.
+  local target = to_id(____general_15) --[TLE-FIX:tasks-target]
+  if target == nil and type(____general_15) == "string" and ____general_15 ~= "" then
+    --- A story id written as text: resolve it to the object it names.
+    target = to_id(guarded("story target", get_story_object_id, ____general_15))
+  end
+  local giver = guarded("giver_of", giver_of, general, id, target) --[TLE-FIX:tasks-giver]
+  --- The giver's level closes the gap left by tasks that point nowhere until they are done — a fetch task names no target before the hand-in, and where to bring the goods is the one place that is known.
+  local level = guarded("guide_level", guide_level, target) or level_of(target) or level_of(giver) --[TLE-FIX:tasks-level]
+  if type(level) ~= "string" or level == "" then
+    level = nil
+  end
+  local ____id_19 = id
+  local ____task_20 = task
+  local ____game_translate_string_result_21 = game.translate_string(tostring(task:get_title() or id)) --[TLE-FIX:tasks-title]
+  local ____temp_18 = general and general.storyline
+  if ____temp_18 == nil then
+    ____temp_18 = false
+  end
+  local entry = {
+    id = ____id_19,
+    task = ____task_20,
+    title = ____game_translate_string_result_21,
+    storyline = ____temp_18,
+    level = level or UNKNOWN_LEVEL,
+    age = age_of(general)
+  }
+  if target then
+    entry.target = target
+  end
+  local picture = guarded("picture_of", picture_of, general) --[TLE-FIX:tasks-picture-call]
+  if picture then
+    entry.picture = picture
+  end
+  --- What the descr functor resolved to last check: a string table id, or finished text `translate_string` returns unchanged.
+  local descr = general and general.current_descr
+  if type(descr) == "string" and descr ~= "" then --[TLE-FIX:tasks-descr]
+    entry.descr = game.translate_string(descr)
+  end
+  local ____giver_24
+  if giver then
+    ____giver_24 = guarded("person_name", person_name, giver) --[TLE-FIX:tasks-giver-name]
+  else
+    ____giver_24 = nil
+  end
+  local giver_named = ____giver_24
+  if giver_named then
+    entry.giver = giver_named
+  end
+  local fetch = guarded("fetch_stack", fetch_stack, id) --[TLE-FIX:tasks-fetch-call]
+  if fetch then
+    entry.fetch = fetch
+  end
+  return entry
+end
+--- [TLE-FIX:tasks-collect] A row that still tells the player the task exists, built from the engine object alone.
+function fallback_entry(id)
+  local actor = db.actor
+  if not actor then
+    return nil
+  end
+  local task = actor:get_task(id, true)
+  if not task then
+    return nil
+  end
+  local title = guarded("fallback title", function()
+    return game.translate_string(tostring(task:get_title() or id))
+  end) or tostring(id)
+  return {id = id, task = task, title = title, storyline = false, level = UNKNOWN_LEVEL, age = math.huge}
+end
+--- Never throws. Returns (entry, healthy): healthy == false means the task could not be read this time, so it must not be forgotten.
+function entry_of(id)
+  local ok, entry = pcall(entry_of_raw, id)
+  if ok then
+    return entry, true
+  end
+  report_once("task '" .. tostring(id) .. "'", entry)
+  local ok2, fallback = pcall(fallback_entry, id)
+  if ok2 and fallback then
+    return fallback, true
+  end
+  return nil, false
+end
+function is_selected(general)
+  return general ~= nil and general.status == "selected"
+end
+--- Every task in progress, newest first. Ids come from the task manager's table and from the actor's task callback, neither being complete alone; ones that no longer resolve are dropped as they are found.
+function collect()
+  local entries = {}
+  local seen = {}
+  local function consider(id)
+    if type(id) ~= "string" or seen[id] then
+      return
+    end
+    seen[id] = true
+    local entry, healthy = entry_of(id)
+    if entry then
+      entries[#entries + 1] = entry
+    elseif healthy ~= false then
+      forget_task(id)
+    end
+  end
+  guarded("task_info scan", function()
+    local manager = task_manager.get_task_manager()
+    local infos = manager and manager.task_info
+    if infos then
+      for id, general in pairs(infos) do
+        if guarded("task status", is_selected, general) then
+          consider(id)
+        end
+      end
+    end
+  end)
+  for id in pairs(noted) do
+    consider(id)
+  end
+  table.sort(
+    entries,
+    function(left, right)
+      local a = left.age
+      local b = right.age
+      if a ~= b then
+        return a < b
+      end
+      return tostring(left.id) < tostring(right.id)
+    end
+  )
+  return entries
+end
