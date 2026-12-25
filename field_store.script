@@ -1,0 +1,4149 @@
+--[[FSFIX3:header]] -- no-vanilla-trade-flash 1.0: ванильное окно торговли больше не стартует из dialogs.npc_is_trader
+NO_VANILLA_FLASH_PATCH = "1.0"
+VERSION = "0.3.9"
+
+local DEBUG = false
+
+CFG = {
+	key = DIK_keys.DIK_N, modifier = 0,
+	price_mult = 1,            -- on top of the highest trader price
+	outfits = "faction",       -- faction / all / none
+	courier = true, courier_fee = 15000, -- доставка курьером
+	trader = true, trader_fee = 0, trader_hours = 1, trader_days = 3,
+	score = true, score_rub = 5000,
+	task = true,
+	color = "own", bg = "backdrop", hud = true,
+	snd_ui = true, snd_volume = 0.8,
+	debug = false,
+}
+
+-- store categories, in tab order
+CATS = { "pistol", "smg", "rifle", "shotgun", "sniper", "mg", "launcher", "melee", "grenade",
+	"ammo", "mag", "addon", "outfit", "helmet", "medical", "food", "device", "repair", "misc" }
+
+local classify -- предварительное объявление (forward declaration) для видимости во всех функциях ниже
+local WEAPON_CAT = { pistol = true, smg = true, rifle = true, shotgun = true, sniper = true, mg = true, launcher = true }
+local KIND_CAT = {
+	w_pistol = "pistol", w_smg = "smg", w_rifle = "rifle", w_shotgun = "shotgun", w_sniper = "sniper",
+	w_ammo = "ammo", w_misc = "addon", i_medical = "medical", i_food = "food", i_drink = "food",
+	i_mutant_cooked = "food", o_light = "outfit", o_medium = "outfit", o_heavy = "outfit", o_sci = "outfit",
+	o_helmet = "helmet", i_device = "device", i_repair = "repair", w_melee = "melee",
+}
+
+local MG_NAMES = { pk = true, pkm = true, pkp = true, rpd = true, m249 = true, rpk = true, m60 = true, mg42 = true }
+
+local FACTION_TRADE = {
+	stalker = { "trade_stalker_sidorovich", "trade_stalker_owl", "trade_stalker_loris", "trade_stalker_flea_market",
+		"trade_stalker_butcher", "trade_stalker_basic", "trade_generic_barman" },
+	dolg = { "trade_duty" }, freedom = { "trade_freedom" }, csky = { "trade_csky_spore" },
+	ecolog = { "trade_ecolog_spirit", "trade_ecolog_hermann", "trade_ecolog_sakharov" },
+	killer = { "trade_mercenary", "trade_mercenary_basic", "trade_mercenary_meeker" },
+	army = { "trade_military", "trade_military_esc" }, bandit = { "trade_bandit", "trade_bandit_basic" },
+	monolith = { "trade_monolith", "trade_monolith_basic" }, renegade = { "trade_renegade" },
+	greh = { "trade_greh" }, isg = { "trade_isg", "trade_isg_light", "trade_isg_mission" },
+}
+
+local FACTION_WORDS = {
+	stalker = { "stalker", "novice" }, dolg = { "dolg", "duty" }, freedom = { "svoboda", "freedom" },
+	csky = { "csky", "cs" }, ecolog = { "ecolog", "ecologist", "scientific", "sci" }, killer = { "merc", "killer" },
+	army = { "military", "army", "specops" }, bandit = { "bandit" }, monolith = { "monolith" },
+	renegade = { "renegade", "redline" }, greh = { "greh" }, isg = { "isg" },
+}
+
+local NO_SKY = { l03u_agr_underground = true, l04u_labx18 = true, l08u_brainlab = true, l10u_bunker = true,
+	l12u_sarcofag = true, l12u_control_monolith = true, l13u_warlab = true, jupiter_underground = true,
+	labx8 = true, l13_generators = false }
+
+local ADDON_FLAG = { scope = 1, gl = 2, sil = 4 }
+
+-- shared state
+S = {
+	catalog = nil, by_cat = {}, info = {},
+	cart = {}, cart_next = 1,
+	prefs = {},
+	boxes = {},
+	orders = {}, next_id = 1,
+	traders = {},
+	pending = {},
+	addon_of = {},
+	crates = {},
+	tick = 0,
+	current_npc_id = nil,
+	current_npc_obj = nil,
+	trader_stock = {},
+	trader_prices = {},
+	pending_partner = nil,
+}
+
+local logged = {}
+function log_error(msg)
+	msg = tostring(msg)
+	if logged[msg] then return end
+	logged[msg] = true
+	printf("! field_store: %s", msg)
+end
+
+function dbg(fmt, ...)
+	if CFG.debug or DEBUG then printf("field_store: " .. fmt, ...) end
+end
+
+function T(id) return game.translate_string(id) end
+
+local function csv(s)
+	local t = {}
+	if not s or s == "" then return t end
+	for v in string.gmatch(s, "[^,%s]+") do t[#t + 1] = v end
+	return t
+end
+API_csv = csv
+
+local function other_mod(name)
+	local ok, m = pcall(function() return _G[name] end)
+	return ok and type(m) == "table" and m or nil
+end
+
+local function r_str(sec, key) return ini_sys:r_string_ex(sec, key) end
+local function r_num(sec, key, def) return ini_sys:r_float_ex(sec, key) or def end
+
+-- Settings (MCM disabled, autonomous defaults) -------------------------
+
+--[[FSFIX:core_dead_mcm#1 removed]]
+
+--[[FSFIX:core_dead_mcm#2 removed]]
+
+function read_settings()
+	local d = CFG
+	d.key = DIK_keys.DIK_N
+	d.modifier = 0
+	d.price_mult = 1
+	d.outfits = "faction"
+	d.trader = true
+	d.trader_fee = 0
+	d.trader_hours = 1
+	d.trader_days = 3
+	d.task = true
+	d.score = true
+	d.score_rub = 5000
+	d.color = "own"
+	d.bg = "backdrop"
+	d.hud = true
+	d.snd_ui = true
+	d.snd_volume = 0.65
+	d.snd_amb = true -- [FX:cfg] store ambient loop
+	d.snd_amb_volume = 1
+	d.fx_intro = true -- opening transition
+	d.debug = false
+	S.factor = nil
+end
+
+
+-- Sounds ---------------------------------------------------------------
+
+local SND = {}
+function snd(name, pos)
+	if not (db.actor and CFG.snd_ui) then return end
+	-- [FX:core_snd] 2D sounds go through the shared sound bank (gap protection, volume, variants)
+	if not pos then
+		local okf, fx = pcall(function() return field_store_fx end)
+		if okf and type(fx) == "table" and fx.snd then return fx.snd(name) end
+	end
+	local p = SND[name] or { n = 0 }
+	SND[name] = p
+	p.n = p.n % 2 + 1
+	local ok, err = pcall(function()
+		p[p.n] = p[p.n] or sound_object("interface\\fs_" .. name)
+		local so = p[p.n]
+		if pos then
+			so:play_at_pos(db.actor, pos, 0, sound_object.s3d)
+		else
+			so:play(db.actor, 0, sound_object.s2d)
+		end
+		so.volume = CFG.snd_volume
+	end)
+	if not ok then log_error(err) end
+end
+
+-- ======================================================================
+-- Расчет глубины Зоны, тарифа курьера и фракционных специализаций
+-- ======================================================================
+
+local ZONE_DEPTH_LEVELS = {
+	-- Юг (Базовые расценки)
+	["k00_marsh"] = 1.00, ["l01_escape"] = 1.00, ["k01_darkscape"] = 1.00,
+	-- Около-южные
+	["l02_garbage"] = 1.05, ["l03_agroprom"] = 1.05, ["l04_darkvalley"] = 1.05,
+	-- Центр
+	["l05_bar"] = 1.15, ["l06_rostok"] = 1.15, ["l07_military"] = 1.15, ["l08_yantar"] = 1.15,
+	-- Предсеверье
+	["deadcity"] = 1.22, ["l09_deadcity"] = 1.22, ["l10_red_forest"] = 1.25, ["l10_limansk"] = 1.25,
+	-- Север и лаборатории (+30% - +40%)
+	["l10_radar"] = 1.35, ["pripyat"] = 1.38, ["l11_pripyat"] = 1.38, ["l12_stancia"] = 1.40,
+	["l12_stancia_2"] = 1.40, ["l13_generators"] = 1.40, ["jupiter"] = 1.35, ["zaton"] = 1.35,
+	["jupiter_underground"] = 1.40, ["labx8"] = 1.40,
+	-- [FSFIX2:depth_levels] levels that were silently falling back to 1.15
+	["k02_trucks_cemetery"] = 1.05, ["l03u_agr_underground"] = 1.05, ["l04u_labx18"] = 1.05,
+	["l08u_brainlab"] = 1.20, ["l10u_bunker"] = 1.35, ["l12u_sarcofag"] = 1.40,
+	["l12u_control_monolith"] = 1.40, ["l13u_warlab"] = 1.40,
+}
+
+function get_zone_depth_factor(lv_name)
+	local lv = lv_name or (level and level.name and level.name()) or "l01_escape"
+	return ZONE_DEPTH_LEVELS[lv] or 1.15
+end
+
+function is_night_time()
+	local h = (level and level.get_time_hours and level.get_time_hours()) or 12
+	return (h >= 22 or h < 5)
+end
+
+function get_cart_total_weight()
+	local w = 0
+	if not (S and S.cart) then return 0 end
+	for _, e in ipairs(S.cart) do
+		local sec = e.sec
+		local qty = e.qty or 1
+		local item_w = r_num(sec, "inv_weight", 0)
+		if e.cfg then
+			local c = e.cfg
+			for _, k in ipairs({ "scope", "sil", "gl", "laser" }) do
+				if c[k] then item_w = item_w + r_num(c[k], "inv_weight", 0) end
+			end
+			for msec, n in pairs(c.mags or {}) do item_w = item_w + r_num(msec, "inv_weight", 0) * n end
+			for asec, n in pairs(c.ammo or {}) do item_w = item_w + r_num(asec, "inv_weight", 0) * n end
+		end
+		w = w + item_w * qty
+	end
+	return w
+end
+
+function courier_fee(drop_pos)
+	-- Тариф курьера: Минимальная ставка ~6 000 RU на Кордоне, рост от веса и удаленности на Север
+	local target_lv = (drop_pos and drop_pos.lv) or (level and level.name and level.name()) or "l01_escape"
+	local depth_mult = get_zone_depth_factor(target_lv)
+	local base_fee = 9000 --[[XRD:courier_tariff]]
+	local weight_kg = get_cart_total_weight()
+	local weight_fee = math.floor(weight_kg * 520 + 0.5)
+
+	local total = math.floor((base_fee + weight_fee) * depth_mult + 0.5)
+	total = math.max(9000, math.min(45000, total))
+
+	-- Механика «Ночной риск»: с 22:00 до 05:00 надбавка +50% к стоимости услуг курьера
+	if is_night_time() then
+		total = math.floor(total * 1.75 + 0.5)
+	end
+
+	return total
+end
+
+
+-- ======================================================================
+-- Фракционные специализации и коэффициенты на калибры/типы
+-- ======================================================================
+
+local SOVIET_CALIBERS = {
+	["ammo_9x18"] = true, ["ammo_7.62x25"] = true, ["ammo_7.62x39"] = true,
+	["ammo_5.45x39"] = true, ["ammo_7.62x54"] = true, ["ammo_9x39"] = true,
+	["ammo_12.7x55"] = true, ["ammo_vog-25"] = true,
+}
+
+local NATO_CALIBERS = {
+	["ammo_9x19"] = true, ["ammo_11.43x23"] = true, ["ammo_5.7x28"] = true,
+	["ammo_5.56x45"] = true, ["ammo_7.62x51"] = true, ["ammo_m209"] = true,
+	["ammo_magnum_300"] = true, ["ammo_338_federal"] = true,
+}
+
+local function is_matching_cal(sec, cal_table)
+	for cal_prefix in pairs(cal_table) do
+		if sec:find(cal_prefix, 1, true) then return true end
+	end
+	return false
+end
+
+local function is_art_container_sec(sec)
+	local s = sec:lower()
+	return s:find("simk") or s:find("lead_box") or s:find("af_iam") or s:find("af_aac") or s:find("af_aam") or s:find("container")
+end
+
+local function is_backpack_sec(sec)
+	local s = sec:lower()
+	return s:find("backpack") or s:find("pack") or s:find("kit_hunt") or s:find("sumka") or s:find("meshok")
+end
+
+function get_faction_price_mult(sec, is_sell, comm)
+	if not comm then
+		local _, trader_comm = get_trader_goodwill()
+		comm = trader_comm
+	end
+	if not comm or comm == "trader" then comm = actor_faction() end
+
+	local cat = (classify and classify(sec, nil)) or "misc"
+	local mult = 1.0
+
+	if comm == "ecolog" then
+		-- У Ученых медицина, детекторы и контейнеры артефактов/СИМК дешевле на 25-30%
+		if is_art_container_sec(sec) then
+			mult = is_sell and 1.20 or 0.75
+		elseif cat == "medical" or cat == "device" then
+			mult = is_sell and 1.15 or 0.70
+		elseif cat == "ammo" then
+			mult = is_sell and 0.85 or 1.25
+		end
+	elseif comm == "army" or comm == "dolg" then
+		-- У Военных/Долга дешевые советские калибры и оружие, западное дороже
+		if is_matching_cal(sec, SOVIET_CALIBERS) then
+			mult = is_sell and 1.10 or 0.80
+		elseif is_matching_cal(sec, NATO_CALIBERS) then
+			mult = is_sell and 0.85 or 1.20
+		end
+	elseif comm == "killer" or comm == "freedom" then
+		-- У Наемников/Свободы натовские калибры и обвесы дешевле, советское дороже
+		if is_matching_cal(sec, NATO_CALIBERS) or cat == "addon" then
+			mult = is_sell and 1.10 or 0.80
+		elseif is_matching_cal(sec, SOVIET_CALIBERS) then
+			mult = is_sell and 0.85 or 1.20
+		end
+	end
+
+	return mult
+end
+
+-- ======================================================================
+-- Динамическая экономика: Эхо Выброса и Пси-шторма
+-- ======================================================================
+
+local EPOCH
+function game_sec()
+	if not EPOCH then
+		EPOCH = game.CTime()
+		EPOCH:set(2000, 1, 1, 0, 0, 0, 0)
+	end
+	return game.get_game_time():diffSec(EPOCH)
+end
+API_game_sec = game_sec
+
+function is_post_surge_active()
+	return S.post_surge_end and (game_sec() < S.post_surge_end)
+end
+
+
+function get_post_surge_time_left()
+	if not is_post_surge_active() then return 0 end
+	return math.max(0, S.post_surge_end - game_sec())
+end
+
+local function is_surge_artifact_sec(sec)
+	if not sec then return false end
+	if is_art_container_sec(sec) then return false end
+	local s = sec:lower()
+	local cat = (classify and classify(sec, nil)) or ""
+	local kind = r_str(sec, "kind") or ""
+	local cls = r_str(sec, "class") or ""
+	return (cat == "artefact") or s:find("^af_") or kind:find("^i_arty") or cls == "ARTEFACT" or cls == "SCRPTART"
+end
+
+local function is_surge_mutant_sec(sec)
+	if not sec then return false end
+	local s = sec:lower()
+	local kind = r_str(sec, "kind") or ""
+	return s:find("^mutant_part_") or kind == "i_mutant_part" or kind == "i_mutant_raw" or kind == "i_mutant_cooked"
+end
+
+local function is_surge_crisis_supply(sec)
+	if not sec then return false end
+	local s = sec:lower()
+	if s:find("antirad") or s:find("yadulin") or s:find("psy_blockade") or s:find("akvatabs") then return true end
+	if s:find("stimpack") or s:find("stim") then return true end
+	if s:find("medkit_scientic") or s:find("medkit_science") then return true end
+	if s:find("water") or s:find("flask") or s:find("voda") then return true end
+	return false
+end
+
+function get_post_surge_price_mult(sec, is_sell)
+	if not is_post_surge_active() then return 1.0 end
+
+	if is_sell then
+		-- Скупка артефактов и трофеев мутантов у сталкера (+35%)
+		if is_surge_artifact_sec(sec) or is_surge_mutant_sec(sec) then
+			return 1.35
+		end
+	else
+		-- Закупка дефицитных медикаментов и воды в лавке (+40%)
+		if is_surge_crisis_supply(sec) then
+			return 1.40
+		end
+	end
+
+	return 1.0
+end
+
+
+-- ======================================================================
+-- Оптовая скидка на патроны (от 5 пачек -7%, от 10 пачек -12%)
+-- ======================================================================
+
+function get_bulk_ammo_discount(sec, count)
+	count = count or 1
+	if count < 5 then return 1.0 end
+	local cat = (classify and classify(sec, nil)) or ""
+	if cat == "ammo" or sec:find("^ammo_") then
+		if count >= 10 then
+			return 0.88 -- скидка 12%
+		else
+			return 0.93 -- скидка 7%
+		end
+	end
+	return 1.0
+end
+
+-- ======================================================================
+-- Определение расходных материалов (еда, напитки, медицина, табак)
+-- ======================================================================
+
+function is_consumable_sec(sec)
+	if not sec or not ini_sys:section_exist(sec) then return false end
+
+	-- Оружие, патроны, рюкзаки и контейнеры артефактов НИКОГДА не являются расходником
+	if is_weapon_sec(sec) or sec:find("^wpn_") or is_backpack_sec(sec) or is_art_container_sec(sec) then
+		return false
+	end
+
+	local kind = r_str(sec, "kind") or ""
+	local cls = r_str(sec, "class") or ""
+	local cat = (classify and classify(sec, nil)) or ""
+
+	if cat == "food" or cat == "medical" then return true end
+	if kind == "i_food" or kind == "i_drink" or kind == "i_medical" or kind == "i_cure" or kind == "i_mutant_cooked" then return true end
+	if cls == "S_FOOD" or cls == "S_DRINK" or cls == "II_BOT" or cls == "II_MEDKI" or cls == "II_BANDG" or cls == "II_ANTIR" then return true end
+
+	local s = sec:lower()
+	if s:find("ciga") or s:find("tobacco") or s:find("cigar") or s:find("joint") or s:find("weed")
+	or s:find("water") or s:find("drink") or s:find("vodka") or s:find("beer") or s:find("pivo")
+	or s:find("vino") or s:find("kvas") or s:find("termos") or s:find("sguha") or s:find("sok")
+	or s:find("tea") or s:find("coffee") or s:find("flask") or s:find("medkit") or s:find("stim")
+	or s:find("bandage") or s:find("jgut") or s:find("drug_") or s:find("pill") or s:find("yadulin")
+	or s:find("coffeine") or s:find("glucose") or s:find("salicidic") or s:find("morphine")
+	or s:find("adrenalin") or s:find("tetanus") or s:find("rebirth") or s:find("shina")
+	or s:find("splint") or s:find("arbidol") or s:find("etaperazin") or s:find("diclofenac")
+	or s:find("flakon") or s:find("emetin") or s:find("cocaine") or s:find("geroin")
+	or s:find("conserv") or s:find("tushonka") or s:find("bread") or s:find("kolbasa")
+	or s:find("sausage") or s:find("ration") or s:find("mre") or s:find("snack")
+	or s:find("chocolate") or s:find("nuts") or s:find("galet") or s:find("suhar")
+	or s:find("cookie") or s:find("milka") or s:find("chips") or s:find("lays")
+	or s:find("doritos") or s:find("pringles") or s:find("oreo") or s:find("meat_")
+	or s:find("olivki") or s:find("bondauel") or s:find("dirol") or s:find("mint")
+	or s:find("matches") or s:find("box_matches") then
+		return true
+	end
+
+	return false
+end
+
+-- ======================================================================
+-- Расчет базовой стоимости
+-- ======================================================================
+
+-- ======================================================================
+-- [FSFIX:furniture_prices] Placeable furniture (Hideout Furniture, Homestead Building Kit, ...)
+-- The furniture mods ship tiny ltx "cost" values (1..40 RU), and the trader catalog took them
+-- as is, so a chair cost 2 RU. Here such items get a price from weight + inventory size + a
+-- type factor. Everything is global (FURN.*) on purpose: this chunk is close to the 200-locals limit.
+-- Tuning without editing this file: [fs_furniture_prices] / [fs_furniture_override] in
+-- configs/mod_system_field_store.ltx
+-- ======================================================================
+FURN = FURN or {}
+FURN.CFG = {
+	enabled = true, base = 740, weight_k = 100, area_k = 85, weight_cap = 60,
+	min_price = 150, max_price = 14000, trust_raw = 400, mult = 1,
+}
+FURN.KEYS = {
+	{ "ashtray", 0.6 },
+	{ "plant", 0.8 },
+	{ "flower", 0.8 },
+	{ "journal", 0.9 },
+	{ "diary", 0.9 },
+	{ "boardgame", 1 },
+	{ "teapot", 1 },
+	{ "kettle", 1 },
+	{ "fridge", 3 },
+	{ "refrigerator", 3 },
+	{ "television", 2.5 },
+	{ "tv_", 2.5 },
+	{ "radio", 1.8 },
+	{ "stove", 2.5 },
+	{ "oven", 2.5 },
+	{ "generator", 3 },
+	{ "safe", 2.5 },
+	{ "wardrobe", 1.6 },
+	{ "closet", 1.6 },
+	{ "cabinet", 1.5 },
+	{ "sofa", 1.8 },
+	{ "couch", 1.8 },
+	{ "bed", 1.6 },
+	{ "workbench", 1.5 },
+	{ "table", 1.3 },
+	{ "chair", 0.9 },
+	{ "stool", 0.8 },
+	{ "lamp", 1.1 },
+	{ "barrel", 1 },
+	{ "crate", 0.9 },
+	{ "door", 1.4 },
+}
+FURN.CFG_READ = false
+FURN.PLACEABLE = {}
+FURN.PRICES = {}
+
+function FURN.reset()
+	FURN.PLACEABLE = {}
+	FURN.PRICES = {}
+	FURN.CFG_READ = false
+end
+
+function FURN.cfg()
+	local c = FURN.CFG
+	if FURN.CFG_READ then return c end
+	FURN.CFG_READ = true
+	local sect = "fs_furniture_prices"
+	if ini_sys:section_exist(sect) then
+		c.enabled = ini_sys:r_bool_ex(sect, "enabled", c.enabled)
+		for _, k in ipairs({ "base", "weight_k", "area_k", "weight_cap", "min_price", "max_price", "trust_raw", "mult" }) do
+			local v = ini_sys:r_float_ex(sect, k)
+			if v then c[k] = v end
+		end
+	end
+	return c
+end
+
+-- a placeable inventory item: it carries placeable_section / the placeable_furniture use functor
+function FURN.is_placeable(sec)
+	if not sec then return false end
+	local v = FURN.PLACEABLE[sec]
+	if v ~= nil then return v end
+	v = false
+	if ini_sys:section_exist(sec) then
+		if ini_sys:r_string_ex(sec, "placeable_section") then
+			v = true
+		else
+			local f = ini_sys:r_string_ex(sec, "use1_functor")
+			if f and f:find("placeable_furniture", 1, true) then v = true end
+		end
+	end
+	FURN.PLACEABLE[sec] = v
+	return v
+end
+
+function FURN.kind_factor(sec)
+	local txt = sec:lower() .. " " .. ((ini_sys:r_string_ex(sec, "inv_name") or ""):lower())
+	for _, kv in ipairs(FURN.KEYS) do
+		if txt:find(kv[1], 1, true) then return kv[2] end
+	end
+	return 1
+end
+
+-- raw = the ltx cost of the section. Returns the base cost the trader math starts from.
+function FURN.price(sec, raw)
+	local c = FURN.cfg()
+	if not c.enabled then return raw end
+	local v = FURN.PRICES[sec]
+	if v then return v end
+
+	local ov_sect = "fs_furniture_override"
+	local ov = nil
+	if ini_sys:section_exist(ov_sect) and ini_sys:line_exist(ov_sect, sec) then
+		ov = ini_sys:r_float_ex(ov_sect, sec)
+	end
+
+	if ov and ov > 0 then
+		v = math.floor(ov + 0.5)
+	elseif raw >= c.trust_raw then
+		-- the mod already priced it sensibly (Homestead Building Kit: 600..3600)
+		v = math.floor(raw + 0.5)
+	else
+		local w = math.min(math.max(ini_sys:r_float_ex(sec, "inv_weight") or 0.5, 0), c.weight_cap)
+		local gw = math.max(ini_sys:r_float_ex(sec, "inv_grid_width") or 1, 1)
+		local gh = math.max(ini_sys:r_float_ex(sec, "inv_grid_height") or 1, 1)
+		local est = (c.base + w * c.weight_k + gw * gh * c.area_k) * FURN.kind_factor(sec) * c.mult + raw
+		v = math.floor(est + 0.5)
+		if v < c.min_price then v = c.min_price end
+		if v > c.max_price then v = c.max_price end
+	end
+	FURN.PRICES[sec] = v
+	return v
+end
+
+local CONSUMABLE_COST_CACHE = {}
+
+function clear_consumable_cache()
+	CONSUMABLE_COST_CACHE = {}
+	if FURN then FURN.reset() end
+	S.factor = nil
+end
+
+function get_item_base_cost(sec)
+	if not sec or not ini_sys:section_exist(sec) then return 0 end
+	if CONSUMABLE_COST_CACHE[sec] ~= nil then return CONSUMABLE_COST_CACHE[sec] end
+
+	local raw_cost = r_num(sec, "cost", 0)
+
+	-- [FSFIX:furniture_prices] furniture is priced by weight / size, not by the tiny ltx cost
+	if FURN.is_placeable(sec) then
+		local fc = FURN.price(sec, raw_cost)
+		CONSUMABLE_COST_CACHE[sec] = fc
+		return fc
+	end
+
+	-- 1. ОРУЖИЕ: Всегда берем его полноценную ltx стоимость
+	if is_weapon_sec(sec) or sec:find("^wpn_") then
+		CONSUMABLE_COST_CACHE[sec] = raw_cost
+		return raw_cost
+	end
+
+	local s = sec:lower()
+
+	-- 2. СИМК И КОНТЕЙНЕРЫ ДЛЯ АРТЕФАКТОВ (Значимая ценность)
+	if is_art_container_sec(sec) then
+		local c = raw_cost
+		if s:find("simk") then
+			c = math.max(14000, raw_cost > 0 and raw_cost or 16000)
+		elseif s:find("lead_box") then
+			c = math.max(4500, raw_cost > 0 and raw_cost or 5500)
+		elseif s:find("af_iam") then
+			c = math.max(7500, raw_cost > 0 and raw_cost or 8500)
+		elseif s:find("af_aac") then
+			c = math.max(12000, raw_cost > 0 and raw_cost or 14000)
+		elseif s:find("af_aam") then
+			c = math.max(18000, raw_cost > 0 and raw_cost or 22000)
+		else
+			c = math.max(6000, raw_cost)
+		end
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	end
+
+	-- 3. РЮКЗАКИ (Ощутимая цена по объему и классу)
+	if is_backpack_sec(sec) then
+		local c = raw_cost
+		if s:find("small") or s:find("novice") or s:find("sidor") then
+			c = math.max(6500, raw_cost > 0 and raw_cost or 7500)
+		elseif s:find("hunt") or s:find("sport") then
+			c = math.max(11500, raw_cost > 0 and raw_cost or 13000)
+		elseif s:find("military") or s:find("combat") or s:find("polev") or s:find("army") then
+			c = math.max(18500, raw_cost > 0 and raw_cost or 21000)
+		elseif s:find("heavy") or s:find("tourist") or s:find("exo") or s:find("frame") then
+			c = math.max(28000, raw_cost > 0 and raw_cost or 32000)
+		else
+			c = math.max(9000, raw_cost)
+		end
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	end
+
+	-- 4. СИГАРЕТЫ И ТАБАЧНЫЕ ИЗДЕЛИЯ
+	if s:find("ciga") or s:find("tobacco") or s:find("cigar") or s:find("marlboro") or s:find("lucky") or s:find("joint") or s:find("weed") then
+		local is_cigar = (s == "cigar" or s == "cigar_cuban" or s == "cuban_cigar" or s:find("cuban"))
+		local is_soviet = s:find("slava") or s:find("russian") or s:find("cigar1") or s:find("cigar2") or s:find("cigar3") or s:find("prima") or s:find("belomor") or s:find("papiros")
+		local is_western = s:find("marlboro") or s:find("lucky") or s:find("kent") or s:find("davidoff") or s:find("pall_mall") or s:find("west") or s:find("camel") or s:find("dunhill")
+
+		local tob_cost = 450
+		if is_cigar then
+			tob_cost = 1450
+		elseif is_western then
+			tob_cost = 850
+		elseif is_soviet then
+			tob_cost = 240
+		elseif s:find("joint") or s:find("weed") then
+			tob_cost = 650
+		elseif s:find("tobacco") or s:find("tabak") then
+			tob_cost = 480
+		end
+
+		CONSUMABLE_COST_CACHE[sec] = tob_cost
+		return tob_cost
+	end
+
+	-- 5. ЖВАЧКА
+	if s:find("dirol") or s:find("mint") then
+		local gum_cost = 180
+		CONSUMABLE_COST_CACHE[sec] = gum_cost
+		return gum_cost
+	end
+
+	-- 6. МОДОВАЯ ЕДА И СЛАДОСТИ (Western Goods / Denro)
+	if s:find("snickers") or s:find("mars") or s:find("bounty") or s:find("milkyway") or s:find("kitkat") or s:find("batonchik") then
+		local c = 240
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("milka") or s:find("chocolate") or s:find("korkunov") or s:find("toblerone") then
+		local c = 380
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("mnms") or s:find("mentos") or s:find("cookies") or s:find("galet") or s:find("suhar") or s:find("tuc") or s:find("cracker") then
+		local c = 160
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("lays") or s:find("doritos") or s:find("pringles") or s:find("oreo") then
+		local c = 320
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("sguha") or s:find("condensed") then
+		local c = 360
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("sir") or s:find("cheese") then
+		local c = 260
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("kasha") or s:find("porridge") or s:find("grechka") or s:find("perlov") or s:find("pshen") then
+		local c = 340
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("tushonka") or s:find("conserva") or s:find("bondauel") or s:find("kilka") or s:find("salmon") or s:find("olivki") then
+		local c = 420
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("mre") or s:find("ration") then
+		local c = math.max(3800, math.min(7500, raw_cost))
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	end
+
+	-- 7. НАПИТКИ И ВОДА
+	if s:find("water") or s:find("flask") or s:find("voda") then
+		local c = 220
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("vodka") or s:find("nemiroff") or s:find("samogon") then
+		local c = (s:find("nemiroff") or s:find("vodka_2") or s:find("vodka_4")) and 850 or 650
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("pivo") or s:find("beer") then
+		local c = 220
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("termos_tea") or s:find("termos_coffee") then
+		local c = 750
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("sok") or s:find("kvas") or s:find("cola") or s:find("sprite") or s:find("fanta") or s:find("pepsi") or s:find("sevenup") then
+		local c = 220
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("energy_drink") or s:find("redbull") or s:find("monster") or s:find("jaguar") or s:find("nonstop") or s:find("non_stop") then
+		local c = 320
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	end
+
+	-- 8. МЕДИКАМЕНТЫ
+	if s:find("charcoal") or s:find("ugol") or s:find("coffeine") or s:find("arbidol") or s:find("aspirin") or s:find("water_pills") or s:find("akvatabs") or s:find("sleepingpills") then
+		local c = 200
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("etaperazin") or s:find("diclofenac") or s:find("flakon") or s:find("emetin") then
+		local c = 280
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("afak") then -- [AFAK:price] ITK (AFAK): explicit base price, the ltx cost (5000) was out of the medicine price grid
+		local c = 2100
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("bandage") then
+		local c = 140
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("jgut") or s:find("zhgut") or s:find("shina") or s:find("splint") then
+		local c = 280
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("barvinok") or s:find("yadulin") or s:find("psy_blockade") or s:find("antirad") then
+		local c = 520
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("cocaine") then
+		local c = 4500
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("geroin") then
+		local c = 5200
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("morphine") then
+		local c = 1600
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("adrenalin") then
+		local c = 2000
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("medkit") then
+		local c = 750
+		if s:find("scientic") or s:find("science") then c = 2100
+		elseif s:find("army") or s:find("military") then c = 1300 end
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("stimpack") or s:find("stim") then
+		local c = 950
+		if s:find("scientic") then c = 2200
+		elseif s:find("army") then c = 1500 end
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("survival_kit") or s:find("rebirth") then
+		local c = 3200
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	end
+
+	-- 9. БЫТОВЫЕ ПРЕДМЕТЫ («ДРУГОЕ»)
+	if s:find("cup") or s:find("spoon") or s:find("fork") or s:find("tolkanka") then
+		local c = 80
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("matches") or s:find("box_matches") then
+		local c = 110
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("playboy") or s:find("journal") or s:find("magazine") or s:find("xbox") then
+		local c = 280
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("termos") and not (s:find("tea") or s:find("coffee")) then
+		local c = 650
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("charcoal") or s:find("ugol") then
+		local c = 750
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("kerosene") or s:find("kerosin") then
+		local c = 1100
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("battery") or s:find("batare") then
+		local c = 450
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("kanistra") or s:find("jerrycan") then
+		local c = 1800
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("oxygen") or s:find("kislorod") then
+		local c = 2200
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("safe") or s:find("seyf") then
+		local c = s:find("big") and 8500 or 5200
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("balon") or s:find("gas_") or s:find("gaz_") then
+		local c = 1800
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	elseif s:find("cooking") or s:find("fieldcook") or s:find("pech") or s:find("primus") then
+		local c = 2600
+		CONSUMABLE_COST_CACHE[sec] = c
+		return c
+	end
+
+	-- Фоллбек: для остальных предметов берем их родную цену из ltx
+	CONSUMABLE_COST_CACHE[sec] = raw_cost
+	return raw_cost
+end
+base_cost = get_item_base_cost
+
+-- ======================================================================
+-- Цены и расчет стоимости
+-- ======================================================================
+
+local PF_BEST = nil -- [FSOPT:pf_cache]
+local function price_factor()
+	if S.factor then return S.factor end
+	local best = PF_BEST or 0
+	local ok = (PF_BEST ~= nil) or pcall(function()
+		local ini = ini_file("items\\trade\\presets\\trade_discounts.ltx")
+		ini:section_for_each(function(sec)
+			local v = ini:r_float_ex(sec, "sell")
+			if v and v > best then best = v end
+		end)
+	end)
+	if not ok or best <= 0 then best = 1.4 end
+	PF_BEST = best
+	local eco = 1
+	pcall(function() eco = game_difficulties.get_eco_factor("sell") or 1 end)
+	eco = math.max(0.8, math.min(1.5, eco))
+	S.factor = best * eco * CFG.price_mult
+	return S.factor
+end
+
+-- [XRD:addon_prices] наценка на обвесы: прицелы / глушители / подствольники / ЛЦУ (только покупка)
+ADDON_MARKUP = { sight = 3, muzzle = 3, under = 2, laser = 2.5, other = 2 }
+MAG_MARKUP = 1.5
+ADDON_MARKUP_CACHE = {}
+function addon_markup(sec)
+	local v = ADDON_MARKUP_CACHE[sec]
+	if v ~= nil then return v end
+	v = 1
+	local ok, cat = pcall(classify, sec, nil)
+	if ok and cat == "addon" then
+		local okt, t = pcall(addon_type, sec)
+		v = ADDON_MARKUP[okt and t or "other"] or ADDON_MARKUP.other
+	elseif ok and cat == "mag" then
+		v = MAG_MARKUP
+	end
+	ADDON_MARKUP_CACHE[sec] = v
+	return v
+end
+
+local orig_price_calc = function(sec, count)
+	if not sec then return 0 end
+	count = count or 1
+	local c = get_item_base_cost(sec)
+	local zone_depth = get_zone_depth_factor()
+	local fact_mod = get_faction_price_mult(sec, false)
+	local surge_mod = get_post_surge_price_mult(sec, false)
+
+	if is_consumable_sec(sec) then
+		local eco = 1.0
+		pcall(function() eco = game_difficulties.get_eco_factor("sell") or 1.0 end)
+		eco = math.max(0.8, math.min(1.4, eco))
+		local consumable_markup = 1.25 * eco * CFG.price_mult
+		return math.floor(c * consumable_markup * zone_depth * fact_mod * surge_mod * count + 0.5)
+	end
+
+	local bulk_mod = get_bulk_ammo_discount(sec, count)
+	return math.floor(c * price_factor() * zone_depth * fact_mod * surge_mod * count * bulk_mod * addon_markup(sec) + 0.5) --[[XRD:addon_prices]]
+end
+
+
+
+function price(sec, count)
+	if not sec then return 0 end
+	count = count or 1
+
+	if S.current_npc_id and S.trade_mode == "sell" and S.actor_prices and S.actor_prices[sec] then
+		return S.actor_prices[sec] * count
+	end
+	if S.current_npc_id and S.trader_prices and S.trader_prices[sec] then
+		local bulk_mod = get_bulk_ammo_discount(sec, count)
+		return math.floor(S.trader_prices[sec] * count * bulk_mod + 0.5)
+	end
+	return orig_price_calc(sec, count)
+end
+
+function money() return db.actor and db.actor:money() or 0 end
+
+
+
+
+
+-- Catalog --------------------------------------------------------------
+
+local ITEM_NAME_CACHE = {}
+
+local function item_name(sec, obj)
+	if not sec or sec == "" then return "" end
+	if not obj and ITEM_NAME_CACHE[sec] then
+		return ITEM_NAME_CACHE[sec]
+	end
+
+	-- 1. Вызов штатного ui_item.build_name (Magazine Redux, WPO и динамические названия)
+	local U_ITEM = rawget(_G, "ui_item")
+	if U_ITEM and U_ITEM.build_name then
+		local ok, b_name = pcall(U_ITEM.build_name, obj, sec)
+		if ok and type(b_name) == "string" and b_name ~= "" then
+			local clean = b_name:gsub("%%c%[[^%]]*%]", ""):gsub("^%s+", ""):gsub("%s+$", "")
+			if clean ~= "" and clean ~= sec and not clean:find("^st_") then
+				if not obj then ITEM_NAME_CACHE[sec] = clean end
+				return clean
+			end
+		end
+	end
+
+	-- Вспомогательная функция проверки наличия реального перевода
+	local function try_trans(str_id)
+		if not str_id or str_id == "" then return nil end
+		local tr = game.translate_string(str_id)
+		if tr and tr ~= "" and tr ~= str_id and not tr:find("^st_") then
+			return tr
+		end
+		return nil
+	end
+
+	-- 2. Приоритет inv_name (основное локализованное имя в Anomaly)
+	local iname = r_str(sec, "inv_name")
+	local res = try_trans(iname)
+	if res then
+		if not obj then ITEM_NAME_CACHE[sec] = res end
+		return res
+	end
+
+	-- 3. Проверка inv_name_short (если имеет валидный перевод)
+	local iname_short = r_str(sec, "inv_name_short")
+	res = try_trans(iname_short)
+	if res then
+		if not obj then ITEM_NAME_CACHE[sec] = res end
+		return res
+	end
+
+	-- 4. Проверка родительской секции (parent_section)
+	local parent = r_str(sec, "parent_section")
+	if parent and ini_sys:section_exist(parent) then
+		res = try_trans(r_str(parent, "inv_name")) or try_trans(r_str(parent, "inv_name_short"))
+		if res then
+			if not obj then ITEM_NAME_CACHE[sec] = res end
+			return res
+		end
+	end
+
+	-- 5. Специальный фоллбек для Magazine Redux
+	local mag_mod = rawget(_G, "magazines")
+	if mag_mod and mag_mod.get_reallabel then
+		local ok_m, m_label = pcall(mag_mod.get_reallabel, sec)
+		if ok_m and type(m_label) == "string" and m_label ~= "" and not m_label:find("^st_") then
+			if not obj then ITEM_NAME_CACHE[sec] = m_label end
+			return m_label
+		end
+	end
+
+	-- 6. Фоллбек: перевод того, что есть
+	if iname and iname ~= "" then
+		local tr = game.translate_string(iname)
+		if tr and tr ~= "" and not tr:find("^st_") then
+			if not obj then ITEM_NAME_CACHE[sec] = tr end
+			return tr
+		end
+	end
+	if iname_short and iname_short ~= "" then
+		local tr = game.translate_string(iname_short)
+		if tr and tr ~= "" and not tr:find("^st_") then
+			if not obj then ITEM_NAME_CACHE[sec] = tr end
+			return tr
+		end
+	end
+
+	if not obj then ITEM_NAME_CACHE[sec] = sec end
+	return sec
+end
+
+API_name = item_name
+
+
+-- [FSOPT:black_cache] the blacklist never changes during a session
+local BLACK_INI, BLACK_TRIED = nil, false
+local function get_black_ini()
+	if not BLACK_TRIED then
+		BLACK_TRIED = true
+		pcall(function() BLACK_INI = ini_file("plugins\\spawner_blacklist.ltx") end)
+	end
+	return BLACK_INI
+end
+
+local function is_mg(sec)
+	local first = sec:match("^wpn_([%a%d]+)")
+	return first and MG_NAMES[first] or false
+end
+
+classify = function(sec, black)
+	if black and black:line_exist("ignore_sections", sec) then return end
+	if sec:find("tch_", 1, true) or sec:find("mp_", 1, true) or sec:find("_base", 1, true)
+	or sec:find("_hud", 1, true) or sec:find("^fs_") then return end
+	if r_num(sec, "cost", 0) <= 0 or not r_str(sec, "inv_name") then return end
+	if r_str(sec, "class") == "II_BOLT" or sec:find("^bolt") then return end
+	if ini_sys:r_bool_ex(sec, "quest_item", false) then return end
+
+	-- Исключение маркеров могил, декораций и технических движковых объектов
+	local s_lower = sec:lower()
+	if s_lower:find("grave", 1, true) or s_lower:find("door_", 1, true) or s_lower:find("zone_", 1, true)
+	or s_lower:find("physic_", 1, true) or s_lower:find("test", 1, true) or s_lower:find("^anim_")
+	or s_lower:find("^pripyat_") or s_lower:find("^bar_") or s_lower:find("anomaly_") then
+		return
+	end
+
+	local kind = r_str(sec, "kind")
+	local cat = kind and KIND_CAT[kind]
+	if r_str(sec, "class") == "WP_KNIFE" then cat = "melee" end
+	if r_str(sec, "is_mag") == "true" then
+		if sec:find("_alt$") then return end
+		cat = "mag"
+	end
+	if kind == "w_explosive" then
+		cat = r_str(sec, "ammo_class") and "launcher" or "grenade"
+	end
+
+	if cat and (WEAPON_CAT[cat] or cat == "grenade" or cat == "melee") then
+		local p = r_str(sec, "parent_section") or sec
+		if p ~= sec then return end
+		if cat == "rifle" and is_mg(sec) then cat = "mg" end
+	end
+	if cat == "ammo" and (sec:find("_bad", 1, true) or sec:find("_verybad", 1, true) or sec:find("_heli", 1, true)) then return end
+	if cat == "addon" then
+		local cls = r_str(sec, "class")
+		if cls == "WP_BINOC" or (r_str(sec, "is_mag") == "true") then return end
+		if scope_banned(sec) then return end -- [PATCH:fs-scope-bl:catalog]
+	end
+
+	return cat or "misc"
+end
+
+
+function build_catalog()
+	if S.catalog then return S.catalog end
+	local t0 = time_global()
+	local black
+	black = get_black_ini()
+	local by_cat = {}
+	for _, c in ipairs(CATS) do by_cat[c] = {} end
+	ini_sys:section_for_each(function(sec)
+		local ok, cat = pcall(classify, sec, black)
+		if ok and cat then
+			local list = by_cat[cat]
+			list[#list + 1] = sec
+			S.info[sec] = { cat = cat, name = item_name(sec), cost = r_num(sec, "cost", 0), kind = r_str(sec, "kind") }
+		end
+	end)
+	for _, list in pairs(by_cat) do
+		table.sort(list, function(a, b)
+			local ia, ib = S.info[a], S.info[b]
+			if ia.cost ~= ib.cost then return ia.cost < ib.cost end
+			return ia.name < ib.name
+		end)
+	end
+	S.by_cat = by_cat
+	S.catalog = true
+	pcall(build_variants)
+	dbg("catalog built in %d ms", time_global() - t0)
+	return true
+end
+
+local function tokens(sec)
+	local t = {}
+	for p in sec:gmatch("[^_]+") do t[#t + 1] = p end
+	return t
+end
+
+function build_variants()
+	for _, list in pairs(S.by_cat) do
+		local groups = {}
+		for _, sec in ipairs(list) do
+			local n = S.info[sec].name
+			groups[n] = groups[n] or {}
+			table.insert(groups[n], sec)
+		end
+		for _, g in pairs(groups) do
+			if #g > 1 then
+				local tk, minlen = {}, 1e9
+				for i, sec in ipairs(g) do tk[i] = tokens(sec); minlen = math.min(minlen, #tk[i]) end
+				local pre = 0
+				while pre < minlen do
+					local v, same = tk[1][pre + 1], true
+					for i = 2, #g do if tk[i][pre + 1] ~= v then same = false end end
+					if not same then break end
+					pre = pre + 1
+				end
+				local suf = 0
+				while suf < minlen - pre do
+					local v, same = tk[1][#tk[1] - suf], true
+					for i = 2, #g do if tk[i][#tk[i] - suf] ~= v then same = false end end
+					if not same then break end
+					suf = suf + 1
+				end
+				local seen = {}
+				for i, sec in ipairs(g) do
+					local mid = {}
+					for k = pre + 1, #tk[i] - suf do mid[#mid + 1] = tk[i][k] end
+					local tag = #mid > 0 and table.concat(mid, " "):upper():sub(1, 12) or nil
+					if tag and seen[tag] then tag = tag .. " " .. i end
+					if tag then seen[tag] = true end
+					S.info[sec].tag = tag
+				end
+			end
+		end
+	end
+end
+
+local function name_faction(sec, comm)
+	local first, has
+	for part in sec:gmatch("[^_]+") do
+		for c, words in pairs(FACTION_WORDS) do
+			for _, w in ipairs(words) do
+				if part == w then
+					first = first or c
+					if c == comm then has = true end
+				end
+			end
+		end
+	end
+	return first, has
+end
+
+local FACTION_OUTFITS = {}
+local function faction_outfits(comm)
+	if FACTION_OUTFITS[comm] then return FACTION_OUTFITS[comm] end
+	local stocked = {}
+	for _, f in ipairs(FACTION_TRADE[comm] or {}) do
+		pcall(function()
+			local ini = ini_file("items\\trade\\" .. f .. ".ltx")
+			ini:section_for_each(function(sec)
+				if sec:find("^supplies") then
+					for i = 0, ini:line_count(sec) - 1 do
+						local _, key = ini:r_line(sec, i, "", "")
+						if key then stocked[key] = true end
+					end
+				end
+			end)
+		end)
+	end
+	local set = {}
+	local all = {}
+	for _, sec in ipairs(S.by_cat.outfit or {}) do all[#all + 1] = sec end
+	for _, sec in ipairs(S.by_cat.helmet or {}) do all[#all + 1] = sec end
+	for _, sec in ipairs(all) do
+		local owner, has = name_faction(sec, comm)
+		if owner == comm or (stocked[sec] and (owner == nil or (has and comm ~= "stalker"))) then set[sec] = true end
+	end
+	FACTION_OUTFITS[comm] = set
+	return set
+end
+
+function actor_faction()
+	local ok, c = pcall(get_actor_true_community)
+	return ok and c or "stalker"
+end
+
+function list(cat)
+	if S.current_npc_id then
+		return S.by_cat[cat] or {}
+	end
+	build_catalog()
+	local all = S.by_cat[cat] or {}
+	if cat ~= "outfit" and cat ~= "helmet" then return all end
+	if CFG.outfits == "none" then return {} end
+	if CFG.outfits == "all" then return all end
+	local set = faction_outfits(actor_faction())
+	local t = {}
+	for _, sec in ipairs(all) do if set[sec] then t[#t + 1] = sec end end
+	return t
+end
+
+function visible_cats()
+	local t = {}
+	for _, c in ipairs(CATS) do
+		local off = false
+		if S.current_npc_id then
+			if not S.by_cat[c] or #S.by_cat[c] == 0 then off = true end
+		else
+			off = (c == "outfit" or c == "helmet") and CFG.outfits == "none"
+			if c == "mag" and not API_mags_ok() then off = true end
+			if c == "misc" and (not S.by_cat[c] or #S.by_cat[c] == 0) then off = true end
+		end
+		if not off then t[#t + 1] = c end
+	end
+	return t
+end
+
+function is_weapon_cat(cat) return WEAPON_CAT[cat] or false end
+function is_weapon_sec(sec)
+	local i = sec and info(sec)
+	return i and WEAPON_CAT[i.cat] or false
+end
+
+function info(sec)
+	if not sec then return nil end
+	if S.info and S.info[sec] then return S.info[sec] end
+	if not S.current_npc_id then build_catalog() end
+	if S.info and S.info[sec] then return S.info[sec] end
+	if ini_sys:section_exist(sec) then
+		local cat = classify(sec, nil) or "misc"
+		local rec = {
+			cat = cat,
+			name = item_name(sec),
+			cost = r_num(sec, "cost", 0),
+			kind = r_str(sec, "kind")
+		}
+		S.info[sec] = rec
+		return rec
+	end
+	return nil
+end
+
+function lower(s)
+	return (s:lower():gsub("[\192-\223\168]", function(c)
+		local b = c:byte()
+		return string.char(b == 168 and 184 or b + 32)
+	end))
+end
+
+local CAL = {}
+function caliber(sec)
+	if CAL[sec] ~= nil then return CAL[sec] or nil end
+	local c
+	local i = info(sec)
+	if i and WEAPON_CAT[i.cat] then
+		local a = options(sec).ammo[1]
+		c = a and caliber(a)
+	else
+		c = sec:match("^ammo_([%d%.]+x[%d]+)") or item_name(sec):match("([%d%.]+x[%d]+)") or sec:match("^ammo_([%a%d%.%-]+)")
+	end
+	CAL[sec] = c or false
+	return c
+end
+
+function addon_type(sec)
+	if r_str(sec, "ver_laser") == "true" then return "laser" end
+	local cls = r_str(sec, "class")
+	if cls == "WP_SCOPE" or r_str(sec, "scope_texture") then return "sight" end
+	if cls == "WP_SILEN" then return "muzzle" end
+	if cls == "WP_GLAUN" then return "under" end
+	if sec:find("laser", 1, true) or sec:find("flashlight", 1, true) or sec:find("peq", 1, true) then return "laser" end
+	return "other"
+end
+
+local OUTFIT_TYPE = { o_light = "light", o_medium = "medium", o_heavy = "heavy", o_sci = "sci" }
+function outfit_type(sec)
+	local i = info(sec)
+	return i and OUTFIT_TYPE[i.kind] or "medium"
+end
+
+local DROP_KIND = { ammo = "cal", addon = "atype", outfit = "otype" }
+function drop_kind(cat) return WEAPON_CAT[cat] and "cal" or DROP_KIND[cat] end
+function has_mine(cat) return cat == "ammo" or cat == "addon" or cat == "mag" end
+
+function drop_value(cat, sec)
+	local k = drop_kind(cat)
+	if k == "cal" then return caliber(sec) end
+	if k == "atype" then return addon_type(sec) end
+	if k == "otype" then return outfit_type(sec) end
+end
+
+local TYPE_ORDER = { sight = 1, muzzle = 2, under = 3, laser = 4, other = 5, light = 1, medium = 2, heavy = 3, sci = 4, helmet = 5 }
+function drop_values(cat)
+	local set, t = {}, {}
+	for _, sec in ipairs(list(cat)) do
+		local v = drop_value(cat, sec)
+		if v and not set[v] then set[v] = true; t[#t + 1] = v end
+	end
+	table.sort(t, function(a, b)
+		local oa, ob = TYPE_ORDER[a], TYPE_ORDER[b]
+		if oa and ob then return oa < ob end
+		local na, nb = tonumber(a:match("^[%d%.]+")), tonumber(b:match("^[%d%.]+"))
+		if na and nb and na ~= nb then return na < nb end
+		return a < b
+	end)
+	return t
+end
+
+local MINE = nil
+function mine_reset() MINE = nil end
+local function mine_set()
+	if MINE then return MINE end
+	MINE = {}
+	pcall(function()
+		db.actor:iterate_inventory(function(_, obj)
+			local s = obj:section()
+			local k = r_str(s, "kind")
+			if k and KIND_CAT[k] and WEAPON_CAT[KIND_CAT[k]] then
+				local base = r_str(s, "parent_section") or s
+				local o = options(base)
+				for _, key in ipairs({ "scope", "sil", "gl", "laser", "ammo_all", "gl_ammo", "mags" }) do
+					for _, a in ipairs(o[key] or {}) do MINE[a] = true end
+				end
+			end
+		end, db.actor)
+	end)
+	return MINE
+end
+
+function weapon_damage(sec)
+	local U = rawget(_G, "utils_ui")
+	if U then
+		if U.prepare_stats_table then pcall(U.prepare_stats_table) end
+		local gr = U.stats_table and U.stats_table.weapon and U.stats_table.weapon["damage"]
+		if gr then
+			if U.get_stats_string_value then
+				local ok_s, str = pcall(U.get_stats_string_value, nil, sec, gr, "damage", true)
+				if ok_s and type(str) == "string" and str ~= "" then
+					local clean = str:gsub("%%c%[[^%]]*%]", ""):match("(%d+)")
+					if clean and tonumber(clean) then return tonumber(clean) end
+				end
+			end
+			if U.get_stats_value then
+				local ok_v, val = pcall(U.get_stats_value, nil, sec, gr, "damage")
+				if ok_v and type(val) == "number" and val > 0 then
+					return math.floor(val * (gr.magnitude or 100) + 0.5)
+				end
+			end
+		end
+		if U.prop_damage then
+			local ok_p, val = pcall(U.prop_damage, nil, sec)
+			if ok_p and type(val) == "number" and val > 0 then
+				return math.floor(val * 100 + 0.5)
+			end
+		end
+	end
+
+	local hp = r_str(sec, "hit_power")
+	if hp then
+		local diff = (level and level.get_game_difficulty) and level.get_game_difficulty() or 0
+		local parts = {}
+		for p in hp:gmatch("[^,%s]+") do parts[#parts + 1] = tonumber(p) end
+		local d = parts[diff + 1] or parts[1] or tonumber(hp:match("([%d%.]+)"))
+		if d then return math.floor(d * 100 + 0.5) end
+	end
+	return 0
+end
+
+local function hit_power(sec) return weapon_damage(sec) end
+
+local PROP = { accuracy = "prop_accuracry", handling = "prop_handling", damage = "prop_damage", fire_rate = "prop_rpm" }
+local STAT = {}
+function stat(sec, id)
+	local k = sec .. "|" .. id
+	if STAT[k] ~= nil then return STAT[k] or nil end
+	if id == "damage" then
+		local dmg = weapon_damage(sec)
+		local bar = math.max(0, math.min(1, dmg / 100))
+		STAT[k] = bar
+		return bar
+	end
+	local U = other_mod("utils_ui")
+	local bar
+	if U then
+		local f = U[PROP[id]]
+		if f then
+			local ok, v = pcall(f, nil, sec)
+			if ok and type(v) == "number" then bar = math.max(0, math.min(1, v)) end
+		end
+		if not bar and U.get_stats_value then
+			if U.prepare_stats_table then pcall(U.prepare_stats_table) end
+			local gr = U.stats_table and U.stats_table.weapon and U.stats_table.weapon[id]
+			if gr and gr.track then
+				local ok, v = pcall(U.get_stats_value, nil, sec, gr, id)
+				if ok and type(v) == "number" then bar = math.max(0, math.min(1, math.abs(v) * (gr.magnitude or 1))) end
+			end
+		end
+	end
+	STAT[k] = bar or false
+	return bar
+end
+
+function outfit_stat(sec, id)
+	local k = "o|" .. sec .. "|" .. id
+	if STAT[k] ~= nil then return STAT[k] or nil, STAT[k .. "|i"] end
+	local U = other_mod("utils_ui")
+	local v, icon
+	if U and U.get_stats_value then
+		pcall(function()
+			if U.prepare_stats_table then U.prepare_stats_table() end
+			local gr = U.stats_table and U.stats_table.outfit and U.stats_table.outfit[id]
+			if not gr then return end
+			icon = gr.icon_p
+			local x = U.get_stats_value(nil, sec, gr, id)
+			if type(x) == "number" then
+				v = gr.track and math.max(0, math.min(1, math.abs(x) * (gr.magnitude or 1))) or x * (gr.magnitude or 1)
+			end
+		end)
+	end
+	STAT[k], STAT[k .. "|i"] = v or false, icon
+	return v, icon
+end
+
+function outfit_stat_text(sec, id)
+	local k = "t|" .. sec .. "|" .. id
+	if STAT[k] ~= nil then return STAT[k] or nil end
+	local U = other_mod("utils_ui")
+	local s
+	if U and U.get_stats_string_value then
+		pcall(function()
+			if U.prepare_stats_table then U.prepare_stats_table() end
+			local gr = U.stats_table and U.stats_table.outfit and U.stats_table.outfit[id]
+			if not gr then return end
+			local x = U.get_stats_string_value(nil, sec, gr, id, true)
+			if type(x) == "string" then s = x:gsub("%%c%[[^%]]*%]", ""):gsub("^%s+", ""):gsub("%s+$", "") end
+		end)
+	end
+	STAT[k] = s or false
+	return s
+end
+
+local STAT_MAX = {}
+function outfit_stat_bar(sec, id)
+	local v = outfit_stat(sec, id)
+	if not v then return nil end
+	local m = STAT_MAX[id]
+	if not m then
+		m = 0
+		build_catalog()
+		for _, cat in ipairs({ "outfit", "helmet" }) do
+			for _, s2 in ipairs(S.by_cat[cat] or {}) do
+				local x = outfit_stat(s2, id)
+				if x and math.abs(x) > m then m = math.abs(x) end
+			end
+		end
+		STAT_MAX[id] = m
+	end
+	if m <= 0 then return 0 end
+	return math.max(0, math.min(1, math.abs(v) / m))
+end
+
+SORT_DESC = { damage = true, rpm = true, accuracy = true, mag = true, armor = true, carry = true }
+function sort_keys(cat)
+	if WEAPON_CAT[cat] then return { "price", "name", "weight", "damage", "rpm", "accuracy", "mag" } end
+	if cat == "outfit" or cat == "helmet" then return { "price", "name", "weight", "armor", "carry" } end
+	if cat == "ammo" then return { "price", "name", "weight", "cal" } end
+	return { "price", "name", "weight" }
+end
+
+local SORTV = {
+	price = function(s) return price(s) end,
+	name = function(s) local i = info(s); return lower((i and i.name or s) .. " " .. (i and i.tag or "")) end,
+	weight = function(s) return r_num(s, "inv_weight", 0) end,
+	damage = hit_power,
+	rpm = function(s) return r_num(s, "rpm", 0) end,
+	accuracy = function(s) return stat(s, "accuracy") or 0 end,
+	mag = function(s) return r_num(s, "ammo_mag_size", 0) end,
+	armor = function(s) return outfit_stat(s, "fire_wound_protection") or 0 end,
+	carry = function(s) return outfit_stat(s, "additional_inventory_weight") or 0 end,
+	cal = function(s) return caliber(s) or "~" end,
+}
+SV = {}
+local function sort_value(key, sec)
+	local t = SV[key]
+	if not t then t = {}; SV[key] = t end
+	local v = t[sec]
+	if v == nil then
+		local ok, x = pcall(SORTV[key] or SORTV.price, sec)
+		v = ok and x or 0
+		t[sec] = v
+	end
+	return v
+end
+
+function query(cat, q)
+	q = q or {}
+	local all = list(cat)
+	local s = q.search and q.search:gsub("^%s+", ""):gsub("%s+$", "")
+	s = (s and s ~= "") and lower(s) or nil
+	local mine = q.mine and has_mine(cat) and mine_set() or nil
+	local cash = q.cash and money() or nil
+	local out = {}
+	for _, sec in ipairs(all) do
+		local ok = true
+		if s then
+			local i = info(sec)
+			ok = lower(i and i.name or sec):find(s, 1, true) or (i and i.tag and lower(i.tag):find(s, 1, true)) or sec:find(s, 1, true)
+		end
+		if ok and q.drop then ok = drop_value(cat, sec) == q.drop end
+		if ok and mine then ok = mine[sec] == true end
+		if ok and cash then ok = price(sec) <= cash end
+		if ok then out[#out + 1] = sec end
+	end
+	local key = q.sort or "price"
+	local desc = q.desc and true or false
+	table.sort(out, function(a, b)
+		local va, vb = sort_value(key, a), sort_value(key, b)
+		if va ~= vb then
+			if desc then return va > vb end
+			return va < vb
+		end
+		local na, nb = sort_value("name", a), sort_value("name", b)
+		if na ~= nb then return na < nb end
+		return a < b
+	end)
+	return out
+end
+
+-- Weapon options -------------------------------------------------------
+
+local function laser_mod() return other_mod("ver_laser_scripted_attachments") end
+local function laser_debug()
+	local ok, v = pcall(function() return ui_mcm and ui_mcm.get and ui_mcm.get("ver_laser_attachment/debug") end)
+	return ok and v == true
+end
+
+local function all_lasers()
+	local t = {}
+	for _, sec in ipairs(S.by_cat.addon or {}) do
+		if r_str(sec, "ver_laser") == "true" then t[#t + 1] = sec end
+	end
+	return t
+end
+
+local function mags_ok()
+	local mb = other_mod("magazine_binder")
+	return mb and type(mb.is_supported_weapon) == "function" and type(mb.create_mag_data) == "function" and mb or nil
+end
+API_mags_ok = mags_ok
+
+local function good_ammo(list)
+	local t = {}
+	for _, a in ipairs(list) do
+		if ini_sys:section_exist(a) and not (a:find("_bad", 1, true) or a:find("_verybad", 1, true)) then t[#t + 1] = a end
+	end
+	return t
+end
+
+-- [PATCH:fs-scope-bl:helpers] Чёрный список прицелов (zzz_scope_blacklister).
+-- Запрещённые прицелы не показываются в окне "Настроить", не попадают в корзину, цену и заказ.
+-- Источник правды - ЖИВОЙ реестр zzz_scope_blacklister.is_blacklisted(), поэтому список правится в одном месте.
+-- Функции глобальные (не local): файл огромный, так мы не упираемся в лимит 200 локалов / 60 апвалью LuaJIT.
+SCOPE_BAN_CACHE = SCOPE_BAN_CACHE or {}
+SCOPE_BAN_WARNED = SCOPE_BAN_WARNED or false
+function scope_banned(sec)
+	if type(sec) ~= "string" or sec == "" then return false end
+	local v = SCOPE_BAN_CACHE[sec]
+	if v ~= nil then return v end
+	local known, banned = false, false
+	pcall(function()
+		local m = _G["zzz_scope_blacklister"]
+		if type(m) == "table" and type(m.is_blacklisted) == "function" then
+			known = true
+			banned = m.is_blacklisted(sec) and true or false
+		end
+	end)
+	if known then
+		SCOPE_BAN_CACHE[sec] = banned
+	elseif not SCOPE_BAN_WARNED then
+		SCOPE_BAN_WARNED = true
+		printf("field_store: zzz_scope_blacklister not found - scope blacklist is not applied")
+	end
+	return banned
+end
+
+-- убирает запрещённые прицелы из списка
+function scope_filter(list)
+	local t = {}
+	for _, s in ipairs(list or {}) do
+		if not scope_banned(s) then t[#t + 1] = s end
+	end
+	return t
+end
+
+-- сбрасывает запрещённый прицел в конфигурации оружия (корзина / сохранение / повторное открытие)
+function config_clean_scope(c)
+	if type(c) == "table" and c.scope and scope_banned(c.scope) then c.scope = false end
+	return c
+end
+
+local OPTIONS = {}
+function options_reset() OPTIONS = {} end
+function options(sec)
+	if OPTIONS[sec] then return OPTIONS[sec] end
+	local o = { scope = {}, sil = {}, gl = {}, laser = {}, ammo = {}, gl_ammo = {}, mags = nil }
+	if ini_sys:r_bool_ex(sec, "modular_attachments", false) then
+		local group = r_str(sec, "modular_scope_group")
+		o.scope = group and csv(r_str(group, "scopes")) or {}
+		o.scope_mode = "modular"
+	else
+		local engine = r_num(sec, "scope_status", 0) == 2
+		for _, sc in ipairs(csv(r_str(sec, "scopes"))) do
+			if ini_sys:section_exist(sc) and (ini_sys:section_exist(sec .. "_" .. sc) or engine) then o.scope[#o.scope + 1] = sc end
+		end
+		o.scope_mode = engine and "engine" or "preset"
+	end
+
+	local function goods(list)
+		local t = {}
+		for _, a in ipairs(list) do if r_num(a, "cost", 0) > 0 and r_str(a, "inv_name") then t[#t + 1] = a end end
+		return t
+	end
+	o.scope = scope_filter(goods(o.scope)) -- [PATCH:fs-scope-bl:options]
+	if r_num(sec, "silencer_status", 0) == 2 then
+		for _, s in ipairs(csv(r_str(sec, "silencer_name"))) do if ini_sys:section_exist(s) then o.sil[#o.sil + 1] = s end end
+	end
+	if r_num(sec, "grenade_launcher_status", 0) == 2 then
+		for _, s in ipairs(csv(r_str(sec, "grenade_launcher_name"))) do if ini_sys:section_exist(s) then o.gl[#o.gl + 1] = s end end
+	end
+	local lm = laser_mod()
+	if lm and type(lm.get_lasers) == "function" then
+		local seen = {}
+		local ok, l = pcall(lm.get_lasers, sec)
+		if ok and type(l) == "table" then
+			for _, s in pairs(l) do
+				if type(s) == "string" and s ~= "" and not seen[s] and ini_sys:section_exist(s) then
+					seen[s] = true
+					o.laser[#o.laser + 1] = s
+				end
+			end
+		end
+		if laser_debug() then
+			build_catalog()
+			for _, s in ipairs(all_lasers()) do
+				if not seen[s] then seen[s] = true; o.laser[#o.laser + 1] = s end
+			end
+		end
+	end
+	o.ammo_all = csv(r_str(sec, "ammo_class"))
+	o.ammo = good_ammo(o.ammo_all)
+	o.gl_ammo = good_ammo(csv(r_str(sec, "grenade_class")))
+	o.mag_size = r_num(sec, "ammo_mag_size", 0)
+	local mb = mags_ok()
+	if mb then
+		local ok, yes = pcall(mb.is_supported_weapon, sec)
+		if ok and yes then
+			local okb, bt = pcall(mb.get_weapon_base_type, sec)
+			local okm, list = pcall(mb.get_mags_for_basetype, okb and bt or nil)
+			local okd, def = pcall(mb.weapon_default_magazine, sec)
+			o.mags = {}
+			if okm and type(list) == "table" then
+				for _, m in ipairs(list) do if ini_sys:section_exist(m) then o.mags[#o.mags + 1] = m end end
+			end
+			o.mag_default = okd and def or o.mags[1]
+			if #o.mags == 0 then o.mags = nil end
+		end
+	end
+	o.sil, o.gl, o.laser = goods(o.sil), goods(o.gl), goods(o.laser)
+	OPTIONS[sec] = o
+	return o
+end
+
+function new_config(sec)
+	return { sec = sec, scope = false, sil = false, gl = false, laser = false, mags = {}, ammo = {} }
+end
+
+function spawn_section(c)
+	local o = options(c.sec)
+	if c.scope and not scope_banned(c.scope) --[[[PATCH:fs-scope-bl:spawn_section]] and o.scope_mode == "preset" and ini_sys:section_exist(c.sec .. "_" .. c.scope) then
+		return c.sec .. "_" .. c.scope
+	end
+	return c.sec
+end
+
+function loaded_ammo(c)
+	for _, a in ipairs(options(c.sec).ammo) do
+		if (c.ammo[a] or 0) > 0 then return a end
+	end
+	return options(c.sec).ammo[1]
+end
+
+function config_price(c)
+	config_clean_scope(c) -- [PATCH:fs-scope-bl:config_price]
+	local p = price(c.sec)
+	for _, k in ipairs({ "scope", "sil", "gl", "laser" }) do
+		if c[k] then p = p + price(c[k]) end
+	end
+	for sec, n in pairs(c.mags) do p = p + price(sec, n) end
+	for sec, n in pairs(c.ammo) do p = p + price(sec, n) end
+	return p
+end
+
+function copy_config(c)
+	config_clean_scope(c) -- [PATCH:fs-scope-bl:copy_config]
+	local n = { sec = c.sec, scope = c.scope, sil = c.sil, gl = c.gl, laser = c.laser, mags = {}, ammo = {} }
+	for k, v in pairs(c.mags) do n.mags[k] = v end
+	for k, v in pairs(c.ammo) do n.ammo[k] = v end
+	return n
+end
+
+-- Cart -----------------------------------------------------------------
+
+function entry_price(e)
+	if e.cfg then return config_price(e.cfg) * (e.qty or 1) end
+	return price(e.sec, e.qty or 1)
+end
+
+function cart_add_item(sec, qty)
+	for _, e in ipairs(S.cart) do
+		if not e.cfg and e.sec == sec then e.qty = e.qty + (qty or 1); return e end
+	end
+	local e = { id = S.cart_next, sec = sec, qty = qty or 1 }
+	S.cart_next = S.cart_next + 1
+	S.cart[#S.cart + 1] = e
+	return e
+end
+
+function cart_add_weapon(cfg)
+	local e = { id = S.cart_next, sec = cfg.sec, cfg = copy_config(cfg), qty = 1 }
+	S.cart_next = S.cart_next + 1
+	S.cart[#S.cart + 1] = e
+	return e
+end
+
+function cart_remove(id)
+	for i, e in ipairs(S.cart) do
+		if e.id == id then table.remove(S.cart, i); return end
+	end
+end
+
+function cart_total()
+	local t = 0
+	for _, e in ipairs(S.cart) do t = t + entry_price(e) end
+	return t
+end
+
+function cart_count()
+	local n = 0
+	for _, e in ipairs(S.cart) do n = n + (e.qty or 1) end
+	return n
+end
+
+function score_api()
+	local w = rawget(_G, "warfare_combat_interface")
+	if CFG.score and type(w) == "table" and type(w.actor_score) == "function"
+		and type(w.spend_score) == "function" then return w end
+end
+
+function score()
+	local w = score_api()
+	if not w then return 0 end
+	local ok, v = pcall(w.actor_score)
+	return ok and math.max(0, math.floor(tonumber(v) or 0)) or 0
+end
+
+function split_pay(sum, want)
+	local pts = 0
+	if score_api() then pts = math.max(0, math.min(math.floor(want or 0), score(), math.floor(sum / CFG.score_rub))) end
+	return pts, sum - pts * CFG.score_rub
+end
+
+function pay_points()
+	return math.max(0, math.floor(tonumber(S.prefs.score_pts) or 0))
+end
+
+local function refund_points(n, receipt)
+	if not n or n <= 0 then return end
+	local w = score_api()
+	if w and type(w.refund_score) == "function" then
+		local ok, done = pcall(w.refund_score, n, receipt)
+		if ok and done == true then return end
+	end
+	db.actor:give_money(n * CFG.score_rub)
+end
+
+-- Traders --------------------------------------------------------------
+
+local function level_of(se)
+	local ok, name = pcall(function() return alife():level_name(game_graph():vertex(se.m_game_vertex_id):level_id()) end)
+	return ok and name or nil
+end
+
+local function is_enemy_comm(comm)
+	if not comm or comm == "" then return false end
+	local ok, v = pcall(function()
+		return relation_registry.community_relation(comm, actor_faction()) + relation_registry.community_goodwill(comm, AC_ID)
+	end)
+	return ok and v <= -1000 or false
+end
+
+function main_trade_cfg(cfg)
+	if type(cfg) ~= "string" or cfg == "" then return false end
+	local c = cfg:lower()
+	if c:find("mechanic", 1, true) or c:find("medic", 1, true) or c:find("companion", 1, true) then return false end
+	local name = c:match("([^\\/]+)$") or c
+	if name == "trade_generic.ltx" or name == "trade_generic" then return false end
+	return true
+end
+
+local CFG_COMM = {
+	stalker = "stalker", bandit = "bandit", csky = "csky", duty = "dolg", dolg = "dolg", freedom = "freedom",
+	ecolog = "ecolog", ecologist = "ecolog", military = "army", army = "army", mercenary = "killer",
+	killer = "killer", merc = "killer", monolith = "monolith", greh = "greh", isg = "isg", renegade = "renegade",
+	zombied = "zombied",
+}
+function comm_of_cfg(cfg)
+	if type(cfg) ~= "string" then return end
+	local name = (cfg:lower():match("([^\\/]+)$") or ""):gsub("%.ltx$", "")
+	for tok in name:gmatch("[^_]+") do
+		if CFG_COMM[tok] then return CFG_COMM[tok] end
+	end
+end
+
+local TRADER_SCAN = {}
+local function scan_story_traders()
+	local reg = story_objects and story_objects.story_id_by_object_id
+	if type(reg) ~= "table" then return end
+	for id in pairs(reg) do
+		if TRADER_SCAN[id] == nil then
+			TRADER_SCAN[id] = false
+			pcall(function()
+				local se = alife_object(id)
+				if not se then return end
+				local si = se:spawn_ini()
+				local cfg = si and si:section_exist("logic") and si:r_string_ex("logic", "cfg")
+				local trade
+				if cfg then
+					local ini = ini_file(cfg)
+					if ini:section_exist("logic") then trade = ini:r_string_ex("logic", "trade") end
+				elseif si and si:section_exist("logic") then
+					trade = si:r_string_ex("logic", "trade")
+				end
+				if main_trade_cfg(trade) then TRADER_SCAN[id] = trade end
+			end)
+		end
+		if TRADER_SCAN[id] and not S.traders[id] then S.traders[id] = { story = true, cfg = TRADER_SCAN[id] } end
+	end
+end
+
+local function wrap_trade_init()
+	local ok, tm = pcall(function() return trade_manager end)
+	if not ok or type(tm) ~= "table" or rawget(tm, "fs_wrapped") then return end
+	local orig = tm.trade_init
+	if type(orig) ~= "function" then return end
+	tm.trade_init = function(npc, cfg, ...)
+		local r = orig(npc, cfg, ...)
+		pcall(function()
+			if npc and npc:id() ~= AC_ID and main_trade_cfg(cfg) then S.traders[npc:id()] = { cfg = cfg } end
+		end)
+		return r
+	end
+	tm.fs_wrapped = true
+end
+
+local NEIGHBOURS = nil
+local NEI_RETRY = 0
+function neighbours()
+	if NEIGHBOURS then return NEIGHBOURS end
+	local ready = false
+	pcall(function() ready = (alife() ~= nil) and (db.actor ~= nil) end)
+	if not ready or time_global() < NEI_RETRY then return {} end
+	NEIGHBOURS = {}
+	local function link(a, b)
+		if not (a and b) or a == b then return end
+		NEIGHBOURS[a] = NEIGHBOURS[a] or {}
+		NEIGHBOURS[b] = NEIGHBOURS[b] or {}
+		NEIGHBOURS[a][b], NEIGHBOURS[b][a] = true, true
+	end
+	pcall(function()
+		local lc, lcs = clsid.level_changer, clsid.level_changer_s
+		for id = 1, 65534 do
+			local se = alife_object(id)
+			if se then
+				local c = se:clsid()
+				if c == lc or c == lcs then
+					local ok, d = pcall(utils_stpk.get_level_changer_data, se)
+					if ok and d then
+						local dest = d.dest_level_name
+						if (not dest or dest == "") and d.dest_game_vertex_id then
+							pcall(function() dest = alife():level_name(game_graph():vertex(d.dest_game_vertex_id):level_id()) end)
+						end
+						link(level_of(se), dest)
+					end
+				end
+			end
+		end
+	end)
+	local res = NEIGHBOURS
+	if next(res) == nil then NEIGHBOURS = nil; NEI_RETRY = time_global() + 8000 end
+	return res
+end
+function neighbours_reset() NEIGHBOURS = nil end
+
+function trader_list()
+	for id, rec in pairs(S.traders) do
+		if type(rec) ~= "table" or not rec.cfg then S.traders[id] = nil end
+	end
+	pcall(scan_story_traders)
+	local t = {}
+	local here = level.name()
+	local near = neighbours()[here] or {}
+	local apos = db.actor:position()
+	for id, rec in pairs(S.traders) do
+		local se = alife_object(id)
+		if not se then
+			S.traders[id] = nil
+		elseif type(rec) ~= "table" or not rec.cfg or not main_trade_cfg(rec.cfg) then
+			S.traders[id] = nil
+		else
+			pcall(function()
+				local okl, alive = pcall(se.alive, se)
+				if okl and alive == false then return end
+				local lv = level_of(se)
+				local same = lv == here
+				if not (same or near[lv]) then return end
+				local d = same and apos:distance_to(se.position) or nil
+				local okn, name = pcall(se.character_name, se)
+				local okc, comm = pcall(se.community, se)
+				comm = okc and comm or nil
+				if not comm or comm == "trader" then comm = comm_of_cfg(rec.cfg) or comm end
+				local p = se.position
+				t[#t + 1] = { id = id, name = okn and name or "?", level = lv, dist = d, same = same, comm = comm,
+					hostile = is_enemy_comm(comm), pos = p and { x = p.x, y = p.y, z = p.z } or nil }
+			end)
+		end
+	end
+	table.sort(t, function(a, b)
+		if a.hostile ~= b.hostile then return not a.hostile end
+		if a.same ~= b.same then return a.same end
+		if a.same then return a.dist < b.dist end
+		return (a.level or "") < (b.level or "")
+	end)
+	return t
+end
+
+function level_display(lv) return lv and T(lv) or "?" end
+
+function order_place(o)
+	if not o or o.state == "done" then return end
+	if o.drop then return o.drop.lv, { x = o.drop.x, y = o.drop.y, z = o.drop.z } end
+	local se = o.trader_id and alife_object(o.trader_id)
+	if se then
+		local p = se.position
+		return level_of(se) or o.trader_level, { x = p.x, y = p.y, z = p.z }
+	end
+end
+
+-- Maps -----------------------------------------------------------------
+
+local MAPS = {}
+local function read_text(alias, file)
+	local fs = getFS()
+	if not fs:exist(alias, file) then return end
+	local r = fs:r_open(alias, file)
+	if not r then return end
+	local n = r:r_elapsed()
+	if not n or n <= 0 or n > 262144 then return end
+	local t, ch = {}, string.char
+	local i = 0
+	while n - i >= 4 do
+		local v = r:r_u32()
+		t[#t + 1] = ch(v % 256, math.floor(v / 256) % 256, math.floor(v / 65536) % 256, math.floor(v / 16777216) % 256)
+		i = i + 4
+	end
+	while i < n do t[#t + 1] = ch(r:r_u8()); i = i + 1 end
+	-- [FIX:r_close] fs:r_close(reader) takes the reader BY REFERENCE and must never be called from Lua: luabind
+	-- raises an error that the engine prints as a red "! [LUA] ... map_info / add / map_levels" stack trace. The reader
+	-- stays open instead; read_text() is called once per level (map_info() caches the result in MAPS), so nothing piles up.
+	return table.concat(t)
+end
+
+local function level_map_of(text)
+	local sec = false
+	local tex, rect
+	for line in string.gmatch(text, "[^\r\n]+") do
+		line = line:gsub(";.*$", "")
+		local name = line:match("^%s*%[([^%]]+)%]")
+		if name then
+			if sec then break end
+			sec = name == "level_map"
+		elseif sec then
+			local k, v = line:match("^%s*([%w_]+)%s*=%s*(.-)%s*$")
+			if k == "texture" then tex = v elseif k == "bound_rect" then rect = v end
+		end
+	end
+	return tex, rect
+end
+
+function map_info(lv)
+	if not lv then return end
+	if MAPS[lv] ~= nil then return MAPS[lv] or nil end
+	MAPS[lv] = false
+	local ok, m = pcall(function()
+		local text = read_text("$game_levels$", lv .. "\\level.ltx")
+		if not text then return end
+		local tex, rs = level_map_of(text)
+		local r = {}
+		for v in string.gmatch(rs or "", "[-%d%.]+") do r[#r + 1] = tonumber(v) end
+		if not (tex and tex ~= "" and #r >= 4 and r[3] > r[1] and r[4] > r[2]) then return end
+		if not getFS():exist("$game_textures$", tex .. ".dds") then return end
+		return { tex = tex, x1 = r[1], y1 = r[2], x2 = r[3], y2 = r[4] }
+	end)
+	if ok and m then MAPS[lv] = m end
+	return MAPS[lv] or nil
+end
+
+function heli_level_ok(lv) return lv and not NO_SKY[lv] end
+
+local GRAPH = nil
+local function graph()
+	if GRAPH then return GRAPH end
+	GRAPH = {}
+	pcall(function()
+		local gg, sim = game_graph(), alife()
+		local names = {}
+		for id = 0, 65534 do
+			if not gg:valid_vertex_id(id) then break end
+			local v = gg:vertex(id)
+			local li = v:level_id()
+			local lv = names[li]
+			if not lv then lv = sim:level_name(li); names[li] = lv end
+			local p = v:level_point()
+			GRAPH[lv] = GRAPH[lv] or {}
+			local t = GRAPH[lv]
+			t[#t + 1] = { id = id, x = p.x, y = p.y, z = p.z, lv = v:level_vertex_id() }
+		end
+	end)
+	return GRAPH
+end
+
+function ground_point(lv, x, z)
+	local pts = graph()[lv]
+	if not pts then return end
+	local best, bd
+	for _, p in ipairs(pts) do
+		local d = (p.x - x) ^ 2 + (p.z - z) ^ 2
+		if not bd or d < bd then best, bd = p, d end
+	end
+	if not best then return end
+	local r = { lv = lv, x = x, y = best.y, z = z, gv = best.id, lvid = best.lv }
+	if lv == level.name() then
+		pcall(function()
+			local id = level.vertex_id(vector():set(x, best.y, z))
+			if id and id < 4294967295 then
+				local vp = level.vertex_position(id)
+				r.x, r.y, r.z, r.lvid = vp.x, vp.y, vp.z, id
+			else
+				r.x, r.y, r.z = best.x, best.y, best.z
+			end
+		end)
+	end
+	return r
+end
+
+-- Orders ---------------------------------------------------------------
+
+function place_order(mode, trader_id, drop)
+	if #S.cart == 0 then return "ui_fs_err_empty" end
+
+	local is_courier = (mode == "courier")
+
+	-- 1. Сначала определяем гарантированную валидную точку встречи для курьера
+	local target_drop = drop
+	if is_courier and not target_drop then
+		target_drop = {
+			lv = level.name(),
+			x = db.actor:position().x,
+			y = db.actor:position().y,
+			z = db.actor:position().z,
+			lvid = db.actor:level_vertex_id(),
+			gv = db.actor:game_vertex_id()
+		}
+	end
+
+	-- 2. Считаем стоимость с учетом веса и конкретной локации рандеву
+	local total = cart_total()
+	local fee = is_courier and courier_fee(target_drop) or (CFG.trader_fee or 0)
+	local pts, rub = split_pay(total + fee, pay_points())
+
+	if money() < rub then return "ui_fs_err_money" end
+
+	--[[FSFIX:core_trader_target#1]] local npc = S.current_npc_obj
+	if not is_courier and trader_id and (not npc or npc:id() ~= trader_id) then
+		local chosen = level.object_by_id(trader_id)
+		if chosen then npc = chosen end
+	end
+	if not npc and trader_id then
+		npc = level.object_by_id(trader_id)
+	end
+	if not npc then return "ui_fs_err_trader" end
+
+	--[[FSFIX:core_spend_points#1]] local receipt
+	if pts > 0 then
+		local w = score_api()
+		if not w then return "ui_fs_err_money" end
+		local okp, rp = pcall(w.spend_score, pts)
+		if not okp or rp == false then return "ui_fs_err_money" end
+		receipt = rp
+	end
+	local twd = rawget(_G, "trader_weapon_overhaul")
+	if twd and twd.create_order_from_cart then
+		local ok, res = pcall(twd.create_order_from_cart, npc, S.cart, is_courier, target_drop)
+		if not (ok and res) then
+			if pts > 0 then refund_points(pts, receipt) end
+			return "ui_fs_err_trader"
+		end
+	else
+		spawn_items(S.cart, db.actor)
+	end
+	if rub > 0 then db.actor:give_money(-rub) end
+
+	-- Начисление опыта навыка «Бартер» за оформление заказа (курьер / торговец)
+	if add_barter_xp then
+		add_barter_xp(total, false)
+	end
+
+	S.cart = {}
+	S.prefs.score_pts = nil
+	return true
+end
+
+
+
+
+--[[FSFIX:core_remove_heli#1 removed]]
+function news(cap_id, text)
+	pcall(function()
+		db.actor:give_game_news(T("ui_fs_title"), T(cap_id) .. ((text and text ~= "") and ("\\n" .. text) or ""), "ui_fs_news_icon", 0, 6000)
+	end)
+end
+
+-- Spawning the goods ---------------------------------------------------
+
+-- [FIX:fresh_food] Food bought in the store must be 100% fresh. The Food Degradation mod gives every food item that
+-- enters the inventory outside of a trade / dialog window a RANDOM condition (5-85%) and a 25% radiation chance.
+-- Store orders are created straight into the inventory (no trade window is open), so the mod rolled the dice on them.
+-- Here the item is registered as brand new right when it is created (Food Degradation skips already known ids).
+function fresh_food(id, sec)
+	if not id then return end
+	local fd = rawget(_G, "food_degradation")
+	if not (type(fd) == "table" and fd.reg_food_fresh) then return end
+	local ok, err = pcall(fd.reg_food_fresh, id, sec)
+	if not ok then log_error("fresh_food: " .. tostring(err)) end
+end
+function create_goods(sec, owner)
+	local se = alife_create_item(sec, owner)
+	if se then fresh_food(se.id, sec) end
+	return se
+end
+
+local function ammo_index(c, ammo)
+	for i, a in ipairs(options(c.sec).ammo_all) do if a == ammo then return i - 1 end end
+	return 0
+end
+
+local function spawn_weapon(c, owner)
+	config_clean_scope(c) -- [PATCH:fs-scope-bl:spawn_weapon]
+	local o = options(c.sec)
+	local sec = spawn_section(c)
+	local se = alife_create_item(sec, owner)
+	if not se then return end
+	local queue = {}
+	local mags = mags_ok()
+	pcall(function()
+		local d = utils_stpk.get_weapon_data(se)
+		if not d then return end
+		local flags = d.addon_flags or 0
+		if c.sil then
+			if #o.sil == 1 then flags = bit.bor(flags, ADDON_FLAG.sil) else queue[#queue + 1] = { "sil", c.sil } end
+		end
+		if c.gl then
+			if #o.gl == 1 then flags = bit.bor(flags, ADDON_FLAG.gl) else queue[#queue + 1] = { "gl", c.gl } end
+		end
+		d.addon_flags = flags
+		local a = loaded_ammo(c)
+		if a then d.ammo_type = ammo_index(c, a) end
+		d.ammo_elapsed = (o.mags and mags) and 0 or math.floor(o.mag_size)
+		utils_stpk.set_weapon_data(d, se)
+	end)
+	if c.scope and o.scope_mode ~= "preset" then queue[#queue + 1] = { "scope", c.scope } end
+	if c.scope and o.scope_mode == "preset" and sec == c.sec then queue[#queue + 1] = { "scope", c.scope } end
+	if c.laser then
+		pcall(function()
+			se_save_var(se.id, se:name(), "ver_laser", { section = c.laser, icon_layer = r_str(c.laser, "attachment_icon_layer") })
+		end)
+	end
+	if #queue > 0 then S.pending[se.id] = queue end
+	if mags and o.mags then
+		local ammo = loaded_ammo(c)
+		for msec, n in pairs(c.mags) do
+			for _ = 1, n do
+				local m = alife_create_item(msec, owner)
+				if m and ammo then
+					pcall(function()
+						local data = mags.create_mag_data(m.id, msec)
+						local cap = r_num(msec, "max_mag_size", 0)
+						for _ = 1, cap do data.loaded[#data.loaded + 1] = ammo end
+						mags.set_data(m.id, data)
+					end)
+				end
+			end
+		end
+	end
+	for asec, n in pairs(c.ammo) do
+		for _ = 1, n do alife_create_item(asec, owner) end
+	end
+	return se
+end
+
+function spawn_items(items, owner)
+	for _, it in ipairs(items) do
+		local ok, err = pcall(function()
+			if it.cfg then
+				for _ = 1, it.qty or 1 do spawn_weapon(it.cfg, owner) end
+			else
+				for _ = 1, it.qty or 1 do create_goods(it.sec, owner) end
+			end
+		end)
+		if not ok then log_error(err) end
+	end
+end
+
+local function on_item_take(obj)
+	if not obj then return end
+	local id = obj:id()
+	local q = S.pending[id]
+	if q then
+		S.pending[id] = nil
+		for _, a in ipairs(q) do
+			local se = not (a[1] == "scope" and scope_banned(a[2])) --[[[PATCH:fs-scope-bl:pending_attach]] and alife_create_item(a[2], db.actor) or nil
+			if se then S.addon_of[se.id] = { wpn = id, typ = a[1] } end
+		end
+		return
+	end
+	local ad = S.addon_of[id]
+	if ad then
+		S.addon_of[id] = nil
+		CreateTimeEvent("field_store", "attach_" .. id, 0.3, function(wid, aid, typ)
+			local wpn, addon = level.object_by_id(wid), level.object_by_id(aid)
+			if wpn and addon then
+				local ok, err = pcall(utils_item.attach_addon, wpn, addon, typ, true)
+				if not ok then log_error(err) end
+			end
+			return true
+		end, ad.wpn, id, ad.typ)
+	end
+end
+
+-- Trader pickup (dialog) -----------------------------------------------
+
+local function npc_of(a, b) return a:id() == AC_ID and b or a end
+
+local function order_for(npc)
+	if not npc then return end
+	local id = npc:id()
+	if not S.traders[id] then return end
+	local now = game_sec()
+	for _, o in ipairs(S.orders) do
+		if o.mode == "trader" and o.state ~= "done" and now >= (o.ready_at or 0) then
+			if o.trader_id == id then return o end
+			local se = alife_object(o.trader_id)
+			if not (se and se:alive()) then return o end
+		end
+	end
+end
+
+function dlg_has_order(a, b)
+	local ok, o = pcall(order_for, npc_of(a, b))
+	return ok and o ~= nil
+end
+
+function dlg_hand_over(a, b)
+	local ok, err = pcall(function()
+		local o = order_for(npc_of(a, b))
+		if not o then return end
+		spawn_items(o.items, db.actor)
+		o.state = "done"
+		snd("buy")
+	end)
+	if not ok then log_error(err) end
+	clean_orders()
+end
+
+function clean_orders()
+	local keep = {}
+	for _, o in ipairs(S.orders) do if o.state ~= "done" then keep[#keep + 1] = o end end
+	S.orders = keep
+end
+
+-- Delivery task --------------------------------------------------------
+
+TASK_ID = "fs_delivery"
+
+local function task_mgr()
+	local ok, tm = pcall(task_manager.get_task_manager)
+	return ok and tm or nil
+end
+
+function task_target()
+	if not CFG.task then return end
+	local now = game_sec()
+	for _, o in ipairs(S.orders) do
+		if o.state == "dropped" and o.crate_id and alife_object(o.crate_id) then return o, o.crate_id end
+	end
+	for _, o in ipairs(S.orders) do
+		if o.mode == "trader" and o.state == "ready" and now >= (o.ready_at or 0) then
+			local se = o.trader_id and alife_object(o.trader_id)
+			if se and se:alive() then return o, o.trader_id end
+		end
+	end
+end
+
+local function task_text(field)
+	local o = task_target()
+	if not o then return field == "title" and T("ui_fs_task_title") or "" end
+	if field == "title" then
+		if o.mode == "pickup" then return T("ui_fs_task_pickup") end
+		return T(o.state == "dropped" and "ui_fs_task_crate" or "ui_fs_task_trader")
+	end
+	if o.mode == "pickup" then
+		return string.format(T("ui_fs_task_pickup_descr"), o.id)
+	end
+	if o.state == "dropped" then
+		return string.format(T("ui_fs_task_crate_descr"), o.id)
+	end
+	return string.format(T("ui_fs_task_trader_descr"), o.id, o.trader_name or "?", level_display(o.trader_level))
+end
+
+local function task_register()
+	task_functor.fs_delivery_text = function(task_id, field, p, tsk)
+		local ok, v = pcall(task_text, field)
+		return ok and v or ""
+	end
+	task_functor.fs_delivery_target = function(task_id, field, p, tsk)
+		if field ~= "target" then return end
+		local ok, _, id = pcall(task_target)
+		return ok and id or nil
+	end
+	task_status_functor.fs_delivery_status = function(tsk, task_id)
+		local ok, o = pcall(task_target)
+		if ok and o then return end
+		S.tk_count = S.tk_count or load_var(db.actor, "toolkit_reward_count") or 0
+		return "complete"
+	end
+end
+pcall(task_register)
+
+local function task_update()
+	local tm = task_mgr()
+	if not (tm and tm.task_info) then return end
+	local active = tm.task_info[TASK_ID] ~= nil
+	if not active and S.tk_count then
+		local now = load_var(db.actor, "toolkit_reward_count") or 0
+		if now > S.tk_count then save_var(db.actor, "toolkit_reward_count", now - 1) end
+		S.tk_count = nil
+	end
+	if not active and task_target() then
+		local ok, err = pcall(tm.give_task, tm, TASK_ID)
+		if not ok then log_error(err) end
+	end
+end
+API_task_update = task_update
+
+--[[FSFIX:core_remove_heli#2 removed]]
+-- Update ---------------------------------------------------------------
+
+local function is_engine_surge_running()
+	local sm = rawget(_G, "surge_manager") and surge_manager.get_surge_manager and surge_manager.get_surge_manager()
+	if sm and sm.started then return true end
+	local psi = rawget(_G, "psi_storm_manager") and psi_storm_manager.get_psi_storm_manager and psi_storm_manager.get_psi_storm_manager()
+	if psi and psi.started then return true end
+	return false
+end
+
+local function update_surge_crisis_tracker()
+	local is_running = is_engine_surge_running()
+
+	if S.surge_was_running and not is_running then
+		-- Выброс или Пси-шторм завершился: запускаем кризис ровно на 3.5 часа
+		S.post_surge_end = game_sec() + math.floor(3.5 * 3600)
+		S.post_surge_active_flag = true
+		-- "Эхо Выброса: кризис" \ "Торговцы скупают артефакты (+35%). Взлетел спрос на воду и медикаменты (+40%)."
+		news("\221\245\238 \194\251\225\240\238\241\224: \234\240\232\231\232\241", "\210\238\240\227\238\222\246\251 \241\234\243\239\224\254\242 \224\240\242\229\244\224\234\242\251 (+35%). \194\231\235\229\242\229\235 \241\239\240\238\241 \237\224 \226\238\228\243 \232 \236\229\228\232\234\224\236\229\237\242\251 (+40%).")
+		
+		if S.current_npc_obj and field_store_ui and field_store_ui.is_open() then
+			set_trade_mode(S.trade_mode or "buy")
+		end
+	end
+
+	if S.post_surge_active_flag and not is_post_surge_active() then
+		S.post_surge_active_flag = nil
+		-- "Эхо Выброса" \ "Рыночные цены вернулись к норме."
+		news("\221\245\238 \194\251\225\240\238\241\224", "\208\251\237\238\247\237\251\229 \246\229\237\251 \226\229\240\237\243\235\232\241\252 \234 \237\238\240\236\229.")
+		if S.current_npc_obj and field_store_ui and field_store_ui.is_open() then
+			set_trade_mode(S.trade_mode or "buy")
+		end
+	end
+
+	S.surge_was_running = is_running
+end
+
+local function update_orders(dt)
+	local now = game_sec()
+	update_surge_crisis_tracker()
+
+	for _, o in ipairs(S.orders) do
+		--[[FSFIX:core_remove_heli#3]] if o.mode == "trader" and o.state == "waiting" and now >= (o.ready_at or 0) then
+			o.state = "ready"
+			news("ui_fs_news_ready", string.format(T("ui_fs_news_trader_where"), o.trader_name or "?", level_display(o.trader_level)))
+		elseif o.mode == "trader" and o.state == "ready" and now >= (o.expire_at or math.huge) then
+			o.state = "done"
+			local back = math.floor(((o.paid or 0) + (o.points or 0) * CFG.score_rub) * 0.8)
+			db.actor:give_money(back)
+			news("ui_fs_news_expired", string.format("%d RU", back))
+		end
+	end
+	clean_orders()
+end
+
+
+local function actor_on_update()
+	local now = time_global()
+	if now < S.tick then return end
+	local dt = now - (S.last or now)
+	S.last, S.tick = now, now + 250
+	local ok, err = pcall(function()
+		--[[FSFIX:core_remove_heli#4]] update_orders(dt)
+		if now >= (S.task_t or 0) then
+			S.task_t = now + 2000
+			if #S.orders > 0 or S.tk_count ~= nil then task_update() end -- [FSOPT:task_gate]
+		end
+		if now >= (S.hud_t or 0) then
+			S.hud_t = now + 500
+			field_store_ui.hud_update()
+		end
+	end)
+	if not ok then log_error(err) end
+end
+
+--[[FSFIX:core_remove_heli#5 removed]]
+-- Open key -------------------------------------------------------------
+
+function enabled()
+	return false
+end
+
+--[[FSFIX:core_dead_keypress#1 removed]]
+-- Save data ------------------------------------------------------------
+
+local function save_state(m_data)
+	m_data.field_store = { v = VERSION, orders = S.orders, next_id = S.next_id, traders = S.traders,
+		pending = S.pending, addon_of = S.addon_of, crates = S.crates, cart = S.cart, cart_next = S.cart_next,
+		heli_id = S.heli_id, prefs = S.prefs, tk_count = S.tk_count, boxes = S.boxes,
+		post_surge_end = S.post_surge_end }
+end
+
+local function load_state(m_data)
+	local d = m_data.field_store
+	if type(d) ~= "table" then return end
+	local function tbl(v) return type(v) == "table" and v or {} end
+	S.orders = {}
+	for _, o in ipairs(tbl(d.orders)) do
+		if type(o) == "table" and type(o.items) == "table" and o.state ~= "done" then S.orders[#S.orders + 1] = o end
+	end
+	S.next_id = tonumber(d.next_id) or (#S.orders + 1)
+	S.traders = tbl(d.traders)
+	S.pending = tbl(d.pending)
+	S.addon_of = tbl(d.addon_of)
+	S.crates = tbl(d.crates)
+	S.cart = tbl(d.cart)
+	for _, e in ipairs(S.cart) do -- [PATCH:fs-scope-bl:load_cart]
+		if type(e) == "table" and type(e.cfg) == "table" then pcall(config_clean_scope, e.cfg) end
+	end
+	S.cart_next = tonumber(d.cart_next) or 1
+	S.heli_id = tonumber(d.heli_id)
+	S.prefs = tbl(d.prefs)
+	S.boxes = tbl(d.boxes)
+	S.tk_count = tonumber(d.tk_count)
+	S.post_surge_end = tonumber(d.post_surge_end) or 0
+end
+
+
+-- [FSFIX3:preload] Прогрев: компиляция field_store_* по одному модулю за кадр (без фриза на первой торговле)
+FS_PRELOAD_LIST = { "field_store_fx", "field_store_ui", "field_store_view", "field_store_market", "field_store_market_view" }
+function fs_preload_modules()
+	local idx = 0
+	CreateTimeEvent("field_store_preload", "stagger", 2, function()
+		idx = idx + 1
+		local name = FS_PRELOAD_LIST[idx]
+		if not name then return true end
+		pcall(function() return _G[name] end)
+		return false
+	end)
+end
+
+local function actor_on_first_update()
+	read_settings()
+	clear_consumable_cache()
+	wrap_trade_init()
+	--[[FSFIX3:preload]] pcall(fs_preload_modules)
+	if S.heli_id then
+		local se = alife_object(S.heli_id)
+		if se and se:section_name() == "fs_helicopter" then pcall(alife_release_id, S.heli_id) end
+		S.heli_id = nil
+	end
+	--[[FSFIX:core_remove_heli#7]] local keep = {}
+	for _, o in ipairs(S.orders) do
+		if o.mode == "trader" then
+			keep[#keep + 1] = o
+		elseif o.state == "waiting" or o.state == "flying" then
+			if (o.paid or 0) > 0 then db.actor:give_money(o.paid) end
+			refund_points(o.points, o.receipt)
+		end
+	end
+	S.orders = keep
+	S.crates = {}
+end
+
+local function on_option_change()
+	read_settings()
+	clear_consumable_cache()
+	options_reset()
+	mine_reset()
+	if field_store_ui and field_store_ui.on_settings then pcall(field_store_ui.on_settings) end
+end
+
+local function actor_on_net_destroy()
+	if field_store_ui then
+		pcall(field_store_ui.close, true)
+		pcall(field_store_ui.on_net_destroy)
+	end
+	--[[FSFIX:core_remove_heli#8]] end
+-- Trader Interception Logic --------------------------------------------
+
+local function is_valid_npc(obj)
+	return obj and type(obj) == "userdata" and type(obj.id) == "function" and obj:id() ~= AC_ID and (IsStalker(obj) or IsTrader(obj))
+end
+
+-- [FSOPT:equip_cache] ids of the items the NPC holds in hands/slots, cached for 1.5 s
+local EQUIP_CACHE = { id = nil, at = 0, set = nil }
+local function equipped_ids(npc)
+	local now = time_global()
+	local nid = npc:id()
+	if EQUIP_CACHE.set and EQUIP_CACHE.id == nid and now - EQUIP_CACHE.at < 1500 then return EQUIP_CACHE.set end
+	local set = {}
+	local active = npc:active_item()
+	if active then set[active:id()] = true end
+	for slot = 1, 3 do
+		local it = npc:item_in_slot(slot)
+		if it then set[it:id()] = true end
+	end
+	EQUIP_CACHE.id, EQUIP_CACHE.at, EQUIP_CACHE.set = nid, now, set
+	return set
+end
+
+local function is_item_tradable(npc, item)
+	local sec = item:section()
+	if ini_sys:r_bool_ex(sec, "quest_item", false) then return false end
+
+	if trade_manager and trade_manager.is_trade_allowed then
+		local allowed = trade_manager.is_trade_allowed(npc, sec)
+		if allowed == false then return false end
+	end
+
+	if equipped_ids(npc)[item:id()] then return false end
+
+	return true
+end
+
+-- Проверка валидности NPC с гибким радиусом дистанции
+local function is_valid_nearby_npc(obj, max_dist)
+	if not obj or type(obj) ~= "userdata" or type(obj.id) ~= "function" then return false end
+	if obj:id() == AC_ID or not (IsStalker(obj) or IsTrader(obj)) then return false end
+	if not obj:alive() then return false end
+
+	local apos = db.actor and db.actor:position()
+	local pos = obj:position()
+	if not (apos and pos) then return false end
+
+	local limit = max_dist or 3.8
+	return apos:distance_to_sqr(pos) <= (limit * limit)
+end
+
+-- Получение актуального объекта торговца текущей сессии с допуском до 6.5м
+local function get_session_npc()
+	local npc = nil
+	if S.current_npc_id then
+		npc = level.object_by_id(S.current_npc_id)
+	end
+	if not npc and S.current_npc_obj then
+		npc = S.current_npc_obj
+	end
+	if not (npc and is_valid_npc(npc) and npc:alive()) then
+		return nil
+	end
+	S.current_npc_obj = npc
+
+	local apos = db.actor and db.actor:position()
+	local pos = npc:position()
+	if apos and pos and apos:distance_to_sqr(pos) > (6.5 * 6.5) then
+		return nil
+	end
+	return npc
+end
+
+-- ======================================================================
+-- ОПТИМИЗИРОВАННЫЙ БЛОК: Кэширование торговца, репутации и выбор NPC
+-- ======================================================================
+
+local GW_CACHE = { t = 0, val = 0, comm = nil }
+
+function get_trader_goodwill()
+	local tg = time_global()
+	--[[FSFIX:core_gw_cache#1]] if GW_CACHE.comm and tg >= GW_CACHE.t and tg - GW_CACHE.t < 500 then
+		return GW_CACHE.val, GW_CACHE.comm
+	end
+
+	local npc = get_session_npc()
+	local comm = nil
+	if npc then
+		if S.traders and S.traders[npc:id()] and S.traders[npc:id()].cfg then
+			comm = comm_of_cfg(S.traders[npc:id()].cfg)
+		end
+		if not comm and npc.character_community then
+			comm = npc:character_community()
+		end
+	end
+	if not comm or comm == "trader" then
+		comm = actor_faction()
+	end
+
+	local gw = 0
+	pcall(function()
+		gw = relation_registry.community_goodwill(comm, AC_ID)
+	end)
+
+	GW_CACHE.t = tg
+	GW_CACHE.val = gw
+	GW_CACHE.comm = comm
+	return gw, comm
+end
+
+function reset_trader_session()
+	S.current_npc_id = nil
+	S.current_npc_obj = nil
+	S.trader_stock = {}
+	S.trader_prices = {}
+	S.trader_items = {}
+	S.trader_cond = {}
+	S.actor_stock = {}
+	S.actor_prices = {}
+	S.sold_item_ids = {}
+	S.trade_mode = "buy"
+	S.by_cat = {}
+	S.info = {}
+	S.catalog = nil
+	S.pending_partner = nil
+	SV = {}
+	clear_consumable_cache()
+
+	GW_CACHE.t = 0
+	GW_CACHE.comm = nil
+
+	if rawget(_G, "mob_trade") then
+		_G.mob_trade = nil
+	end
+end
+
+local function get_trader_role(npc)
+	if not npc then return "general" end
+	local sec = (npc.section and npc:section()) or ""
+	local name = (npc.character_name and npc:character_name()) or ""
+	local s = (sec .. " " .. name):lower()
+	if s:find("medic") or s:find("medik") or s:find("doctor") or s:find("barkeep_medic") then
+		return "medic"
+	elseif s:find("tech") or s:find("mechanic") or s:find("remont") then
+		return "mechanic"
+	elseif s:find("barman") or s:find("barmen") or s:find("cook") or s:find("butcher") then
+		return "barman"
+	end
+	return "general"
+end
+
+local ROLE_ALLOWED_CATS = {
+	medic = { medical = true, device = true, food = true, misc = true },
+	mechanic = { repair = true, addon = true, device = true, misc = true },
+	barman = { food = true, medical = true, misc = true },
+}
+
+-- ======================================================================
+-- Интеграция с навыком «Бартер» (HarukaSai / Utjan Skills System)
+-- ======================================================================
+
+function get_barter_modifiers(is_sell)
+	local haru = rawget(_G, "haru_skills")
+	if not (haru and haru.skills_stats and haru.skills_stats["bartering"]) then
+		return 1.0
+	end
+
+	local stat = haru.skills_stats["bartering"]
+	local ut = rawget(_G, "utjan_skills")
+
+	local comm_bonus = 0
+	local thick_skull = (ut and ut.thick_skull_penalty) or 0
+
+	if ut and db.actor then
+		local npc = get_session_npc()
+		if npc then
+			local a_comm = actor_faction()
+			local t_comm = (ut.get_real_community and ut.get_real_community(npc)) or a_comm
+			if a_comm == t_comm then
+				comm_bonus = ut.community_bonus_self or 0
+			else
+				comm_bonus = ut.community_bonus_other or 0
+			end
+		end
+	end
+
+	if is_sell then
+		local bonus = (stat.sell_bonus or 0) + comm_bonus - thick_skull
+		return math.max(0.1, 1.0 + bonus)
+	else
+		local disc = (stat.discount or 0) + comm_bonus - thick_skull
+		return math.max(0.1, 1.0 - disc)
+	end
+end
+
+-- ======================================================================
+-- Таблицы градации патронов по репутации (500 и 750 очков)
+-- ======================================================================
+
+local AMMO_REP_750 = {
+	["ammo_9x18_pbm"] = true, ["ammo_9x18_ap"] = true,
+	["ammo_9x19_pbp"] = true, ["ammo_9x19_ap"] = true,
+	["ammo_9x21_sp10"] = true, ["ammo_5.7x28_ss190"] = true,
+	["ammo_7.62x25_ps"] = true, ["ammo_11.43x23_ap"] = true,
+	["ammo_5.45x39_7h39"] = true, ["ammo_5.45x39_bs"] = true,
+	["ammo_5.45x39_7h40"] = true, ["ammo_5.45x39_ap"] = true,
+	["ammo_5.56x45_ssa"] = true, ["ammo_5.56x45_m995"] = true,
+	["ammo_5.56x45_ap"] = true, ["ammo_9x39_bp"] = true, ["ammo_9x39_spp"] = true,
+	["ammo_12x76_ap20"] = true, ["ammo_12x76_fl"] = true,
+	["ammo_23x75_barrikada"] = true, ["ammo_7.62x39_ap"] = true,
+	["ammo_7.92x33_ap"] = true, ["ammo_7.62x51_m993"] = true, ["ammo_7.62x51_ap"] = true,
+	["ammo_7.62x54_ap"] = true, ["ammo_7.62x54_7h14"] = true,
+	["ammo_12.7x55_ap"] = true, ["ammo_50_bmg"] = true, ["ammo_gauss"] = true,
+	["ammo_magnum_300"] = true, ["ammo_338_federal"] = true,
+	["ammo_vog-25"] = true, ["ammo_m209"] = true, ["ammo_m441"] = true,
+	["ammo_m381"] = true, ["ammo_m576"] = true, ["ammo_m386"] = true,
+	["ammo_m433"] = true, ["ammo_og-7b"] = true,
+}
+
+local AMMO_REP_500 = {
+	["ammo_9x18_pmm"] = true, ["ammo_9x18_ppt"] = true, ["ammo_9x18_ppj"] = true,
+	["ammo_9x18_psv"] = true, ["ammo_9x18_sp7"] = true, ["ammo_9x18_sp8"] = true,
+	["ammo_9x19_cci"] = true, ["ammo_9x19_qm"] = true, ["ammo_9x19_rip"] = true,
+	["ammo_5.7x28_ss195"] = true, ["ammo_5.7x28_l191"] = true, ["ammo_5.7x28_r37x"] = true,
+	["ammo_7.62x25_pt"] = true, ["ammo_11.43x23_hydro"] = true, ["ammo_11.43x23_rip"] = true,
+	["ammo_5.45x39_ep"] = true, ["ammo_5.45x39_bt"] = true,
+	["ammo_5.56x45_ss190"] = true, ["ammo_5.56x45_m856a"] = true,
+	["ammo_9x39_ap"] = true, ["ammo_9x39_ap5"] = true,
+	["ammo_12x76_p3"] = true, ["ammo_12x76_2sab"] = true,
+	["ammo_12x76_bull"] = true, ["ammo_12x70_rip"] = true,
+	["ammo_23x75_shrapnel"] = true, ["ammo_7.62x39_bp"] = true,
+	["ammo_7.62x51_m62"] = true, ["ammo_7.62x51_bp3"] = true,
+	["ammo_7.62x54_bt"] = true,
+}
+
+--[[FSFIX:core_rep_cache#1]] local REP_REQ_CACHE = {}
+function get_item_rep_req(sec)
+	if not sec then return 0 end
+	local v = REP_REQ_CACHE[sec]
+	if v == nil then
+		v = get_item_rep_req_calc(sec)
+		REP_REQ_CACHE[sec] = v
+	end
+	return v
+end
+function get_item_rep_req_calc(sec)
+	if not sec or not ini_sys:section_exist(sec) then return 0 end
+
+	local base = sec:gsub("_bad$", ""):gsub("_verybad$", "")
+	local cls = r_str(base, "class") or ""
+	local cat = classify(base, nil)
+	local is_ammo = (cat == "ammo") or (cls == "AMMO" or cls == "AMMO_S" or cls:find("^A_") or cls:find("^S_M209") or base:find("^ammo_"))
+
+	if not is_ammo then return 0 end
+	if AMMO_REP_750[base] then return 750 end
+	if AMMO_REP_500[base] then return 500 end
+
+	local s = base:lower()
+	if s:find("_ap") or s:find("_bp") or s:find("_bs") or s:find("_ppbs") or s:find("_pbp")
+	or s:find("_7h39") or s:find("_7h40") or s:find("_7h14") or s:find("_m995") or s:find("_ssa")
+	or s:find("_m993") or s:find("_ap20") or s:find("barrikada")
+	or s:find("ammo_vog") or s:find("ammo_m209") or s:find("ammo_gauss") or s:find("ammo_50_bmg") then
+		return 750
+	end
+
+	if s:find("_ep") or s:find("_bt") or s:find("_pt") or s:find("_sp7") or s:find("_sp8")
+	or s:find("_rip") or s:find("_hydro") or s:find("_m856a") or s:find("_m62") or s:find("shrapnel") then
+		return 500
+	end
+
+	return 0
+end
+
+function check_item_rep_access(sec)
+	local req = get_item_rep_req(sec)
+	if req <= 0 then return true, 0, 0 end
+	local cur_gw, comm = get_trader_goodwill()
+	return (cur_gw >= req), req, cur_gw, comm
+end
+
+function add_barter_xp(amount, is_sell)
+	if not amount or amount <= 0 then return end
+	local haru = rawget(_G, "haru_skills")
+	if haru and type(haru.increase_skill) == "function" then
+		local mult = is_sell and 1.2 or 0.8
+		local xp = (amount * mult) / 30
+		pcall(haru.increase_skill, "bartering", xp)
+	end
+end
+
+-- Динамический пересчет стоимости с учетом порций и износа каждого предмета
+local orig_trade_price = price
+function price(sec, count)
+	if not sec then return 0 end
+	count = count or 1
+
+	if S.current_npc_id and S.trade_mode == "sell" and S.actor_stock and S.actor_stock[sec] then
+		local rec = S.actor_stock[sec]
+		if rec.tradable and #rec.tradable > 0 and rec.tradable_prices then
+			local sum = 0
+			local n = math.min(count, #rec.tradable)
+			for i = 1, n do
+				local id = rec.tradable[i]
+				sum = sum + (rec.tradable_prices[id] or S.actor_prices[sec] or 0)
+			end
+			return sum
+		end
+		if S.actor_prices and S.actor_prices[sec] then
+			return S.actor_prices[sec] * count
+		end
+	end
+
+	return orig_trade_price(sec, count)
+end
+
+-- Определение оставшихся и максимальных использований предмета
+function get_item_uses(sec, obj)
+	if not sec or not ini_sys:section_exist(sec) then return 1, 1 end
+	local max_uses = r_num(sec, "max_uses", 1)
+	if max_uses <= 1 then return 1, 1 end
+	max_uses = math.floor(max_uses)
+
+	local cur_uses = nil
+
+	if obj then
+		pcall(function()
+			if obj.get_remaining_uses then
+				local u = obj:get_remaining_uses()
+				if u and u > 0 then cur_uses = u end
+			end
+		end)
+		if not cur_uses or cur_uses <= 0 then
+			pcall(function()
+				local se = alife_object(obj:id())
+				if se and se.remaining_uses and se.remaining_uses > 0 then
+					cur_uses = se.remaining_uses
+				end
+			end)
+		end
+		if not cur_uses or cur_uses <= 0 then
+			pcall(function()
+				local cond = obj:condition()
+				if cond and cond > 0 and cond <= 1 then
+					cur_uses = math.max(1, math.floor(cond * max_uses + 0.5))
+				end
+			end)
+		end
+	end
+
+	--[[FSFIX:core_uses_recursion#1]] if not cur_uses and not obj then if S.trade_mode == "sell" and S.actor_stock and S.actor_stock[sec] then
+			local rec = S.actor_stock[sec]
+			local id = (rec.tradable and rec.tradable[1]) or (rec.untradable and rec.untradable[1])
+			if id then
+				local aobj = level.object_by_id(id)
+				if aobj then
+					return get_item_uses(sec, aobj)
+				end
+			end
+		else
+			local tobj_id = S.trader_items and S.trader_items[sec]
+			local tobj = tobj_id and level.object_by_id(tobj_id)
+			if tobj and tobj:section() == sec then
+				return get_item_uses(sec, tobj)
+			end
+		end
+	end
+
+	cur_uses = cur_uses or max_uses
+	cur_uses = math.max(1, math.min(max_uses, math.floor(cur_uses)))
+	return cur_uses, max_uses
+end
+
+-- Пункт 2: Порционный пересчет (оставшиеся применения еды, воды, медикаментов)
+local function get_item_uses_ratio(item, sec)
+	local max_uses = r_num(sec, "max_uses", 1)
+	if max_uses > 1 then
+		local cur, mx = get_item_uses(sec, item)
+		return math.max(0.05, math.min(1.0, cur / mx))
+	else
+		if is_consumable_sec(sec) then
+			local cond = 1.0
+			pcall(function() cond = item:condition() end)
+			if cond and cond > 0 and cond < 1.0 then
+				return math.max(0.05, math.min(1.0, cond))
+			end
+		end
+	end
+	return 1.0
+end
+
+
+-- Пункт 1: Нелинейная кривая износа
+-- 50-65% износа -> копейки (15-25%), 90%+ -> оценивается дорого (85-100%)
+local function get_nonlinear_condition_factor(cond)
+	if cond < 0.50 then
+		return 0
+	elseif cond <= 0.65 then
+		-- Линейный диапазон от 15% до 25% стоимости
+		return 0.15 + 0.10 * ((cond - 0.50) / 0.15)
+	elseif cond >= 0.90 then
+		-- Ухоженное снаряжение (90%-100%): 85% - 100% стоимости
+		return 0.85 + 0.15 * math.min(1.0, (cond - 0.90) / 0.10)
+	else
+		-- Плавный подъем между 65% и 90%: от 0.25 до 0.85
+		local t = (cond - 0.65) / 0.25
+		return 0.25 + 0.60 * (t ^ 1.35)
+	end
+end
+
+local function check_actor_item_buyable(npc, item, cat)
+	local sec = item:section()
+
+	for slot = 1, 13 do
+		local slot_item = db.actor:item_in_slot(slot)
+		if slot_item and slot_item:id() == item:id() then
+			return false, "equipped", 0
+		end
+	end
+
+	if ini_sys:r_bool_ex(sec, "quest_item", false) then
+		return false, "quest", 0
+	end
+
+	local base_cost = get_item_base_cost(sec)
+	if base_cost <= 0 then
+		return false, "refused", 0
+	end
+
+	local role = get_trader_role(npc)
+	local allowed = ROLE_ALLOWED_CATS[role]
+	if allowed and not allowed[cat] then
+		return false, "refused", 0
+	end
+
+	local is_gear = WEAPON_CAT[cat] or cat == "outfit" or cat == "helmet"
+	local cond = (item.condition and item:condition()) or 1
+	if is_gear and cond < 0.50 then
+		return false, "condition", 0
+	end
+
+	-- Расчет множителей цены
+	local cond_factor = is_gear and get_nonlinear_condition_factor(cond) or 1.0
+	local portion_factor = get_item_uses_ratio(item, sec)
+	local faction_mod = get_faction_price_mult(sec, true)
+	local surge_mod = get_post_surge_price_mult(sec, true)
+
+	local eco = 1.0
+	pcall(function() eco = game_difficulties.get_eco_factor("buy") or 1.0 end)
+	eco = math.max(0.7, math.min(1.3, eco))
+
+	local discount = is_consumable_sec(sec) and 0.60 or 0.55
+	-- Прямой расчет без движкового задвоения износа
+	local item_price = math.floor(base_cost * discount * eco * cond_factor * portion_factor * faction_mod * surge_mod * get_barter_modifiers(true) + 0.5)
+
+	if item_price < 1 then item_price = 1 end
+	return true, "ok", item_price
+end
+
+function build_actor_catalog(npc)
+	npc = npc or get_session_npc()
+	if not npc then return false end
+
+	S.by_cat = {}
+	S.info = {}
+	--[[FSFIX:core_sv_reset#1]] SV = {}
+	S.actor_stock = {}
+	S.actor_prices = {}
+	S.sold_item_ids = S.sold_item_ids or {}
+	for _, c in ipairs(CATS) do S.by_cat[c] = {} end
+
+	local black
+	black = get_black_ini()
+
+	db.actor:iterate_inventory(function(owner, item)
+		local i_id = item:id()
+		if not S.sold_item_ids[i_id] then
+			local sec = item:section()
+			local ok, cat = pcall(classify, sec, black)
+			if ok and cat and S.by_cat[cat] then
+				local can_buy, reason, item_price = check_actor_item_buyable(npc, item, cat)
+
+				if reason ~= "equipped" and reason ~= "quest" then
+					local cond = (item.condition and item:condition()) or 1
+					if not S.actor_stock[sec] then
+						S.actor_stock[sec] = {
+							tradable = {},
+							untradable = {},
+							tradable_prices = {},
+							reason = reason,
+							cond = cond
+						}
+						table.insert(S.by_cat[cat], sec)
+
+						local ref_price = (item_price > 0) and item_price or math.floor(get_item_base_cost(sec) * 0.45 * get_barter_modifiers(true) + 0.5)
+						if ref_price < 1 then ref_price = 1 end
+						S.actor_prices[sec] = ref_price
+
+						S.info[sec] = {
+							cat = cat,
+							name = item_name(sec),
+							cost = ref_price,
+							kind = r_str(sec, "kind")
+						}
+					end
+
+					local rec = S.actor_stock[sec]
+					if rec then
+						if can_buy then
+							table.insert(rec.tradable, i_id)
+							rec.tradable_prices[i_id] = item_price
+							rec.cond = cond
+						else
+							table.insert(rec.untradable, i_id)
+							rec.reason = reason
+						end
+					end
+				end
+			end
+		end
+	end, db.actor)
+
+	-- Сортировка предметов в стеке: более изношенные и начатые порции продаются в первую очередь
+	for sec, rec in pairs(S.actor_stock) do
+		if #rec.tradable > 1 then
+			table.sort(rec.tradable, function(a, b)
+				return (rec.tradable_prices[a] or 0) < (rec.tradable_prices[b] or 0)
+			end)
+		end
+		if #rec.tradable > 0 then
+			local next_id = rec.tradable[1]
+			S.actor_prices[sec] = rec.tradable_prices[next_id] or S.actor_prices[sec]
+		end
+	end
+
+	for _, list_cat in pairs(S.by_cat) do
+		table.sort(list_cat, function(a, b)
+			local sa = S.actor_stock[a]
+			local sb = S.actor_stock[b]
+			local a_can = (sa and #sa.tradable > 0) and 1 or 0
+			local b_can = (sb and #sb.tradable > 0) and 1 or 0
+			if a_can ~= b_can then return a_can > b_can end
+
+			local pa = S.actor_prices[a] or 0
+			local pb = S.actor_prices[b] or 0
+			if pa ~= pb then return pa < pb end
+			return S.info[a].name < S.info[b].name
+		end)
+	end
+
+	S.catalog = true
+	pcall(build_variants)
+	return true
+end
+
+function get_actor_item_condition(sec)
+	local rec = S.actor_stock and S.actor_stock[sec]
+	if not rec then return nil end
+	local id = (rec.tradable and rec.tradable[1]) or (rec.untradable and rec.untradable[1])
+	if id then
+		local obj = level.object_by_id(id)
+		if obj and obj.condition then
+			return obj:condition()
+		end
+	end
+	return rec.cond or nil
+end
+
+function set_trade_mode(mode)
+	local npc = get_session_npc()
+	if not npc then return false end
+
+	S.trade_mode = mode or "buy"
+	if S.trade_mode == "sell" then
+		build_actor_catalog(npc)
+	else
+		build_trader_catalog(npc)
+	end
+	return true
+end
+
+local is_selling_locked = false
+
+--[[FSFIX:core_sell_lock#1]] local sell_item_impl
+function sell_item(sec, count)
+	local ok, r1, r2 = pcall(sell_item_impl, sec, count)
+	if not ok then
+		is_selling_locked = false
+		log_error(r1)
+		return false
+	end
+	return r1, r2
+end
+sell_item_impl = function(sec, count)
+	if is_selling_locked then return false end
+	local npc = get_session_npc()
+	if not npc then return false end
+	local stock_rec = S.actor_stock and S.actor_stock[sec]
+	if not (stock_rec and #stock_rec.tradable > 0) then return false end
+
+	is_selling_locked = true
+	S.sold_item_ids = S.sold_item_ids or {}
+
+	count = math.min(count or 1, #stock_rec.tradable)
+
+	local sold_cnt = 0
+	local total_gain = 0
+	local remaining_ids = {}
+
+	for _, id in ipairs(stock_rec.tradable) do
+		local obj = level.object_by_id(id)
+		local parent = obj and obj:parent()
+		if obj and parent and parent:id() == AC_ID and sold_cnt < count then
+			local single_price = stock_rec.tradable_prices and stock_rec.tradable_prices[id]
+			if not single_price then
+				local _, _, p = check_actor_item_buyable(npc, obj, S.info[sec].cat)
+				single_price = p
+			end
+			local okt = pcall(function() db.actor:transfer_item(obj, npc) end) -- [FSFIX2:sell_order]
+			if okt then
+				total_gain = total_gain + (single_price or 0)
+				S.sold_item_ids[id] = true
+				sold_cnt = sold_cnt + 1
+			end
+		elseif obj and parent and parent:id() == AC_ID and not S.sold_item_ids[id] then
+			remaining_ids[#remaining_ids + 1] = id
+		end
+	end
+
+	stock_rec.tradable = remaining_ids
+
+	if sold_cnt > 0 then
+		db.actor:give_money(total_gain)
+		add_barter_xp(total_gain, true)
+		build_actor_catalog(npc)
+		is_selling_locked = false
+		return true, total_gain
+	end
+
+	build_actor_catalog(npc)
+	is_selling_locked = false
+	return false
+end
+
+
+
+-- ======================================================================
+-- Immediate Trade Logic
+-- ======================================================================
+
+local IMMEDIATE_CATS = {
+	food = true, medical = true, ammo = true, grenade = true,
+	mag = true, melee = true, repair = true, device = true,
+	misc = true, pistol = true,
+}
+
+function is_immediate_cat(cat)
+	return cat and IMMEDIATE_CATS[cat] == true or false
+end
+
+function is_immediate_sec(sec)
+	local i = info(sec)
+	return i and is_immediate_cat(i.cat) or false
+end
+
+function buy_immediate(sec, count)
+	if not sec then return false, "empty" end
+	count = count or 1
+	local npc = get_session_npc()
+	if not npc then return false, "trader" end
+
+	local has_access, req_rep, cur_rep = check_item_rep_access(sec)
+	if not has_access then
+		return false, "rep"
+	end
+
+	local stock = S.trader_stock and S.trader_stock[sec] or 0
+	if stock < count then return false, "stock" end
+
+	local total_cost = price(sec, count)
+	if money() < total_cost then return false, "money" end
+
+	local transferred = 0
+	npc:iterate_inventory(function(owner, item)
+		if transferred < count and item:section() == sec and is_item_tradable(npc, item) then
+			local okt = pcall(function() npc:transfer_item(item, db.actor) end)
+			if okt then
+				fresh_food(item:id(), sec) -- [FIX:fresh_food]
+				transferred = transferred + 1 -- [FIX:transfer_count] a failed transfer is not counted (the missing item is created below)
+			end
+		end
+	end, npc)
+
+	while transferred < count do
+		create_goods(sec, db.actor)
+		transferred = transferred + 1
+	end
+
+	db.actor:give_money(-total_cost)
+	add_barter_xp(total_cost, false)
+	build_trader_catalog(npc)
+	return true, total_cost
+end
+
+function build_trader_catalog(npc)
+	npc = npc or get_session_npc()
+	if not npc then return false end
+
+	S.by_cat = {}
+	S.info = {}
+	S.trader_stock = {}
+	S.trader_prices = {}
+	S.trader_items = {}
+	--[[FSFIX:core_sv_reset#2]] SV = {}
+	S.trader_cond = {}
+	for _, c in ipairs(CATS) do S.by_cat[c] = {} end
+
+	local black
+	black = get_black_ini()
+
+	local disc_mod = get_barter_modifiers(false)
+	local zone_depth = get_zone_depth_factor()
+
+	local eco = 1.0
+	pcall(function() eco = game_difficulties and game_difficulties.get_eco_factor and game_difficulties.get_eco_factor("sell") or 1.0 end)
+	eco = math.max(0.8, math.min(1.4, eco))
+
+	npc:iterate_inventory(function(owner, item)
+		if is_item_tradable(npc, item) then
+			local sec = item:section()
+
+			if not S.trader_stock[sec] then
+				S.trader_stock[sec] = 1
+				S.trader_items[sec] = item:id()
+				if item.condition then
+					S.trader_cond[sec] = item:condition()
+				end
+
+				local ok, cat = pcall(classify, sec, black)
+				if ok and cat and S.by_cat[cat] then
+					table.insert(S.by_cat[cat], sec)
+
+					local base_cost = get_item_base_cost(sec)
+					local fact_mod = get_faction_price_mult(sec, false)
+					local surge_mod = get_post_surge_price_mult(sec, false)
+
+					local item_price = 0
+					if is_weapon_sec(sec) then
+						item_price = math.floor(base_cost * 1.35 * eco * zone_depth * fact_mod * surge_mod * disc_mod + 0.5)
+					elseif is_backpack_sec(sec) or is_art_container_sec(sec) then
+						item_price = math.floor(base_cost * 1.25 * eco * zone_depth * fact_mod * surge_mod * disc_mod + 0.5)
+					elseif is_consumable_sec(sec) then
+						item_price = math.floor(base_cost * 1.25 * eco * zone_depth * fact_mod * surge_mod * disc_mod + 0.5)
+					else
+						local cat_markup = ((cat == "ammo") and 1.35 or 1.45) * addon_markup(sec) --[[XRD:addon_prices]]
+						item_price = math.floor(base_cost * cat_markup * eco * zone_depth * fact_mod * surge_mod * disc_mod + 0.5)
+					end
+
+					if item_price < 1 then item_price = 1 end
+					do local dm = rx_deal_mult(sec, item_price); if dm < 1 then item_price = math.max(1, math.floor(item_price * dm + 0.5)) end end -- [RX:deals]
+					S.trader_prices[sec] = item_price
+
+					S.info[sec] = {
+						cat = cat,
+						name = item_name(sec),
+						cost = item_price,
+						kind = r_str(sec, "kind")
+					}
+				end
+			else
+				S.trader_stock[sec] = S.trader_stock[sec] + 1
+			end
+		end
+	end, npc)
+
+	for _, list_cat in pairs(S.by_cat) do
+		table.sort(list_cat, function(a, b)
+			local pa = S.trader_prices[a] or 0
+			local pb = S.trader_prices[b] or 0
+			if pa ~= pb then return pa < pb end
+			return S.info[a].name < S.info[b].name
+		end)
+	end
+
+	S.catalog = true
+	pcall(build_variants)
+	return true
+end
+
+function open_trader_store(npc)
+	if not is_valid_nearby_npc(npc, 4.0) then return end
+
+	if field_store_ui and field_store_ui.is_open() then
+		field_store_ui.close(true)
+	end
+
+	reset_trader_session()
+
+	S.current_npc_id = npc:id()
+	S.current_npc_obj = npc
+	S.trade_mode = "buy"
+
+	build_trader_catalog(npc)
+	field_store_ui.open(npc)
+end
+
+-- Быстрый выбор сталкера перед прицелом без сканирования всей базы 65534 ID
+local function get_best_aimed_npc()
+	if not (db.actor and db.storage) then return nil end
+	local apos = db.actor:position()
+	local cam_dir = device().cam_dir
+	local best_npc = nil
+	local best_score = -999
+
+	for id, _ in pairs(db.storage) do
+		local obj = level.object_by_id(id)
+		if is_valid_nearby_npc(obj) then
+			local ppos = obj:position()
+			local d = apos:distance_to(ppos)
+			if d > 0.1 and d <= 3.5 then
+				local dx = (ppos.x - apos.x) / d
+				local dy = (ppos.y - apos.y) / d
+				local dz = (ppos.z - apos.z) / d
+				local dot = dx * cam_dir.x + dy * cam_dir.y + dz * cam_dir.z
+				local score = dot * 2.0 - (d / 3.5)
+				if score > best_score then
+					best_score = score
+					best_npc = obj
+				end
+			end
+		end
+	end
+	return best_npc
+end
+
+local function get_partner_npc()
+	local partner = nil
+
+	pcall(function()
+		if db.actor and db.actor.active_partner then
+			local p = db.actor:active_partner()
+			if is_valid_nearby_npc(p) then partner = p end
+		end
+	end)
+	if partner then return partner end
+
+	pcall(function()
+		if level.get_target_obj then
+			local t = level.get_target_obj()
+			if is_valid_nearby_npc(t) then partner = t end
+		end
+	end)
+	if partner then return partner end
+
+	pcall(function()
+		if ui_inventory and ui_inventory.GUI and is_valid_nearby_npc(ui_inventory.GUI.partner) then
+			partner = ui_inventory.GUI.partner
+		end
+	end)
+	if partner then return partner end
+
+	pcall(function()
+		if ui_talk and ui_talk.get_talk_dialog then
+			local td = ui_talk.get_talk_dialog()
+			if td then
+				local p = td.partner or td.npc or td.other_speaker
+				if is_valid_nearby_npc(p) then partner = p end
+			end
+		end
+	end)
+	if partner then return partner end
+
+	return get_best_aimed_npc()
+end
+
+
+local is_hooking_trade = false
+
+function hook_trade_window(partner, on_fail, deferred) --[[FSFIX3:sig]]
+	local npc = is_valid_nearby_npc(partner) and partner or S.pending_partner or get_partner_npc()
+	if not is_valid_nearby_npc(npc) then return end
+
+	if is_hooking_trade or (field_store_ui and field_store_ui.is_open() and S.current_npc_id == npc:id()) then
+		return
+	end
+
+	is_hooking_trade = true
+	S.pending_partner = npc
+
+	--[[FSFIX3:sync]] if not deferred then
+		pcall(hide_hud_inventory)
+		if db.actor:is_talking() then
+			db.actor:stop_talk()
+		end
+	end
+
+	CreateTimeEvent("field_store_hook", "open_custom_trade", 0, function()
+		is_hooking_trade = false
+		pcall(hide_hud_inventory)
+
+		if db.actor:is_talking() then
+			db.actor:stop_talk()
+		end
+
+		pcall(function()
+			if dialogs and dialogs.break_dialog then
+				dialogs.break_dialog()
+			end
+			if ui_talk and ui_talk.get_talk_dialog then
+				local td = ui_talk.get_talk_dialog()
+				if td then
+					td:CloseDialog()
+					td:Show(false)
+				end
+			end
+			local hud = get_hud()
+			if hud then
+				local talk = hud:GetCustomStatic("talk_dialog")
+				if talk then hud:RemoveCustomStatic("talk_dialog") end
+			end
+		end)
+
+		local target_npc = is_valid_nearby_npc(S.pending_partner) and S.pending_partner or npc
+		S.pending_partner = nil
+
+		--[[FSFIX3:opened]] local opened = false
+		if is_valid_nearby_npc(target_npc) then
+			--[[FSFIX:core_hook_pcall#1]] local ok_o, err_o = pcall(open_trader_store, target_npc)
+			if not ok_o then log_error(err_o) end
+			opened = (ok_o and field_store_ui and field_store_ui.is_open()) and true or false
+		end
+		if not opened and on_fail then
+			local ok_f, err_f = pcall(on_fail)
+			if not ok_f then log_error(err_f) end
+		end
+		return true
+	end)
+end
+
+local trade_hooks_done = false -- [FSFIX2:hooks_once]
+local function init_trade_hooks()
+	if trade_hooks_done then return end
+	trade_hooks_done = true
+	-- Перехват назначения партнера диалоговой системой
+	if actor_menu and actor_menu.set_partner then
+		local orig_set_partner = actor_menu.set_partner
+		actor_menu.set_partner = function(npc)
+			if is_valid_nearby_npc(npc) then
+				S.pending_partner = npc
+			end
+			return orig_set_partner(npc)
+		end
+	end
+
+	-- Перехват вызова окна торговли из диалогов
+	if dialogs and dialogs.trade_window then
+		local orig_dialog_trade = dialogs.trade_window
+		dialogs.trade_window = function(first_speaker, second_speaker)
+			local npc = (first_speaker and first_speaker:id() ~= AC_ID) and first_speaker or second_speaker
+			if not is_valid_nearby_npc(npc) then
+				npc = get_partner_npc()
+			end
+
+			if is_valid_nearby_npc(npc) then
+				hook_trade_window(npc)
+				return
+			end
+			return orig_dialog_trade(first_speaker, second_speaker)
+		end
+	end
+
+	--[[FSFIX3:intercept]] -- Перехват действия диалога "торговля" ДО того, как движок откроет ванильное окно.
+	-- В ванили: dialogs.npc_is_trader -> npc:start_trade(actor) -> C++ показывает окно -> actor_menu.actor_menu_mode(2).
+	-- Хук режима 2 срабатывал слишком поздно: окно уже было на экране. Теперь start_trade не вызывается вообще.
+	if dialogs and dialogs.npc_is_trader then
+		local orig_npc_is_trader = dialogs.npc_is_trader
+		dialogs.npc_is_trader = function(first_speaker, second_speaker, ...)
+			local ok_w, npc = pcall(function()
+				return first_speaker:id() == AC_ID and second_speaker or first_speaker
+			end)
+			if ok_w and is_valid_nearby_npc(npc) then
+				S.pending_partner = npc
+				hook_trade_window(npc, function()
+					-- аварийный откат: магазин не открылся -> разрешаем ванильное окно один раз
+					S.vanilla_until = time_global() + 2500
+					return orig_npc_is_trader(first_speaker, second_speaker)
+				end, true)
+				return
+			end
+			return orig_npc_is_trader(first_speaker, second_speaker, ...)
+		end
+	end
+
+	-- Перехват переключения режима в меню торговли
+	if actor_menu and actor_menu.actor_menu_mode then
+		local orig_actor_menu_mode = actor_menu.actor_menu_mode
+		actor_menu.actor_menu_mode = function(mode, last_mode)
+			if mode == 2 and time_global() >= (S.vanilla_until or 0) then --[[FSFIX3:mode2]]
+				local npc = is_valid_nearby_npc(S.pending_partner) and S.pending_partner or get_partner_npc()
+				if is_valid_nearby_npc(npc) then
+					pcall(hide_hud_inventory)
+					hook_trade_window(npc)
+					return
+				end
+			end
+			return orig_actor_menu_mode(mode, last_mode)
+		end
+	end
+end
+
+function on_game_start()
+	pcall(task_register)
+	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+	RegisterScriptCallback("actor_on_update", actor_on_update)
+	RegisterScriptCallback("actor_on_net_destroy", actor_on_net_destroy)
+	--[[FSFIX:core_dead_keypress#2 removed]]
+
+	RegisterScriptCallback("actor_on_item_take", on_item_take)
+	--[[FSFIX:core_remove_heli#6 removed]]
+
+	RegisterScriptCallback("save_state", save_state)
+	RegisterScriptCallback("load_state", load_state)
+	RegisterScriptCallback("on_option_change", on_option_change)
+
+	init_trade_hooks()
+	wrap_trade_init()
+end
+
+-- [RX:core_base] RX runtime: persistent tables, unified messages, string hash
+RX_PERSIST = RX_PERSIST or {}
+function rx_persist(key)
+	for _, k in ipairs(RX_PERSIST) do
+		if k == key then return end
+	end
+	RX_PERSIST[#RX_PERSIST + 1] = key
+end
+function rx_hash(s)
+	s = tostring(s)
+	local h = 5381
+	for i = 1, #s do h = (h * 33 + s:byte(i)) % 2147483647 end
+	return h
+end
+function rx_say(title, text, warn)
+	local full = text and (title .. ": " .. text) or title
+	S.rx_msg = { title = title, text = full, warn = warn and true or false }
+	local ui_ready = field_store_ui and field_store_ui.RX_UI_STRIP and field_store_ui.is_open and field_store_ui.is_open()
+	if not ui_ready then pcall(news, title, text or "") end
+end
+do
+	local rx_prev_start = on_game_start
+	-- [FSFIX2:rx_cb_once] named handlers: RegisterScriptCallback de-duplicates them by identity
+	local function rx_save_state(m_data)
+		for _, k in ipairs(RX_PERSIST) do m_data[k] = S[k] end
+	end
+	local function rx_load_state(m_data)
+		for _, k in ipairs(RX_PERSIST) do
+			local v = m_data[k]
+			S[k] = (type(v) == "table") and v or {}
+		end
+	end
+	function on_game_start()
+		if rx_prev_start then rx_prev_start() end
+		RegisterScriptCallback("save_state", rx_save_state)
+		RegisterScriptCallback("load_state", rx_load_state)
+	end
+end
+
+-- [RX:deals] daily deals: deterministic per trader + game day (nothing to save)
+RX_DEALS = { chance = 7, min_price = 250, min_disc = 12, spread = 14 }
+function rx_deal_mult(sec, price0)
+	local id = S.current_npc_id
+	if not id or S.trade_mode == "sell" or (price0 or 0) < RX_DEALS.min_price then return 1 end
+	local day = math.floor(game_sec() / 86400)
+	local h = rx_hash(sec .. "|" .. tostring(id) .. "|" .. tostring(day))
+	if h % 100 >= RX_DEALS.chance then return 1 end
+	local pct = RX_DEALS.min_disc + (math.floor(h / 100) % RX_DEALS.spread)
+	S.rx_deals = S.rx_deals or {}
+	S.rx_deals[sec] = pct
+	return 1 - pct / 100
+end
+function rx_deal_pct(sec)
+	return S.rx_deals and S.rx_deals[sec] or nil
+end
+do
+	local o_btc = build_trader_catalog
+	function build_trader_catalog(npc)
+		S.rx_deals = {}
+		return o_btc(npc)
+	end
+end
+
+-- [RX:bulk] bulk discount for consumables (5+ pcs: -4%, 10+ pcs: -8%)
+do
+	local o_bulk = get_bulk_ammo_discount
+	function get_bulk_ammo_discount(sec, count)
+		local m = o_bulk(sec, count)
+		count = count or 1
+		if m < 1 or count < 5 then return m end
+		local ok, cons = pcall(is_consumable_sec, sec)
+		if ok and cons then return (count >= 10) and 0.92 or 0.96 end
+		return m
+	end
+end
+
+-- [RX:courier_discount] large orders get a cheaper courier
+do
+	local o_cf = courier_fee
+	function courier_fee(drop_pos)
+		local fee = o_cf(drop_pos)
+		local total = cart_total()
+		local k = 1
+		if total >= 500000 then k = 0.5
+		elseif total >= 250000 then k = 0.7
+		elseif total >= 100000 then k = 0.85 end
+		return math.floor(fee * k + 0.5)
+	end
+end
+
+-- [RX:strict_classify] gear / ammo can never be priced as consumables by a substring accident
+do
+	local RX_HARD = { outfit = true, helmet = true, addon = true, mag = true, grenade = true, melee = true, ammo = true }
+	local function rx_hard_gear(sec)
+		if not sec or not ini_sys:section_exist(sec) then return false end
+		local k = r_str(sec, "kind")
+		return (k and KIND_CAT[k] and RX_HARD[KIND_CAT[k]]) and true or false
+	end
+	local o_cons = is_consumable_sec
+	function is_consumable_sec(sec)
+		if rx_hard_gear(sec) or FURN.is_placeable(sec) then return false end -- [FSFIX:furniture_prices] teapot / cup / journal are not food
+		return o_cons(sec)
+	end
+	local o_cost = get_item_base_cost
+	function get_item_base_cost(sec)
+		if rx_hard_gear(sec) then return r_num(sec, "cost", 0) end
+		return o_cost(sec)
+	end
+	base_cost = get_item_base_cost
+end
+
+-- [FSOPT:consumable_memo] the answer depends only on static ltx data
+do
+	local IS_CONS = {}
+	local o_cons_memo = is_consumable_sec
+	function is_consumable_sec(sec)
+		if not sec then return false end
+		local v = IS_CONS[sec]
+		if v == nil then
+			v = o_cons_memo(sec) and true or false
+			IS_CONS[sec] = v
+		end
+		return v
+	end
+	local o_clear_memo = clear_consumable_cache
+	function clear_consumable_cache()
+		IS_CONS = {}
+		return o_clear_memo()
+	end
+end
+
+-- [RX:favorites_core] favourites stored in S.prefs.fav (saved by the original save_state)
+function rx_fav_is(sec)
+	return (S.prefs and S.prefs.fav and S.prefs.fav[sec]) and true or false
+end
+function rx_fav_toggle(sec)
+	if not sec then return false end
+	S.prefs.fav = S.prefs.fav or {}
+	if S.prefs.fav[sec] then
+		S.prefs.fav[sec] = nil
+		return false
+	end
+	S.prefs.fav[sec] = true
+	return true
+end
+do
+	local o_query = query
+	function query(cat, q)
+		local out = o_query(cat, q)
+		if q and q.fav then
+			local fav = (S.prefs and S.prefs.fav) or {}
+			local t = {}
+			for _, sec in ipairs(out) do
+				if fav[sec] then t[#t + 1] = sec end
+			end
+			return t
+		end
+		return out
+	end
+end
+
+-- [MKT:core:begin] MARKET PULSE hooks (the logic lives in field_store_market.script; if it is missing the shop is unchanged)
+do
+	local o_btc_mk = build_trader_catalog
+	function build_trader_catalog(npc)
+		local r = o_btc_mk(npc)
+		local ok, err = pcall(function() field_store_market.apply(S, npc) end)
+		if not ok then log_error("market apply: " .. tostring(err)) end
+		return r
+	end
+	local o_bac_mk = build_actor_catalog
+	function build_actor_catalog(npc)
+		local r = o_bac_mk(npc)
+		local ok, err = pcall(function() field_store_market.apply_sell(S) end)
+		if not ok then log_error("market apply_sell: " .. tostring(err)) end
+		return r
+	end
+	local o_rts_mk = reset_trader_session
+	function reset_trader_session()
+		S.mkt = nil
+		return o_rts_mk()
+	end
+end
+-- [MKT:core:end]
+-- [DEMAND:core:begin]
+-- [DEMAND:v2] FACTION DEMAND (core) v2.
+-- * the scan is centred on the CURRENT TRADER (radius 60 m) instead of the whole level -> every trader gets his own demand
+-- * exception: fewer than 3 free NPCs near the trader -> demand is switched off for him (no badges, no markup, nothing is changed)
+--   the check is repeated every 15 s, so the mode turns on by itself as soon as people come close
+-- * a trader with enough NPCs always gets at least 2 hot items from his own stock (relaxed thresholds)
+-- * published through field_store.demand_info(sec); spikes are deterministic (item + game-time window + level), nothing is saved
+DEMAND = {
+	enabled = true,
+	price = true,                 -- false = only badges, no price changes
+	skip_deals = true,            -- an item with a daily deal never gets a demand markup
+	cats = { ammo = true, addon = true, mag = true, grenade = true, medical = true, repair = true, food = true,
+		pistol = true, smg = true, rifle = true, shotgun = true, sniper = true, mg = true }, -- [PATCH:demand] + оружие
+	max_show = 3,                 -- emblems per item (max 3)
+	ttl = 120000,                -- ms between two inventory scans (real time)
+	sparse_ttl = 15000,         -- ms between two re-checks while the trader has too few NPCs around
+	max_npc = 400,                -- safety cap of scanned NPCs
+	radius = 90,                  -- metres around the trader (0 = the whole level)
+	min_npc = 3,                  -- fewer free NPCs than this near the trader = exception (demand off)
+	min_hot = 5, -- [PATCH:demand]                  -- guaranteed number of hot items per trader
+	soft_min_total = 2,          -- minimal demand score of a guaranteed item
+	soft_share = 0.2,             -- minimal share of a faction in a guaranteed item
+	min_total = 4,                -- strict rules: minimal total "demand score" of an item
+	rel_mean = 1.35,               -- ... and how many times it must exceed the average of its category
+	min_comm = 2,                 -- minimal score of one faction to get an emblem
+	min_share = 0.15,             -- minimal share of one faction in the total demand
+	gain_w = 1.5,                 -- weight of "recent purchases" (growth of a stock between two scans)
+	heat_step = 0.06,             -- permanent markup per heat level (heat 1..3)
+	spike_chance = 45,            -- % chance that a spike is active in the current window
+	spike_min = 8,
+	spike_spread = 18,            -- spike = +spike_min .. +(spike_min + spike_spread - 1) %
+	spike_hours = 2,             -- game hours per spike window
+	cap_mult = 1.45,
+	-- [PATCH:demand] оружие: свои пороги, мягче цена и ограничение числа "горячих" товаров на торговца
+	weapon_cats = { pistol = true, smg = true, rifle = true, shotgun = true, sniper = true, mg = true },
+	weapon_min_total = 1,          -- достаточно одного ствола у NPC рядом с торговцем
+	weapon_rel_mean = 1.15,
+	min_hot_weapon = 2,            -- у каждого торговца с оружием в продаже минимум 2 горячих ствола
+	weapon_heat_k = 0.75,          -- надбавка за уровень спроса для оружия мягче
+	weapon_spike_k = 0.7,          -- скачок цены для оружия слабее
+	weapon_cap_mult = 1.30,        -- потолок наценки на оружие
+	max_hot = 12,                  -- не больше стольких товаров со значком спроса у одного торговца
+	fallback_pct = 12,             -- % шанс, что ствол из ассортимента получит спрос от местной фракции, если NPC его не носят               -- the price multiplier never exceeds this
+}
+DEMAND_COMM = { stalker = true, dolg = true, freedom = true, csky = true, ecolog = true, killer = true,
+	army = true, bandit = true, monolith = true, renegade = true, greh = true, isg = true }
+DEMAND_CAT = {}
+DEMAND_HIST = {}
+-- category of a section if it takes part in the demand system, otherwise false (cached)
+function demand_cat(sec)
+	local v = DEMAND_CAT[sec]
+	if v == nil then
+		v = false
+		local ok, cat = pcall(classify, sec, nil)
+		if ok and cat and DEMAND.cats[cat] then v = cat end
+		DEMAND_CAT[sec] = v
+	end
+	return v
+end
+-- only free stalkers count: no traders, no companions, no dead bodies, no current trader
+function demand_npc_ok(obj, id)
+	if not obj or id == AC_ID then return false end
+	if not IsStalker(obj) or IsTrader(obj) then return false end -- first: alive() logs an error on non-entities
+	if not obj:alive() then return false end
+	if S.traders and S.traders[id] then return false end
+	if S.current_npc_id == id then return false end
+	local st = db.storage[id]
+	if st and st.active_scheme == "companion" then return false end
+	return true
+end
+-- centre of the scan = the current trader (falls back to the actor). Never throws.
+function demand_center()
+	local npc = S.current_npc_obj
+	if not npc and S.current_npc_id then npc = level.object_by_id(S.current_npc_id) end
+	if npc then
+		local ok, p = pcall(npc.position, npc)
+		if ok and p then return p end
+	end
+	if db.actor then
+		local ok, p = pcall(db.actor.position, db.actor)
+		if ok and p then return p end
+	end
+	return nil
+end
+-- one pass over db.storage (online objects only, no alife_object() scan of 65534 ids).
+-- The result is cached per trader for DEMAND.ttl ms (DEMAND.sparse_ttl ms when the trader has too few NPCs around).
+function demand_scan(force)
+	local D = DEMAND
+	if not db.actor then return nil end
+	local lv = level.name()
+	local now = time_global()
+	local key = lv .. "|" .. tostring(S.current_npc_id or 0)
+	local cached = S.demand
+	if not force and cached and cached.key == key then
+		local ttl = cached.sparse and D.sparse_ttl or D.ttl
+		if now - cached.t < ttl then return cached end
+	end
+	local center = demand_center()
+	local r2 = D.radius * D.radius
+	local counts, npcs = {}, 0
+	local ncomm = {} -- [PATCH:demand] число NPC по фракциям
+	pcall(function()
+		for id in pairs(db.storage) do
+			if npcs >= D.max_npc then break end
+			local obj = level.object_by_id(id)
+			if demand_npc_ok(obj, id) then
+				local near = true
+				if center and D.radius > 0 then
+					local okp, p = pcall(obj.position, obj)
+					near = okp and p and center:distance_to_sqr(p) <= r2
+				end
+				if near then
+					local okc, comm = pcall(obj.character_community, obj)
+					if okc and DEMAND_COMM[comm] then
+						npcs = npcs + 1
+						ncomm[comm] = (ncomm[comm] or 0) + 1
+						obj:iterate_inventory(function(owner, item)
+							local sec = item:section()
+							local cat = demand_cat(sec)
+							if not cat then
+								-- [PATCH:demand] модификации оружия считаем по родительской секции
+								local psec = r_str(sec, "parent_section")
+								if psec and psec ~= sec and demand_cat(psec) then sec = psec; cat = demand_cat(psec) end
+							end
+							if cat then
+								local u = 1
+								if cat == "ammo" then
+									-- ammo is counted in boxes, not in objects
+									local box = r_num(sec, "box_size", 0)
+									local okn, cnt = pcall(item.ammo_get_count, item)
+									if okn and type(cnt) == "number" and box > 0 then u = cnt / box end
+								end
+								local t = counts[sec]
+								if not t then t = {}; counts[sec] = t end
+								t[comm] = (t[comm] or 0) + u
+							end
+						end, obj)
+					end
+				end
+			end
+		end
+	end)
+	-- EXCEPTION: too few people around the trader. Nothing is changed and the history is left untouched,
+	-- so a later scan does not see a fake "growth". The check is repeated soon (sparse_ttl).
+	if npcs < D.min_npc then
+		local res = { key = key, lv = lv, t = now, hot = {}, cand = {}, npcs = npcs, sparse = true }
+		S.demand = res
+		dbg("demand: only %d npc within %d m of the trader -> demand off", npcs, D.radius)
+		return res
+	end
+	-- score = holdings + gain_w * recent gain (growth since the previous scan, decays by 40% per scan)
+	local hist = DEMAND_HIST[key]
+	local newh = { n = {}, g = {} }
+	local scores, totals, cat_sum, cat_cnt = {}, {}, {}, {}
+	for sec, byc in pairs(counts) do
+		local sc, tot = {}, 0
+		newh.n[sec], newh.g[sec] = {}, {}
+		for comm, cnt in pairs(byc) do
+			local pn = hist and hist.n[sec] and hist.n[sec][comm] or cnt
+			local g0 = hist and hist.g[sec] and hist.g[sec][comm] or 0
+			local g = g0 * 0.6 + math.min(cnt, math.max(0, cnt - pn))
+			newh.n[sec][comm], newh.g[sec][comm] = cnt, g
+			local s = cnt + D.gain_w * g
+			sc[comm] = s
+			tot = tot + s
+		end
+		scores[sec], totals[sec] = sc, tot
+		local cat = demand_cat(sec)
+		cat_sum[cat] = (cat_sum[cat] or 0) + tot
+		cat_cnt[cat] = (cat_cnt[cat] or 0) + 1
+	end
+	DEMAND_HIST[key] = newh
+	-- sorted list of the leading factions of one item
+	local function mk_list(sc, total, min_comm, min_share)
+		local list, best, bn = {}, nil, -1
+		for comm, s in pairs(sc) do
+			if s > bn or (s == bn and comm < best) then best, bn = comm, s end
+			if s >= min_comm and s / total >= min_share then
+				list[#list + 1] = { comm = comm, n = s, share = s / total }
+			end
+		end
+		table.sort(list, function(a, b)
+			if a.n ~= b.n then return a.n > b.n end
+			return a.comm < b.comm
+		end)
+		while #list > D.max_show do table.remove(list) end
+		if #list == 0 and best then list[1] = { comm = best, n = bn, share = bn / total } end
+		return list
+	end
+	-- hot = clearly stands out inside its category (strict rules); cand = every item with a noticeable demand (relaxed rules)
+	local hot, cand, nhot = {}, {}, 0
+	for sec, sc in pairs(scores) do
+		local cat = demand_cat(sec)
+		local mean = cat_sum[cat] / cat_cnt[cat]
+		local is_w = (D.weapon_cats and D.weapon_cats[cat]) and true or false -- [PATCH:demand]
+		local total = totals[sec]
+		local k = total / math.max(mean, 1)
+		if total >= (is_w and D.weapon_min_total or D.soft_min_total) then
+			cand[sec] = { heat = 1, total = total, k = k, list = mk_list(sc, total, 1, D.soft_share) }
+		end
+		if total >= (is_w and D.weapon_min_total or D.min_total) and total >= mean * (is_w and D.weapon_rel_mean or D.rel_mean) then
+			local list = {}
+			for comm, s in pairs(sc) do
+				if s >= (is_w and 1 or D.min_comm) and s / total >= D.min_share then
+					list[#list + 1] = { comm = comm, n = s, share = s / total }
+				end
+			end
+			table.sort(list, function(a, b)
+				if a.n ~= b.n then return a.n > b.n end
+				return a.comm < b.comm
+			end)
+			while #list > D.max_show do table.remove(list) end
+			if #list > 0 then
+				hot[sec] = { heat = (k >= 3.5 and 3) or (k >= 2.4 and 2) or 1, total = total, k = k, list = list }
+				nhot = nhot + 1
+			end
+		end
+	end
+	local res = { key = key, lv = lv, t = now, hot = hot, cand = cand, npcs = npcs, comms = ncomm }
+	S.demand = res
+	dbg("demand scan: %d npc within %d m, %d hot items, %d ms", npcs, D.radius, nhot, time_global() - now)
+	return res
+end
+function demand_reset()
+	S.demand = nil
+	DEMAND_HIST = {}
+end
+-- debug helper: field_store.demand_status() -> { npcs = N, sparse = bool, ... } of the last scan
+function demand_status()
+	return S.demand
+end
+-- sudden price jump: every spike_hours game hours a new window starts, a window has spike_chance % to carry a spike
+function demand_spike(sec)
+	local D = DEMAND
+	local bucket = math.floor(game_sec() / (3600 * math.max(0.25, D.spike_hours)))
+	local h = rx_hash(sec .. "|dm|" .. tostring(bucket) .. "|" .. level.name())
+	if h % 100 >= D.spike_chance then return 0 end
+	return (D.spike_min + math.floor(h / 100) % math.max(1, D.spike_spread)) / 100
+end
+-- game seconds until the current spike window ends (for the tooltip)
+function demand_window_left()
+	local span = 3600 * math.max(0.25, DEMAND.spike_hours)
+	return span - (game_sec() % span)
+end
+-- called after every trader catalog build: marks hot items and applies the demand markup + spike to the trader prices
+function demand_apply()
+	S.dem = {}
+	local D = DEMAND
+	if not D.enabled or not S.current_npc_id or not S.trader_prices then return end
+	local c = demand_scan()
+	if not c or c.sparse then return end -- exception: too few NPCs near the trader
+	local function allowed(sec)
+		return S.trader_prices[sec] and S.trader_stock[sec] and not (D.skip_deals and S.rx_deals and S.rx_deals[sec])
+	end
+	local picked, n = {}, 0
+	for sec, d in pairs(c.hot) do
+		if allowed(sec) then picked[sec] = d; n = n + 1 end
+	end
+	-- guarantee: a trader with enough NPCs around always has some hot goods (best candidates of his own stock)
+	if n < D.min_hot then
+		local pool = {}
+		for sec, d in pairs(c.cand) do
+			if not picked[sec] and allowed(sec) then pool[#pool + 1] = { sec = sec, d = d, score = d.total * d.k } end
+		end
+		table.sort(pool, function(a, b)
+			if a.score ~= b.score then return a.score > b.score end
+			return a.sec < b.sec
+		end)
+		for i = 1, math.min(#pool, D.min_hot - n) do picked[pool[i].sec] = pool[i].d end
+	end
+	-- [PATCH:demand] гарантированные горячие стволы + запасной вариант + потолок количества
+	do
+		local function is_weapon(sec) return D.weapon_cats and D.weapon_cats[demand_cat(sec)] end
+		local nw = 0
+		for sec in pairs(picked) do if is_weapon(sec) then nw = nw + 1 end end
+		local need_w = (D.min_hot_weapon or 0) - nw
+		if need_w > 0 then
+			local pool = {}
+			for sec, d in pairs(c.cand) do
+				if not picked[sec] and is_weapon(sec) and allowed(sec) then pool[#pool + 1] = { sec = sec, d = d, score = d.total * d.k } end
+			end
+			table.sort(pool, function(a, b)
+				if a.score ~= b.score then return a.score > b.score end
+				return a.sec < b.sec
+			end)
+			for i = 1, math.min(#pool, need_w) do picked[pool[i].sec] = pool[i].d; need_w = need_w - 1 end
+		end
+		if need_w > 0 and c.comms then
+			-- NPC рядом не носят подходящих стволов: спрос формирует самая многочисленная фракция вокруг торговца
+			local top, tn = nil, -1
+			for comm, cnt in pairs(c.comms) do
+				if cnt > tn or (cnt == tn and comm < top) then top, tn = comm, cnt end
+			end
+			if top then
+				local bucket = math.floor(game_sec() / (3600 * math.max(0.25, D.spike_hours)))
+				local pool = {}
+				for sec in pairs(S.trader_stock) do
+					if not picked[sec] and is_weapon(sec) and allowed(sec) then
+						local h = rx_hash(sec .. "|dmw|" .. tostring(bucket) .. "|" .. level.name())
+						if h % 100 < (D.fallback_pct or 12) then pool[#pool + 1] = { sec = sec, h = h } end
+					end
+				end
+				table.sort(pool, function(a, b)
+					if a.h ~= b.h then return a.h < b.h end
+					return a.sec < b.sec
+				end)
+				for i = 1, math.min(#pool, need_w) do
+					picked[pool[i].sec] = { heat = 1, total = 1, k = 1, list = { { comm = top, n = 1, share = 1 } } }
+				end
+			end
+		end
+		local cnt = 0
+		for _ in pairs(picked) do cnt = cnt + 1 end
+		if D.max_hot and cnt > D.max_hot then
+			local all = {}
+			for sec, d in pairs(picked) do all[#all + 1] = { sec = sec, d = d, score = d.total * d.k } end
+			table.sort(all, function(a, b)
+				if a.score ~= b.score then return a.score > b.score end
+				return a.sec < b.sec
+			end)
+			picked = {}
+			for i = 1, D.max_hot do picked[all[i].sec] = all[i].d end
+		end
+	end
+	local changed = false
+	for sec, d in pairs(picked) do
+		local base_price = S.trader_prices[sec]
+		local sp, mult = 0, 1
+		if D.price then
+			sp = demand_spike(sec)
+			if D.weapon_cats and D.weapon_cats[demand_cat(sec)] then -- [PATCH:demand] оружие: мягче наценка
+				sp = sp * (D.weapon_spike_k or 1)
+				mult = math.min(D.weapon_cap_mult or D.cap_mult, 1 + D.heat_step * (D.weapon_heat_k or 1) * d.heat + sp)
+			else
+				mult = math.min(D.cap_mult, 1 + D.heat_step * d.heat + sp)
+			end
+			S.trader_prices[sec] = math.max(1, math.floor(base_price * mult + 0.5))
+			if S.info[sec] then S.info[sec].cost = S.trader_prices[sec] end
+			changed = true
+		end
+		S.dem[sec] = { heat = d.heat, spike = sp, mult = mult, list = d.list, total = d.total, base = base_price }
+	end
+	if changed then
+		for _, lc in pairs(S.by_cat) do
+			table.sort(lc, function(a, b)
+				local pa, pb = S.trader_prices[a] or 0, S.trader_prices[b] or 0
+				if pa ~= pb then return pa < pb end
+				return S.info[a].name < S.info[b].name
+			end)
+		end
+	end
+end
+-- public API for the UI: nil for normal items, otherwise { heat = 1..3, spike = 0..1, mult, list = { {comm, n, share}, ... }, base }
+function demand_info(sec)
+	if not (S.current_npc_id and S.dem) or S.trade_mode == "sell" then return nil end
+	return S.dem[sec]
+end
+do
+	local o_btc_dm = build_trader_catalog
+	function build_trader_catalog(npc)
+		local r = o_btc_dm(npc)
+		local ok, err = pcall(demand_apply)
+		if not ok then log_error("demand_apply: " .. tostring(err)) end
+		return r
+	end
+	local o_rts_dm = reset_trader_session
+	function reset_trader_session()
+		S.dem = nil
+		return o_rts_dm()
+	end
+end
+-- [DEMAND:core:end]

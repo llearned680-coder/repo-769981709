@@ -1,0 +1,161 @@
+-- Per-target immobilization. Mutants use native ScriptEntity control, not actor/AI-stalker APIs.
+local F={};api=F
+local frozen={}
+local OWNER='edt_target_freeze'
+local SPAWN_KEY='edt_spawn_frozen_v111'
+local awaiting={}
+function F.spawn(id,identity)
+    local se=alife_object(id)
+    if not se or se:name()~=identity then return false end
+    local ok=pcall(se_save_var,id,identity,SPAWN_KEY,true)
+    if not ok or se_load_var(id,identity,SPAWN_KEY)~=true then return false end
+    awaiting[id]=identity
+    F.spawn_ready(level.object_by_id(id))
+    return true
+end
+function F.spawn_ready(obj)
+    if not obj or not IsMonster(obj) then return end
+    if not obj:alive() then awaiting[obj:id()]=nil;return end
+    local id=obj:id();local identity=obj:name()
+    if not se_load_var or se_load_var(id,identity,SPAWN_KEY)~=true then return end
+    if not F.active(obj) then
+        local ok=F.toggle(obj)
+        if not ok then return end
+    end
+    if frozen[id] then frozen[id].spawned=true;awaiting[id]=nil end
+end
+local function same(obj,data)
+    return obj and level.name()==data.level and obj:name()==data.identity and (IsStalker(obj) or IsMonster(obj))
+end
+local function release(obj,data)
+    if not same(obj,data) then return end
+    if data.captured then
+        local ok,ours=pcall(function() return obj:get_script() and obj:get_script_name()==OWNER end)
+        if ok and ours then
+            pcall(obj.reset_action_queue,obj)
+            pcall(obj.script,obj,false,OWNER)
+            if data.scripted and data.script_name and data.script_name~='' then
+                pcall(obj.script,obj,true,data.script_name)
+                local st=db.storage and db.storage[obj:id()]
+                if st and st.active_scheme and st[st.active_scheme] and xr_logic and xr_logic.issue_event then
+                    pcall(xr_logic.issue_event,obj,st[st.active_scheme],'reset_scheme',false,obj)
+                end
+            end
+        end
+    end
+    pcall(obj.movement_enabled,obj,data.was_enabled)
+end
+local function capture(obj,data)
+    if not data.monster or data.captured then return end
+    if not (obj.script and obj.get_script and obj.get_script_name and obj.reset_action_queue) then return end
+    if obj.can_script_capture and not obj:can_script_capture() then return end
+    local was_scripted=obj:get_script();local was_name=obj:get_script_name()
+    if was_scripted and was_name~=data.script_name then return end
+    local ok,why=pcall(function()
+        if was_scripted then obj:script(false,was_name) end
+        obj:script(true,OWNER)
+        data.captured=obj:get_script() and obj:get_script_name()==OWNER
+        if not data.captured then error("script_capture_refused") end
+    end)
+    if not ok then
+        if was_scripted and not obj:get_script() then pcall(obj.script,obj,true,was_name) end
+        error(why)
+    end
+    data.action_at=0
+end
+local function hold(obj,data)
+    obj:movement_enabled(false)
+    if data.monster then
+        capture(obj,data)
+        local now=time_global()
+        if data.captured and obj:get_script() and obj:get_script_name()==OWNER and now>=(data.action_at or 0) then
+            obj:reset_action_queue()
+            if action and anim and cond then action(obj,anim(anim.stand_idle),cond(cond.time_end,time_infinite)) end
+            data.action_at=now+200
+        end
+        -- Movement manager alone does not stop all mutant physics/root motion.
+        obj:force_set_position(vector():set(data.position),false)
+    end
+end
+function F.active(obj)
+    local data=obj and frozen[obj:id()]
+    return data and same(obj,data) or false
+end
+function F.toggle(obj)
+    if not obj or not db.actor or obj:id()==db.actor:id() or not (IsStalker(obj) or IsMonster(obj)) or not obj:alive() then return false,'invalid' end
+    local id=obj:id();local prior=frozen[id]
+    if prior then
+        frozen[id]=nil
+        if same(obj,prior) then
+            if prior.spawned then
+                local ok=pcall(se_save_var,id,obj:name(),SPAWN_KEY,false)
+                if not ok or se_load_var(id,obj:name(),SPAWN_KEY)~=false then frozen[id]=prior;return false,'storage' end
+            end
+            release(obj,prior);return true,false
+        end
+    end
+    if not obj.movement_enabled or IsMonster(obj) and not obj.force_set_position then return false,'unavailable' end
+    local ok,data=pcall(function()
+        local row={identity=obj:name(),level=level.name(),monster=IsMonster(obj),was_enabled=obj:movement_enabled()~=false,position=vector():set(obj:position())}
+        if row.monster and obj.get_script then row.scripted=obj:get_script();row.script_name=obj:get_script_name() end
+        return row
+    end)
+    if not ok then return false,'unavailable' end
+    frozen[id]=data
+    local applied,why=pcall(hold,obj,data)
+    if not applied then frozen[id]=nil;release(obj,data);printf('[EDT][FREEZE] rejected id=%s reason=%s',id,tostring(why));return false,'unavailable' end
+    printf('[EDT][FREEZE] enabled id=%s name=%s mutant=%s captured=%s',id,data.identity,tostring(data.monster),tostring(data.captured==true))
+    return true,true
+end
+function F.clear()
+    awaiting={}
+    local old=frozen;frozen={}
+    for id,data in pairs(old) do release(level.object_by_id(id),data) end
+end
+function F.update()
+    for id,identity in pairs(awaiting) do
+        local se=alife_object(id)
+        if not se or se:name()~=identity then awaiting[id]=nil else F.spawn_ready(level.object_by_id(id)) end
+    end
+    if not next(frozen) then return end
+    if not db.actor or not db.actor:alive() then F.clear();return end
+    for id,data in pairs(frozen) do
+        local obj=level.object_by_id(id)
+        if not same(obj,data) then frozen[id]=nil
+        elseif not obj:alive() then frozen[id]=nil;release(obj,data)
+        else
+            local ok,why=pcall(hold,obj,data)
+            if not ok then frozen[id]=nil;release(obj,data);printf('[EDT][FREEZE] released id=%s reason=%s',id,tostring(why)) end
+        end
+    end
+end
+local function destroyed(obj)
+    local id=obj and obj:id();local data=id and frozen[id]
+    if not data then return end
+    frozen[id]=nil;release(obj,data)
+end
+local function before_hit(_,hit_data,_,flags)
+    if not flags or not hit_data then return end
+    local ok,source=pcall(function() return hit_data.draftsman end)
+    if ok and source and F.active(source) then flags.ret_value=false end
+end
+function on_game_start()
+    frozen={}
+    RegisterScriptCallback('actor_on_update',F.update)
+    RegisterScriptCallback('npc_on_net_destroy',destroyed)
+    RegisterScriptCallback('monster_on_net_destroy',destroyed)
+    RegisterScriptCallback('monster_on_net_spawn',F.spawn_ready)
+    RegisterScriptCallback('actor_on_first_update',function()
+        F.clear()
+        for id,row in pairs(db.storage or {}) do
+            local obj=row.object or level.object_by_id(id)
+            if obj and IsMonster(obj) then F.spawn_ready(obj) end
+        end
+    end)
+    RegisterScriptCallback('on_before_load_input',F.clear)
+    RegisterScriptCallback('on_before_level_changing',F.clear)
+    RegisterScriptCallback('actor_on_net_destroy',F.clear)
+    RegisterScriptCallback('actor_on_before_hit',before_hit)
+    RegisterScriptCallback('npc_on_before_hit',before_hit)
+    RegisterScriptCallback('monster_on_before_hit',before_hit)
+end
