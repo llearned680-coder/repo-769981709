@@ -1,0 +1,53 @@
+-- NPC clothing is a complete model, selected through the existing verified catalog.
+-- Apply only to a newly-created offline server actor, never to a living visual.
+api={}
+local G=api
+local cache={}
+local function ini() return ini_sys or system_ini() end
+local function normalized(v) return tostring(v or ''):lower():gsub('%.ogf$',''):gsub('/','\\') end
+local function community(unit)
+ local value=ini():r_string_ex(unit,'community')
+ if value and value~='' then return value end
+ local f=tostring(unit):match('^sim_default_(.-)_%d+$')
+ return ({duty='dolg',military='army'})[f] or f
+end
+function G.options(unit)
+ local C=edt_world_common.api
+ local out={{key='',label=C.tr('edt_battle_armor_default','Default NPC suit')}}
+ local comm=community(unit)
+ if not comm or not edt_npc_appearance or not edt_npc_appearance.get_armor_options then return out end
+ if not cache[comm] then
+  local rows={};local seen={}
+  for _,entry in ipairs(edt_npc_appearance.get_armor_options(comm) or {}) do
+   local sec=entry.outfit
+   if sec and not seen[sec] and ini():section_exist(sec) and entry.visual then
+    seen[sec]=true
+    rows[#rows+1]={key=sec,label=C.tr(ini():r_string_ex(sec,'inv_name') or sec,sec),visual=entry.visual}
+   end
+  end
+  table.sort(rows,function(a,b) return a.label<b.label end);cache[comm]=rows
+ end
+ for _,r in ipairs(cache[comm]) do out[#out+1]={key=r.key,label=r.label,visual=r.visual} end
+ return out
+end
+function G.find(unit,armor)
+ for _,r in ipairs(G.options(unit)) do if r.key==(armor or '') then return r end end
+end
+function G.apply(se,unit,armor)
+ if not armor or armor=='' then return true end
+ if not se or se.online==true or se:section_name()~=unit then return false,'armor_offline' end
+ local selected=G.find(unit,armor)
+ if not selected or not selected.visual then return false,'armor_missing' end
+ if not (utils_stpk and utils_stpk.get_stalker_data and utils_stpk.set_stalker_data) then return false,'armor_api' end
+ local data=utils_stpk.get_stalker_data(se)
+ if not data then return false,'armor_api' end
+ data.visual_name=normalized(selected.visual)
+ utils_stpk.set_stalker_data(data,se)
+ local check=utils_stpk.get_stalker_data(se)
+ if not check or normalized(check.visual_name)~=data.visual_name then return false,'armor_apply' end
+ return true,data.visual_name
+end
+function G.matches(obj,expected)
+ return obj and obj.get_visual_name and normalized(obj:get_visual_name())==normalized(expected)
+end
+function G.reset() cache={} end

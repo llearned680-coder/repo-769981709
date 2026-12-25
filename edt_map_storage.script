@@ -1,0 +1,120 @@
+-- Non-executable, bounded scalar format. One preset per key, never an oversized book string.
+api={}
+local S=api
+S.limit=96
+-- Stock modern Anomaly use Marshal. Legacy packet-only pstor cannot
+-- safely hold scene journals and twelve presets alongside other addons.
+function S.available() return USE_MARSHAL==true end
+local function esc(s) return tostring(s or ''):gsub('%%','%%25'):gsub('\t','%%09'):gsub('\r','%%0D'):gsub('\n','%%0A') end
+local function unesc(s) return (s:gsub('%%(%x%x)',function(h) return string.char(tonumber(h,16)) end)) end
+function S.copy(v) if type(v)~='table' then return v end;local o={};for k,x in pairs(v) do o[k]=S.copy(x) end;return o end
+function S.finite(n) return type(n)=='number' and n==n and math.abs(n)<math.huge end
+local function num(s) local n=tonumber(s);return S.finite(n) and n or nil end
+local function fields(s) local o={};for x in (s..'\t'):gmatch('(.-)\t') do o[#o+1]=unesc(x) end;return o end
+local function line(t) local o={};for i,v in ipairs(t) do o[i]=esc(v) end;return table.concat(o,'\t') end
+function S.read(key)
+ if not db.actor then return '' end
+ local ok,v=pcall(load_var,db.actor,key,'');return ok and type(v)=='string' and v or ''
+end
+function S.write(key,text)
+ if not S.available() or not db.actor or type(text)~='string' or #text>32000 then return false end
+ local old=S.read(key);local ok=pcall(save_var,db.actor,key,text)
+ if ok and S.read(key)==text then return true end
+ pcall(save_var,db.actor,key,old);return false
+end
+function S.pose(p)
+ if type(p)~='table' then return false end
+ for _,k in ipairs({'x','y','z','h','p','b'}) do if not S.finite(p[k]) or math.abs(p[k])>100000 then return false end end
+ return math.abs(p.h)<=360 and math.abs(p.p)<=360 and math.abs(p.b)<=360
+end
+local function packpose(p) return {p.x,p.y,p.z,p.h,p.p,p.b} end
+local function readpose(f,at) return {x=num(f[at]),y=num(f[at+1]),z=num(f[at+2]),h=num(f[at+3]),p=num(f[at+4]),b=num(f[at+5])} end
+local function append(t,a) for _,x in ipairs(a) do t[#t+1]=x end end
+function S.encode(rows)
+ local out={'EDTMAPJ1'}
+ for _,r in ipairs(rows) do
+  local f={r.uid,r.id,r.name,r.section,r.asset,r.level,r.owned and 1 or 0,r.removing and 1 or 0,r.pinned and 1 or 0,r.token,r.fixed or ''}
+  append(f,packpose(r.pose));append(f,packpose(r.origin or r.pose));out[#out+1]=line(f)
+ end
+ return table.concat(out,'\n')
+end
+function S.decode(text)
+ if text=='' then return {} end
+ if type(text)~='string' or #text>32000 then return nil end
+ local rows={};local head=true;local seen={}
+ for raw in text:gmatch('[^\n]+') do
+  if head then if raw~='EDTMAPJ1' then return nil end;head=false
+  else
+   local f=fields(raw);if #f~=23 or #rows>=S.limit then return nil end
+   local r={uid=f[1],id=num(f[2]),name=f[3],section=f[4],asset=f[5],level=f[6],owned=f[7]=='1',removing=f[8]=='1',pinned=f[9]=='1',token=f[10],fixed=f[11],pose=readpose(f,12),origin=readpose(f,18)}
+   if not r.id or r.id<0 or r.id>=65535 or r.id~=math.floor(r.id) or #r.uid>32 or r.uid=='' or seen[r.uid]
+    or (f[7]~='0' and f[7]~='1') or (f[8]~='0' and f[8]~='1') or (f[9]~='0' and f[9]~='1')
+    or #r.name>160 or #r.section>100 or #r.asset>80 or #r.level>80 or #r.token>64 or not r.fixed:match('^[01]*$') or #r.fixed>64
+    or not S.pose(r.pose) or not S.pose(r.origin) then return nil end
+   seen[r.uid]=true;rows[#rows+1]=r
+  end
+ end
+ return not head and rows or nil
+end
+function S.journal(rows) if rows then return S.write('edt_map_journal_v114',S.encode(rows)) end;return S.decode(S.read('edt_map_journal_v114')) end
+function S.name(name) return type(name)=='string' and #name>0 and #name<=64 and not name:match('^%s*$') and not name:find('[%c]') end
+function S.encode_plan(p)
+ local lines={line({'EDTMAPP1',p.name,p.level})}
+ for _,r in ipairs(p.rows) do local f={r.asset};append(f,packpose(r.pose));lines[#lines+1]=line(f) end
+ return table.concat(lines,'\n')
+end
+function S.decode_plan(text)
+ if type(text)~='string' or #text>24000 then return nil end
+ local p
+ for raw in text:gmatch('[^\n]+') do
+  local f=fields(raw)
+  if not p then if #f~=3 or f[1]~='EDTMAPP1' or not S.name(f[2]) or #f[3]>80 then return nil end;p={name=f[2],level=f[3],rows={}}
+  else if #f~=7 or #p.rows>=S.limit or #f[1]>80 then return nil end
+   local row={asset=f[1],pose=readpose(f,2)};if not S.pose(row.pose) then return nil end;p.rows[#p.rows+1]=row
+  end
+ end
+ return p and #p.rows>0 and p or nil
+end
+function S.book()
+ local out={}
+ for raw in S.read('edt_map_book_v114'):gmatch('[^\n]+') do local f=fields(raw)
+  if #out<12 and #f==2 and f[1]:match('^%d+$') and S.name(f[2]) then out[#out+1]={key=f[1],name=f[2]} end
+ end
+ return out
+end
+function S.save_plan(plan)
+ if not S.name(plan.name) or not S.decode_plan(S.encode_plan(plan)) then return false,'bad_preset' end
+ local book=S.book();local key
+ for _,r in ipairs(book) do if r.name==plan.name then key=r.key end end
+ if not key then
+  if #book>=12 then return false,'preset_limit' end
+  local previous=tonumber(S.read('edt_map_preset_serial_v114')) or 0
+  if not S.finite(previous) or previous<0 or previous>=2147483647 or previous~=math.floor(previous) then return false,'storage' end
+  local serial=previous+1
+  if not S.write('edt_map_preset_serial_v114',tostring(serial)) then return false,'storage' end
+  key=tostring(serial);book[#book+1]={key=key,name=plan.name}
+ end
+ local old=S.read('edt_map_preset_'..key);if not S.write('edt_map_preset_'..key,S.encode_plan(plan)) then return false,'storage' end
+ local lines={};for _,r in ipairs(book) do lines[#lines+1]=line({r.key,r.name}) end
+ if not S.write('edt_map_book_v114',table.concat(lines,'\n')) then S.write('edt_map_preset_'..key,old);return false,'storage' end
+ return true
+end
+function S.get_plan(index) local row=S.book()[index];return row and S.decode_plan(S.read('edt_map_preset_'..row.key)) end
+function S.forget(index)
+ local book=S.book();local row=table.remove(book,index);if not row then return false,'select_preset' end
+ local lines={};for _,r in ipairs(book) do lines[#lines+1]=line({r.key,r.name}) end
+ if not S.write('edt_map_book_v114',table.concat(lines,'\n')) then return false,'storage' end
+ S.write('edt_map_preset_'..row.key,'');return true
+end
+local function transfer_path() return getFS():update_path('$app_data_root$','edt_map_transfer.edtmap') end
+local function readfile(path) local f=io.open(path,'rb');if not f then return nil end;local raw=f:read(24001);f:close();return raw end
+function S.export(plan)
+ local raw=S.encode_plan(plan);if not S.decode_plan(raw) then return false,'bad_preset' end
+ local path=transfer_path();local old=readfile(path)
+ if old then local f=io.open(path..'.bak','wb');if not f then return false,'file_error' end;f:write(old);f:close();if readfile(path..'.bak')~=old then return false,'file_error' end end
+ local f=io.open(path,'wb');if not f then return false,'file_error' end
+ f:write(raw);f:close();if readfile(path)==raw then return true,'exported' end
+ if old then local o=io.open(path,'wb');if o then o:write(old);o:close() end end
+ return false,'file_error'
+end
+function S.import() local p=S.decode_plan(readfile(transfer_path()));if not p then return false,'file_error' end;return S.save_plan(p) end
