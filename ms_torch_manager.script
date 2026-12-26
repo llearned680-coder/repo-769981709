@@ -1,0 +1,66 @@
+-- ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+-- МЕНЕДЖЕР МЕРЦАНИЯ ФОНАРЯ (GLOBAL LIGHT CONTROL FIX)
+-- ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+local flicker_end_time = 0
+local next_tick = 0
+local is_active_flag = false
+local prev_light_state = nil
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+end
+
+function trigger(duration)
+    if not is_active_flag and db.actor then
+        local ok, st = pcall(function() return db.actor:torch_enabled() end)
+        if ok and st ~= nil then prev_light_state = (st and true or false) else prev_light_state = nil end
+    end
+    is_active_flag = true
+    flicker_end_time = time_global() + (duration * 1000)
+end
+
+-- Безопасная функция управления светом
+local function apply_light_state(state)
+    if not db.actor then return end
+    -- 1. Глобальный метод Актора (Идеально для ручного фонаря в Anomaly)
+    if db.actor and db.actor.enable_torch then
+        pcall(function() db.actor:enable_torch(state) end)
+    end
+
+    -- 2. Индивидуальная проверка слотов (Для налобников и ПНВ)
+    for i = 9, 10 do
+        local obj = db.actor:item_in_slot(i)
+        if obj then
+            -- Проверяем компонент CTorch
+            if type(obj.get_torch) == "function" then
+                local t = obj:get_torch()
+                if t then
+                    -- В Anomaly метод называется enable, а не enable_torch
+                    if t.enable then pcall(function() t:enable(state) end) end
+                end
+            end
+            -- Если это ручной фонарь с прямым методом
+            if obj.enable_torch then pcall(function() obj:enable_torch(state) end) end
+        end
+    end
+end
+
+function actor_on_update()
+    if not is_active_flag then return end
+    
+    local tg = time_global()
+    
+    -- Время вышло — возвращаем свет
+    if tg > flicker_end_time then
+        is_active_flag = false
+        if prev_light_state == nil then apply_light_state(true) else apply_light_state(prev_light_state) end
+        return
+    end
+
+    if tg > next_tick then
+        local state = math.random(100) > 50
+        apply_light_state(state)
+        next_tick = tg + math.random(40, 160)
+    end
+end

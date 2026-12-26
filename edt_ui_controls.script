@@ -1,0 +1,49 @@
+-- Shared numeric controls: sliders edit drafts, never commit unrelated fields.
+api={}
+local function finite(v) return type(v)=='number' and v==v and math.abs(v)<math.huge end
+local function values(text,count)
+ local out={}
+ for word in tostring(text):gmatch('[^,]+') do
+  local n=tonumber(word);if not finite(n) then return nil end;out[#out+1]=n
+ end
+ if #out==1 then for i=2,count do out[i]=out[1] end end
+ return #out==count and out or nil
+end
+function api.bind(xml,path,parent,field,range,changed)
+ local low,high=tonumber(range.min),tonumber(range.max)
+ if not finite(low) or not finite(high) or low>=high then return nil end
+ if not range.control and (not xml or not xml.InitTrackBar) then return nil end
+ local slider=range.control or xml:InitTrackBar(path,parent)
+ slider:Show(true)
+ if not (slider.GetFValue and slider.SetOptFBounds) then slider:Show(false);return nil end
+ slider:SetOptFBounds(0,1);slider:SetStep(.001)
+ local binding={slider=slider,field=field,count=range.count or 1,component=range.component or 1}
+ function binding:refresh()
+  local text=field:GetText();local numbers=values(text,self.count)
+  if numbers then
+   local v=math.max(low,math.min(high,numbers[self.component]))
+   slider:SetFValue((v-low)/(high-low))
+  end
+  self.text=text;self.position=slider:GetFValue()
+ end
+ function binding:update()
+  local text=field:GetText()
+  -- Typing takes priority; incomplete/invalid input is preserved for validation.
+  if text~=self.text then self:refresh();return end
+  local position=slider:GetFValue()
+  if not finite(position) or math.abs(position-(self.position or position))<.000001 then return end
+  local numbers=values(text,self.count);if not numbers then self:refresh();return end
+  local v=low+math.max(0,math.min(1,position))*(high-low)
+  local step=tonumber(range.step) or (range.integer and 1 or 0)
+  if step>0 then v=low+math.floor((v-low)/step+.5)*step end
+  if range.integer then v=math.floor(v+.5) end
+  numbers[self.component]=math.max(low,math.min(high,v))
+  for i,n in ipairs(numbers) do numbers[i]=string.format('%.9g',n) end
+  field:SetText(table.concat(numbers,', '));self:refresh()
+  if changed then changed() end
+ end
+ binding:refresh();return binding
+end
+function api.update(bindings)
+ for _,binding in ipairs(bindings or {}) do binding:update() end
+end

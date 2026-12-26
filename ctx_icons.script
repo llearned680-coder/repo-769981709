@@ -1,0 +1,695 @@
+--[[
+	CTXI - Context Menu Icon Pack  (ctx_icons.script)
+	S.T.A.L.K.E.R. Anomaly 1.5.x  |  X-Ray 1.6  |  LuaJIT 2.x
+
+	Adds an icon in front of every row of the RMB context menu:
+	  * inventory / loot / trade / repair  (utils_ui.UICellProperties)
+	  * dialog menus                        (ui_dyn_msg_box.context_menu / context_props)
+	Works with addons that add their own rows through useN_functor:
+	  WPO, Mags Redux, GAMMA Mags, Indirect Parts Favoriter, SortingPlus, Ammo Maker ...
+
+	HOW IT WORKS
+	  1. Row text (translated) and its string id are lowered and matched against keyword rules
+	     (first match wins, "a&b" = both stems must be present at word start).
+	  2. The resolved icon key is mapped to a cell of the atlas  gamedata\textures\ui\ui_ctxi_<style>.dds
+	  3. A CUIStatic is attached to the list item, the text is shifted to the right.
+
+	USER RULES  (no Lua needed)   gamedata\configs\plugins\ctx_icons.ltx
+	  [map]   ui_string_id = icon_key
+	  [kw]    stem&stem        = icon_key
+
+	LUA API
+	  ctx_icons.register_id(str_id, icon_key)
+	  ctx_icons.register_rule(term, icon_key)     -- term = "stem" or "stemA&stemB"
+	  ctx_icons.get_icon(str_id, text)            -- returns icon_key or nil
+
+	This file is ASCII only. Russian stems are stored as cp1251 decimal escapes, so the
+	script is encoding-safe no matter how it is saved.
+--]]
+
+local CTXI_VERSION = "1.0.0"
+local TEX_PATH     = "ui\\ui_ctxi_"
+local CELL         = 64
+local ATLAS_COLS   = 16
+
+-- style id -> true when the atlas is monochrome white (tinted by the script)
+local STYLE_MONO = {
+	v1 = true,
+	v2 = true,
+	v3 = true,
+	v4 = true,
+	v5 = false,
+	v6 = false,
+}
+
+-- icon key -> index in the atlas (0-based)
+local ICON_INDEX = {
+	["detach_silencer"] = 0,
+	["detach_scope"] = 1,
+	["detach_gl"] = 2,
+	["attach_silencer"] = 3,
+	["attach_scope"] = 4,
+	["attach_gl"] = 5,
+	["mag_eject"] = 6,
+	["mag_insert"] = 7,
+	["mag_loadout_remove"] = 8,
+	["mag_loadout_add"] = 9,
+	["mag_pouch_remove"] = 10,
+	["mag_pouch"] = 11,
+	["ammo_load"] = 12,
+	["unload"] = 13,
+	["reload"] = 14,
+	["unjam"] = 15,
+	["chamber"] = 16,
+	["part_remove"] = 17,
+	["part_install"] = 18,
+	["fieldstrip"] = 19,
+	["clean"] = 20,
+	["fav_parts"] = 21,
+	["fav_unmark"] = 22,
+	["junk_unmark"] = 23,
+	["junk_mark"] = 24,
+	["fav_mark"] = 25,
+	["plate_remove"] = 26,
+	["plate_insert"] = 27,
+	["unequip_backpack"] = 28,
+	["equip_backpack"] = 29,
+	["unequip_outfit"] = 30,
+	["unequip_helmet"] = 31,
+	["equip_outfit"] = 32,
+	["equip_helmet"] = 33,
+	["to_belt"] = 34,
+	["to_ruck"] = 35,
+	["to_slot"] = 36,
+	["move_all"] = 37,
+	["take"] = 38,
+	["move"] = 39,
+	["donate"] = 40,
+	["sell"] = 41,
+	["buy"] = 42,
+	["trade"] = 43,
+	["money"] = 44,
+	["drop_all"] = 45,
+	["drop"] = 46,
+	["destroy"] = 47,
+	["disassemble_all"] = 48,
+	["disassemble"] = 49,
+	["combine"] = 50,
+	["split"] = 51,
+	["repair"] = 52,
+	["upgrade"] = 53,
+	["tool_use"] = 54,
+	["battery"] = 55,
+	["unpack"] = 56,
+	["open"] = 57,
+	["container"] = 58,
+	["stash"] = 59,
+	["tent"] = 60,
+	["place"] = 61,
+	["read"] = 62,
+	["play"] = 63,
+	["watch"] = 64,
+	["flashlight"] = 65,
+	["radio"] = 66,
+	["pda"] = 67,
+	["sleep"] = 68,
+	["bandage"] = 69,
+	["inject"] = 70,
+	["antirad"] = 71,
+	["pills"] = 72,
+	["heal"] = 73,
+	["smoke"] = 74,
+	["drink"] = 75,
+	["cook"] = 76,
+	["butcher"] = 77,
+	["eat"] = 78,
+	["compare"] = 79,
+	["zoom"] = 80,
+	["inspect"] = 81,
+	["fire_mode"] = 82,
+	["recruit"] = 83,
+	["dismiss"] = 84,
+	["follow"] = 85,
+	["wait"] = 86,
+	["talk"] = 87,
+	["map_mark"] = 88,
+	["rename"] = 89,
+	["copy"] = 90,
+	["send"] = 91,
+	["sort"] = 92,
+	["stack_group"] = 93,
+	["cancel"] = 94,
+	["confirm"] = 95,
+	["use"] = 96,
+	["default"] = 97,
+}
+
+-- { icon_key, { term, term, ... } }   order = priority
+local RULES = {
+	{ "detach_silencer", { "st_detach_silencer", "detach&silenc", "remove&silenc", "unscrew&silenc", "detach&suppress", "\241\237\255\242\252&\227\235\243\248", "\241\237\255\242&\227\235\243\248", "\238\242\241\238\229\228&\227\235\243\248", "\238\242\234\240\243\242\232\242\252&\227\235\243\248" } },
+	{ "detach_scope", { "st_detach_scope", "detach&scope", "remove&scope", "detach&sight", "remove&sight", "\241\237\255\242\252&\239\240\232\246\229\235", "\241\237\255\242&\239\240\232\246\229\235", "\238\242\241\238\229\228&\239\240\232\246\229\235" } },
+	{ "detach_gl", { "st_detach_gl", "detach&grenade", "detach&launcher", "remove&launcher", "\241\237\255\242\252&\239\238\228\241\242\226\238\235", "\241\237\255\242\252&\227\240\224\237\224\242\238\236\229\242", "\238\242\241\238\229\228&\239\238\228\241\242\226\238\235", "\241\237\255\242&\239\238\228\241\242\226\238\235" } },
+	{ "attach_silencer", { "st_attach_silencer", "silenc", "suppress", "muffler", "\227\235\243\248" } },
+	{ "attach_scope", { "st_attach_scope", "scope", "optic", "\239\240\232\246\229\235", "\238\239\242\232\234" } },
+	{ "attach_gl", { "st_attach_gl", "grenade launcher", "underbarrel", "\239\238\228\241\242\226\238\235", "\227\240\224\237\224\242\238\236\229\242" } },
+	{ "mag_eject", { "eject&mag", "remove&mag", "detach&mag", "extract&mag", "take out&mag", "drop&mag", "\232\231\226\235\229\247\252&\236\224\227\224\231", "\226\251\237\243\242\252&\236\224\227\224\231", "\241\237\255\242\252&\236\224\227\224\231", "\228\238\241\242\224\242\252&\236\224\227\224\231", "\238\242\241\238\229\228&\236\224\227\224\231", "\241\225\240\238\241\232\242\252&\236\224\227\224\231" } },
+	{ "mag_insert", { "insert&mag", "attach&mag", "install&mag", "load&mag&weapon", "mag&insert", "\226\241\242\224\226\232\242\252&\236\224\227\224\231", "\239\240\232\241\238\229\228&\236\224\227\224\231", "\243\241\242\224\237\238\226\232\242\252&\236\224\227\224\231", "\226\241\242\224\226\252&\236\224\227\224\231" } },
+	{ "mag_loadout_remove", { "remove&loadout", "unready", "remove&ready", "from loadout", "\243\225\240\224\242\252&\241\237\224\240\255\230", "\232\241\234\235\254\247\232\242\252&\241\237\224\240\255\230", "\237\229 \227\238\242\238\226" } },
+	{ "mag_loadout_add", { "add&loadout", "to loadout", "ready&mag", "add&ready", "mark&ready", "\228\238\225\224\226\232\242\252&\241\237\224\240\255\230", "\226 \241\237\224\240\255\230\229\237\232\229", "\227\238\242\238\226&\236\224\227\224\231" } },
+	{ "mag_pouch_remove", { "remove&pouch", "detach&pouch", "uninstall&pouch", "remove&saddle", "\241\237\255\242\252&\239\238\228\241\243\236", "\243\225\240\224\242\252&\239\238\228\241\243\236", "\241\237\255\242\252&\241\229\228\235" } },
+	{ "mag_pouch", { "pouch", "saddle", "install&pouch", "\239\238\228\241\243\236", "\241\229\228\235" } },
+	{ "ammo_load", { "load&ammo", "fill&mag", "top up", "refill&mag", "load&bullet", "\231\224\240\255\228\232\242\252&\239\224\242\240\238\237", "\237\224\225\232\242\252&\236\224\227\224\231", "\239\238\239\238\235\237\232\242\252&\236\224\227\224\231", "\241\237\224\240\255\228\232\242\252&\236\224\227\224\231", "\231\224\240\255\228\232\242\252&\236\224\227\224\231" } },
+	{ "unload", { "st_unload", "unload", "discharge", "unchamber", "\240\224\231\240\255\228" } },
+	{ "reload", { "reload", "recharge&weapon", "\239\229\240\229\231\224\240\255\228" } },
+	{ "unjam", { "unjam", "clear&jam", "fix&jam", "jam", "misfire", "clear&malfunction", "\243\241\242\240\224\237\232\242\252&\234\235\232\237", "\234\235\232\237", "\231\224\234\235\232\237", "\240\224\241\234\235\232\237", "\238\241\229\247\234", "\237\229\232\241\239\240\224\226\237\238\241\242" } },
+	{ "chamber", { "chamber", "bolt", "cock", "charging handle", "cycle", "\239\224\242\240\238\237\237\232\234", "\231\224\242\226\238\240", "\239\229\240\229\228\229\240\227", "\239\229\240\229\228\229\240\237" } },
+	{ "part_remove", { "remove&part", "detach&part", "uninstall&part", "strip&part", "take off&part", "\241\237\255\242\252&\228\229\242\224\235", "\241\237\255\242\252&\231\224\239\247\224\241\242", "\243\225\240\224\242\252&\228\229\242\224\235", "\241\237\255\242\252&\247\224\241\242", "\228\229\236\238\237\242\232\240" } },
+	{ "part_install", { "install&part", "attach&part", "mount&part", "fit&part", "replace&part", "\243\241\242\224\237\238\226\232\242\252&\228\229\242\224\235", "\243\241\242\224\237\238\226\232\242\252&\231\224\239\247\224\241\242", "\231\224\236\229\237\232\242\252&\228\229\242\224\235", "\236\238\237\242\232\240", "\239\238\241\242\224\226\232\242\252&\228\229\242\224\235" } },
+	{ "fieldstrip", { "field strip", "fieldstrip", "strip&weapon", "strip&gun", "take down", "\239\238\235\237\224\255 \240\224\231\225\238\240\234\224", "\240\224\231\225\238\240\234\224 \238\240\243\230", "\240\224\231\238\225\240\224\242\252 \238\240\243\230", "\240\224\231\238\225\240\224\242\252&\241\242\226\238\235" } },
+	{ "clean", { "clean", "lubric", "oil", "maintain", "service", "\247\232\241\242", "\241\236\224\231", "\238\225\241\235\243\230" } },
+	{ "fav_parts", { "parts&favor", "favor&parts", "details&favor", "favor&details", "\228\229\242\224\235&\232\231\225\240\224\237", "\231\224\239\247\224\241\242&\232\231\225\240\224\237", "\228\229\242\224\235\232 \226 \232\231\225\240" } },
+	{ "fav_unmark", { "unmark", "unfavor", "un-favor", "remove&favor", "not favor", "clear&mark", "clear&favor", "\241\237\255\242\252&\232\231\225\240\224\237", "\241\237\255\242\252&\238\242\236\229\242\234", "\243\225\240\224\242\252&\232\231\225\240\224\237", "\243\225\240\224\242\252&\238\242\236\229\242\234", "\241\237\255\242\252 \236\229\242\234", "\237\229 \232\231\225\240\224\237" } },
+	{ "junk_unmark", { "unmark&junk", "not junk", "remove&junk", "unjunk", "clear&junk", "\241\237\255\242\252&\245\235\224\236", "\243\225\240\224\242\252&\245\235\224\236", "\237\229 \245\235\224\236", "\241\237\255\242\252&\236\243\241\238\240" } },
+	{ "junk_mark", { "junk", "scrap&mark", "mark&trash", "\245\235\224\236", "\236\243\241\238\240" } },
+	{ "fav_mark", { "favor", "favour", "bookmark", "\232\231\225\240\224\237", "\231\224\234\235\224\228\234" } },
+	{ "plate_remove", { "remove&plate", "take out&plate", "eject&plate", "detach&plate", "\226\251\237\243\242\252&\239\235\224\241\242", "\241\237\255\242\252&\239\235\224\241\242", "\232\231\226\235\229\247\252&\239\235\224\241\242", "\226\251\237\243\242\252&\239\235\232\242", "\241\237\255\242\252&\239\235\232\242" } },
+	{ "plate_insert", { "insert&plate", "install&plate", "add&plate", "plate", "\226\241\242\224\226\232\242\252&\239\235\224\241\242", "\243\241\242\224\237\238\226\232\242\252&\239\235\224\241\242", "\226\241\242\224\226\232\242\252&\239\235\232\242", "\225\240\238\237\229\239\235\232\242", "\239\235\232\242\224", "\239\235\224\241\242\232\237" } },
+	{ "unequip_backpack", { "st_unequip_backpack", "take off&backpack", "unequip&backpack", "remove&backpack", "\241\237\255\242\252&\240\254\234\231\224\234", "\241\237\255\242&\240\254\234\231\224\234" } },
+	{ "equip_backpack", { "st_equip_backpack", "equip&backpack", "wear&backpack", "put on&backpack", "\237\224\228\229\242\252&\240\254\234\231\224\234", "\238\228\229\242\252&\240\254\234\231\224\234", "\237\224\228\229\242&\240\254\234\231\224\234" } },
+	{ "unequip_outfit", { "st_undress_outfit", "undress", "take off&outfit", "take off&suit", "remove&outfit", "remove&armor", "\241\237\255\242\252&\234\238\241\242\254\236", "\241\237\255\242\252&\225\240\238\237\254", "\240\224\231\228\229\242\252", "\241\237\255\242\252&\234\238\236\225\229\231" } },
+	{ "unequip_helmet", { "st_undress_helmet", "take off&helmet", "remove&helmet", "remove&mask", "\241\237\255\242\252&\248\235\229\236", "\241\237\255\242\252&\234\224\241\234\243", "\241\237\255\242\252&\236\224\241\234" } },
+	{ "equip_outfit", { "st_dress_outfit", "put on&outfit", "wear&outfit", "put on&suit", "wear&armor", "\237\224\228\229\242\252&\234\238\241\242\254\236", "\237\224\228\229\242\252&\225\240\238\237\254", "\238\228\229\242\252&\234\238\241\242\254\236", "\237\224\228\229\242\252&\234\238\236\225\229\231" } },
+	{ "equip_helmet", { "st_dress_helmet", "put on&helmet", "wear&helmet", "wear&mask", "\237\224\228\229\242\252&\248\235\229\236", "\237\224\228\229\242\252&\234\224\241\234\243", "\237\224\228\229\242\252&\236\224\241\234", "\238\228\229\242\252&\248\235\229\236" } },
+	{ "to_belt", { "st_move_on_belt", "to belt", "on belt", "put&belt", "\237\224 \239\238\255\241", "\226 \239\238\255\241", "\239\238\255\241" } },
+	{ "to_ruck", { "st_unequip", "unequip", "to backpack", "into backpack", "in backpack", "to ruck", "stow", "put away", "\226 \240\254\234\231\224\234", "\243\225\240\224\242\252" } },
+	{ "to_slot", { "st_move_to_slot", "to slot", "equip", "ready", "\226 \241\235\238\242", "\253\234\232\239\232\240", "\226 \240\243\234\232" } },
+	{ "move_all", { "st_move_all", "move all", "take all", "loot all", "move&all", "\239\229\240\229\236\229\241\242\232\242\252&\226\241\229", "\226\231\255\242\252&\226\241\229", "\231\224\225\240\224\242\252&\226\241\229", "\239\229\240\229\237\229\241\242\232&\226\241\229", "\226\241\229 \239\240\229\228\236\229\242\251" } },
+	{ "take", { "st_move_to_bag", "take", "loot", "pick up", "grab", "\226\231\255\242\252", "\231\224\225\240\224\242\252", "\239\238\228\238\225\240\224\242\252" } },
+	{ "move", { "st_move_to", "move", "transfer", "relocate", "\239\229\240\229\236\229\241\242\232\242\252", "\239\229\240\229\237\229\241\242\232", "\239\229\240\229\235\238\230\232\242\252" } },
+	{ "donate", { "st_donate", "donate", "gift", "give", "\239\238\228\224\240\232\242\252", "\238\242\228\224\242\252", "\239\238\230\229\240\242\226", "\239\238\228\224\240\238\234" } },
+	{ "sell", { "sell", "\239\240\238\228\224\242\252", "\239\240\238\228\224\230" } },
+	{ "buy", { "buy", "purchase", "\234\243\239\232\242\252", "\239\238\234\243\239\234" } },
+	{ "trade", { "trade", "barter", "exchange", "\242\238\240\227\238\226\224\242\252", "\242\238\240\227\238\226\235", "\238\225\236\229\237" } },
+	{ "money", { "st_item_money", "money", "cash", "\228\229\237\252\227\232", "\228\229\237\252\227", "\240\243\225\235\229\233", "\240\243\225\235" } },
+	{ "drop_all", { "st_drop_all", "drop all", "drop&all", "throw&all", "\226\251\225\240\238\241\232\242\252&\226\241\229", "\225\240\238\241\232\242\252&\226\241\229", "\226\251\234\232\237\243\242\252&\226\241\229", "\226\251\225\240\238\241\232\242\252 \226\241" } },
+	{ "drop", { "st_drop", "drop", "throw", "discard", "\226\251\225\240\238\241\232\242\252", "\225\240\238\241\232\242\252", "\226\251\234\232\237\243\242\252" } },
+	{ "destroy", { "destroy", "delete", "dispose", "burn&item", "erase", "\243\237\232\247\242\238\230", "\243\228\224\235\232\242\252", "\241\230\229\247\252" } },
+	{ "disassemble_all", { "disassemble&all", "dismantle&all", "disassembly&all", "disassemble all", "\240\224\231\238\225\240\224\242\252&\226\241\229", "\240\224\231\238\225\240\224\242\252 \226\241", "\240\224\231\225\238\240\234\224&\226\241\229" } },
+	{ "disassemble", { "disassembl", "dismantl", "take apart", "menu_disassembly", "salvage", "\240\224\231\238\225\240", "\240\224\231\225\238\240" } },
+	{ "combine", { "combine", "merge", "assemble", "craft", "join&stack", "\238\225\250\229\228\232\237", "\241\238\229\228\232\237", "\241\234\238\236\225\232\237", "\241\238\225\240\224\242\252", "\241\234\240\224\244\242" } },
+	{ "split", { "split", "separate", "unstack", "divide", "detach&ammo", "\240\224\231\228\229\235\232\242\252", "\238\242\228\229\235\232\242\252", "\240\224\231\250\229\228\232\237" } },
+	{ "repair", { "repair", "mend", "st_item_repair", "patch&armor", "\239\238\247\232\237\232\242\252", "\240\229\236\238\237\242", "\247\232\237\232\242\252", "\238\242\240\229\236\238\237\242" } },
+	{ "upgrade", { "upgrade", "modify", "tune&weapon", "\243\235\243\247\248\232\242\252", "\224\239\227\240\229\233\228", "\236\238\228\232\244\232\234", "\243\235\243\247\248\229\237" } },
+	{ "tool_use", { "st_item_use", "use&tool", "repair kit", "toolkit", "\237\224\225\238\240&\240\229\236\238\237\242", "\232\237\241\242\240\243\236\229\237\242" } },
+	{ "battery", { "battery", "st_item_unpack_battery", "\225\224\242\224\240\229", "\224\234\234\243\236\243\235" } },
+	{ "unpack", { "st_item_unpack", "unpack", "unwrap", "unbox", "\240\224\241\239\224\234\238\226", "\240\224\231\226\229\240\237\243\242\252&\243\239\224\234" } },
+	{ "open", { "st_item_open", "open", "unlock", "\238\242\234\240\251\242\252", "\226\241\234\240\251\242\252", "\226\231\235\238\236\224\242\252" } },
+	{ "container", { "container", "arty&put", "put&artefact", "\234\238\237\242\229\233\237\229\240" } },
+	{ "stash", { "stash", "hide&item", "ui_st_create_stash", "\242\224\233\237\232\234", "\241\239\240\255\242\224\242\252" } },
+	{ "tent", { "tent", "camp", "\239\224\235\224\242\234", "\235\224\227\229\240" } },
+	{ "place", { "st_item_place", "place", "deploy", "pitch", "plant", "\239\238\241\242\224\226\232\242\252", "\240\224\231\236\229\241\242\232\242\252", "\240\224\231\226\229\240\237\243\242\252", "\243\241\242\224\237\238\226\232\242\252&\236\232\237" } },
+	{ "read", { "st_item_read", "read", "recipe", "manual", "note&read", "\239\240\238\247\232\242\224\242\252", "\247\232\242\224\242\252", "\240\229\246\229\239\242", "\239\240\238\247\229\241\242\252" } },
+	{ "play", { "st_item_play", "play", "harmonica", "guitar", "\232\227\240\224\242\252", "\241\251\227\240\224\242\252", "\227\232\242\224\240", "\227\224\240\236\238\248" } },
+	{ "watch", { "watch", "clock", "check&time", "\247\224\241\251", "\226\240\229\236\255", "\241\234\238\235\252\234\238&\226\240\229\236\255" } },
+	{ "flashlight", { "flashlight", "torch", "lamp", "headlamp", "\244\238\237\224\240", "\235\224\236\239\224", "\237\224\235\238\225\237" } },
+	{ "radio", { "radio", "tune", "frequency", "\240\224\228\232\238", "\247\224\241\242\238\242", "\237\224\241\242\240\238\232\242\252" } },
+	{ "pda", { "pda", "contacts", "\234\239\234", "\234\238\237\242\224\234\242" } },
+	{ "sleep", { "sleep", "rest&here", "nap", "\241\239\224\242\252", "\239\238\241\239\224\242\252", "\238\242\228\238\245\237", "\241\238\237" } },
+	{ "bandage", { "bandage", "dress&wound", "\239\229\240\229\226\255\231", "\225\232\237\242" } },
+	{ "inject", { "inject", "syringe", "stimpack", "stim", "\226\234\238\235\238\242\252", "\226\226\229\241\242\232", "\248\239\240\232\246", "\243\234\238\235", "\241\242\232\236\243\235\255\242\238\240" } },
+	{ "antirad", { "antirad", "anti-rad", "radiation", "rad&away", "\224\237\242\232\240\224\228", "\240\224\228\232\224\246" } },
+	{ "pills", { "pill", "tablet", "capsule", "\242\224\225\235\229\242", "\239\232\235\254\235", "\234\224\239\241\243\235" } },
+	{ "heal", { "medkit", "heal", "first aid", "medic", "\224\239\242\229\247", "\235\229\247\232", "\226\251\235\229\247\232\242\252" } },
+	{ "smoke", { "smoke", "cigar", "\234\243\240\232\242\252", "\239\238\234\243\240\232\242\252", "\241\232\227\224\240" } },
+	{ "drink", { "drink", "vodka", "water", "energy&drink", "alcohol", "\226\251\239\232\242\252", "\239\232\242\252", "\226\238\228\234", "\237\224\239\232\242\238\234", "\253\237\229\240\227\229\242\232\234" } },
+	{ "cook", { "cook", "roast", "fry", "boil", "campfire", "\239\240\232\227\238\242\238\226", "\230\224\240\232\242\252", "\241\226\224\240\232\242\252", "\239\238\230\224\240\232\242\252", "\234\238\241\242\229\240" } },
+	{ "butcher", { "butcher", "carve", "skin", "cut", "\240\224\231\228\229\235\224\242\252", "\226\251\240\229\231\224\242\252", "\241\240\229\231\224\242\252", "\238\241\226\229\230" } },
+	{ "eat", { "eat", "food", "consume", "bite", "\241\250\229\241\242\252", "\239\238\229\241\242\252", "\241\234\243\248\224\242\252", "\241\238\230\240\224\242\252" } },
+	{ "compare", { "compare", "\241\240\224\226\237\232\242\252", "\241\240\224\226\237\229\237" } },
+	{ "zoom", { "zoom", "magnif", "\243\226\229\235\232\247\229\237", "\239\240\232\225\235\232\231\232\242\252", "\231\243\236" } },
+	{ "inspect", { "inspect", "examine", "check", "look", "details", "st_item_details", "info", "\238\241\236\238\242\240", "\239\240\238\226\229\240\232\242\252", "\228\229\242\224\235\232", "\239\238\228\240\238\225\237", "\232\231\243\247\232\242\252", "\232\237\244\238\240\236\224\246" } },
+	{ "fire_mode", { "fire mode", "firemode", "switch&mode", "toggle&mode", "fire&rate", "\240\229\230\232\236&\238\227\237\255", "\239\229\240\229\234\235\254\247\232\242\252&\240\229\230\232\236", "\240\229\230\232\236 \241\242\240\229\235\252\225\251", "\240\229\230\232\236" } },
+	{ "recruit", { "recruit", "hire", "join&me", "join", "\237\224\237\255\242\252", "\239\240\232\241\238\229\228\232\237", "\226\231\255\242\252 \241 \241\238\225\238\233", "\226\241\242\243\239" } },
+	{ "dismiss", { "dismiss", "leave&me", "release", "kick", "\243\226\238\235\232\242\252", "\238\242\239\243\241\242\232\242\252", "\239\238\234\232\237\243\242\252", "\240\224\241\239\243\241\242\232\242\252" } },
+	{ "follow", { "follow", "\241\235\229\228\238\226\224\242\252", "\231\224 \236\237\238\233", "\232\228\232 \231\224" } },
+	{ "wait", { "wait", "stay", "hold&position", "guard", "\230\228\224\242\252", "\230\228\232", "\241\242\238\255\242\252", "\238\241\242\224\226\224\242\252\241\255", "\238\245\240\224\237\255\242\252" } },
+	{ "talk", { "talk", "speak", "dialog", "chat", "ask", "\227\238\226\238\240\232\242\252", "\239\238\227\238\226\238\240\232\242\252", "\228\232\224\235\238\227", "\241\239\240\238\241\232\242\252" } },
+	{ "map_mark", { "waypoint", "on map", "map&mark", "mark&map", "show&map", "\237\224 \234\224\240\242\229", "\236\229\242\234\224", "\234\224\240\242" } },
+	{ "rename", { "rename", "edit", "label", "\239\229\240\229\232\236\229\237\238\226\224\242\252", "\240\229\228\224\234\242\232\240", "\232\231\236\229\237\232\242\252" } },
+	{ "copy", { "copy", "duplicate", "\234\238\239\232\240\238\226\224\242\252", "\228\243\225\235\232\240\238\226\224\242\252" } },
+	{ "send", { "send", "share", "deliver", "\238\242\239\240\224\226\232\242\252", "\239\229\240\229\228\224\242\252", "\228\238\241\242\224\226\232\242\252" } },
+	{ "sort", { "sort", "order&by", "\241\238\240\242\232\240", "\243\239\238\240\255\228\238\247" } },
+	{ "stack_group", { "stack", "group", "\241\242\238\239\234", "\241\227\240\243\239\239\232\240", "\227\240\243\239\239\232\240" } },
+	{ "cancel", { "cancel", "close", "back", "exit", "\238\242\236\229\237\224", "\238\242\236\229\237\232\242\252", "\231\224\234\240\251\242\252", "\237\224\231\224\228" } },
+	{ "confirm", { "confirm", "accept", "apply", "ok", "\239\238\228\242\226\229\240\228\232\242\252", "\239\240\232\236\229\237\232\242\252&\237\224\241\242\240", "\241\238\227\235\224\241\229\237" } },
+	{ "use", { "st_use", "use", "apply", "activate", "\232\241\239\238\235\252\231", "\239\240\232\236\229\237\232\242\252", "\224\234\242\232\226\232\240" } },
+}
+
+local DEFAULTS = {
+	enabled  = true,
+	style    = "v6",
+	size     = 16,
+	gap      = 4,
+	tint     = "auto",
+	opacity  = 100,
+	fallback = true,
+	dialog   = true,
+	debug    = false,
+}
+
+local cfg = {}
+for k, v in pairs(DEFAULTS) do cfg[k] = v end
+
+local installed   = false
+local tex_checked = {}
+local user_id     = {}   -- lower(string id)    -> icon key
+local user_text   = {}   -- lower(translation)  -> icon key
+local user_terms  = {}   -- { term, key }
+local user_loaded = false
+local cache       = {}
+local ratio_cache = nil
+
+-------------------------------------------------------------------
+-- helpers
+-------------------------------------------------------------------
+local function dbg(fmt, ...)
+	if cfg.debug and printf then
+		printf("[CTXI] " .. fmt, ...)
+	end
+end
+
+local function lower(s)
+	s = string.lower(s)
+	-- cp1251 upper -> lower (the C locale does not touch bytes > 127)
+	return (s:gsub("[\192-\223\168]", function(c)
+		local b = c:byte()
+		if b == 168 then return "\184" end
+		return string.char(b + 32)
+	end))
+end
+
+local function clean(text)
+	text = text or ""
+	text = text:gsub("%%c%[[^%]]*%]", "")   -- engine colour tags
+	text = text:gsub("%s*%b()%s*$", "")      -- trailing "(weapon name)"
+	text = text:gsub("%s*%b[]%s*$", "")      -- trailing "[x2]"
+	return (text:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function is_word_byte(b)
+	return (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b >= 192 or b == 184 or b == 168
+end
+
+local function has_stem(hay, stem)
+	if stem == "" then return false end
+	local init = 1
+	while true do
+		local s = hay:find(stem, init, true)
+		if not s then return false end
+		if s == 1 or not is_word_byte(hay:byte(s - 1)) then return true end
+		init = s + 1
+	end
+end
+
+local function term_match(hay, term)
+	for part in term:gmatch("[^&]+") do
+		if not has_stem(hay, part) then return false end
+	end
+	return true
+end
+
+local function screen_ratio()
+	if ratio_cache then return ratio_cache end
+	local r = 1
+	local ok, v = pcall(function() return utils_xml.screen_ratio() end)
+	if ok and type(v) == "number" and v > 0 then r = v end
+	ratio_cache = r
+	return r
+end
+
+-------------------------------------------------------------------
+-- settings (MCM)
+-------------------------------------------------------------------
+local function mcm_get(key)
+	if not ui_mcm then return nil end
+	local ok, v = pcall(ui_mcm.get, "ctxi/general/" .. key)
+	if ok then return v end
+	return nil
+end
+
+function refresh_cfg()
+	for k, d in pairs(DEFAULTS) do
+		local v = mcm_get(k)
+		if v == nil then v = d end
+		cfg[k] = v
+	end
+	if not STYLE_MONO[cfg.style] and STYLE_MONO[cfg.style] ~= false then
+		cfg.style = DEFAULTS.style
+	end
+	cfg.size    = tonumber(cfg.size) or DEFAULTS.size
+	cfg.gap     = tonumber(cfg.gap) or DEFAULTS.gap
+	cfg.opacity = tonumber(cfg.opacity) or DEFAULTS.opacity
+	cache = {}
+end
+
+function on_option_change()
+	refresh_cfg()
+end
+
+function on_mcm_load()
+	local styles = {
+		{ "v1", "ui_mcm_lst_ctxi_v1" },
+		{ "v2", "ui_mcm_lst_ctxi_v2" },
+		{ "v3", "ui_mcm_lst_ctxi_v3" },
+		{ "v4", "ui_mcm_lst_ctxi_v4" },
+		{ "v5", "ui_mcm_lst_ctxi_v5" },
+		{ "v6", "ui_mcm_lst_ctxi_v6" },
+	}
+	return {
+		id = "ctxi",
+		sh = true,
+		gr = {
+			{
+				id = "general",
+				sh = true,
+				text = "ui_mcm_ctxi_general",
+				gr = {
+					{ id = "title", type = "slide", link = "ui_options_slider_player", text = "ui_mcm_ctxi_title", size = { 512, 50 }, spacing = 20 },
+					{ id = "enabled",  type = "check", val = 1, def = true },
+					{ id = "style",    type = "list",  val = 0, def = "v6", no_str = true, content = styles },
+					{ id = "size",     type = "track", val = 2, min = 10, max = 32, step = 1, def = 16 },
+					{ id = "gap",      type = "track", val = 2, min = 0,  max = 12, step = 1, def = 4 },
+					{ id = "tint",     type = "list",  val = 0, def = "auto", no_str = true, content = {
+						{ "auto",  "ui_mcm_lst_ctxi_tint_auto" },
+						{ "menu",  "ui_mcm_lst_ctxi_tint_menu" },
+						{ "white", "ui_mcm_lst_ctxi_tint_white" },
+					} },
+					{ id = "opacity",  type = "track", val = 2, min = 30, max = 100, step = 5, def = 100 },
+					{ id = "line1",    type = "line" },
+					{ id = "fallback", type = "check", val = 1, def = true },
+					{ id = "dialog",   type = "check", val = 1, def = true },
+					{ id = "debug",    type = "check", val = 1, def = false },
+				},
+			},
+		},
+	}
+end
+
+-------------------------------------------------------------------
+-- user rules  (configs\plugins\ctx_icons.ltx)
+-------------------------------------------------------------------
+local function load_user_rules()
+	if user_loaded then return end
+	user_loaded = true
+
+	local ok, ini = pcall(function() return ini_file("plugins\\ctx_icons.ltx") end)
+	if not ok or not ini then return end
+
+	if ini:section_exist("map") then
+		local n = ini:line_count("map")
+		for i = 0, n - 1 do
+			local _, id, val = ini:r_line("map", i, "", "")
+			if id and val and ICON_INDEX[val] then
+				user_id[lower(id)] = val
+				local tr = game.translate_string(id)
+				if tr and tr ~= id then
+					user_text[lower(clean(tr))] = val
+				end
+			end
+		end
+	end
+
+	if ini:section_exist("kw") then
+		local n = ini:line_count("kw")
+		for i = 0, n - 1 do
+			local _, term, val = ini:r_line("kw", i, "", "")
+			if term and val and ICON_INDEX[val] then
+				user_terms[#user_terms + 1] = { lower(term), val }
+			end
+		end
+	end
+end
+
+function register_id(str_id, key)
+	if str_id and ICON_INDEX[key] then
+		user_id[lower(str_id)] = key
+		local tr = game.translate_string(str_id)
+		if tr and tr ~= str_id then user_text[lower(clean(tr))] = key end
+		cache = {}
+	end
+end
+
+function register_rule(term, key)
+	if term and ICON_INDEX[key] then
+		user_terms[#user_terms + 1] = { lower(term), key }
+		cache = {}
+	end
+end
+
+-------------------------------------------------------------------
+-- resolver
+-------------------------------------------------------------------
+function get_icon(str_id, text)
+	load_user_rules()
+
+	local ck = tostring(str_id) .. "\1" .. tostring(text)
+	local hit = cache[ck]
+	if hit ~= nil then return hit or nil end
+
+	local id_l  = lower(tostring(str_id or ""))
+	local txt_l = lower(clean(tostring(text or "")))
+	local key   = user_id[id_l] or user_text[txt_l]
+
+	local hay = id_l .. "|" .. txt_l
+
+	if not key then
+		for i = 1, #user_terms do
+			if term_match(hay, user_terms[i][1]) then key = user_terms[i][2]; break end
+		end
+	end
+
+	if not key then
+		for i = 1, #RULES do
+			local terms = RULES[i][2]
+			for j = 1, #terms do
+				if term_match(hay, terms[j]) then key = RULES[i][1]; break end
+			end
+			if key then break end
+		end
+	end
+
+	if not key then
+		dbg("unresolved  id=[%s]  text=[%s]", tostring(str_id), tostring(text))
+	end
+
+	cache[ck] = key or false
+	return key
+end
+
+-------------------------------------------------------------------
+-- texture
+-------------------------------------------------------------------
+local function style_ok(style)
+	local c = tex_checked[style]
+	if c ~= nil then return c end
+	c = true
+	local ok, res = pcall(function()
+		local fs = getFS()
+		return fs:exist("$game_textures$", "ui\\ui_ctxi_" .. style .. ".dds")
+	end)
+	if ok and res == nil then c = false end
+	if not c then
+		printf("[CTXI] texture ui_ctxi_%s.dds not found, icons disabled for this style", style)
+	end
+	tex_checked[style] = c
+	return c
+end
+
+local function icon_color()
+	local a = math.floor(255 * (cfg.opacity / 100))
+	if a < 0 then a = 0 elseif a > 255 then a = 255 end
+	if STYLE_MONO[cfg.style] then
+		local t = cfg.tint
+		if t == "white" then return GetARGB(a, 255, 255, 255) end
+		if t == "menu"  then return GetARGB(a, 170, 170, 170) end
+		return GetARGB(a, 215, 215, 215)
+	end
+	return GetARGB(a, 255, 255, 255)
+end
+
+-------------------------------------------------------------------
+-- public: used by the patched menus
+-------------------------------------------------------------------
+-- returns (column_width, icon_key)
+function prepare(str_id, text, is_dialog)
+	if not cfg.enabled then return 0, nil end
+	if is_dialog and not cfg.dialog then return 0, nil end
+	if not style_ok(cfg.style) then return 0, nil end
+
+	local key = get_icon(str_id, text)
+	if not key and cfg.fallback then key = "default" end
+
+	local w = math.floor(cfg.size * screen_ratio() + 0.5)
+	return w + cfg.gap, key
+end
+
+function attach(item, key, row_h)
+	if not (item and key) then return end
+	local idx = ICON_INDEX[key]
+	if not idx then return end
+
+	local ok, err = pcall(function()
+		local h  = cfg.size
+		local w  = math.floor(h * screen_ratio() + 0.5)
+		local col, row = idx % ATLAS_COLS, math.floor(idx / ATLAS_COLS)
+		local st = CUIStatic()
+		st:SetAutoDelete(true)
+		st:InitTexture(TEX_PATH .. cfg.style)
+		st:SetTextureRect(Frect():set(col * CELL, row * CELL, (col + 1) * CELL, (row + 1) * CELL))
+		st:SetStretchTexture(true)
+		st:SetWndSize(vector2():set(w, h))
+		st:SetWndPos(vector2():set(0, math.max(0, math.floor((row_h - h) / 2 + 0.5))))
+		st:SetTextureColor(icon_color())
+		st:Enable(false)
+		item:AttachChild(st)
+	end)
+	if not ok then
+		printf("[CTXI] attach failed: %s", tostring(err))
+	end
+end
+
+-------------------------------------------------------------------
+-- hooks (monkey patch, no vanilla file has to be edited)
+-------------------------------------------------------------------
+local function cell_add_item(self, index, str_id, func, params)
+	local _itm = utils_ui.UICellProperties_item()
+	_itm:SetWndSize(self.file_item_main_sz)
+
+	local txt = game.translate_string(str_id)
+	local ix, key = prepare(str_id, txt, false)
+
+	_itm.textControl:SetWndPos(vector2():set(ix, 0))
+	_itm.textControl:SetWndSize(self.file_item_fn_sz)
+	_itm.textControl:SetText(txt)
+
+	_itm.textControl:AdjustWidthToText()
+	local h = self.file_item_fn_sz.y
+	local w = math.ceil(_itm.textControl:GetWidth())
+	w = w + self.PDW
+	_itm.textControl:SetWndSize(vector2():set(w, h))
+	_itm:SetWndSize(vector2():set(w + ix, h))
+	_itm.ctxi_ix = ix
+
+	if (w + ix) > self.W then self.W = w + ix + self.PDW end
+	if self.H == 0 then self.H = h end
+	self.H = self.H + h
+
+	_itm.func = func
+	_itm.params = params
+
+	self.list_box:AddExistingItem(_itm)
+	attach(_itm, key, h)
+end
+
+local function cell_update(self)
+	CUIScriptWnd.Update(self)
+
+	for i = 0, self.list_box:GetSize() do
+		local _itm = self.list_box:GetItemByIndex(i)
+		if _itm and _itm:IsCursorOverWindow() then
+			local pos = _itm:GetWndPos()
+			self.highlight:SetWndPos(vector2():set(pos.x + self.PDH / 2, pos.y + self.PDW))
+			self.highlight:SetWndSize(vector2():set(_itm.textControl:GetWidth() + (_itm.ctxi_ix or 0), _itm.textControl:GetHeight()))
+			self.highlight:Show(true)
+			return
+		end
+	end
+
+	self.highlight:Show(false)
+	self:AllowMovement(ui_inventory.GUI.mode == "inventory")
+end
+
+local function dlg_menu_add_item(self, index, str_id, func)
+	local _itm = ui_dyn_msg_box.context_item()
+	_itm:SetWndSize(self.file_item_main_sz)
+
+	local txt = game.translate_string(str_id)
+	local ix, key = prepare(str_id, txt, true)
+	local fsz = self.file_item_fn_sz
+
+	_itm.textControl:SetWndPos(vector2():set(ix, 0))
+	_itm.textControl:SetWndSize(vector2():set(math.max(fsz.x - ix, 20), fsz.y))
+	_itm.textControl:SetText(txt)
+
+	_itm.func = func
+	self.list_box:AddExistingItem(_itm)
+	attach(_itm, key, fsz.y)
+end
+
+local function dlg_props_add_item(self, index, str_id, func, params)
+	local _itm = ui_dyn_msg_box.context_item()
+	_itm:SetWndSize(self.file_item_main_sz)
+
+	local txt = game.translate_string(str_id)
+	local ix, key = prepare(str_id, txt, true)
+
+	_itm.textControl:SetWndPos(vector2():set(ix, 0))
+	_itm.textControl:SetWndSize(self.file_item_fn_sz)
+	_itm.textControl:SetText(txt)
+
+	_itm.textControl:AdjustWidthToText()
+	local h = self.file_item_fn_sz.y
+	local w = _itm.textControl:GetWidth() + ix
+	if w > self.W then self.W = w end
+	local sz = vector2():set(w + 10, h)
+	_itm.textControl:SetWndSize(sz)
+	_itm:SetWndSize(sz)
+
+	_itm.func = func
+	_itm.params = params
+
+	self.list_box:AddExistingItem(_itm)
+	attach(_itm, key, h)
+end
+
+local function install_hooks()
+	if installed then return true end
+
+	local okU, U = pcall(function() return utils_ui end)
+	if okU and U and U.UICellProperties then
+		if U.ctxi_direct then
+			printf("[CTXI] utils_ui.script is already patched directly - monkey patch skipped")
+		else
+			U.UICellProperties.AddItemToList = cell_add_item
+			U.UICellProperties.Update        = cell_update
+		end
+	else
+		return false
+	end
+
+	local okD, D = pcall(function() return ui_dyn_msg_box end)
+	if okD and D then
+		if D.context_menu  and not D.ctxi_direct then D.context_menu.AddItemToList  = dlg_menu_add_item  end
+		if D.context_props and not D.ctxi_direct then D.context_props.AddItemToList = dlg_props_add_item end
+	end
+
+	installed = true
+	printf("[CTXI] v%s installed (style=%s)", CTXI_VERSION, tostring(cfg.style))
+	return true
+end
+
+local function on_first_update()
+	if not installed then
+		install_hooks()
+	end
+end
+
+function on_game_start()
+	refresh_cfg()
+	RegisterScriptCallback("on_option_change", on_option_change)
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+	local ok, err = pcall(install_hooks)
+	if not ok then
+		printf("[CTXI] install deferred: %s", tostring(err))
+	end
+end
