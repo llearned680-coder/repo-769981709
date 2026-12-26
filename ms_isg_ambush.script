@@ -1,0 +1,317 @@
+-- ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+-- СКРИПТ АМБУША ИИГ И НАЕМНИКОВ В ШКОЛЕ (VERSION: FINAL AIM FIX & POS)
+-- ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+local isg_members = {}
+local isg_spawned = false
+local cleanup_until = 0
+local last_cleanup_tick = 0
+local last_sight_update = 0
+
+local commander_id = nil
+local commander_reached_time = nil
+local commander_event_fired = false
+
+local attack_player_started = false
+local attack_player_prepped = false
+local attack_player_done = false
+
+local attacker_id = nil
+local attack_started = false
+local attack_prepped = false
+local attack_done = false
+local attack_cooldown_finished = false
+noman_is_down = false
+
+local CLEANUP_CENTER = vector():set(24.4302, -0.5085, 145.0684)
+local CLEANUP_RADIUS = 50
+
+-- Точки позиций (Обновлены 2, 5, 11)
+local ISG_POINTS = {
+    -- ИИГ (1-11)
+    [1] = {pos = vector():set(13.2288, -0.5080, 143.3513), lvid = 214697, look_noman = false, lower_weapon = true},
+    [2] = {pos = vector():set(16.7055, -0.5084, 142.0658), lvid = 219302, look_noman = true,  lower_weapon = false},
+    [3] = {pos = vector():set(17.4927, -0.0327, 144.4155), lvid = 220303, look_noman = true,  lower_weapon = false},
+    [4] = {pos = vector():set(17.5000, 0.0090, 145.9469), lvid = 220305, look_noman = true,  lower_weapon = false},
+    [5] = {pos = vector():set(14.0231, -0.5070, 145.5341), lvid = 215693, look_noman = false, lower_weapon = true},
+    [6] = {pos = vector():set(16.2477, -0.5081, 148.8848), lvid = 218398, look_noman = false, lower_weapon = false},
+    [7] = {pos = vector():set(18.6540, -0.0362, 149.7750), lvid = 222283, look_noman = false, lower_weapon = false},
+    [8] = {pos = vector():set(15.4326, -0.0558, 146.8617), lvid = 217561, look_noman = false, lower_weapon = true},
+    [9] = {pos = vector():set(18.1259, -0.1399, 152.4715), lvid = 221304, look_noman = false, lower_weapon = false},
+    [10] = {pos = vector():set(16.2139, -0.5607, 150.9834), lvid = 219315, look_noman = false, lower_weapon = true},
+    [11] = {pos = vector():set(12.4252, -0.5103, 148.5759), lvid = 213727, look_noman = false, lower_weapon = true},
+    [12] = {pos = vector():set(18.7153, -0.5084, 147.2927), lvid = 222279, look_noman = false, lower_weapon = true}, 
+    [13] = {pos = vector():set(17.4219, -0.0060, 140.3439), lvid = 220297, look_noman = false, lower_weapon = true},
+    [14] = {pos = vector():set(18.3587, -0.0045, 154.4981), lvid = 221307, look_noman = false, lower_weapon = true}
+}
+
+local SPAWN_LOCATIONS = {
+    [1] = {pos = vector():set(-49.4169, -0.4689, 129.2997), lvid = 139140, gvid = 4970},
+    [2] = {pos = vector():set(-45.8333, -0.4745, 135.3965), lvid = 143799, gvid = 4970},
+    [3] = {pos = vector():set(-42.4708, -0.5094, 128.0605), lvid = 146518, gvid = 4970},
+    [4] = {pos = vector():set(-46.5912, -0.3870, 150.7709), lvid = 142447, gvid = 4970},
+    [5] = {pos = vector():set(-34.6588, -0.5367, 144.1305), lvid = 153021, gvid = 4970},
+    [6] = {pos = vector():set(-32.1420, -0.5088, 144.1305), lvid = 155240, gvid = 4970}
+}
+
+local ISG_SECTIONS = {"sim_default_isg_2", "sim_default_isg_3", "sim_default_isg_4"}
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("on_enemy_eval", on_enemy_eval)
+    RegisterScriptCallback("npc_on_before_danger_callback", npc_on_before_danger)
+end
+
+function npc_on_before_danger(npc, danger_obj)
+    if isg_members[npc:id()] then return false end
+end
+
+function on_enemy_eval(npc, enemy, flags)
+    if not isg_spawned then return end
+    if isg_members[npc:id()] then
+        local ent_id = enemy:id()
+        if ent_id == db.actor:id() or enemy:section() == "ms_noman_red_forest" then
+            flags.override, flags.result = true, false
+        end
+    end
+end
+
+function run_total_cleanup()
+    local pos = CLEANUP_CENTER
+    local radius_sqr = CLEANUP_RADIUS * CLEANUP_RADIUS
+    
+    for id, data in pairs(db.storage) do
+        local obj = data.object
+        if obj and id ~= db.actor:id() and not isg_members[id] then
+            local section = obj:section()
+            if section ~= "ms_noman_red_forest" and section ~= "ms_hologram" then
+                if IsStalker(obj) or IsMonster(obj) then
+                    if obj:position():distance_to_sqr(pos) <= radius_sqr then
+                        local se_obj = alife_object(id)
+                        if se_obj then
+                            obj:set_callback(callback.death, nil)
+                            safe_release_manager.release(se_obj)
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+function spawn_isg_squad()
+    if isg_spawned then return end
+    local tg = time_global()
+    run_total_cleanup()
+    cleanup_until = tg + 420000
+    
+    for i = 1, 14 do
+        local group_idx
+        local section
+        
+        if i <= 2 then group_idx = 1
+        elseif i <= 4 then group_idx = 2
+        elseif i <= 7 then group_idx = 3
+        elseif i <= 11 then group_idx = 4
+        elseif i == 12 then group_idx = 6 -- Командир
+        else group_idx = 5 end
+        
+        if i <= 11 then 
+            section = ISG_SECTIONS[math.random(1, #ISG_SECTIONS)]
+        elseif i == 12 then
+            section = "sim_default_isg_4"
+        else
+            section = "sim_default_killer_4"
+        end
+        
+        local spawn_data = SPAWN_LOCATIONS[group_idx]
+        local offset = vector():set(math.random(-15, 15)/10, 0, math.random(-15, 15)/10)
+        local final_spawn_pos = vector():set(spawn_data.pos.x + offset.x, spawn_data.pos.y, spawn_data.pos.z + offset.z)
+        local se_obj = alife():create(section, final_spawn_pos, spawn_data.lvid, spawn_data.gvid)
+        
+        if se_obj then
+            isg_members[se_obj.id] = {
+                target_pos = ISG_POINTS[i].pos,
+                target_lvid = ISG_POINTS[i].lvid,
+                look_noman = ISG_POINTS[i].look_noman,
+                lower_weapon = ISG_POINTS[i].lower_weapon,
+                reached = false,
+                start_time = tg + (i * 500) 
+            }
+            if i == 12 then commander_id = se_obj.id end
+            if i == 4 then attacker_id = se_obj.id end -- ИИГ-овец №4 (Исполнитель)
+        end
+    end
+    isg_spawned = true
+end
+
+
+function isg_attack_noman()
+    attack_started = true
+end
+
+function actor_on_update()
+    if not isg_spawned then return end
+    local tg = time_global()
+
+
+    if tg < cleanup_until then
+        if tg > last_cleanup_tick + 5000 then
+            run_total_cleanup()
+            last_cleanup_tick = tg
+        end
+    end
+
+
+    -- Логика прибытия командира
+    if commander_id and not commander_event_fired then
+        local c_data = isg_members[commander_id]
+        if c_data and c_data.reached then
+            if not commander_reached_time then
+                commander_reached_time = tg + 3000 
+            elseif tg > commander_reached_time then
+                commander_event_fired = true
+                if ms_pripyat_scene then ms_pripyat_scene.process_school_final_step(11) end
+            end
+        end
+    end
+
+    local noman_obj = nil
+    for id, obj in pairs(db.storage) do
+        if obj.object and obj.object:section() == "ms_noman_red_forest" then
+            noman_obj = obj.object
+            break
+        end
+    end
+
+    if noman_is_down and noman_obj then
+        state_mgr.set_state(noman_obj, "wounded_heavy_3", nil, nil, nil, {fast_set = true})
+    end
+
+
+    for id, data in pairs(isg_members) do
+        local npc = level.object_by_id(id)
+        if npc and npc:alive() then
+            
+            -- УЛУЧШЕННАЯ ЛОГИКА АТАКИ 4-ГО БОЙЦА
+            if attack_started and id == attacker_id then
+                if noman_obj then
+                    local dist = npc:position():distance_to(noman_obj:position())
+                    
+                    if not attack_done then
+                        if dist > 1.6 and not attack_prepped then
+                            -- 1. Бежим к цели (Лиман)
+                            npc:set_dest_level_vertex_id(noman_obj:level_vertex_id())
+                            state_mgr.set_state(npc, "assault", nil, nil, {look_object = noman_obj}, {fast_set = true})
+                        elseif not attack_prepped then
+                            -- 2. Остановка и подготовка
+                            attack_prepped = true
+                            npc:set_movement_type(move.stand)
+                            state_mgr.set_state(npc, "threat", nil, nil, {look_object = noman_obj}, {fast_set = true})
+                            
+                            CreateTimeEvent("ms_attack_timing", "hit_delay", 0.2, function()
+                                state_mgr.set_state(npc, "punch", nil, nil, {look_object = noman_obj}, {fast_set = true})
+                                
+                                CreateTimeEvent("ms_hit_snd", "snd", 0.3, function()
+                                    local snd = sound_object([[material\dead_body\collide\hit_02]])
+                                    if snd then snd:play_no_feedback(noman_obj, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+                                    return true
+                                end)
+
+                                CreateTimeEvent("ms_noman_fall_timer", "noman_falls", 0.6, function()
+                                    attack_done = true
+                                    noman_is_down = true
+                                    return true
+                                end)
+                                return true
+                            end)
+                        end
+                    -- НОВАЯ ЛОГИКА: АТАКА ИГРОКА ПОСЛЕ ЛИМАНА
+                    elseif attack_player_started and not attack_player_done then
+                        local dist_actor = npc:position():distance_to(db.actor:position())
+                        if dist_actor > 1.5 and not attack_player_prepped then
+                            -- Бежим к игроку
+                            npc:set_dest_level_vertex_id(db.actor:level_vertex_id())
+                            state_mgr.set_state(npc, "assault", nil, nil, {look_object = db.actor}, {fast_set = true})
+                        elseif not attack_player_prepped then
+                            -- Удар по игроку
+                            attack_player_prepped = true
+                            npc:set_movement_type(move.stand)
+                            state_mgr.set_state(npc, "threat", nil, nil, {look_object = db.actor}, {fast_set = true})
+                            
+                            CreateTimeEvent("ms_actor_attack_timing", "hit_actor_delay", 0.2, function()
+                                state_mgr.set_state(npc, "punch", nil, nil, {look_object = db.actor}, {fast_set = true})
+                                
+                                CreateTimeEvent("ms_actor_hit_snd", "snd_act", 0.3, function()
+                                    local snd = sound_object([[material\dead_body\collide\hit_02]])
+                                    if snd then snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+                                    return true
+                                end)
+
+                                CreateTimeEvent("ms_actor_knockout", "effects", 2.5, function()
+                                    level.add_cam_effector("camera_effects\\head_shot.anm", 2501, false, "")
+                                    level.add_cam_effector("camera_effects\\surge_02.anm", 2502, false, "")
+                                    level.add_pp_effector("sleep_fade.ppe", 2503, false)
+                                    return true
+                                end)
+
+                                    CreateTimeEvent("ms_transfer_timer", "jump_now", 4.0, function()
+                                        if ms_level_transfer then
+                                            ms_level_transfer.trigger_sarcofag_move()
+                                        end
+                                        return true
+                                    end)
+
+                                CreateTimeEvent("ms_actor_hit_done", "hit_full_anim", 1.0, function()
+                                    attack_player_done = true
+                                    return true
+                                end)
+                                return true
+                            end)
+                        end
+                    else
+                        -- 4. ПОСЛЕ ВСЕХ УДАРОВ: Стоим на месте
+                        npc:set_movement_type(move.stand)
+                        state_mgr.set_state(npc, "threat", nil, nil, {look_object = db.actor}, {fast_set = true})
+                        npc:set_sight(db.actor, true, true)
+                    end
+                end
+
+
+            -- Логика остальных бойцов (без изменений)
+            elseif not (id == attacker_id and attack_started) then
+                -- [Тут остается твой стандартный код для остальных]
+                if tg < data.start_time and not data.reached then
+                    state_mgr.set_state(npc, "guard", nil, nil, nil, {fast_set = true})
+                else
+                    local dist = npc:position():distance_to(data.target_pos)
+                    if dist > 1.2 and not data.reached then
+                        npc:set_dest_level_vertex_id(data.target_lvid)
+                        state_mgr.set_state(npc, "assault", nil, nil, nil, {fast_set = true})
+                    else
+                        data.reached = true
+                        local look_target = (data.look_noman and not noman_is_down) and noman_obj or db.actor
+                        local final_state = data.lower_weapon and "guard" or "threat"
+                        state_mgr.set_state(npc, final_state, nil, nil, {look_object = look_target}, {fast_set = true})
+                        npc:set_dest_level_vertex_id(data.target_lvid)
+                    end
+                end
+            end
+        end
+    end
+end
+
+
+function lower_all_isg_weapons()
+    for id, data in pairs(isg_members) do
+        data.lower_weapon = true
+        local npc = level.object_by_id(id)
+        if npc and npc:alive() then
+            state_mgr.set_state(npc, "guard", nil, nil, {look_object = db.actor}, {fast_set = true})
+        end
+    end
+end
+
+function isg_attack_player()
+    attack_player_started = true
+end
