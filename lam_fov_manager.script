@@ -1,0 +1,93 @@
+local default_fov
+
+
+function on_game_start()
+    RegisterScriptCallback("on_game_load", write_fov)
+    RegisterScriptCallback("on_option_change", write_fov)
+end
+
+
+-- [XRMD-LF01] FOV: не падаем на "hud_fov nil" и не перезаписываем родной FOV, пока анимация держит свой
+local fov_overridden = false
+
+function write_fov()
+    if fov_overridden then return end
+    -- default_fov = ui_options.get("video/basic/hud_fov")
+    default_fov = get_console_cmd(2, "hud_fov")
+end
+
+
+function set_fov(new_fov)
+    if default_fov == nil then write_fov() end
+    fov_overridden = true
+    exec_console_cmd("hud_fov " .. new_fov)
+end
+
+
+function restore_fov()
+    fov_overridden = false
+    if default_fov == nil then write_fov() end
+    if default_fov ~= nil then
+        exec_console_cmd("hud_fov " .. tostring(default_fov))
+    end
+end
+
+
+-- [XRMD-LF02] Стек FOV для анимации рюкзака ------------------------------
+local pushed_fov = nil
+local neutral_fov = nil
+
+local function read_current_fov()
+    local ok, v = pcall(get_console_cmd, 2, "hud_fov")
+    if ok then return tonumber(v) end
+    return nil
+end
+
+-- Запоминаем hud_fov, пока руки пусты (никакой оружейный FOV не активен)
+function track_neutral_fov()
+    if fov_overridden or pushed_fov then return end
+    local v = read_current_fov()
+    if v and v > 0 then neutral_fov = v end
+end
+
+function reset_neutral_fov()
+    neutral_fov = nil
+end
+
+-- Эталонный FOV, при котором анимация рюкзака выглядит правильно
+function get_base_fov()
+    if neutral_fov then return neutral_fov end
+    if ui_options and ui_options.get then
+        local ok, v = pcall(ui_options.get, "video/basic/hud_fov")
+        v = ok and tonumber(v) or nil
+        if v and v > 0 then return v end
+    end
+    return tonumber(default_fov) or 0.45
+end
+
+-- Ставит FOV (по умолчанию эталонный), запоминая текущий для возврата
+function push_fov(target)
+    target = target or get_base_fov()
+    if not pushed_fov then
+        pushed_fov = read_current_fov() or tonumber(default_fov) or target
+    end
+    fov_overridden = true
+    exec_console_cmd("hud_fov " .. tostring(target))
+    return target
+end
+
+-- Возвращает FOV, который был до push_fov
+function pop_fov()
+    if pushed_fov then
+        local v = pushed_fov
+        pushed_fov = nil
+        fov_overridden = false
+        exec_console_cmd("hud_fov " .. tostring(v))
+        return true
+    end
+    return false
+end
+
+function is_pushed()
+    return pushed_fov ~= nil
+end
