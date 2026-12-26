@@ -1,0 +1,183 @@
+-- ======================================================================
+-- VAsgen's Cozy Spots Red Flowers -- труп с КПК о лаборатории X-3 (02.10.2026)
+-- ======================================================================
+-- Один раз, когда игрок впервые на Кордоне (и не ближе SPAWN_MIN_DIST к точке), у Макового
+-- поля появляется труп: одиночка или наёмник, 50/50, снаряжение -- штатное от игры. В трупе
+-- КПК со своими записями (у каждого свой текст). КПК -- квестовый предмет: уборщик трупов
+-- (release_body_manager) не трогает тела с квестовыми вещами, поэтому труп лежит, пока КПК
+-- не забрали.
+--  * взял КПК -- запись открывается в справочнике, раздел «Заметки»;
+--  * продажа -- своим пунктом в диалоге (modxml_vasgen_x3.script): Сидорович 5000,
+--    Бармен 10000, Сахаров, Герман и Озёрский 15000. Ответ зависит от того, чей КПК.
+-- Пропал КПК или труп раньше, чем игрок их нашёл (стирающие по id задания, моды-уборщики), --
+-- досоздаём, не больше HEAL_MAX раз.
+-- Тексты -- configs\text\*\vasgen_x3_lab.xml; генератор файлов -- _dev\poppy_x3\build_x3.py.
+-- ======================================================================
+
+local LOG = false
+local _printf = printf
+local function printf(fmt, ...)
+    if LOG or (type(fmt) == "string" and (string.sub(fmt, 1, 1) == "!" or string.find(fmt, "!!!", 1, true))) then
+        _printf(fmt, ...)
+    end
+end
+
+local LEVEL          = "l01_escape"
+local POS            = vector():set(-3.86, 15.59, 556.65)   -- точка юзера #6
+local LVID           = 296827
+local GVID           = 525
+local SPAWN_MIN_DIST = 50
+local CHECK_MS       = 5000
+local HEAL_MAX       = 3
+
+local KINDS = {
+    loner = { npc = "sim_default_stalker_2", pda = "vasgen_x3_pda_loner", note = "encyclopedia__notes_vasgen_x3_loner" },
+    merc  = { npc = "sim_default_killer_2",  pda = "vasgen_x3_pda_merc",  note = "encyclopedia__notes_vasgen_x3_merc" },
+}
+local PDA_KIND = { vasgen_x3_pda_loner = "loner", vasgen_x3_pda_merc = "merc" }
+
+local INFO_SPAWNED = "vasgen_x3_corpse_spawned"
+local INFO_TAKEN   = "vasgen_x3_pda_taken"
+local INFO_SOLD    = "vasgen_x3_pda_sold"
+
+-- кто сколько платит
+local PRICE = { sid = 5000, bar = 10000, sak = 15000, her = 15000, oz = 15000 }
+
+local last_check = 0
+
+local function has(info) return db.actor and db.actor:has_info(info) end
+local function give(info) if db.actor and not db.actor:has_info(info) then db.actor:give_info_portion(info) end end
+
+local function var(name) return db.actor and load_var(db.actor, name) end
+local function set_var(name, v) if db.actor then save_var(db.actor, name, v) end end
+
+-- узлы точки: свежие, если узел валиден, иначе снятые юзером
+local function vertices(sim)
+    local lvid = LVID
+    pcall(function()
+        local v = level.vertex_id(POS)
+        if v and v < 4294967295 then lvid = v end
+    end)
+    local gvid = GVID
+    local ok = pcall(function()
+        local gg = game_graph()
+        if not (gg:valid_vertex_id(gvid) and sim:level_name(gg:vertex(gvid):level_id()) == LEVEL) then
+            gvid = db.actor:game_vertex_id()
+        end
+    end)
+    if not ok then gvid = db.actor:game_vertex_id() end
+    return lvid, gvid
+end
+
+local function create_pda(sim, kind, parent_id, lvid, gvid)
+    local ok, item = pcall(function() return sim:create(KINDS[kind].pda, POS, lvid, gvid, parent_id) end)
+    if ok and item then
+        set_var("vasgen_x3_pda_id", item.id)
+        return item
+    end
+    printf("! [poppy_x3] КПК не создался: %s", tostring(item))
+end
+
+local function spawn_corpse(sim, kind)
+    local lvid, gvid = vertices(sim)
+    local ok, se = pcall(function() return sim:create(KINDS[kind].npc, POS, lvid, gvid) end)
+    if not (ok and se) then
+        printf("! [poppy_x3] труп не создался: %s", tostring(se))
+        return
+    end
+    create_pda(sim, kind, se.id, lvid, gvid)
+    pcall(function() se:kill() end)
+    set_var("vasgen_x3_corpse_id", se.id)
+    set_var("vasgen_x3_kind", kind)
+    printf("[poppy_x3] труп %s (id %s) у Макового, КПК внутри", kind, tostring(se.id))
+end
+
+-- КПК ещё не найден: на месте ли он
+local function heal(sim)
+    local kind = var("vasgen_x3_kind")
+    if not KINDS[kind] then return end
+    local pid = tonumber(var("vasgen_x3_pda_id") or 0) or 0
+    local pda = pid > 0 and sim:object(pid)
+    if pda and pda:section_name() == KINDS[kind].pda then return end
+    local n = tonumber(var("vasgen_x3_heal") or 0) or 0
+    if n >= HEAL_MAX then return end
+    set_var("vasgen_x3_heal", n + 1)
+    local cid = tonumber(var("vasgen_x3_corpse_id") or 0) or 0
+    local corpse = cid > 0 and sim:object(cid)
+    if corpse and corpse:section_name() == KINDS[kind].npc then
+        local lvid, gvid = vertices(sim)
+        create_pda(sim, kind, cid, lvid, gvid)
+        printf("! [poppy_x3] КПК пропал из трупа -- положен заново (%s)", tostring(n + 1))
+    elseif db.actor:position():distance_to(POS) >= SPAWN_MIN_DIST then
+        spawn_corpse(sim, kind)
+        printf("! [poppy_x3] труп пропал -- создан заново (%s)", tostring(n + 1))
+    else
+        set_var("vasgen_x3_heal", n)          -- игрок рядом: попробуем позже
+    end
+end
+
+local function update()
+    local tg = time_global()                 -- сначала дешёвый таймер, потом движок
+    if tg < last_check + CHECK_MS then return end
+    last_check = tg
+    if not db.actor or has(INFO_TAKEN) then return end
+    if level.name() ~= LEVEL then return end
+    local sim = alife()
+    if not sim then return end
+    if not has(INFO_SPAWNED) then
+        if db.actor:position():distance_to(POS) < SPAWN_MIN_DIST then return end
+        spawn_corpse(sim, math.random() < 0.5 and "loner" or "merc")
+        give(INFO_SPAWNED)
+        return
+    end
+    heal(sim)
+end
+
+-- взял КПК: запись в «Заметки»
+local function on_item_take(obj)
+    local kind = obj and PDA_KIND[obj:section()]
+    if not kind then return end
+    give(INFO_TAKEN)
+    pcall(function() ui_pda_encyclopedia_tab.unlock_note(KINDS[kind].note) end)
+end
+
+-- ---------------------------------------------------------------- диалоги
+local function held()
+    if not db.actor then return nil end
+    for sec, kind in pairs(PDA_KIND) do
+        local o = db.actor:object(sec)
+        if o then return o, kind end
+    end
+end
+
+function dlg_pre_has_pda(a, b)
+    return held() ~= nil
+end
+
+local function look(k)
+    local _, kind = held()
+    return game.translate_string("st_vx3_" .. k .. "_look_" .. (kind or "loner"))
+end
+
+local function sell(k)
+    local o = held()
+    if not o then return end
+    local sec, price = o:section(), PRICE[k]
+    pcall(function() news_manager.relocate_item(db.actor, "out", sec) end)
+    alife_release_id(o:id())
+    db.actor:give_money(price)
+    pcall(function() news_manager.relocate_money(db.actor, "in", price) end)
+    give(INFO_SOLD)
+    printf("[poppy_x3] КПК %s продан (%s) за %s", sec, k, tostring(price))
+end
+
+-- функции диалогов на каждого покупателя: txt_look_<k>, dlg_sell_<k>
+for k, _ in pairs(PRICE) do
+    getfenv(1)["txt_look_" .. k] = function() return look(k) end
+    getfenv(1)["dlg_sell_" .. k] = function(a, b) sell(k) end
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", update)
+    RegisterScriptCallback("actor_on_item_take", on_item_take)
+end

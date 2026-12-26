@@ -1,0 +1,362 @@
+-- ======================================================================
+-- VAsgen's Cozy Spots: НПС через трубу между Кордоном и Свалкой
+-- ======================================================================
+-- Отряды со Свалки попадают на Кордон через гейм-вершину 366. Её точка
+-- (-122.4, 14.5, 559.3) лежит на склоне над устьем трубы, нод там нет: отряд,
+-- вышедший в онлайн прямо в точке вершины, стоит столбом.
+--
+-- ПРИБЫТИЕ. Отряд, стоящий в точке вершины 366, вместе с бойцами переносим в
+-- дальний конец трубы (Z 583-587), на узлы, приписанные к той же вершине 366.
+-- Оттуда они выходят на Кордон пешком, а момент появления снаружи не виден.
+--
+-- УХОД. Командира отряда, у которого цель на другом уровне и который подошёл к
+-- устью трубы, ведём по нодам в дальний конец. Дошёл, бойцы подтянулись (или
+-- вышло GATHER_MS) -- переносим отряд целиком в вершину 763 на Свалке, дальше
+-- его ведёт симуляция. Пришедших со Свалки ARRIVED_MS обратно не отправляем.
+--
+-- Переносим как ванильный TeleportSquad (_g.script): чистим
+-- db.offline_objects[id].level_vertex_id и db.spawned_vertex_by_id[id] и зовём
+-- alife():teleport_object. Узлы трубы задаём НОМЕРАМИ: поиск узла по позиции
+-- в дальнем конце трубы не срабатывает (порядок узлов там нарушен), так что
+-- level.vertex_id() тут использовать нельзя.
+--
+-- Номера вершин и узлов сверяются с графом и сеткой при первом запуске; если
+-- что-то не сошлось -- одна строка в лог, и скрипт ничего не делает.
+-- ======================================================================
+
+-- Лог выключен: printf в этом файле молчит, пока LOG = false. Аварийные строки
+-- (начинаются с «!» или содержат «!!!») проходят всегда.
+local LOG = false
+local _printf = printf
+local function printf(fmt, ...)
+    if LOG or (type(fmt) == "string" and (string.sub(fmt, 1, 1) == "!" or string.find(fmt, "!!!", 1, true))) then
+        _printf(fmt, ...)
+    end
+end
+
+
+local LEVEL         = "l01_escape"
+local ENABLED       = true
+local LOG           = false      -- по строке на событие (пришёл, ушёл)
+
+local ENTRY_GV      = 366
+local ENTRY_PT      = vector():set(-122.4, 14.5, 559.3)
+local GARBAGE_GV    = 763
+local GARBAGE_LEVEL = "l02_garbage"
+
+-- Узлы дальнего конца трубы (слоты вершины 366) и якорь 366 у устья.
+-- Только узлы по оси трубы: зазор до стен на высоте тела 0.92-0.96 м (замер по
+-- level.cform). Боковые узлы лежат на изгибе, зазор 0.3-0.6 м -- появившийся там
+-- НПС упирается в стену и выйти не может (11.09.2026 так застрял эколог).
+local SPOTS = {
+    { lv = 137772, x = -123.2, y = 8.55, z = 587.3 },
+    { lv = 135120, x = -122.5, y = 8.57, z = 583.8 },
+    { lv = 136894, x = -121.8, y = 8.53, z = 582.4 },
+    { lv = 138656, x = -120.4, y = 8.54, z = 578.2 },
+}
+local MOUTH = { lv = 135117, x = -122.5, y = 8.63, z = 563.5 }
+
+local PARK_R        = 3.0       -- м: отряд стоит в точке вершины
+local CATCH_R       = 12.0      -- м от якоря у устья: уходящих уводим в дальний конец
+local FAR_R         = 2.5       -- м: командир дошёл
+local GATHER_R      = 12.0      -- м: бойцы подтянулись
+local GATHER_MS     = 20000     -- дольше отставших не ждём
+local LEAVE_MAX_MS  = 180000    -- не дошёл за это время -- отпускаем
+local ARRIVED_MS    = 600000    -- пришедших со Свалки столько не отправляем обратно
+local CHECK_MS      = 500
+local STUCK_MS      = 10000     -- боец не сдвинулся на метр за это время -- застрял
+local WATCH_MS      = 90000     -- сколько следим за перенесёнными
+
+local function say(fmt, ...)
+    if LOG or string.sub(fmt, 1, 3) == "!!!" then
+        printf("[poppy_pipe] " .. string.format(fmt, ...))
+    end
+end
+
+local cur_level  = nil
+local checked    = nil      -- nil: не проверяли, true/false: итог проверки
+local lid        = nil
+local far        = nil      -- { lv, pos } дальний конец для командира
+local spots      = nil      -- { lv, pos } для бойцов
+local mouth_pos  = nil
+local garbage    = nil      -- { lv, pos }
+local leaving    = {}       -- id отряда -> { t0, t_far }
+local arrived    = {}       -- id отряда -> время прибытия
+local watch      = {}       -- id бойца -> слежка после переноса
+local last_check = 0
+
+local function here()
+    if cur_level == nil then cur_level = level.name() end
+    return cur_level == LEVEL
+end
+
+local function node_at(rec)
+    local p = level.vertex_position(rec.lv)
+    local want = vector():set(rec.x, rec.y, rec.z)
+    return p, p:distance_to(want)
+end
+
+local function ready()
+    if checked ~= nil then return checked end
+    checked = false
+    if not (ENABLED and here()) then return false end
+    local gg = game_graph()
+    local sim = alife()
+    lid = sim:level_id()
+    if not (gg:valid_vertex_id(ENTRY_GV) and gg:valid_vertex_id(GARBAGE_GV)) then
+        say("!!! вершин %s/%s нет в графе, скрипт выключен", tostring(ENTRY_GV), tostring(GARBAGE_GV))
+        return false
+    end
+    local ve, vg = gg:vertex(ENTRY_GV), gg:vertex(GARBAGE_GV)
+    if ve:level_id() ~= lid or ve:level_point():distance_to(ENTRY_PT) > 1.0 then
+        say("!!! вершина %s не та, что ждали (другой граф?), скрипт выключен", tostring(ENTRY_GV))
+        return false
+    end
+    if sim:level_name(vg:level_id()) ~= GARBAGE_LEVEL then
+        say("!!! вершина %s не на Свалке, скрипт выключен", tostring(GARBAGE_GV))
+        return false
+    end
+    spots = {}
+    for i = 1, #SPOTS do
+        local p, miss = node_at(SPOTS[i])
+        if miss > 0.5 then
+            say("!!! узел %s трубы не на месте (%s м), скрипт выключен", tostring(SPOTS[i].lv), string.format("%.1f", miss))
+            return false
+        end
+        spots[i] = { lv = SPOTS[i].lv, pos = p }
+    end
+    local mp, mmiss = node_at(MOUTH)
+    if mmiss > 0.5 then
+        say("!!! якорь у устья не на месте (%s м), скрипт выключен", string.format("%.1f", mmiss))
+        return false
+    end
+    mouth_pos = mp
+    far = spots[1]
+    garbage = { lv = vg:level_vertex_id(), pos = vg:level_point() }
+    checked = true
+    say("труба готова: вход %s, дальний конец узел %s, Свалка вершина %s узел %s",
+        tostring(ENTRY_GV), tostring(far.lv), tostring(GARBAGE_GV), tostring(garbage.lv))
+    return true
+end
+
+local function is_companion(id)
+    return axr_companions and axr_companions.companion_squads and axr_companions.companion_squads[id] and true or false
+end
+
+local function squad_name(sq)
+    local nm = tostring(sq.id)
+    pcall(function() nm = sq:section_name() .. " id=" .. tostring(sq.id) end)
+    return nm
+end
+
+-- Перенос объекта, как в TeleportSquad.
+local function place(sim, id, gv, lv, pos)
+    if db.offline_objects[id] then
+        db.offline_objects[id].level_vertex_id = nil
+    end
+    db.spawned_vertex_by_id[id] = nil
+    sim:teleport_object(id, gv, lv, pos)
+end
+
+-- ---------------------------------------------------------------- прибытие
+
+local function relocate_arrivals(sim)
+    -- старые записи прибытия -- вон: id отряда может достаться новому отряду
+    local now = time_global()
+    for id, t in pairs(arrived) do
+        if now - t > ARRIVED_MS then arrived[id] = nil end
+    end
+    local todo = {}
+    for id in pairs(SIMBOARD.squads) do
+        local sq = sim:object(id)
+        if sq and sq.m_game_vertex_id == ENTRY_GV and not is_companion(id) and not leaving[id]
+           and sq.position:distance_to(ENTRY_PT) < PARK_R then
+            todo[#todo + 1] = sq
+        end
+    end
+    for _, sq in ipairs(todo) do
+        place(sim, sq.id, ENTRY_GV, far.lv, far.pos)
+        local i, n = 0, 0
+        for k in sq:squad_members() do
+            i = i + 1
+            local s = spots[(i - 1) % #spots + 1]
+            place(sim, k.id, ENTRY_GV, s.lv, s.pos)
+            watch[k.id] = { t = time_global(), spot = (i - 1) % #spots + 1 }
+            n = n + 1
+        end
+        arrived[sq.id] = time_global()
+        say("пришёл со Свалки: %s, бойцов %s -- перенесён в дальний конец трубы", squad_name(sq), tostring(n))
+    end
+end
+
+-- ---------------------------------------------------------------- уход
+
+local function target_off_level(squad)
+    local tgt = squad.assigned_target_id and alife_object(squad.assigned_target_id)
+    if not tgt then return false end
+    local _, _, tgv = tgt:get_location()
+    local gg = game_graph()
+    return tgv ~= nil and gg:valid_vertex_id(tgv) and gg:vertex(tgv):level_id() ~= lid
+end
+
+-- Вести ли командира в дальний конец трубы.
+local function want_far(npc, squad)
+    if not ready() then return false end
+    if is_companion(squad.id) then return false end
+    local now = time_global()
+    local rec = leaving[squad.id]
+    if rec then
+        if not target_off_level(squad) then
+            leaving[squad.id] = nil
+            say("%s: цель сменилась на Кордон, в трубу больше не ведём", squad_name(squad))
+            return false
+        end
+        if not rec.t_far and npc:position():distance_to(far.pos) < FAR_R then
+            rec.t_far = now
+        end
+        return true
+    end
+    local a = arrived[squad.id]
+    if a and now - a < ARRIVED_MS then return false end
+    if xr_conditions.surge_started() then return false end
+    if npc:position():distance_to(mouth_pos) > CATCH_R then return false end
+    if not target_off_level(squad) then return false end
+    leaving[squad.id] = { t0 = now }
+    say("%s: уходит с Кордона через трубу -- веду в дальний конец", squad_name(squad))
+    return true
+end
+
+local function send_to_garbage(sim, sq)
+    place(sim, sq.id, GARBAGE_GV, garbage.lv, garbage.pos)
+    local n = 0
+    for k in sq:squad_members() do
+        place(sim, k.id, GARBAGE_GV, garbage.lv, garbage.pos)
+        n = n + 1
+    end
+    say("ушёл из дальнего конца трубы на Свалку: %s, бойцов %s", squad_name(sq), tostring(n))
+end
+
+local function process_leaving(sim)
+    local now = time_global()
+    local ids = {}
+    for id in pairs(leaving) do ids[#ids + 1] = id end
+    for _, id in ipairs(ids) do
+        local rec = leaving[id]
+        local sq = sim:object(id)
+        if not sq then
+            leaving[id] = nil
+        elseif now - rec.t0 > LEAVE_MAX_MS then
+            leaving[id] = nil
+            say("%s: до дальнего конца трубы не дошёл за %s с, отпускаю", squad_name(sq), tostring(LEAVE_MAX_MS / 1000))
+        elseif rec.t_far then
+            local all_in = true
+            for k in sq:squad_members() do
+                local o = level.object_by_id(k.id)
+                if o and o:alive() and o:position():distance_to(far.pos) > GATHER_R then
+                    all_in = false
+                end
+            end
+            if all_in or now - rec.t_far > GATHER_MS then
+                leaving[id] = nil
+                send_to_garbage(sim, sq)
+            end
+        end
+    end
+end
+
+-- ---------------------------------------------------------------- подмена
+
+local patched = false
+local function patch()
+    if patched then return end
+    local cls = xr_reach_task and xr_reach_task.action_reach_task_location
+    if not (cls and cls.commander_execute) then
+        say("!!! xr_reach_task.action_reach_task_location не найден, уход через трубу не работает")
+        return
+    end
+    patched = true
+    local orig = cls.commander_execute
+    cls.commander_execute = function(self, squad)
+        local npc = self.object
+        if not here() or npc:is_talking() or not squad.assigned_target_id then
+            return orig(self, squad)
+        end
+        local ok, res = pcall(want_far, npc, squad)
+        if not ok then
+            ENABLED, checked = false, false
+            say("!!! ошибка, скрипт выключен до перезагрузки: %s", tostring(res))
+            return orig(self, squad)
+        end
+        if not res then
+            return orig(self, squad)
+        end
+        npc:set_sight(look.path_dir, nil, 0)
+        npc:set_path_type(game_object.level_path)
+        utils_obj.send_to_nearest_accessible_vertex(npc, far.lv, "vasgen_poppy_pipe")
+        npc:set_desired_position(far.pos)
+        npc:set_movement_type(move.walk)
+        npc:set_mental_state(anim.free)
+    end
+end
+
+-- Страховка: перенесённый боец, который не может сдвинуться, переносится ещё раз
+-- на другой узел оси трубы. Один раз; не помогло -- строка в лог, и отпускаем.
+local function watch_stuck(sim)
+    local now = time_global()
+    local ids = {}
+    for id in pairs(watch) do ids[#ids + 1] = id end
+    for _, id in ipairs(ids) do
+        local rec = watch[id]
+        local o = level.object_by_id(id)
+        if now - rec.t > WATCH_MS or not sim:object(id) then
+            watch[id] = nil
+        elseif o and (IsStalker(o) or IsMonster(o)) and o:alive() then
+            local p = o:position()
+            if p:distance_to(far.pos) > 15 then
+                watch[id] = nil                      -- вышел из дальнего конца
+            elseif not rec.p or p:distance_to(rec.p) > 1.0 then
+                rec.p, rec.tp = vector():set(p), now
+            elseif now - rec.tp > STUCK_MS and not o:best_enemy() then
+                if rec.retried then
+                    watch[id] = nil
+                    say("!!! %s застрял в трубе и после второго переноса", o:name())
+                else
+                    rec.spot = rec.spot % #spots + 1
+                    local sp = spots[rec.spot]
+                    place(sim, id, ENTRY_GV, sp.lv, sp.pos)
+                    rec.retried, rec.p = true, nil
+                    say("%s застрял в трубе -- перенёс на узел %s", o:name(), tostring(sp.lv))
+                end
+            end
+        end
+    end
+end
+
+local function update()
+    if not (ENABLED and here()) then return end
+    local now = time_global()
+    if now < last_check + CHECK_MS then return end
+    last_check = now
+    if not ready() then return end
+    local sim = alife()
+    if not sim then return end
+    relocate_arrivals(sim)
+    watch_stuck(sim)
+    process_leaving(sim)
+end
+
+local function on_update()
+    local ok, err = pcall(update)
+    if not ok then
+        ENABLED = false
+        say("!!! ошибка, скрипт выключен до перезагрузки: %s", tostring(err))
+    end
+end
+
+function on_game_start()
+    cur_level, checked, lid = nil, nil, nil
+    far, spots, mouth_pos, garbage = nil, nil, nil, nil
+    leaving, arrived, watch, last_check = {}, {}, {}, 0
+    patch()
+    RegisterScriptCallback("actor_on_update", on_update)
+end

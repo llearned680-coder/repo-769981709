@@ -1,0 +1,449 @@
+-- ============================================================================
+--  prot_unify.script                                              (PROT_UNIFY v2.1 crashfix) -- [CRASHFIX:P0]
+--  ONE source of truth for every protection percentage shown in the inventory.
+--
+--  Used by
+--     zz_ui_inventory_better_stats_bars.script       (GetPanelRatio / GetItemProtectionRatio)
+--     zzz_ui_inventory_protection_indicators.script  (numbers / tooltip card of the stat panel)
+--
+--  WHY v1 DID NOT WORK
+--     The item tooltip of Anomaly is drawn by utils_ui.UIInfoItem:Update(), which has the stats loop
+--     INLINED and rounds every row with math.ceil().
+--     zz_ui_inventory_better_stats_bars.script overrides UIInfoItem:UpdateStats(), but the engine
+--     calls that method only when Left Alt is pressed -> in the normal tooltip the patched code was
+--     never executed, so   28.4 %  was still drawn as "29 %" (ceil) while the panel showed "28%" (round).
+--
+--  WHAT v2 DOES
+--     It wraps UIInfoItem:Update / UIInfoItem:UpdateStats and, AFTER the original (or any other mod:
+--     GAMMA ish_item_stats, Sota UI ...) has drawn the tooltip, it rewrites the 7 protection rows of
+--     outfits and helmets with the very same integer the stat panel shows:
+--        ratio = UIInventory:GetItemProtectionRatio()   (same divisor / same units as the panel)
+--        pct   = ratio_to_pct()                          (the only place that rounds, half-up)
+--     The "(+N)" comparison with the equipped item is recalculated from these integers as well.
+--     The wrapper re-installs itself on every GUI_on_show, so it always stays the outermost one.
+-- ============================================================================
+
+-- [ART_UNIFY:0] v2.2 - ARTEFACT TOOLTIP FIX
+--  Artefact in the inventory: the tooltip said "Chem protection +23 %" while the stat panel said "22% (+22)".
+--  Cause: the artefact tooltip (utils_ui.UIInfoItem:Update) rounds UP with math.ceil():
+--      chemical_burn_immunity 0.05502 * (100 / acid_zone_max_power 0.25) = 22.008  ->  ceil = 23
+--  while the stat panel rounds half-up (math.floor(v + 0.5)):  22.008 -> 22.
+--  The protection rows of artefacts now take their number from artefact_pct(): the SAME rounding and the SAME
+--  divisor as the stat panel. The +-1% mismatch is gone.
+local EPS = 0.000001   -- kills float noise such as 28.499999999 / 27.9999999
+
+DEBUG = false          -- true: print every patched row to the log
+
+-- percent points (any real number) -> integer percent, half-up
+function round_pct(v)
+	v = tonumber(v) or 0
+	if v >= 0 then
+		return math.floor(v + 0.5 + EPS)
+	end
+	return -math.floor(-v + 0.5 + EPS)
+end
+
+-- ratio 0..1 -> integer percent 0..100 (stat panel: the bar can not be longer than 100%)
+function ratio_to_pct(r)
+	r = tonumber(r) or 0
+	if r < 0 then r = 0 end
+	if r > 1 then r = 1 end
+	return round_pct(r * 100)
+end
+
+-- ratio -> integer percent WITHOUT clamping (tooltip of ONE item, negative / >100 protection stays visible)
+function ratio_to_pct_free(r)
+	return round_pct((tonumber(r) or 0) * 100)
+end
+
+-- tooltip row key (utils_ui.stats_table) -> stat panel key
+TOOLTIP_TO_PANEL = {
+	["radiation_protection"]     = "radia",
+	["chemical_burn_protection"] = "acid",
+	["shock_protection"]         = "shock",
+	["burn_protection"]          = "fire",
+	["telepatic_protection"]     = "psi",
+	["wound_protection"]         = "wound",
+	["fire_wound_protection"]    = "fire_wound",
+}
+
+-- stat panel key -> tooltip row key
+PANEL_TO_TOOLTIP = {
+	radia      = "radiation_protection",
+	acid       = "chemical_burn_protection",
+	shock      = "shock_protection",
+	fire       = "burn_protection",
+	psi        = "telepatic_protection",
+	wound      = "wound_protection",
+	fire_wound = "fire_wound_protection",
+}
+
+local warned_no_api = false
+
+-- [ART_UNIFY:1] ------------------------------------------------------------------------------------------
+--  Artefact protection rows (tooltip key  ->  engine hit type id, same ids as zz_item_artefact value_functor)
+local ART_HIT = {
+	burn_immunity          = 0,
+	shock_immunity         = 1,
+	chemical_burn_immunity = 2,
+	radiation_immunity     = 3,
+	telepatic_immunity     = 4,
+	wound_immunity         = 5,
+	fire_wound_immunity    = 6,
+}
+
+-- artefact tooltip key -> stat panel key (wound / fire_wound have no artefact part in the panel)
+local ART_TO_PANEL = {
+	burn_immunity          = "fire",
+	shock_immunity         = "shock",
+	chemical_burn_immunity = "acid",
+	radiation_immunity     = "radia",
+	telepatic_immunity     = "psi",
+}
+
+-- raw protection of ONE artefact in engine units (condition already applied, exactly like get_stats_value does)
+local function art_immunity_value(obj, stat)
+	local hit = ART_HIT[stat]
+	if hit == nil then return nil end
+
+	local v = nil
+	if obj.get_artefact_immunity then
+		local ok, r = pcall(obj.get_artefact_immunity, obj, hit)
+		if ok and type(r) == "number" then v = r end
+	end
+	if v == nil then
+		local sec  = obj:section()
+		local isec = SYS_GetParam(0, sec, "hit_absorbation_sect", sec)
+		v = SYS_GetParam(2, isec, stat, 0)
+	end
+	if type(v) ~= "number" then return nil end
+
+	local cond = obj:condition()
+	if type(cond) == "number" then v = v * cond end
+	return v
+end
+
+-- integer percent of ONE artefact protection row (half-up, identical to the stat panel)
+-- stat: "chemical_burn_immunity" ...; returns nil when the row is not a protection row
+function artefact_pct(obj, stat)
+	if (not obj) or ART_HIT[stat] == nil then return nil end
+
+	local ok, v = pcall(art_immunity_value, obj, stat)
+	if (not ok) or type(v) ~= "number" then return nil end
+
+	local ratio = nil
+
+	-- same divisor as the panel: stat maximum * booster immunity factor
+	local panel = ART_TO_PANEL[stat]
+	local gui   = ui_inventory and ui_inventory.GUI
+	if panel and gui and gui.GetProtectionDivisor and gui.bar_list and gui.bar_list[panel] then
+		local okd, d = pcall(gui.GetProtectionDivisor, gui, panel)
+		if okd and type(d) == "number" and d > 0 then
+			ratio = v / d
+		end
+	end
+
+	-- fallback: the magnitude of the tooltip row (100 / zone_max_power)
+	if ratio == nil then
+		local st = utils_ui and utils_ui.stats_table and utils_ui.stats_table["artefact"]
+		local gr = st and st[stat]
+		local mg = gr and gr.magnitude
+		if type(mg) ~= "number" then return nil end
+		ratio = v * mg / 100
+	end
+
+	return ratio_to_pct_free(ratio)
+end
+-- [/ART_UNIFY:1] -----------------------------------------------------------------------------------------
+
+-- integer percent of a protection row of an outfit / helmet tooltip.
+-- Returns nil when the row is not a protection of the panel or the item is not an outfit / helmet
+-- (the caller then keeps its own value).
+function tooltip_pct(obj, stat)
+	if ART_HIT[stat] ~= nil then return artefact_pct(obj, stat) end   -- [ART_UNIFY:2]
+	local name = TOOLTIP_TO_PANEL[stat]
+	if (not name) or (not obj) then return nil end
+	local gui = ui_inventory and ui_inventory.GUI
+	if not (gui and gui.GetItemProtectionRatio) then
+		if not warned_no_api then
+			warned_no_api = true
+			printf("[PROT_UNIFY] UIInventory:GetItemProtectionRatio is missing - install zz_ui_inventory_better_stats_bars.script (B5)")
+		end
+		return nil
+	end
+	local ok, ratio = pcall(gui.GetItemProtectionRatio, gui, name, obj)
+	if (not ok) or type(ratio) ~= "number" then return nil end
+	return ratio_to_pct_free(ratio)
+end
+
+-- integer percent of the whole stat panel row (outfit + helmet + artefacts + boosters)
+function panel_pct(name)
+	local gui = ui_inventory and ui_inventory.GUI
+	if not (gui and gui.GetPanelRatio) then return nil end
+	local ok, ratio = pcall(gui.GetPanelRatio, gui, name)
+	if (not ok) or type(ratio) ~= "number" then return nil end
+	return ratio_to_pct(ratio)
+end
+
+-- ============================================================================
+--  TOOLTIP POST PROCESSOR
+-- ============================================================================
+local function dbg(fmt, ...)
+	if DEBUG then printf("[PROT_UNIFY] " .. fmt, ...) end
+end
+
+local function shown(w)
+	if not w then return false end
+	local ok, v = pcall(function() return w:IsShown() end)
+	return ok and v and true or false
+end
+
+local function get_text(w)
+	if not w then return nil end
+	local ok, v = pcall(function() return w:GetText() end)
+	if ok and type(v) == "string" then return v end
+	return nil
+end
+
+-- [CRASHFIX:P1]
+-- level.object_by_id() returns nil for an id that is not alive any more -> the only SAFE way to get an object
+-- that we did not just receive from the engine. A pcall can NOT catch a native access violation,
+-- so a destroyed game_object must never be touched (obj:clsid() / obj:section() on it = CTD).
+local function live_by_id(id)
+	if type(id) ~= "number" then return nil end
+	local ok, o = pcall(level.object_by_id, id)
+	if ok and o then return o end
+	return nil
+end
+
+-- game object the tooltip is drawn for
+local function resolve_obj(info, obj)
+	-- object handed over by the engine in THIS very call (the original Update already used it successfully)
+	if obj ~= nil and type(obj) == "userdata" and obj.section then return obj end
+	-- no argument (hide call / per-frame refresh): resolve ONLY through the id, never through a cached hovered_obj
+	return live_by_id(info and info.id)
+end
+
+-- [CRASHFIX:P2]
+local function is_armor(obj)
+	if not obj then return false end
+	local ok, r = pcall(function()
+		local cls = obj:clsid()      -- ONE native call, on an object that is alive (see resolve_obj)
+		if IsOutfit and IsOutfit(nil, cls) then return true end
+		if IsHeadgear and IsHeadgear(nil, cls) then return true end
+		return false
+	end)
+	return ok and r and true or false
+end
+
+-- [ART_UNIFY:3] ------------------------------------------------------------------------------------------
+local function is_artefact(obj)
+	if not obj then return false end
+	local ok, r = pcall(function() return IsArtefact(obj) end)
+	return ok and r and true or false
+end
+
+-- translated caption of an ARTEFACT tooltip row -> artefact key ("chemical_burn_immunity" ...)
+local art_cmap_cache = nil
+
+local function art_caption_map()
+	local m  = {}
+	local st = utils_ui and utils_ui.stats_table and utils_ui.stats_table["artefact"]
+	for key, _ in pairs(ART_HIT) do
+		local gr = st and st[key]
+		if gr and gr.name and gr.name ~= "" then
+			m[game.translate_string(gr.name)] = key
+		end
+	end
+	return m
+end
+
+local function get_art_caption_map()
+	if not art_cmap_cache then
+		local m = art_caption_map()
+		if next(m) ~= nil then art_cmap_cache = m end
+		return m
+	end
+	return art_cmap_cache
+end
+-- [/ART_UNIFY:3] -----------------------------------------------------------------------------------------
+
+-- translated caption of a tooltip row -> tooltip key ("radiation_protection" ...)
+local function caption_map()
+	local m = {}
+	local st = utils_ui and utils_ui.stats_table and utils_ui.stats_table["outfit"]
+	for key, _ in pairs(TOOLTIP_TO_PANEL) do
+		local gr = st and st[key]
+		if gr and gr.name then
+			m[game.translate_string(gr.name)] = key
+		end
+		local nm = game.translate_string("ui_inv_outfit_" .. key)
+		if not m[nm] then m[nm] = key end
+	end
+	return m
+end
+
+local function equipped_for(obj)
+	local ok, r = pcall(function()
+		local slot = (SYS_GetParam(2, obj:section(), "slot", -1) or -1) + 1
+		if slot > 0 and db.actor then
+			return db.actor:item_in_slot(slot)
+		end
+		return nil
+	end)
+	if ok then return r end
+	return nil
+end
+
+local function diff_str(d)
+	return (d > 0 and "+" or "") .. d
+end
+
+local function patch_row(info, ele, key, obj, obj_b)
+	local pa = tooltip_pct(obj, key)
+	if not pa then return end
+
+	local clr_p   = GetARGB(200, 100, 255, 100)
+	local clr_n   = GetARGB(200, 255, 100, 100)
+	local clr_0   = GetARGB(255, 255, 255, 255)
+	local clr_neg = GetARGB(255, 200, 50, 50)
+
+	local same = obj_b and (obj_b:id() == obj:id())
+	local pb = nil
+	if obj_b and (not same) then pb = tooltip_pct(obj_b, key) end
+	local compare = info.can_compare and obj_b
+
+	if shown(ele.txt) then
+		-- text row: "29 %"  /  "+29 %"
+		local t = get_text(ele.txt) or ""
+		local pre, num, post = string.match(t, "^([%+%-]?%s*)(%d+[%.,]?%d*)(.*)$")
+		if num then
+			local plus = pre and string.find(pre, "+", 1, true)
+			local s = ((pa < 0) and "-" or ((pa > 0 and plus) and "+" or "")) .. math.abs(pa) .. post
+			ele.txt:SetText(s)
+			dbg("%s: '%s' -> '%s'", key, t, s)
+		end
+		if compare then
+			if pb and pb ~= pa then
+				local d = pa - pb
+				ele.comp:SetText("(" .. diff_str(d) .. ")")
+				ele.comp:Show(true)
+				ele.txt:SetTextColor(d > 0 and clr_p or clr_n)
+			elseif pb or same then
+				ele.comp:Show(false)
+				ele.txt:SetTextColor(pa >= 0 and clr_0 or clr_neg)
+			end
+		end
+	elseif compare and shown(ele.comp) then
+		-- progress bar row: only the "+N%" comparison text is a number
+		if same or (pb and pb == pa) then
+			ele.comp:Show(false)
+		elseif pb then
+			local d = pa - pb
+			ele.comp:SetText(diff_str(d) .. "%")
+			ele.comp:SetTextColor(d > 0 and clr_p or clr_n)
+		end
+	end
+end
+
+-- [CRASHFIX:P3]
+local cmap_cache = nil
+
+local function get_caption_map()
+	if not cmap_cache then
+		local m = caption_map()
+		if next(m) ~= nil then cmap_cache = m end
+		return m
+	end
+	return cmap_cache
+end
+
+-- true when at least one row of the tooltip is visible right now
+local function any_row_shown(info)
+	local st = info.stats
+	if type(st) ~= "table" then return false end
+	for i = 1, #st do
+		local ele = st[i]
+		if ele and shown(ele.base) then return true end
+	end
+	return false
+end
+
+local function post_process(info, obj)
+	if not (info and info.stats) then return end
+	if not any_row_shown(info) then return end   -- tooltip hidden: do NOT touch any game object
+	obj = resolve_obj(info, obj)
+	if not obj then return end
+	local armor = is_armor(obj)                          -- [ART_UNIFY:4]
+	local arte  = (not armor) and is_artefact(obj)
+	if not (armor or arte) then return end
+
+	local cmap  = armor and get_caption_map() or get_art_caption_map()
+	local obj_b = armor and equipped_for(obj) or nil   -- artefacts have no slot to compare with
+	for i = 1, #info.stats do
+		local ele = info.stats[i]
+		if ele and shown(ele.base) then
+			local key = cmap[get_text(ele.cap) or ""]
+			if key then
+				local ok, err = pcall(patch_row, info, ele, key, obj, obj_b)
+				if not ok then printf("[PROT_UNIFY] row %s: %s", tostring(key), tostring(err)) end
+			end
+		end
+	end
+end
+
+-- every wrapper we created (weak keys) - to know whether the method is already ours
+local MADE = setmetatable({}, { __mode = "k" })
+
+-- [CRASHFIX:P5]
+-- Several wrappers of this module can end up nested (another mod wraps ours, ensure_hooks() wraps THAT again).
+-- post_process must run ONLY in the outermost one, after every other mod finished drawing.
+local hook_depth = 0
+
+local function make_hook(base)
+	local f = function(self, obj, ...)
+		hook_depth = hook_depth + 1
+		local okb, r1, r2 = pcall(base, self, obj, ...)
+		hook_depth = hook_depth - 1
+		if hook_depth < 0 then hook_depth = 0 end
+		if not okb then error(r1, 0) end          -- rethrow the original error, the counter stays consistent
+		if hook_depth == 0 then
+			local ok, err = pcall(post_process, self, obj)
+			if not ok then printf("[PROT_UNIFY] tooltip hook: %s", tostring(err)) end
+		end
+		return r1, r2
+	end
+	MADE[f] = true
+	return f
+end
+
+local hooked_once = false
+
+-- installs / re-installs the wrappers so that they are the OUTERMOST ones (other mods may wrap later)
+function ensure_hooks()
+	local cls = utils_ui and utils_ui.UIInfoItem
+	if not cls then return end
+	for _, name in ipairs({ "Update", "UpdateStats" }) do
+		local cur = cls[name]
+		if type(cur) == "function" and not MADE[cur] then
+			cls[name] = make_hook(cur)
+			if not hooked_once then
+				hooked_once = true
+				printf("[PROT_UNIFY] v2 tooltip hook installed (UIInfoItem:%s)", name)
+			end
+			dbg("hook (re)installed: %s", name)
+		end
+	end
+end
+
+local function on_gui_show(name, path)
+	cmap_cache = nil   -- [CRASHFIX:P4]
+	art_cmap_cache = nil   -- [ART_UNIFY:5]
+	ensure_hooks()
+end
+
+function on_game_start()
+	RegisterScriptCallback("GUI_on_show", on_gui_show)
+	RegisterScriptCallback("actor_on_first_update", ensure_hooks)
+	ensure_hooks()
+end
