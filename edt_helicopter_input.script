@@ -1,0 +1,92 @@
+-- Mouse/keyboard receiver for detached helicopter piloting.
+-- A transparent dialog captures keys so actor physics and weapons stay idle.
+local window=nil
+local handlers=nil
+local input_hooks={}
+local CENTER_X,CENTER_Y=512,384
+local function center()
+    if SetCursorPosition then SetCursorPosition(vector2():set(CENTER_X,CENTER_Y)) end
+end
+-- CLevel calls level_input before actor callbacks and dialog dispatch.
+-- Capture raw deltas/keys here while piloting so GUI key locks, absolute
+-- cursor handling and other UI receivers cannot swallow the controls.
+-- Outside piloting the previous handlers keep their arguments and results.
+local function install_input_hooks()
+    if type(level_input)~="table" then return false end
+    for _,event in ipairs({"mouse_move","key_press","key_release","key_hold"}) do
+        local key="on_"..event
+        if level_input[key]~=input_hooks[key] or not input_hooks[key] then
+            local previous=level_input[key]
+            local kind=event
+            local hook=function(a,b,disabled,...)
+                if window and handlers and not disabled then
+                    if kind=="mouse_move" then handlers.mouse(a,b)
+                    elseif kind=="key_press" then handlers.press(a)
+                    elseif kind=="key_release" then handlers.release(a)
+                    elseif handlers.hold then handlers.hold(a) end
+                    return true
+                end
+                if previous then return previous(a,b,disabled,...) end
+                return false
+            end
+            input_hooks[key]=hook
+            level_input[key]=hook
+        end
+    end
+    return true
+end
+class "EDTHelicopterInputWnd" (CUIScriptWnd)
+function EDTHelicopterInputWnd:__init() super()
+    self:SetWndRect(Frect():set(0,0,1024,768)); self:Enable(true)
+    self:AllowMovement(false); self:AllowCursor(false); self:AllowCenterCursor(true)
+    local x=CScriptXmlInit(); x:ParseFile("ui_edt_helicopter_input.xml"); self.xml=x
+    self.tip=x:InitTextWnd("pilot_help",self)
+    self.crosshair=x:InitTextWnd("pilot_crosshair",self)
+end
+function EDTHelicopterInputWnd:OnKeyboard(dik,action)
+    if not handlers then return true end
+    if action==ui_events.WINDOW_KEY_PRESSED then handlers.press(dik)
+    elseif action==ui_events.WINDOW_KEY_RELEASED then handlers.release(dik)
+    elseif action==ui_events.WINDOW_KEY_HOLD and handlers.hold then handlers.hold(dik) end
+    return true
+end
+function EDTHelicopterInputWnd:OnMouse(x,y,action)
+    if not handlers then return true end
+    if action==ui_events.WINDOW_LBUTTON_DOWN then handlers.press((DIK_keys and DIK_keys.MOUSE_1) or 337)
+    elseif action==ui_events.WINDOW_LBUTTON_UP then handlers.release((DIK_keys and DIK_keys.MOUSE_1) or 337)
+    elseif action==ui_events.WINDOW_RBUTTON_DOWN then handlers.press((DIK_keys and DIK_keys.MOUSE_2) or 338)
+    elseif action==ui_events.WINDOW_RBUTTON_UP then handlers.release((DIK_keys and DIK_keys.MOUSE_2) or 338) end
+    return true
+end
+function EDTHelicopterInputWnd:Update()
+    CUIScriptWnd.Update(self)
+    if not handlers then return end
+    if install_input_hooks() then return end
+    -- Cursor is in normalized 1024x768 UI coordinates. Poll once per frame,
+    -- then recenter, avoiding recursive OnMouse dispatch and duplicate deltas.
+    local p=GetCursorPosition()
+    local dx,dy=p.x-CENTER_X,p.y-CENTER_Y
+    if dx~=0 or dy~=0 then handlers.mouse(dx,dy); center() end
+end
+function EDTHelicopterInputWnd:Close()
+    local cancel=handlers and handlers.cancel
+    if cancel then cancel() end
+    close()
+end
+function open(callbacks)
+    close(); handlers=callbacks
+    local raw=install_input_hooks()
+    window=EDTHelicopterInputWnd(); window:ShowDialog(false); center()
+    GUI=window
+    if Register_UI then Register_UI("EDTHelicopterPilot","edt_helicopter_input","GUI") end
+    printf("[EDT][HELI-INPUT] capture=%s actor_input_blocked=true",raw and "CLevel_raw_mouse+keyboard" or "dialog_cursor_fallback")
+    return window~=nil
+end
+function close()
+    handlers=nil
+    if Unregister_UI then Unregister_UI("EDTHelicopterPilot") end
+    if window then local w=window; window=nil; w:HideDialog(); w:Show(false) end
+    GUI=nil
+end
+function active() return window~=nil and (not window.IsShown or window:IsShown()) end
+function on_game_start() close(); install_input_hooks() end
