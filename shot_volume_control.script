@@ -1,0 +1,175 @@
+--- shot_volume_control: standalone volume control for weapon shot sounds
+--- Uses standard MCM ui_mcm access through shot_volume_control_mcm.cfg and does not require xlibs.
+
+local aiming = false
+local cfg = nil
+
+local base_lines = {
+    sndShot = "snd_shoot",
+    sndShotActor = "snd_shoot_actor",
+    sndSilencerShot = "snd_silncer_shot",
+    sndSilencerShotActor = "snd_silncer_shot_actor",
+
+    sndShotActorFirst = "snd_shoot_actor_first",
+    sndSilencerShotActorFirst = "snd_silncer_shoot_actor_first",
+
+    sndShotMisfire = "snd_shot_misfire",
+    sndShotMisfireActor = "snd_shot_misfire_actor",
+    sndSilencerShotMisfire = "snd_silncer_shot_misfire",
+    sndSilencerShotMisfireActor = "snd_silncer_shot_misfire_actor",
+}
+
+local ads_lines = {
+    sndShot = "snd_shoot_actor_ads",
+    sndShotActor = "snd_shoot_actor_ads",
+    sndSilencerShot = "snd_silncer_shot_actor_ads",
+    sndSilencerShotActor = "snd_silncer_shot_actor_ads",
+
+    sndShotActorFirst = "snd_shoot_actor_first_ads",
+    sndSilencerShotActorFirst = "snd_silncer_shoot_actor_first_ads",
+}
+
+local function load_settings()
+    if shot_volume_control_mcm and shot_volume_control_mcm.cfg then
+        cfg = shot_volume_control_mcm.cfg
+    end
+end
+
+local function get_weapon_section(parent)
+    local stalker = parent or db.actor
+    if not stalker or not (IsStalker(stalker) and stalker:alive()) then
+        return nil
+    end
+
+    local weapon = stalker:active_item()
+    if weapon then
+        return weapon:section()
+    end
+
+    return nil
+end
+
+local function add_candidate(candidates, used, line)
+    if not line or used[line] then
+        return
+    end
+    used[line] = true
+    candidates[#candidates + 1] = line
+end
+
+local function build_candidates(alias, is_actor)
+    local candidates = {}
+    local used = {}
+
+    if is_actor and aiming then
+        add_candidate(candidates, used, ads_lines[alias])
+    end
+
+    add_candidate(candidates, used, base_lines[alias])
+
+    if is_actor then
+        if string.find(alias, "Actor") then
+            local alt_alias = string.gsub(alias, "Actor", "")
+            if aiming then
+                add_candidate(candidates, used, ads_lines[alt_alias])
+            end
+            add_candidate(candidates, used, base_lines[alt_alias])
+        else
+            local alt_alias = alias .. "Actor"
+            if aiming then
+                add_candidate(candidates, used, ads_lines[alt_alias])
+            end
+            add_candidate(candidates, used, base_lines[alt_alias])
+        end
+    end
+
+    return candidates
+end
+
+local function resolve_sound_line(section, alias, is_actor)
+    if not section or not alias then
+        return nil
+    end
+
+    local candidates = build_candidates(alias, is_actor)
+    for _, line in ipairs(candidates) do
+        if ini_sys:r_string_ex(section, line) then
+            return line
+        end
+    end
+
+    return nil
+end
+
+local function is_silencer_sound(alias, line)
+    if alias and string.find(alias, "Silencer") then
+        return true
+    end
+
+    if line and string.find(line, "silncer") then
+        return true
+    end
+
+    return false
+end
+
+local function get_volume(alias, line)
+    if not cfg then
+        return 1.0
+    end
+
+    if is_silencer_sound(alias, line) then
+        return cfg.silencer_shot_volume or 1.0
+    end
+
+    return cfg.shot_volume or 1.0
+end
+
+function actor_on_weapon_zoom_in()
+    aiming = true
+end
+
+function actor_on_weapon_zoom_out()
+    aiming = false
+end
+
+function on_before_play_hud_sound(alias, parent, result)
+    if not cfg then
+        return
+    end
+
+    if not parent or not (IsStalker(parent) and parent:alive()) then
+        return
+    end
+
+    if not alias or (not base_lines[alias] and not ads_lines[alias]) then
+        return
+    end
+
+    local section = get_weapon_section(parent)
+    if not section then
+        return
+    end
+
+    local is_actor = parent:id() == AC_ID
+    local line = resolve_sound_line(section, alias, is_actor)
+    if not line then
+        return
+    end
+
+    result.section = section
+    result.line = line
+    result.volume_mult = get_volume(alias, line)
+end
+
+function on_option_change()
+    load_settings()
+end
+
+function on_game_start()
+    load_settings()
+    RegisterScriptCallback("on_before_play_hud_sound", on_before_play_hud_sound)
+    RegisterScriptCallback("actor_on_weapon_zoom_in", actor_on_weapon_zoom_in)
+    RegisterScriptCallback("actor_on_weapon_zoom_out", actor_on_weapon_zoom_out)
+    RegisterScriptCallback("on_option_change", on_option_change)
+end

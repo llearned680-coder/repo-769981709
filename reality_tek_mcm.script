@@ -1,0 +1,458 @@
+--[[
+	REALITY: TEK  |  reality_tek_mcm.script
+	S.T.A.L.K.E.R. Anomaly 1.5.x (X-Ray 1.6, LuaJIT 2.x)
+	-------------------------------------------------------------------------------------------
+	ONE common MCM tab "REALITY: TEK" with three sub-tabs:
+		trade   - Field Store (courier / trader pick-up waiting time, fees, price markup)
+		economy - Field Store market + faction economy (the most important knobs only)
+		corpse  - ZL Corpse Loot (on/off, skip animation, search speed)
+
+	This script REPLACES:
+		* the old MCM tab of ZL Corpse Loot (zl_corpse_loot_mcm.script is now an empty stub);
+		* the hidden MCM stubs of field_store (nothing was shown before).
+
+	The values are applied:
+		* on actor_on_first_update (game load);
+		* on every on_option_change (MCM "Apply");
+		* inside field_store.read_settings() (it resets CFG, so it is wrapped).
+
+	Public API for other scripts (all safe, pcall them):
+		reality_tek_mcm.cfg(key)
+		reality_tek_mcm.courier_wait()        -> lo, hi   (game hours)
+		reality_tek_mcm.pickup_wait(class_id) -> lo, hi   (game days)
+		reality_tek_mcm.courier_text()        -> UTF-8 string, e.g. "2-3 h."
+		reality_tek_mcm.pickup_text()         -> UTF-8 string, e.g. "1-2 d."
+
+	NOTE: this file intentionally contains only ASCII characters. All Russian texts are loaded from
+	configs/text/<lang>/ui_mcm_reality_tek.xml and zzz_ui_st_reality_mcm.xml.
+]]
+
+local floor, max = math.floor, math.max
+
+local ROOT = "reality_tek/"
+
+-- ============================================================================================
+--  OPTIONS: key = { mcm path, default, min, max }   (booleans: { path, default })
+--                    (lists:    { path, default, { allowed = true, ... } })
+-- ============================================================================================
+local OPT = {
+	-- trade
+	courier_min     = { "trade/courier_min", 2, 1, 12 },
+	courier_max     = { "trade/courier_max", 3, 1, 24 },
+	pickup_min      = { "trade/pickup_min", 1, 1, 7 },
+	pickup_max      = { "trade/pickup_max", 2, 1, 14 },
+	courier_fee     = { "trade/courier_fee", 100, 25, 300 },
+	night_fee       = { "trade/night_fee", true },
+	trader_fee      = { "trade/trader_fee", 0, 0, 20000 },
+	price_pct       = { "trade/price_pct", 100, 50, 200 },
+	-- economy
+	market_crisis   = { "economy/market_crisis", 100, 0, 300 },
+	market_ripples  = { "economy/market_ripples", 100, 0, 300 },
+	news            = { "economy/news", true },
+	profile         = { "economy/profile", "strength", { strength = true, flat = true, random = true } },
+	idx_speed       = { "economy/idx_speed", 100, 25, 300 },
+	max_boost       = { "economy/max_boost", 8, 2, 14 },
+	half_life       = { "economy/half_life", 36, 6, 168 },
+	point_cost      = { "economy/point_cost", 16000, 4000, 40000 },
+	ops_per_day     = { "economy/ops_per_day", 2, 1, 6 },
+	contracts_day   = { "economy/contracts_day", 1, 1, 5 },
+	contract_ttl    = { "economy/contract_ttl", 36, 12, 96 },
+	-- corpses
+	corpse_enabled  = { "corpse/enabled", true },
+	corpse_skip     = { "corpse/allow_skip", true },
+	corpse_speed    = { "corpse/search_pct", 100, 25, 200 },
+}
+
+-- extra days that heavy classes wait on top of the common pick-up range
+-- (with the default 1-2 days this reproduces the original table: rifle 1-2, sniper 1-3, explosive 1-3, heavy 2-4)
+local PICKUP_EXTRA = {
+	sniper    = { 0, 1 },
+	explosive = { 0, 1 },
+	heavy     = { 1, 2 },
+}
+
+-- ============================================================================================
+--  VALUE CACHE (ui_mcm.get must NOT be called from on_mcm_load / script load)
+-- ============================================================================================
+local cache = nil
+
+local function as_bool(v, def)
+	if v == nil then return def end
+	if v == true or v == 1 or v == "true" then return true end
+	if v == false or v == 0 or v == "false" then return false end
+	return def
+end
+
+local function read_raw(path)
+	if not (ui_mcm and ui_mcm.get) then return nil end
+	local ok, v = pcall(ui_mcm.get, ROOT .. path)
+	if ok then return v end
+	return nil
+end
+
+local function refresh()
+	local c = {}
+	for key, o in pairs(OPT) do
+		local def = o[2]
+		local v = read_raw(o[1])
+		if type(def) == "boolean" then
+			c[key] = as_bool(v, def)
+		elseif type(def) == "string" then
+			if type(v) == "string" and o[3] and o[3][v] then c[key] = v else c[key] = def end
+		else
+			local n = tonumber(v)
+			if n == nil then n = def end
+			if n < o[3] then n = o[3] end
+			if n > o[4] then n = o[4] end
+			c[key] = n
+		end
+	end
+	cache = c
+end
+
+function cfg(key)
+	if not cache then refresh() end
+	local v = cache[key]
+	if v == nil and OPT[key] then return OPT[key][2] end
+	return v
+end
+
+local function ordered(lo_key, hi_key)
+	local lo, hi = cfg(lo_key), cfg(hi_key)
+	if lo > hi then lo, hi = hi, lo end
+	return floor(lo), floor(hi)
+end
+
+-- ============================================================================================
+--  WAITING TIME (used by trader_weapon_overhaul.assign_delays and by the field store UI)
+-- ============================================================================================
+function courier_wait()
+	return ordered("courier_min", "courier_max")
+end
+
+function pickup_wait(class_id)
+	local lo, hi = ordered("pickup_min", "pickup_max")
+	local ex = class_id and PICKUP_EXTRA[class_id]
+	if ex then lo, hi = lo + ex[1], hi + ex[2] end
+	return lo, hi
+end
+
+local function range_text(lo, hi)
+	if lo == hi then return tostring(lo) end
+	return tostring(lo) .. "-" .. tostring(hi)
+end
+
+-- UTF-8 escapes: "ch." = \209\135.   "dn." = \208\180\208\189.
+function courier_text()
+	local lo, hi = courier_wait()
+	return range_text(lo, hi) .. " \209\135."
+end
+
+function pickup_text()
+	local lo, hi = pickup_wait()
+	return range_text(lo, hi) .. " \208\180\208\189."
+end
+
+-- ============================================================================================
+--  HELPERS
+-- ============================================================================================
+local function mod(name)
+	local ok, m = pcall(function() return _G[name] end)
+	if ok and type(m) == "table" then return m end
+	return nil
+end
+
+-- ============================================================================================
+--  APPLY: TRADE (field_store)
+-- ============================================================================================
+local function apply_trade()
+	local FS = mod("field_store")
+	if not (FS and FS.CFG) then return end
+	FS.CFG.price_mult = cfg("price_pct") / 100
+	FS.CFG.trader_fee = cfg("trader_fee")
+	if FS.S then FS.S.factor = nil end -- the price factor is cached, drop it
+end
+
+-- field_store.read_settings() resets CFG to fixed values, courier_fee() and is_night_time() are plain globals:
+-- they are wrapped once (a flag on the field_store table survives "exit to menu -> new game").
+local function install_wrappers()
+	local FS = mod("field_store")
+	if not FS or rawget(FS, "__reality_tek") then return end
+	FS.__reality_tek = true
+
+	local o_rs = FS.read_settings
+	if type(o_rs) == "function" then
+		FS.read_settings = function(...)
+			local r = o_rs(...)
+			cache = nil
+			pcall(apply_trade)
+			return r
+		end
+	end
+
+	local o_cf = FS.courier_fee
+	if type(o_cf) == "function" then
+		FS.courier_fee = function(...)
+			local fee = o_cf(...)
+			local k = cfg("courier_fee") / 100
+			if type(fee) ~= "number" then return fee end
+			return max(0, floor(fee * k + 0.5))
+		end
+	end
+
+	local o_nt = FS.is_night_time
+	if type(o_nt) == "function" then
+		FS.is_night_time = function(...)
+			if not cfg("night_fee") then return false end
+			return o_nt(...)
+		end
+	end
+end
+
+-- ============================================================================================
+--  APPLY: ECONOMY (field_store_market / field_store_market_view / field_store_zone)
+-- ============================================================================================
+local function apply_economy()
+	local M = mod("field_store_market")
+	if M and M.CFG then
+		M.CFG.chance_scale = cfg("market_crisis") / 100
+		M.CFG.ripple_scale = cfg("market_ripples") / 100
+		M.CFG.announce = cfg("news")
+	end
+
+	local V = mod("field_store_market_view")
+	if V and V.CFG then
+		local k = cfg("idx_speed") / 100
+		V.CFG.news = cfg("news")
+		V.CFG.econ_profile = cfg("profile")
+		V.CFG.idx_rate_h = 0.15 * k
+		V.CFG.idx_half_h = 12 / k
+	end
+
+	local Z = mod("field_store_zone")
+	if Z and Z.CFG then
+		Z.CFG.max_boost = cfg("max_boost")
+		Z.CFG.half_life_h = cfg("half_life")
+		Z.CFG.money_k = cfg("point_cost")
+		Z.CFG.item_k = cfg("point_cost")
+		Z.CFG.ops_per_day = cfg("ops_per_day")
+		Z.CFG.contract_per_day = cfg("contracts_day")
+		Z.CFG.contract_ttl_h = cfg("contract_ttl")
+	end
+end
+
+-- ============================================================================================
+--  APPLY: CORPSES (zl_corpse_loot / zl_corpse_smart / zl_distress)
+--  Only 3 options are left in the menu. Everything that was removed from the menu keeps the value
+--  it had by default in the old ZL MCM page (so the behaviour of the mod does not change).
+-- ============================================================================================
+local ORIG = nil -- original search timings (percent is counted from them, not accumulated)
+
+local function apply_corpse()
+	local L = mod("zl_corpse_loot")
+	if L and L.CFG then
+		local C = L.CFG
+		if not ORIG then
+			ORIG = { base = C.search_base, cat = C.search_per_cat, item = C.search_per_item, min = C.search_min, max = C.search_max }
+		end
+		C.enabled = cfg("corpse_enabled")
+		C.allow_skip = cfg("corpse_skip")
+		-- fixed (former MCM defaults)
+		C.ambient_enabled = true
+		C.ambient_volume = 1
+		C.auto_close = false
+		C.reward_enabled = true
+		C.reward_base = 1500
+
+		local f = cfg("corpse_speed") / 100
+		if ORIG.base then C.search_base = ORIG.base * f end
+		if ORIG.cat then C.search_per_cat = ORIG.cat * f end
+		if ORIG.item then C.search_per_item = ORIG.item * f end
+		if ORIG.min then C.search_min = ORIG.min * f end
+		if ORIG.max then C.search_max = ORIG.max * max(1, f) end
+	end
+
+	local S = mod("zl_corpse_smart")
+	if S and S.CFG then
+		S.CFG.guard = true
+		S.CFG.margin = 0
+		S.CFG.min_vpk = 150
+		S.CFG.min_cond = 0.40
+		S.CFG.weight_warn = true
+		S.CFG.summary = true
+	end
+
+	local D = mod("zl_distress")
+	if D and D.CFG then
+		D.CFG.enabled = true
+		D.CFG.chance_scale = 1
+	end
+end
+
+function apply()
+	cache = nil
+	install_wrappers()
+	pcall(apply_trade)
+	pcall(apply_economy)
+	pcall(apply_corpse)
+end
+
+-- ============================================================================================
+--  BANNER (1024x256 texture, same maths as pih_mcm.script: exactly as wide as the MCM panel)
+-- ============================================================================================
+local BANNER_TEX_RATIO = 4.0
+
+local function calc_banner()
+	local w, dx = nil, 0
+	local ok, lw, ldx = pcall(function()
+		local xml = CScriptXmlInit()
+		xml:ParseFile("ui_mcm.xml")
+		local line = xml:InitStatic("elements:line", nil)
+		local img = xml:InitStatic("elements:image", nil)
+		return line:GetWidth(), line:GetWndPos().x - img:GetWndPos().x
+	end)
+	if ok and type(lw) == "number" and lw > 100 and lw <= 1024 then
+		w = lw
+		if type(ldx) == "number" and ldx > -40 and ldx < 40 then dx = ldx end
+	end
+
+	local aspect = 4 / 3
+	pcall(function()
+		local d = device()
+		if d and d.width and d.height and d.width > 0 and d.height > 0 then
+			aspect = d.width / d.height
+		end
+	end)
+	local ux_over_uy = aspect * 0.75
+
+	if not w then
+		local wide = false
+		pcall(function() wide = utils_xml.is_widescreen() end)
+		w = 563 * (wide and 0.8 or 1)
+	end
+	local h = w * ux_over_uy / BANNER_TEX_RATIO
+	return { floor(w + 0.5), floor(h + 0.5) }, dx
+end
+
+local banner_cache = nil
+
+local function banner(texture)
+	if not banner_cache then
+		local size, dx = calc_banner()
+		banner_cache = { size = size, dx = dx }
+	end
+	return { id = "banner", type = "image", link = texture, size = banner_cache.size, pos = { banner_cache.dx, 0 }, stretch = true }
+end
+
+local function title(key)
+	return { id = "title", type = "slide", link = "ui_options_slider_player", text = key, size = { 512, 50 }, spacing = 20 }
+end
+
+local function desc(id, key)
+	return { id = id, type = "desc", text = key, clr = { 255, 125, 175, 200 } }
+end
+
+-- ============================================================================================
+--  MCM TREE
+-- ============================================================================================
+local function track_s(id, key, step)
+	local o = OPT[key]
+	return { id = id, type = "track", val = 2, min = o[3], max = o[4], step = step, def = o[2] }
+end
+
+local function chk(id, key)
+	return { id = id, type = "check", val = 1, def = OPT[key][2] }
+end
+
+function on_mcm_load()
+	return {
+		id = "reality_tek",
+		text = "reality_mcm_tab_tek",
+		gr = {
+			-- ------------------------------------------------------------------ TRADE
+			{
+				id = "trade",
+				sh = true,
+				text = "reality_mcm_tek_sub_trade",
+				gr = {
+					banner("ui_reality_banner_tek_trade"),
+					title("ui_mcm_reality_tek_trade_title"),
+					desc("desc_wait", "ui_mcm_reality_tek_trade_desc_wait"),
+					track_s("courier_min", "courier_min", 1),
+					track_s("courier_max", "courier_max", 1),
+					track_s("pickup_min", "pickup_min", 1),
+					track_s("pickup_max", "pickup_max", 1),
+					{ id = "line1", type = "line" },
+					desc("desc_cost", "ui_mcm_reality_tek_trade_desc_cost"),
+					track_s("courier_fee", "courier_fee", 5),
+					chk("night_fee", "night_fee"),
+					track_s("trader_fee", "trader_fee", 250),
+					track_s("price_pct", "price_pct", 5),
+				},
+			},
+			-- ------------------------------------------------------------------ ECONOMY
+			{
+				id = "economy",
+				sh = true,
+				text = "reality_mcm_tek_sub_economy",
+				gr = {
+					banner("ui_reality_banner_tek_economy"),
+					title("ui_mcm_reality_tek_economy_title"),
+					desc("desc_market", "ui_mcm_reality_tek_economy_desc_market"),
+					track_s("market_crisis", "market_crisis", 10),
+					track_s("market_ripples", "market_ripples", 10),
+					chk("news", "news"),
+					{ id = "line1", type = "line" },
+					desc("desc_factions", "ui_mcm_reality_tek_economy_desc_factions"),
+					{
+						id = "profile", type = "list", val = 0, def = "strength", no_str = true,
+						content = {
+							{ "strength", "ui_mcm_lst_reality_tek_profile_strength" },
+							{ "flat",     "ui_mcm_lst_reality_tek_profile_flat" },
+							{ "random",   "ui_mcm_lst_reality_tek_profile_random" },
+						},
+					},
+					track_s("idx_speed", "idx_speed", 25),
+					{ id = "line2", type = "line" },
+					desc("desc_player", "ui_mcm_reality_tek_economy_desc_player"),
+					track_s("max_boost", "max_boost", 1),
+					track_s("half_life", "half_life", 6),
+					track_s("point_cost", "point_cost", 1000),
+					track_s("ops_per_day", "ops_per_day", 1),
+					track_s("contracts_day", "contracts_day", 1),
+					track_s("contract_ttl", "contract_ttl", 6),
+				},
+			},
+			-- ------------------------------------------------------------------ CORPSES
+			{
+				id = "corpse",
+				sh = true,
+				text = "reality_mcm_tek_sub_corpse",
+				gr = {
+					banner("ui_reality_banner_tek_corpse"),
+					title("ui_mcm_reality_tek_corpse_title"),
+					chk("enabled", "corpse_enabled"),
+					chk("allow_skip", "corpse_skip"),
+					track_s("search_pct", "corpse_speed", 5),
+				},
+			},
+		},
+	}
+end
+
+-- ============================================================================================
+--  CALLBACKS
+-- ============================================================================================
+local function on_first_update()
+	apply()
+end
+
+local function on_option_change()
+	apply()
+end
+
+function on_game_start()
+	cache = nil
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+	RegisterScriptCallback("on_option_change", on_option_change)
+end

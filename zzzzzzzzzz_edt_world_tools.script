@@ -1,0 +1,120 @@
+-- RC10 late, idempotent F7/menu injection. Keep RC8 weapon/voice/heli backends.
+local C=edt_world_common.api
+local B=edt_vehicle_backend.api
+local TRANSPORT=edt_release_config and edt_release_config.transport_enabled()==true or false
+local patched=false
+local next_try=0
+local function markers(_,value)
+    if type(value)=='string' then value=value=='on' or value=='1' or value=='true' end
+    return edt_npc_markers.api.toggle(value)
+end
+local function patch_spawners()
+    if not TRANSPORT then return end
+    if patched then return end
+    if not ui_debug_launcher or not ui_debug_launcher.get_obj_spawn_table or not ui_debug_launcher.UIDebug_ObjSpawn then return end
+    local launcher=ui_debug_launcher;local old_table=launcher.get_obj_spawn_table;local old_spawn=launcher.UIDebug_ObjSpawn.Spawn
+    launcher.get_obj_spawn_table=function(name)
+        local out=old_table(name)
+        if name~='Vehicles' then return out end
+        local rows={}
+        for _,row in ipairs(out or {}) do
+            local sec=type(row)=='table' and (row.sec or row.section or row[1]) or row
+            if sec and not sec:find('^edt_veh_') and not (system_ini():r_string_ex(sec,'class')=='SCRPTCAR' and system_ini():section_exist('edt_'..sec)) then rows[#rows+1]=row end
+        end
+        for _,section in ipairs(B.sections()) do if system_ini():section_exist(section) then rows[#rows+1]=section end end
+        return rows
+    end
+    launcher.UIDebug_ObjSpawn.Spawn=function(self,section)
+        if section and section:find('^edt_veh_') then
+            local se,err=B.spawn_at_look(section)
+            if self.SendOutput then self:SendOutput('EDT vehicle: %s (%s)',section,se and ('ID '..se.id) or tostring(err)) end
+            return se
+        end
+        -- Stock cut cars use the same guarded restored sections.
+        if section and system_ini():r_string_ex(section,'class')=='SCRPTCAR' and system_ini():section_exist('edt_'..section) then return B.spawn_at_look('edt_'..section) end
+        return old_spawn(self,section)
+    end
+    local cls=ui_debug_main and ui_debug_main.debug_ui
+    if cls and cls.FillList and cls.OnButton_create_clicked then
+        local old_fill,old_create=cls.FillList,cls.OnButton_create_clicked
+        cls.FillList=function(self,name)
+            if name~='Vehicles' then return old_fill(self,name) end
+            self.spawn_list:Clear()
+            for _,section in ipairs(B.sections()) do
+                if system_ini():section_exist(section) then local item=ui_debug_main.set_list_text(22);item.sect:SetText(section);item.no_id=true;item.spawn_at_look=true;self.spawn_list:AddExistingItem(item) end
+            end
+        end
+        cls.OnButton_create_clicked=function(self)
+            local item=self.spawn_list and self.spawn_list:GetSelectedItem();local sec=item and item.sect and item.sect:GetText()
+            if sec and sec:find('^edt_veh_') then return B.spawn_at_look(sec) end
+            if sec and system_ini():r_string_ex(sec,'class')=='SCRPTCAR' and system_ini():section_exist('edt_'..sec) then return B.spawn_at_look('edt_'..sec) end
+            return old_create(self)
+        end
+    end
+    local main=launcher.UIDebugMain
+    if main and main.Reset then
+        local original_reset=main.Reset
+        main.Reset=function(self,...) install();return original_reset(self,...) end
+    end
+    if launcher.prepare then
+        local original_prepare=launcher.prepare
+        launcher.prepare=function(...) local result=original_prepare(...);install();return result end
+    end
+    patched=true
+end
+function install()
+    local content=ui_debug_launcher and ui_debug_launcher.content
+    if not content or not content.target or not content.editor then return false end
+    C.row('editor','world_npc_editor',C.tr('edt_world_npc_editor','NPC parameters'),edt_world_panel.open_npc,2)
+    C.row('editor','world_mutant_editor',C.tr('edt_world_mutant_editor','Mutant parameters'),function() return edt_world_editors.open('mutant') end,2)
+    C.row('action','world_task_editor',C.tr('edt_session_tasks_title','Tasks: complete/fail'),function() return edt_session_editors.open('tasks') end,2)
+    C.row('target','world_open_door',C.tr('edt_world_open_door','Unlock/open the aimed door'),edt_world_ops.api.open_door,2)
+    C.row('toggle','world_markers',C.tr('edt_world_markers','NPC labels: toggle'),function() markers() end,2)
+    if TRANSPORT then
+        C.row('editor','world_vehicle_status',C.tr('edt_world_vehicle_status','Vehicle: fuel/status'),B.status,2)
+        C.row('editor','world_vehicle_catalog',C.tr('edt_world_vehicle_catalog','Vehicles: model diagnostics'),B.catalog,2)
+        C.row('editor','world_vehicle_workshop',C.tr('edt_car_workshop','Vehicle upgrades'),function() return edt_vehicle_workshop.open() end,2)
+    end
+    -- Remove obsolete duplicate actions even after another addon rebuilds F7.
+    for _,rows in pairs(content) do for i=#rows,1,-1 do
+        local id=rows[i]._edt_ext_id
+        if id=='world_weather_advanced' or id=='world_vehicle_enter'
+            or not TRANSPORT and (id=='world_vehicle_status' or id=='world_vehicle_catalog' or id=='world_vehicle_workshop') then table.remove(rows,i) end
+    end end
+    local found=false;local lighting_found=false;local logic_found=false
+    for _,rows in pairs(content) do
+        for _,row in ipairs(rows) do
+            local original=row._edt_stock_original_name or row._edt_original_name or row.name
+            if original=='Weather editor' or row._edt_ext_id=='world_weather_simple' then
+                row.functor={edt_world_panel.open_weather};row.hide_ui=2;row.name=C.tr('edt_world_weather_editor','Weather editor');row._edt_ext_id='world_weather_simple';found=true
+            elseif original=='Lighting editor' or row._edt_ext_id=='world_lighting_editor' then
+                row.functor={edt_world_panel.open_lighting};row.hide_ui=2;row._edt_ext_id='world_lighting_editor';lighting_found=true
+            elseif original=='NPC Logic / Execute' or row._edt_ext_id=='world_logic_editor' then
+                row.functor={function() return edt_session_editors.open('logic') end};row.hide_ui=2;row.name=C.tr('edt_session_logic_title','NPC logic / Lua scripts');row._edt_ext_id='world_logic_editor';logic_found=true
+            end
+        end
+    end
+    if not lighting_found then C.row('editor','world_lighting_editor',C.tr('edt_world_lighting_editor','Lighting editor'),edt_world_panel.open_lighting,2) end
+    if not found then C.row('editor','world_weather_simple',C.tr('edt_world_weather_editor','Weather editor'),edt_world_panel.open_weather,2) end
+    if not logic_found then C.row('editor','world_logic_editor',C.tr('edt_session_logic_title','NPC logic / Lua scripts'),function() return edt_session_editors.open('logic') end,2) end
+    if edt_battle_builder and edt_battle_builder.api then edt_battle_builder.api.install() end
+    if edt_map_editor and edt_map_editor.api then edt_map_editor.api.install() end
+    patch_spawners();return true
+end
+function on_game_start()
+    printf("%s","[EDT][WORLD] 1.10.1 RELEASE loaded: NPC/mutants, tasks, logic/Lua, weather/light, doors, cleanup; ground_transport="..(TRANSPORT and 'enabled' or 'archived'))
+    if add_console_command then
+        add_console_command('edt_npc_markers',function(_,txt) markers(nil,txt~='' and txt or nil);return C.tr(edt_npc_markers.api.active() and 'edt_world_markers_on' or 'edt_world_markers_off','NPC labels toggled.') end)
+        add_console_command('edt_npc_editor',function() return edt_world_panel.open_npc() and C.tr('edt_world_npc_editor','NPC editor') or C.tr('edt_world_npc_none','No editable NPC.') end)
+        add_console_command('edt_mutant_editor',function() return edt_world_editors.open('mutant') and C.tr('edt_world_mutant_editor','Mutant editor') or C.tr('edt_world_npc_none','No editable mutant.') end)
+        add_console_command('edt_task_editor',function() edt_session_editors.open('tasks');return C.tr('edt_session_tasks_title','Tasks') end)
+        add_console_command('edt_open_door',function() local ok=edt_world_ops.api.open_door();return C.tr(ok and 'edt_world_door_opened' or 'edt_world_door_failed') end)
+        add_console_command('edt_cleanup_looted',function() local ok=edt_world_ops.api.start_cleanup(false);return C.tr(ok and 'edt_world_cleanup_started' or 'edt_world_cleanup_busy') end)
+    end
+    install()
+    RegisterScriptCallback('actor_on_first_update',install)
+    RegisterScriptCallback('actor_on_update',function()
+        if time_global()<next_try then return end;next_try=time_global()+1000
+        install()
+    end)
+end

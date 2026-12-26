@@ -1,0 +1,142 @@
+-- ======================================================================
+-- vasgen_poi_scale.script -- размер иконок точек интереса от зума карты ПДА (01.10.2026)
+-- ======================================================================
+-- ОБЩИЙ для трёх аддонов VAsgen's Cozy Spots (S2 Wormhole, Scary Fairy Tales, Red Flowers):
+-- в каждом лежит ОДИНАКОВЫЙ файл, поэтому при любом приоритете в MO2 конфликта нет.
+-- Исходник: E:\Anomaly GAMMA\_dev\poi_icons\ -- правки делать там и раскладывать копии.
+--
+-- Движок умеет только «метка растёт при приближении» (scale/scale_min/scale_max в map_spots,
+-- CUILevelMap::Draw: размер = исходный * зум, зажатый в пределы). Нужно ещё «немного крупнее
+-- при отдалении», поэтому у наших типов меток scale="0", а размер ставит этот скрипт, пока
+-- открыт ПДА:
+--   зум >= 1 -- как было у движка: BASE * зум, не больше ZOOM_MAX;
+--   зум <  1 -- BASE * зум^-OUT_POW, не больше OUT_MAX раз (на общем плане ~ штатный кружок).
+-- Зум глобальной карты восстанавливается по позиции метки на карте её уровня
+-- (CUICustomMap::ConvertRealToLocalNoTransform, по вертикали без поправки на широкий экран):
+--   pos.y = (верх bound_rect - z) * высота global_rect * зум / высота bound_rect
+--
+-- Аддон регистрирует свою метку в on_game_start:
+--   vasgen_poi_scale.register(ключ, { spot = тип метки, section = секция маркера,
+--       level = уровень, top = верх bound_rect (z), height = высота bound_rect })
+-- ======================================================================
+
+local BASE     = 8          -- исходный размер метки (как width/height в map_spots_vasgen_*.xml)
+local ZOOM_MAX = 6          -- как max_zoom глобальной карты
+local OUT_POW  = 0.5
+local OUT_MAX  = 2.0
+local RESCAN_MS = 10000
+
+local SCAN_STEP = 2048       -- id за кадр: полный перебор размазан на ~32 кадра (08.10.2026)
+
+local entries   = {}
+local last_scan = -RESCAN_MS
+local scan_i    = nil        -- откуда продолжать перебор; nil -- перебор не идёт
+local gh_cache  = {}
+
+function register(key, e)
+    entries[key] = e
+end
+
+-- Хозяин метки знает id сам -- сообщает, и перебор не нужен.
+function set_id(key, id)
+    local e = entries[key]
+    if e and e.id ~= id then e.id, e.z, e.aspect = id, nil, nil end
+end
+
+local function size_for(g)
+    if g >= 1 then return BASE * math.min(g, ZOOM_MAX) end
+    return BASE * math.min(g ^ -OUT_POW, OUT_MAX)
+end
+
+-- высота global_rect уровня из game_maps_single.ltx (с правками модов)
+local function global_height(lv)
+    if gh_cache[lv] ~= nil then return gh_cache[lv] end
+    local h = false
+    pcall(function()
+        local s = ini_file("game_maps_single.ltx"):r_string_ex(lv, "global_rect")
+        local n = {}
+        for v in string.gmatch(s or "", "[%-%d%.]+") do n[#n + 1] = tonumber(v) end
+        if n[4] and n[2] and n[4] > n[2] then h = n[4] - n[2] end
+    end)
+    gh_cache[lv] = h
+    return h
+end
+
+-- маркеры ищутся одним перебором на всех (проход не чаще RESCAN_MS, по SCAN_STEP id
+-- за кадр -- без заминки), дальше по id
+local function find_markers(sim)
+    local need = {}
+    for _, e in pairs(entries) do
+        local se = e.id and sim:object(e.id)
+        if not (se and se:section_name() == e.section) then
+            e.id, e.z, e.aspect = nil, nil, nil
+            need[e.section] = e
+        elseif not e.z then
+            e.z = se.position.z
+        end
+    end
+    if next(need) == nil then scan_i = nil return end
+    local tg = time_global()
+    if scan_i == nil then
+        if tg < last_scan + RESCAN_MS then return end
+        scan_i = 1
+    end
+    local stop = math.min(65534, scan_i + SCAN_STEP - 1)
+    for i = scan_i, stop do
+        local se = sim:object(i)
+        if se then
+            local e = need[se:section_name()]
+            if e then e.id, e.z = i, se.position.z end
+        end
+    end
+    if stop >= 65534 then
+        scan_i, last_scan = nil, tg
+    else
+        scan_i = stop + 1
+    end
+end
+
+local function apply(e)
+    if not e.id then return end
+    local st = level.map_get_object_spot_static(e.id, e.spot)
+    if not st then return end
+    local gh = global_height(e.level)
+    if not gh then return end
+    local dz = e.top - e.z
+    if dz <= 1 then return end
+    local p = st:GetWndPos()
+    if not (p and p.y > 0) then return end
+    local g = p.y * e.height / (dz * gh)
+    if not e.aspect then
+        local h = st:GetHeight()
+        if not (h and h > 0) then return end
+        e.aspect = st:GetWidth() / h      -- по ширине движок домножает на kx широкого экрана
+    end
+    local s = size_for(g)
+    -- сверка с фактической высотой: метку могли пересоздать в исходном размере
+    if math.abs(st:GetHeight() - s) < 0.05 then return end
+    st:SetWndSize(vector2():set(s * e.aspect, s))
+end
+
+local function tick()
+    if next(entries) == nil then return end
+    local am = ActorMenu                     -- без замыкания: тик идёт каждый кадр
+    if not (am and am.get_pda_menu) then return end
+    local ok, m = pcall(am.get_pda_menu)
+    if not (ok and m and m:IsShown()) then return end
+    local sim = alife()
+    if not sim then return end
+    find_markers(sim)
+    for _, e in pairs(entries) do pcall(apply, e) end
+end
+
+-- после загрузки метки создаются заново -- их размер и пропорции считаем снова
+local function reset()
+    for _, e in pairs(entries) do e.id, e.z, e.aspect = nil, nil, nil end
+    last_scan, scan_i = -RESCAN_MS, nil
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", tick)
+    RegisterScriptCallback("actor_on_net_destroy", reset)
+end

@@ -1,0 +1,146 @@
+--[[
+	ZL Smart Loot  |  S.T.A.L.K.E.R. Anomaly 1.5.x  (X-Ray 1.6, LuaJIT)
+	-------------------------------------------------------------------
+	[ZLP23] Лёгкое дополнение к ZL Corpse Loot. Чужие скрипты не правятся, всё в pcall.
+		1. «ВЗЯТЬ ПОЛЕЗНОЕ» (кнопка / клавиша T) - plan(items) выбирает с трупа то, что реально стоит нести:
+				 квестовые и документы - всегда;  патроны / магазины / обвесы под ТВОЁ оружие - всегда;
+				 «ценная добыча» (zl_corpse_extra.assess);  остальное - если цена за кг не ниже порога
+				 (лёгкая мелочь до light_w кг берётся без проверки).  Изношенное оружие / броню (< min_cond) оставляет.
+		2. КОНТРОЛЬ ВЕСА - free_weight() считает, сколько ещё можно унести без перегруза
+				 (по той же формуле, что и item_artefact: max_walk + бонус брони - текущий вес).
+				 plan() не выходит за этот предел (guard = true), а «Взять всё» / «Взять категорию» дописывают в тост «ПЕРЕГРУЗ +N кг».
+		3. ИТОГ ОБЫСКА - summary(items) при закрытии окна пишет в HUD: сколько предметов взято, вес и стоимость.
+	Все пороги меняются в MCM (zl_corpse_loot_mcm.script) или прямо в CFG ниже.
+]]
+
+local L = zl_corpse_loot
+local E = zl_corpse_extra
+local U = L.u8
+
+CFG = {
+	guard       = true,   -- умный сбор не превышает свободный вес (квестовые / документы - вне лимита)
+	margin      = 0,      -- кг, которые нужно оставить свободными (запас до перегруза)
+	min_vpk     = 150,    -- минимальная цена за 1 кг (RU/кг) для обычного предмета
+	min_cond    = 0.40,   -- оружие и броню с износом ниже этого значения умный сбор не берёт (0..1)
+	light_w     = 0.30,   -- предметы легче этого веса (кг) берутся без проверки цены, если они хоть что-то стоят
+	weight_warn = true,   -- дописывать «ПЕРЕГРУЗ +N кг» в тосты
+	summary     = true,   -- итог обыска в HUD при закрытии окна
+}
+
+-- ------------------------------------------------------------------------------------------
+-- Вес
+-- ------------------------------------------------------------------------------------------
+-- сколько кг ещё можно взять до перегруза (nil - движок не отдал данные)
+function free_weight()
+	local a = db.actor
+	if not a then return nil end
+	local ok, v = pcall(function()
+		local suit = a:get_current_outfit()
+		local extra = suit and suit:get_additional_max_weight() or 0
+		return a:get_actor_max_walk_weight() + extra - a:get_total_weight()
+	end)
+	if ok and type(v) == "number" then return v end
+	return nil
+end
+
+-- вес предметов, которые уже поставлены в очередь передачи, но ещё не дошли до рюкзака
+local function pending_weight(items)
+	local w = 0
+	for _, it in ipairs(items or {}) do
+		if it.taken and it.state == "queued" then w = w + (it.weight or 0) end
+	end
+	return w
+end
+
+-- строка-дополнение к тосту: "  ·  ПЕРЕГРУЗ +3.4 кг" или "" (если всё в порядке / проверка выключена)
+function weight_note(items)
+	if not CFG.weight_warn then return "" end
+	local fw = free_weight()
+	if not fw then return "" end
+	local left = fw - pending_weight(items)
+	if left < 0 then
+		return string.format(U("  ·  ПЕРЕГРУЗ +%.1f кг"), -left)
+	end
+	return ""
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Умный сбор
+-- ------------------------------------------------------------------------------------------
+-- возвращает приоритет (больше = важнее) либо nil и причину отказа: "wear" | "junk" | nil (уже взят)
+local function classify(it)
+	if it.taken or it.state then return nil end
+	if it.quest then return 100 end
+	if it.cat == "docs" then return 90 end
+
+	local okc, cp = pcall(E.compat, it)
+	if okc and cp then return 80 end            -- подходит к оружию из инвентаря игрока
+
+	local worn_out = it.worn and (it.cond or 1) < CFG.min_cond
+	local oka, val = pcall(E.assess, it)
+	if oka and val and not worn_out then return 70 end   -- «ценная добыча» по меркам всей игры
+	if worn_out then return nil, "wear" end
+
+	local w = it.weight or 0
+	local v = it.value or 0
+	if w <= CFG.light_w then
+		if v > 0 then return 40 end
+		return nil, "junk"
+	end
+	if v / w >= CFG.min_vpk then return 50 end
+	return nil, "junk"
+end
+
+-- items - плоский список S.items окна.  Возвращает picks (что брать, по порядку) и статистику
+function plan(items)
+	local cand = {}
+	local st = { n = 0, weight = 0, value = 0, heavy = 0, junk = 0, wear = 0 }
+	for _, it in ipairs(items or {}) do
+		local prio, why = classify(it)
+		if prio then
+			local w = it.weight or 0
+			cand[#cand + 1] = { it = it, prio = prio, w = w, vpk = (it.value or 0) / math.max(w, 0.05) }
+		elseif why == "wear" then st.wear = st.wear + 1
+		elseif why == "junk" then st.junk = st.junk + 1 end
+	end
+	table.sort(cand, function(a, b)
+		if a.prio ~= b.prio then return a.prio > b.prio end
+		if a.vpk ~= b.vpk then return a.vpk > b.vpk end
+		return (a.it.id or 0) < (b.it.id or 0)
+	end)
+
+	local budget = nil
+	if CFG.guard then
+		local fw = free_weight()
+		if fw then budget = fw - pending_weight(items) - (CFG.margin or 0) end
+	end
+
+	local picks = {}
+	for _, c in ipairs(cand) do
+		if c.prio >= 90 or budget == nil or c.w <= budget then
+			if budget then budget = budget - c.w end
+			picks[#picks + 1] = c.it
+			st.n, st.weight, st.value = st.n + 1, st.weight + c.w, st.value + (c.it.value or 0)
+		else
+			st.heavy = st.heavy + 1
+		end
+	end
+	return picks, st
+end
+
+-- ------------------------------------------------------------------------------------------
+-- Итог обыска (вызывается из close() окна)
+-- ------------------------------------------------------------------------------------------
+function summary(items)
+	if not CFG.summary then return end
+	local n, w, v = 0, 0, 0
+	for _, it in ipairs(items or {}) do
+		if it.taken and it.state ~= "failed" and it.state ~= "lost" then
+			n, w, v = n + 1, w + (it.weight or 0), v + (it.value or 0)
+		end
+	end
+	if n == 0 then return end
+	local txt = string.format(U("Обыск: взято %d предм.  ·  %.1f кг  ·  %s"), n, w, L.money_str(v))
+	txt = txt .. weight_note(items)
+	pcall(function() actor_menu.set_msg(1, txt, 4) end)
+end
