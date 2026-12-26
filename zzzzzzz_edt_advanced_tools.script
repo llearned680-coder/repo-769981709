@@ -1,0 +1,580 @@
+local VERSION = "1.7.0"
+local VERBOSE_LOG = false
+local BOOKMARK_SLOTS = 5
+local BOOKMARK_PREFIX = "edt_adv_bookmark_"
+
+local injected = false
+local retry_at = 0
+local bookmark_slot = 1
+local entries = {}
+
+local function tr(id, fallback)
+    if game and game.translate_string then
+        local ok, value = pcall(game.translate_string, id)
+        if ok and value and value ~= "" and value ~= id then return value end
+    end
+    return fallback or id
+end
+
+local function fmt(id, fallback, ...)
+    local text = tr(id, fallback)
+    local ok, out = pcall(string.format, text, ...)
+    return ok and out or text
+end
+
+local function log(msg, ...)
+    if select('#', ...) > 0 then
+        local ok, out = pcall(string.format, msg, ...)
+        if ok then msg = out end
+    end
+    printf("~ [EDT-ADV] %s", tostring(msg))
+end
+
+local function feedback(text)
+    text = tostring(text or "")
+    if actor_menu and actor_menu.set_msg then pcall(actor_menu.set_msg, 1, text, 5) end
+    log(text)
+end
+
+local function current_target()
+    if level and level.get_target_obj then
+        local ok, obj = pcall(level.get_target_obj)
+        if ok then return obj end
+    end
+    return nil
+end
+
+local function object_section(obj)
+    if not obj then return nil end
+    local ok, sec = pcall(function() return obj:section() end)
+    if ok and sec then return tostring(sec) end
+    local id = nil
+    pcall(function() id = obj:id() end)
+    local se = id and alife_object and alife_object(id) or nil
+    if se then
+        ok, sec = pcall(function() return se:section_name() end)
+        if ok and sec then return tostring(sec) end
+    end
+    return nil
+end
+
+local function object_name(obj)
+    if not obj then return "-" end
+    local ok, name = pcall(function()
+        if IsStalker(obj) and obj.character_name then return obj:character_name() end
+        return obj:name()
+    end)
+    return ok and tostring(name or object_section(obj) or "-") or tostring(object_section(obj) or "-")
+end
+
+local function story_id_for(id)
+    if not (id and get_object_story_id) then return nil end
+    local ok, sid = pcall(get_object_story_id, id)
+    return ok and sid or nil
+end
+
+local function nearest_stalker(radius, dead_only)
+    if not (db and db.actor and db.storage) then return nil end
+    local best, best_d = nil, (tonumber(radius) or 10)^2
+    local apos = db.actor:position()
+    for id, st in pairs(db.storage) do
+        local obj = st and st.object
+        if obj and id ~= AC_ID then
+            local ok_s, stalker = pcall(IsStalker, obj)
+            if ok_s and stalker then
+                local ok_a, alive = pcall(function() return obj:alive() end)
+                if ok_a and ((dead_only and alive ~= true) or ((not dead_only) and alive == true)) then
+                    local ok_p, pos = pcall(function() return obj:position() end)
+                    if ok_p and pos then
+                        local d = apos:distance_to_sqr(pos)
+                        if d <= best_d then best, best_d = obj, d end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function living_target_or_nearest(radius)
+    local obj = current_target()
+    if obj then
+        local ok_s, stalker = pcall(IsStalker, obj)
+        local ok_a, alive = pcall(function() return obj:alive() end)
+        if ok_s and stalker and ok_a and alive == true then return obj end
+    end
+    return nearest_stalker(radius or 10, false)
+end
+
+local function dead_target_or_nearest(radius)
+    local obj = current_target()
+    if obj then
+        local ok_s, stalker = pcall(IsStalker, obj)
+        local ok_a, alive = pcall(function() return obj:alive() end)
+        if ok_s and stalker and ok_a and alive ~= true then return obj end
+    end
+    return nearest_stalker(radius or 8, true)
+end
+
+-- ============================================================================
+-- Companion tools -- use Anomaly's own axr_companions registry/squad APIs.
+-- ============================================================================
+local function companion_squads()
+    local out, seen = {}, {}
+    local src = axr_companions and axr_companions.companion_squads or nil
+    if type(src) ~= "table" then return out end
+    for id, squad in pairs(src) do
+        if squad and not seen[id] then seen[id] = true; out[#out + 1] = squad end
+    end
+    table.sort(out, function(a,b) return (tonumber(a.id) or 0) < (tonumber(b.id) or 0) end)
+    return out
+end
+
+local function companion_status()
+    local squads = companion_squads()
+    local members, online, dead = 0, 0, 0
+    log("[COMPANIONS] squads=%d", #squads)
+    for _, squad in ipairs(squads) do
+        local sq_sec, smart_name = "-", "-"
+        pcall(function() sq_sec = squad:section_name() end)
+        local smart = squad.smart_id and squad.smart_id ~= 65535 and alife_object(squad.smart_id) or nil
+        if smart then pcall(function() smart_name = smart:name() end) end
+        log("[COMPANIONS] squad=%s section=%s smart=%s", tostring(squad.id), tostring(sq_sec), tostring(smart_name))
+        for k in squad:squad_members() do
+            members = members + 1
+            local id = k.id
+            local obj = id and level and level.object_by_id and level.object_by_id(id) or nil
+            local alive = nil
+            if obj then pcall(function() alive = obj:alive() end) end
+            if obj then online = online + 1 end
+            if alive == false then dead = dead + 1 end
+            local hp, dist, enemy = "-", "-", "-"
+            if obj then
+                pcall(function() hp = string.format("%.0f%%", math.max(0, math.min(1, obj.health or 0))*100) end)
+                pcall(function() dist = string.format("%.1fm", db.actor:position():distance_to(obj:position())) end)
+                pcall(function() local be=obj:best_enemy(); if be then enemy=object_name(be).."#"..tostring(be:id()) end end)
+            end
+            log("[COMPANIONS] member id=%s section=%s name=%s online=%s alive=%s hp=%s dist=%s enemy=%s",
+                tostring(id), tostring(obj and object_section(obj) or (k.object and k.object:section_name()) or "-"), tostring(obj and object_name(obj) or "-"),
+                tostring(obj ~= nil), tostring(alive), tostring(hp), tostring(dist), tostring(enemy))
+        end
+    end
+    feedback(fmt("edt_adv_comp_status_done", "Companions: %d members in %d squads (%d online, %d dead). Details written to log.", members, #squads, online, dead))
+end
+
+local function companion_heal_all()
+    local healed, already, skipped = 0, 0, 0
+    for _, squad in ipairs(companion_squads()) do
+        for k in squad:squad_members() do
+            local obj = k.id and level and level.object_by_id and level.object_by_id(k.id) or nil
+            if obj then
+                local alive, hp = false, 0
+                pcall(function() alive = obj:alive(); hp = obj.health or 0 end)
+                if alive then
+                    if hp < 0.999 then
+                        local ok = pcall(function()
+                            if obj.set_health_ex then obj:set_health_ex(1) else obj.health = 1 end
+                        end)
+                        if ok then healed = healed + 1 else skipped = skipped + 1 end
+                    else already = already + 1 end
+                else skipped = skipped + 1 end
+            else skipped = skipped + 1 end
+        end
+    end
+    log("[COMPANIONS] heal healed=%d already=%d skipped=%d", healed, already, skipped)
+    feedback(fmt("edt_adv_comp_heal_done", "Companions healed: %d; already full: %d; offline/dead skipped: %d.", healed, already, skipped))
+end
+
+local function companion_repair_all()
+    local repaired, already, skipped = 0, 0, 0
+    local function repair_item(item)
+        if not item then return end
+        local sec = object_section(item) or ""
+        local repairable = false
+        pcall(function()
+            repairable = IsWeapon(item) or IsOutfit(item) or IsHeadgear(item) or
+                (IsItem and (IsItem("backpack", sec) or IsItem("device", sec)))
+        end)
+        if not repairable then return end
+        local condition = nil
+        pcall(function() condition = item:condition() end)
+        if type(condition) ~= "number" then skipped = skipped + 1; return end
+        if condition >= 0.999 then already = already + 1; return end
+        local ok = pcall(function() item:set_condition(0.99999) end)
+        if ok then repaired = repaired + 1 else skipped = skipped + 1 end
+    end
+    for _, squad in ipairs(companion_squads()) do
+        for k in squad:squad_members() do
+            local obj = k.id and level and level.object_by_id and level.object_by_id(k.id) or nil
+            local alive = false
+            if obj then pcall(function() alive = obj:alive() end) end
+            if obj and alive and obj.iterate_inventory then
+                pcall(function() obj:iterate_inventory(function(owner,item) repair_item(item) end, obj) end)
+            else skipped = skipped + 1 end
+        end
+    end
+    log("[COMPANIONS] repair repaired=%d already=%d skipped=%d", repaired, already, skipped)
+    feedback(fmt("edt_adv_comp_repair_done", "Companion equipment repaired: %d; already full: %d; skipped: %d.", repaired, already, skipped))
+end
+
+local function companion_recall_all()
+    if not (db and db.actor) then return end
+    local pos = vector():set(db.actor:position())
+    local lvid, gvid = db.actor:level_vertex_id(), db.actor:game_vertex_id()
+    local moved, blocked, failed = 0, 0, 0
+    for _, squad in ipairs(companion_squads()) do
+        local allowed = true
+        if axr_companions and axr_companions.companion_squad_can_teleport then
+            local ok, result = pcall(axr_companions.companion_squad_can_teleport, squad)
+            allowed = ok and result == true
+        end
+        if not allowed then
+            blocked = blocked + 1
+        elseif TeleportSquad then
+            local ok = pcall(TeleportSquad, squad, pos, lvid, gvid)
+            if ok then moved = moved + 1 else failed = failed + 1 end
+        else
+            failed = failed + 1
+        end
+    end
+    log("[COMPANIONS] recall moved_squads=%d blocked=%d failed=%d", moved, blocked, failed)
+    feedback(fmt("edt_adv_comp_recall_done", "Companion squads recalled: %d; protected/blocked: %d; failed: %d.", moved, blocked, failed))
+end
+
+-- ============================================================================
+-- Task diagnostics -- mirrors the fields used by stock xrs_debug_tools task HUD.
+-- ============================================================================
+local function describe_server_id(id)
+    id = tonumber(id)
+    if not id then return "-" end
+    local se = alife_object and alife_object(id) or nil
+    if not se then return tostring(id) .. ":MISSING" end
+    local sec, sid = "-", story_id_for(id) or "-"
+    pcall(function() sec = se:section_name() end)
+    return string.format("%s:%s story=%s", tostring(id), tostring(sec), tostring(sid))
+end
+
+local function task_diagnostics()
+    if not (task_manager and task_manager.get_task_manager and db and db.actor) then
+        feedback(tr("edt_adv_task_api_missing", "Task manager API is unavailable.")); return
+    end
+    local ok, tm = pcall(task_manager.get_task_manager)
+    if not ok or not (tm and tm.task_info) then
+        feedback(tr("edt_adv_task_api_missing", "Task manager API is unavailable.")); return
+    end
+    local total, engine_active, missing_refs = 0, 0, 0
+    log("[TASKS] ===== ACTIVE TASK DIAGNOSTICS =====")
+    local ids = {}
+    for task_id in pairs(tm.task_info) do ids[#ids+1] = tostring(task_id) end
+    table.sort(ids)
+    for _, task_id in ipairs(ids) do
+        local tsk = tm.task_info[task_id]
+        if tsk then
+            total = total + 1
+            local engine_task = nil
+            pcall(function() engine_task = db.actor:get_task(task_id, true) end)
+            if engine_task then engine_active = engine_active + 1 end
+            local stored_target = load_var and load_var(db.actor, task_id .. "_target_id") or nil
+            local target_id = tonumber(tsk.current_target) or tonumber(stored_target)
+            local smart_id = load_var and load_var(db.actor, task_id .. "_id") or nil
+            local giver_desc = describe_server_id(tsk.task_giver_id)
+            local target_desc = describe_server_id(target_id)
+            local smart_desc = describe_server_id(smart_id)
+            if tonumber(tsk.task_giver_id) and not alife_object(tonumber(tsk.task_giver_id)) then missing_refs = missing_refs + 1 end
+            if target_id and not alife_object(target_id) then missing_refs = missing_refs + 1 end
+            log("[TASKS] id=%s engine=%s status=%s forced=%s stage=%s giver={%s} current_target=%s stored_target=%s target={%s} smart={%s} repeat_timeout=%s",
+                task_id, tostring(engine_task ~= nil), tostring(tsk.status), tostring(tsk.forced_status), tostring(tsk.stage), giver_desc,
+                tostring(tsk.current_target), tostring(stored_target), target_desc, smart_desc, tostring(tsk.repeat_timeout))
+        end
+    end
+    log("[TASKS] total=%d engine_active=%d missing_refs=%d", total, engine_active, missing_refs)
+    feedback(fmt("edt_adv_task_done", "Tasks: %d tracked, %d active engine tasks, %d missing giver/target references. Details written to log.", total, engine_active, missing_refs))
+end
+
+-- ============================================================================
+-- Teleport bookmarks -- 5 persistent slots, including stock ChangeLevel support.
+-- ============================================================================
+local function bkey(slot, field) return BOOKMARK_PREFIX .. tostring(slot) .. "_" .. field end
+
+local function update_bookmark_names()
+    if entries.bookmark_cycle then entries.bookmark_cycle.name = fmt("edt_adv_bookmark_slot", "Bookmark slot: %d", bookmark_slot) end
+    if entries.bookmark_save then entries.bookmark_save.name = fmt("edt_adv_bookmark_save", "Save position to bookmark %d", bookmark_slot) end
+    if entries.bookmark_go then entries.bookmark_go.name = fmt("edt_adv_bookmark_go", "Teleport to bookmark %d", bookmark_slot) end
+    if entries.bookmark_clear then entries.bookmark_clear.name = fmt("edt_adv_bookmark_clear", "Clear bookmark %d", bookmark_slot) end
+end
+
+local function cycle_bookmark_slot()
+    bookmark_slot = bookmark_slot + 1
+    if bookmark_slot > BOOKMARK_SLOTS then bookmark_slot = 1 end
+    if db and db.actor and save_var then save_var(db.actor, BOOKMARK_PREFIX .. "selected", bookmark_slot) end
+    update_bookmark_names()
+    feedback(fmt("edt_adv_bookmark_selected", "Teleport bookmark slot selected: %d.", bookmark_slot))
+end
+
+local function save_bookmark()
+    if not (db and db.actor and save_var) then return end
+    local pos = db.actor:position()
+    save_var(db.actor, bkey(bookmark_slot,"valid"), true)
+    save_var(db.actor, bkey(bookmark_slot,"level"), level and level.name and level.name() or "")
+    save_var(db.actor, bkey(bookmark_slot,"x"), pos.x)
+    save_var(db.actor, bkey(bookmark_slot,"y"), pos.y)
+    save_var(db.actor, bkey(bookmark_slot,"z"), pos.z)
+    save_var(db.actor, bkey(bookmark_slot,"lvid"), db.actor:level_vertex_id())
+    save_var(db.actor, bkey(bookmark_slot,"gvid"), db.actor:game_vertex_id())
+    log("[BOOKMARK] saved slot=%d level=%s pos=(%.3f,%.3f,%.3f) lvid=%s gvid=%s", bookmark_slot, tostring(level.name()), pos.x,pos.y,pos.z,tostring(db.actor:level_vertex_id()),tostring(db.actor:game_vertex_id()))
+    feedback(fmt("edt_adv_bookmark_saved", "Bookmark %d saved.", bookmark_slot))
+end
+
+local function load_bookmark(slot)
+    if not (db and db.actor and load_var) then return nil end
+    if load_var(db.actor, bkey(slot,"valid"), false) ~= true then return nil end
+    local x,y,z = tonumber(load_var(db.actor,bkey(slot,"x"))), tonumber(load_var(db.actor,bkey(slot,"y"))), tonumber(load_var(db.actor,bkey(slot,"z")))
+    local lvid,gvid = tonumber(load_var(db.actor,bkey(slot,"lvid"))), tonumber(load_var(db.actor,bkey(slot,"gvid")))
+    if not (x and y and z and lvid and gvid) then return nil end
+    return {level=tostring(load_var(db.actor,bkey(slot,"level"),"")), pos=vector():set(x,y,z), lvid=lvid, gvid=gvid}
+end
+
+local function goto_bookmark()
+    local bm = load_bookmark(bookmark_slot)
+    if not bm then feedback(fmt("edt_adv_bookmark_empty", "Bookmark %d is empty.", bookmark_slot)); return end
+    local current_level = level and level.name and level.name() or ""
+    if bm.level == "" or bm.level == current_level then
+        local ok = pcall(function() db.actor:set_actor_position(bm.pos, false, false) end)
+        if not ok then ok = pcall(function() db.actor:set_actor_position(bm.pos) end) end
+        if ok then
+            log("[BOOKMARK] teleported slot=%d same_level=%s", bookmark_slot, tostring(current_level))
+            feedback(fmt("edt_adv_bookmark_teleported", "Teleported to bookmark %d.", bookmark_slot))
+        else feedback(tr("edt_adv_bookmark_failed", "Bookmark teleport failed.")) end
+    elseif ChangeLevel then
+        log("[BOOKMARK] cross-level slot=%d from=%s to=%s gvid=%s lvid=%s", bookmark_slot, tostring(current_level), tostring(bm.level), tostring(bm.gvid), tostring(bm.lvid))
+        local ok = pcall(ChangeLevel, bm.pos, bm.lvid, bm.gvid, VEC_ZERO or vector():set(0,0,0), true)
+        if not ok then feedback(tr("edt_adv_bookmark_failed", "Bookmark teleport failed.")) end
+    else
+        feedback(fmt("edt_adv_bookmark_crosslevel_missing", "Bookmark %d is on %s; ChangeLevel API is unavailable.", bookmark_slot, bm.level))
+    end
+end
+
+local function clear_bookmark()
+    if not (db and db.actor and save_var) then return end
+    for _, field in ipairs({"valid","level","x","y","z","lvid","gvid"}) do save_var(db.actor,bkey(bookmark_slot,field),nil) end
+    feedback(fmt("edt_adv_bookmark_cleared", "Bookmark %d cleared.", bookmark_slot))
+end
+
+-- ============================================================================
+-- Clear combat state -- forget current enemy/danger; never changes relations.
+-- ============================================================================
+local function forget_memory_object(npc, obj)
+    if not (npc and obj and npc.enable_memory_object) then return false end
+    local ok = pcall(function() npc:enable_memory_object(obj, false) end)
+    return ok
+end
+
+local function clear_one_combat(npc)
+    if not npc then return false, false end
+    local alive = false
+    pcall(function() alive = npc:alive() end)
+    if not alive then return false, false end
+    local before_enemy, before_danger = nil, nil
+    pcall(function() before_enemy = npc:best_enemy() end)
+    pcall(function() before_danger = npc:best_danger() end)
+    if before_enemy then forget_memory_object(npc, before_enemy) end
+    if before_danger then
+        local o, dep = nil, nil
+        pcall(function() o = before_danger:object() end)
+        pcall(function() dep = before_danger:dependent_object() end)
+        if o then forget_memory_object(npc,o) end
+        if dep and dep ~= o then forget_memory_object(npc,dep) end
+    end
+    local st = db and db.storage and db.storage[npc:id()] or nil
+    if st then
+        st.enemy = nil
+        st.danger_flag = false
+        if st.danger then st.danger.danger_time = 0; st.danger.inertion = 0 end
+        if st.post_combat_idle then st.post_combat_idle.timer = 0 end
+    end
+    local after = nil
+    pcall(function() after = npc:best_enemy() end)
+    return true, before_enemy ~= nil, after ~= nil
+end
+
+local function clear_combat_target_squad()
+    local obj = living_target_or_nearest(10)
+    if not obj then feedback(tr("edt_adv_no_living_target", "Aim at a living stalker or stand within 10 m of one.")); return end
+    local squad = nil
+    pcall(function() squad = get_object_squad(obj) end)
+    local total, had_enemy, reacquired = 0, 0, 0
+    local handled = {}
+    local function apply(npc)
+        if not npc or handled[npc:id()] then return end
+        handled[npc:id()] = true
+        local ok, had, again = clear_one_combat(npc)
+        if ok then total=total+1; if had then had_enemy=had_enemy+1 end; if again then reacquired=reacquired+1 end end
+    end
+    if squad then
+        for k in squad:squad_members() do
+            local npc = k.id and level and level.object_by_id and level.object_by_id(k.id) or nil
+            if npc then apply(npc) end
+        end
+    else apply(obj) end
+    log("[COMBAT-CLEAR] target=%s id=%s squad=%s processed=%d had_enemy=%d immediate_reacquire=%d relations_unchanged=true", object_name(obj), tostring(obj:id()), tostring(squad and squad.id), total, had_enemy, reacquired)
+    feedback(fmt("edt_adv_combat_cleared", "Combat memory cleared for %d NPC(s); %d had an enemy. Relations were not changed.", total, had_enemy))
+end
+
+-- ============================================================================
+-- Experimental tools -- explicit opt-in for unsafe story/logic recovery paths.
+-- ============================================================================
+local function recovery_api()
+    if zzzzzz_edt_acquisition_npc_logic and zzzzzz_edt_acquisition_npc_logic.edt_quest_recovery then
+        return zzzzzz_edt_acquisition_npc_logic.edt_quest_recovery
+    end
+    if edt_quest_recovery then return edt_quest_recovery end
+    return nil
+end
+
+local function experimental_recovery_blueprint()
+    local obj = dead_target_or_nearest(8)
+    if not obj then feedback(tr("edt_adv_exp_dead_target_missing", "Aim at a dead stalker or stand within 8 m of one.")); return end
+    local api = recovery_api()
+    if not (api and api.inspect) then feedback(tr("edt_adv_exp_recovery_api_missing", "Advanced NPC recovery API is unavailable.")); return end
+    local result = api.inspect(obj)
+    feedback(fmt("edt_adv_exp_blueprint_done", "Recovery blueprint written to log for %s (#%s).", object_section(obj) or "?", tostring(obj:id())))
+    return result
+end
+
+local function experimental_force_story_recovery()
+    local obj = dead_target_or_nearest(8)
+    if not obj then feedback(tr("edt_adv_exp_dead_target_missing", "Aim at a dead stalker or stand within 8 m of one.")); return end
+    local api = recovery_api()
+    if not api then feedback(tr("edt_adv_exp_recovery_api_missing", "Advanced NPC recovery API is unavailable.")); return end
+    local fn = api.recover_force or api.recover
+    if not fn then feedback(tr("edt_adv_exp_recovery_api_missing", "Advanced NPC recovery API is unavailable.")); return end
+    log("[EXPERIMENTAL] force story recovery requested id=%s section=%s", tostring(obj:id()), tostring(object_section(obj)))
+    if api.recover_force then pcall(api.recover_force, obj) else pcall(api.recover, obj, true) end
+end
+
+local function experimental_reinit_logic()
+    local obj = living_target_or_nearest(8)
+    if not obj then feedback(tr("edt_adv_no_living_target", "Aim at a living stalker or stand within 10 m of one.")); return end
+    local id = obj:id()
+    local se = alife_object and alife_object(id) or nil
+    local st = db and db.storage and db.storage[id] or nil
+    if not (se and st) then feedback(tr("edt_adv_exp_logic_missing", "Target logic/server state is unavailable.")); return end
+    local smart = nil
+    local smart_id = se.m_smart_terrain_id
+    if smart_id and smart_id ~= 65535 then smart = alife_object(smart_id) end
+    local mode, success, err = "none", false, nil
+    if smart and smart.npc_info and smart.npc_info[id] and smart.setup_logic then
+        mode = "smart_setup_logic"
+        success, err = pcall(function() smart:setup_logic(obj) end)
+    elseif xr_logic and xr_logic.initialize_obj then
+        mode = "xr_logic_initialize_obj"
+        success, err = pcall(xr_logic.initialize_obj, obj, st, false, db.actor, modules and modules.stype_stalker or 0)
+    end
+    log("[EXPERIMENTAL] reinit_logic id=%s section=%s mode=%s success=%s error=%s smart=%s section_logic=%s active=%s",
+        tostring(id), tostring(object_section(obj)), tostring(mode), tostring(success), tostring(err), tostring(smart and smart:name()), tostring(st.section_logic), tostring(st.active_section))
+    if success then feedback(fmt("edt_adv_exp_logic_done", "Target logic reinitialized: %s (#%s).", object_section(obj) or "?", tostring(id)))
+    else feedback(fmt("edt_adv_exp_logic_failed", "Target logic reinitialization failed: %s.", tostring(err or "no suitable API"))) end
+end
+
+-- ============================================================================
+-- F7 integration
+-- ============================================================================
+local function entry_exists(id)
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return false end
+    for _, list in pairs(ui_debug_launcher.content) do
+        if type(list) == "table" then
+            for _, e in ipairs(list) do if e and e._edt_ext_id == id then return true end end
+        end
+    end
+    return false
+end
+
+local function make_entry(id, name, functor, hide)
+    return {name=name, functor={functor}, hide_ui=hide or 0, _edt_ext_id=id}
+end
+
+local function update_names()
+    if entries.companion_status then entries.companion_status.name = tr("edt_adv_comp_status", "Companions: status to log") end
+    if entries.companion_heal then entries.companion_heal.name = tr("edt_adv_comp_heal", "Companions: heal all online") end
+    if entries.companion_repair then entries.companion_repair.name = tr("edt_adv_comp_repair", "Companions: repair weapons/equipment") end
+    if entries.companion_recall then entries.companion_recall.name = tr("edt_adv_comp_recall", "Companions: recall teleportable squads") end
+    if entries.task_diag then entries.task_diag.name = tr("edt_adv_task_diag", "Task diagnostics: active tasks to log") end
+    if entries.clear_combat then entries.clear_combat.name = tr("edt_adv_clear_combat", "Clear combat state: target squad") end
+    if entries.exp_blueprint then entries.exp_blueprint.name = tr("edt_adv_exp_blueprint", "Recovery blueprint diagnostics") end
+    if entries.exp_recover then entries.exp_recover.name = tr("edt_adv_exp_force_recover", "FORCE recover important/story/quest NPC") end
+    if entries.exp_logic then entries.exp_logic.name = tr("edt_adv_exp_reinit_logic", "Reinitialize target NPC logic") end
+    update_bookmark_names()
+end
+
+local function rebuild_core_menu()
+    if edt_debug_tools and edt_debug_tools.rebuild_unified_menu then
+        pcall(edt_debug_tools.rebuild_unified_menu)
+    elseif rebuild_unified_menu then
+        pcall(rebuild_unified_menu)
+    end
+    if edt_debug_tools and edt_debug_tools.edt_hotkey_catalog_dirty ~= nil then
+        edt_debug_tools.edt_hotkey_catalog_dirty = true
+    elseif edt_hotkey_catalog_dirty ~= nil then
+        edt_hotkey_catalog_dirty = true
+    end
+end
+
+local function inject_entries()
+    if injected then return true end
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return false end
+    if is_empty and is_empty(ui_debug_launcher.content) and ui_debug_launcher.prepare then pcall(ui_debug_launcher.prepare) end
+    local action, target, editor = ui_debug_launcher.content.action, ui_debug_launcher.content.target, ui_debug_launcher.content.editor
+    if not (action and target and editor) then return false end
+
+    entries.clear_combat = make_entry("adv_clear_combat", "", clear_combat_target_squad, 0)
+    entries.companion_status = make_entry("adv_companion_status", "", companion_status, 0)
+    entries.companion_heal = make_entry("adv_companion_heal", "", companion_heal_all, 0)
+    entries.companion_repair = make_entry("adv_companion_repair", "", companion_repair_all, 0)
+    entries.companion_recall = make_entry("adv_companion_recall", "", companion_recall_all, 0)
+    entries.task_diag = make_entry("adv_task_diagnostics", "", task_diagnostics, 0)
+    entries.bookmark_cycle = make_entry("adv_bookmark_cycle", "", cycle_bookmark_slot, 0)
+    entries.bookmark_save = make_entry("adv_bookmark_save", "", save_bookmark, 0)
+    entries.bookmark_go = make_entry("adv_bookmark_go", "", goto_bookmark, 0)
+    entries.bookmark_clear = make_entry("adv_bookmark_clear", "", clear_bookmark, 0)
+    entries.exp_blueprint = make_entry("adv_exp_recovery_blueprint", "", experimental_recovery_blueprint, 0)
+    entries.exp_recover = make_entry("adv_exp_force_story_recovery", "", experimental_force_story_recovery, 0)
+    entries.exp_logic = make_entry("adv_exp_reinit_logic", "", experimental_reinit_logic, 0)
+    update_names()
+
+    for _, e in ipairs({entries.clear_combat}) do if not entry_exists(e._edt_ext_id) then table.insert(target,e) end end
+    for _, e in ipairs({entries.companion_status,entries.companion_heal,entries.companion_repair,entries.companion_recall,entries.task_diag,entries.bookmark_cycle,entries.bookmark_save,entries.bookmark_go,entries.bookmark_clear}) do
+        if not entry_exists(e._edt_ext_id) then table.insert(action,e) end
+    end
+    for _, e in ipairs({entries.exp_blueprint,entries.exp_recover,entries.exp_logic}) do if not entry_exists(e._edt_ext_id) then table.insert(editor,e) end end
+
+    rebuild_core_menu()
+    injected = true
+    if VERBOSE_LOG then log("advanced tools injected: companion/task/bookmarks/combat/experimental") end
+    return true
+end
+
+local function actor_on_first_update()
+    if db and db.actor and load_var then
+        bookmark_slot = tonumber(load_var(db.actor, BOOKMARK_PREFIX .. "selected", 1)) or 1
+        if bookmark_slot < 1 or bookmark_slot > BOOKMARK_SLOTS then bookmark_slot = 1 end
+    end
+    inject_entries()
+end
+
+local function actor_on_update()
+    if injected then return end
+    local now = time_global and time_global() or 0
+    if now >= retry_at then retry_at = now + 1000; inject_entries() end
+end
+
+local function on_localization_change()
+    update_names()
+    rebuild_core_menu()
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("on_localization_change", on_localization_change)
+    if VERBOSE_LOG then printf("[EDT] Extended Debug Tools v%s advanced tools module initialized", VERSION) end
+end

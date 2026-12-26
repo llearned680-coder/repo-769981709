@@ -1,0 +1,110 @@
+-- xrd_stutter_fix.script
+-- ============================================================================
+-- Фикс «мини-статтера» / дёргания картинки каждые 2-3 кадра при высоком FPS
+-- (X-Ray Modding Dashboard & Inspector)
+--
+-- ПРИЧИНА (подтверждена по исходникам xray-monolith, EngineThreading.cpp /
+-- GamePersistent.cpp):
+--   В вашем user.ltx стоит  mt_schedulerRT 1.
+--   При mt_scheduler=1 и mt_schedulerRT=0 (значение по умолчанию) "realtime"-объекты
+--   (в первую очередь ACTOR) обновляются в главном потоке ДО подготовки кадра:
+--       ::Engine.Sheduler.UpdateInit(); ::Engine.Sheduler.UpdateRT();
+--   При mt_schedulerRT=1 весь планировщик, включая актёра, уезжает во ВТОРОЙ поток
+--   и работает параллельно с рендером. Из-за этого actor:update(), все
+--   actor_on_update-колбэки Lua (камера, hud-анимации, fov, инерция оружия, DOF),
+--   а также Lua GC выполняются не синхронно с кадром -> кадр иногда рисуется
+--   со "вчерашним" состоянием актёра. На 90-100+ FPS это выглядит как дёргание
+--   каждые 2-3 кадра при том, что счётчик FPS высокий. Автор движка прямо пишет:
+--   "will increase performance but will cause problems, default disabled".
+--
+-- ЧТО ДЕЛАЕТ СКРИПТ:
+--   * принудительно ставит mt_schedulerRT 0 (на старте игры и после загрузки);
+--   * поднимает scheduler_batch_size до 512 (рекомендация автора движка для GAMMA),
+--     если значение ниже;
+--   * по желанию (XRD_DIAG = true) пишет в лог статистику frame-time, чтобы
+--     можно было сравнить "до" и "после".
+--
+-- Скрипт безопасен: он ничего не удаляет и не переопределяет чужие функции.
+-- ============================================================================
+
+local XRD_DIAG        = false   -- true: каждые 5 сек писать в лог статистику кадров
+local XRD_DIAG_PERIOD = 5000    -- мс
+
+-- cvar, нужное значение, режим сравнения
+--   "eq"  : значение должно быть ровно таким
+--   "min" : значение не должно быть меньше
+local RULES = {
+	{ cvar = "mt_schedulerRT",       value = 0,   mode = "eq"  },
+	{ cvar = "scheduler_batch_size", value = 512, mode = "min" },
+}
+
+local function read_int(name)
+	local ok, v = pcall(function() return get_console():get_integer(name) end)
+	if ok and type(v) == "number" then
+		return v
+	end
+	return nil
+end
+
+local function apply_rules(tag)
+	for i = 1, #RULES do
+		local r = RULES[i]
+		local cur = read_int(r.cvar)
+		local need = false
+		if cur == nil then
+			need = true
+		elseif r.mode == "eq" then
+			need = (cur ~= r.value)
+		else
+			need = (cur < r.value)
+		end
+		if need then
+			exec_console_cmd(r.cvar .. " " .. tostring(r.value))
+			printf("[XRD-STUTTER] %s: %s -> %s (%s)", r.cvar, tostring(cur), tostring(r.value), tag)
+		end
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- Диагностика frame-time (выключена по умолчанию)
+-- ---------------------------------------------------------------------------
+local diag_next, diag_n, diag_sum, diag_max, diag_min, diag_spikes = 0, 0, 0, 0, 1e9, 0
+local diag_prev_dt = 0
+
+local function diag_update()
+	local dt = device().time_delta -- мс
+	if dt <= 0 then return end
+	diag_n = diag_n + 1
+	diag_sum = diag_sum + dt
+	if dt > diag_max then diag_max = dt end
+	if dt < diag_min then diag_min = dt end
+	-- "дёрг" = кадр, который длиннее предыдущего в 1.5 раза и больше 12 мс
+	if diag_prev_dt > 0 and dt > diag_prev_dt * 1.5 and dt > 12 then
+		diag_spikes = diag_spikes + 1
+	end
+	diag_prev_dt = dt
+
+	local tg = time_global()
+	if tg >= diag_next then
+		if diag_next ~= 0 and diag_n > 0 then
+			local avg = diag_sum / diag_n
+			printf("[XRD-STUTTER] frames=%s avg=%.2fms (%.0f fps) min=%.2f max=%.2f jerks=%s",
+				diag_n, avg, 1000 / avg, diag_min, diag_max, diag_spikes)
+		end
+		diag_next = tg + XRD_DIAG_PERIOD
+		diag_n, diag_sum, diag_max, diag_min, diag_spikes = 0, 0, 0, 1e9, 0
+	end
+end
+
+-- ---------------------------------------------------------------------------
+local function on_first_update()
+	apply_rules("actor_on_first_update")
+end
+
+function on_game_start()
+	apply_rules("on_game_start")
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+	if XRD_DIAG then
+		RegisterScriptCallback("actor_on_update", diag_update)
+	end
+end
