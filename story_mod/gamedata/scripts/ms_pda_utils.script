@@ -1,0 +1,134 @@
+-- ======================================================================
+-- ms_pda_utils.script  -  утилиты КПК для сюжета «Иллюзия Реальности»
+-- Новый файл патча. Подключать вручную ничего не нужно.
+--
+-- Что умеет:
+--   is_pda_section(sec)   - является ли секция КПК (включая все секции мода
+--                           Fatal Error: device_pda_0/1/2/3/4, getac, milspec,
+--                           new, itm_pda_*, pda_senya_* и любые секции с
+--                           class = D_PDA)
+--   find_actor_pda()      - лучший КПК в инвентаре игрока (объект, секция)
+--   has_any_pda()         - есть ли у игрока ХОТЯ БЫ ОДИН КПК
+--   list_actor_pdas()     - список секций всех КПК в инвентаре (для отладки)
+-- ======================================================================
+
+-- Приоритет при сдаче Новикову (меньше число = раньше). Всё, чего нет в
+-- списке, получает ранг 500 (после основных моделей).
+local PDA_RANK = {
+    ["device_pda_actor"]                = 1,
+    ["device_pda_new"]                  = 2,
+    ["device_pda_getac"]                = 3,
+    ["device_pda_milspec"]              = 4,
+    ["device_pda_4"]                    = 5,
+    ["device_pda_3"]                    = 6,
+    ["device_pda_2"]                    = 7,
+    ["device_pda_1"]                    = 8,
+    ["device_pda_0"]                    = 9,
+    ["device_pda_mobile"]               = 10,
+    ["device_pda"]                      = 11,
+    ["pda_senya_podkidnoy_new"]         = 20,
+    ["pda_senya_podkidnoy"]             = 21,
+    ["itm_pda_getac"]                   = 30,
+    ["itm_pda_rare"]                    = 31,
+    ["itm_pda_uncommon"]                = 32,
+    ["itm_pda_common"]                  = 33,
+    ["pda_senya_podkidnoy_new_wasted"]  = 40,
+}
+
+-- Явно известные секции КПК (в т.ч. из мода Fatal Error)
+local PDA_KNOWN = {
+    "device_pda", "device_pda_actor", "device_pda_mobile",
+    "device_pda_0", "device_pda_1", "device_pda_2", "device_pda_3", "device_pda_4",
+    "device_pda_getac", "device_pda_milspec", "device_pda_new",
+    "itm_pda_getac", "itm_pda_common", "itm_pda_uncommon", "itm_pda_rare",
+    "pda_senya_podkidnoy", "pda_senya_podkidnoy_new", "pda_senya_podkidnoy_new_wasted",
+}
+
+-- Префиксы, которые НЕ являются КПК игрока (квестовые пакеты, взлом, ремкомплекты)
+local EXCLUDE_PREFIX = {
+    "inter_pda", "pda_hack", "tool_", "novikov_pda", "nta_quest_pda",
+    "vasgen_", "pda_for_nps", "itm_pda_personal", "pda_quest_",
+}
+
+local PDA_SET = {}
+for _, s in ipairs(PDA_KNOWN) do PDA_SET[s] = true end
+
+local cache = {}
+
+function known_sections()
+    return PDA_KNOWN
+end
+
+function is_pda_section(sec)
+    if not sec or sec == "" then return false end
+
+    local c = cache[sec]
+    if c ~= nil then return c end
+
+    local result = false
+
+    if PDA_SET[sec] then
+        result = true
+    else
+        local excluded = false
+        for _, p in ipairs(EXCLUDE_PREFIX) do
+            if string.find(sec, p, 1, true) == 1 then excluded = true break end
+        end
+        if not excluded and string.find(sec, "_hud$") then excluded = true end
+
+        if not excluded then
+            if string.find(sec, "^device_pda") or string.find(sec, "^itm_pda_") then
+                result = true
+            else
+                -- любая секция с class = D_PDA (универсальная проверка)
+                local ok, cls = pcall(function() return ini_sys:r_string_ex(sec, "class") end)
+                if ok and cls == "D_PDA" then result = true end
+            end
+        end
+    end
+
+    cache[sec] = result
+    return result
+end
+
+-- Возвращает (объект, секция) лучшего КПК в инвентаре игрока либо (nil, nil)
+function find_actor_pda()
+    local actor = db.actor
+    if not actor then return nil, nil end
+
+    local best, best_sec, best_rank = nil, nil, 100000
+    actor:iterate_inventory(function(owner, itm)
+        if itm then
+            local sec = itm:section()
+            if is_pda_section(sec) then
+                local r = PDA_RANK[sec] or 500
+                if r < best_rank then
+                    best, best_sec, best_rank = itm, sec, r
+                end
+            end
+        end
+        return false
+    end, actor)
+
+    return best, best_sec
+end
+
+function has_any_pda()
+    local item = find_actor_pda()
+    return item ~= nil
+end
+
+-- Список секций всех КПК, найденных в инвентаре (для ms_patch_verify)
+function list_actor_pdas()
+    local out = {}
+    local actor = db.actor
+    if not actor then return out end
+    actor:iterate_inventory(function(owner, itm)
+        if itm then
+            local sec = itm:section()
+            if is_pda_section(sec) then out[#out + 1] = sec end
+        end
+        return false
+    end, actor)
+    return out
+end

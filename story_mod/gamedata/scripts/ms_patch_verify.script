@@ -1,0 +1,247 @@
+-- ======================================================================
+-- ms_patch_verify.script  -  проверка результатов патча прямо в игре
+--
+--   F10  - показать отчёт по всем 4 задачам (PDA-уведомления + строки в logs)
+--          и сразу отправить тестовые уведомления (Неопознанный абонент,
+--          Эхо Выброса с новой иконкой), чтобы увидеть результат глазами.
+--
+-- Задача 1: сюжет «Иллюзия Реальности» стартует только когда в инвентаре есть любой КПК
+-- Задача 2: «Неопознанный абонент» + портрет из игры (ИСГ-боец)
+-- Задача 3: метка на Новикова (Болота) в задании «Источник Помех»
+-- Задача 4: «Эхо Выброса» - исправленный текст и новая иконка
+--
+-- Скрипт ничего не меняет в игре (кроме тестовых уведомлений) и безопасен.
+-- ======================================================================
+
+local REPORT_KEY   = "DIK_F10"      -- клавиша отчёта (поменяйте при конфликте)
+local SHOW_HINT_ON_LOAD = true      -- подсказка «нажми F10» после загрузки
+
+local OK, FAIL, WAIT = 1, 2, 3
+local seq = 0
+
+local function T(id)
+    return game.translate_string(id)
+end
+
+local function yn(v)
+    return v and T("st_ms_vf_yes") or T("st_ms_vf_no")
+end
+
+local function col(state)
+    if state == OK then return "%c[255,90,230,90]" .. T("st_ms_vf_ok") .. "%c[default]" end
+    if state == FAIL then return "%c[255,240,70,70]" .. T("st_ms_vf_fail") .. "%c[default]" end
+    return "%c[255,240,200,60]" .. T("st_ms_vf_wait") .. "%c[default]"
+end
+
+local function safe(fn, ...)
+    local ok, a, b = pcall(fn, ...)
+    if ok then return a, b end
+    return nil, nil
+end
+
+-- ----------------------------------------------------------------------
+-- вывод
+-- ----------------------------------------------------------------------
+local function emit(title, state, lines)
+    seq = seq + 1
+    local text = table.concat(lines, "\\n")
+    local head = title .. ": " .. col(state)
+
+    printf("[MS_PATCH_VERIFY] %s", title)
+    for _, l in ipairs(lines) do printf("[MS_PATCH_VERIFY]   %s", l) end
+
+    -- уведомления выводятся по очереди (каждые ~1.8 сек), чтобы не слипались
+    CreateTimeEvent("ms_patch_verify_show", "s" .. seq .. "_" .. tostring(time_global()), (seq - 1) * 1.8, function()
+        if db.actor then
+            db.actor:give_game_news(T("st_ms_vf_title"), head .. "\\n" .. text, "ui_inGame2_Radiopomehi", 0, 11000)
+        end
+        return true
+    end)
+end
+
+-- ----------------------------------------------------------------------
+-- задача 1
+-- ----------------------------------------------------------------------
+local function check_task1()
+    local lines = {}
+    local story_on = has_alife_info("ms_story_mode_active")
+    lines[#lines + 1] = string.format(T("st_ms_vf_story_mode"), story_on and T("st_ms_vf_on") or T("st_ms_vf_off"))
+
+    local pdas = (ms_pda_utils and ms_pda_utils.list_actor_pdas and ms_pda_utils.list_actor_pdas()) or {}
+    local has_pda = #pdas > 0
+    if has_pda then
+        lines[#lines + 1] = string.format(T("st_ms_vf_pda_yes"), table.concat(pdas, ", "))
+    else
+        lines[#lines + 1] = T("st_ms_vf_pda_no")
+    end
+
+    local acquired = has_alife_info("ms_pda_acquired")
+    lines[#lines + 1] = string.format(T("st_ms_vf_gate"), yn(acquired))
+
+    local first_done = has_alife_info("my_story_first_msg_done")
+    local target = load_var(db.actor, "my_story_msg_1_time")
+    if first_done then
+        lines[#lines + 1] = T("st_ms_vf_timer_done")
+    elseif target and acquired then
+        local left = target - ms_utils.game_minutes()
+        if left < 0 then left = 0 end
+        lines[#lines + 1] = string.format(T("st_ms_vf_timer"), tostring(left))
+    else
+        lines[#lines + 1] = T("st_ms_vf_timer_idle")
+    end
+
+    -- распознавание секций КПК (в т.ч. Fatal Error)
+    local total, found = 0, 0
+    local known = (ms_pda_utils and ms_pda_utils.known_sections and ms_pda_utils.known_sections()) or {}
+    for _, sec in ipairs(known) do
+        if ini_sys:section_exist(sec) then
+            total = total + 1
+            if ms_pda_utils.is_pda_section(sec) then found = found + 1 end
+        end
+    end
+    lines[#lines + 1] = string.format(T("st_ms_vf_secs"), found, total)
+
+    local state
+    if not story_on then
+        state = WAIT
+    elseif total == 0 or found ~= total then
+        state = FAIL
+    elseif first_done then
+        state = OK
+    elseif has_pda then
+        state = acquired and OK or WAIT
+    else
+        state = (not acquired) and OK or WAIT
+    end
+    emit(T("st_ms_vf_t1_title"), state, lines)
+end
+
+-- ----------------------------------------------------------------------
+-- задача 2
+-- ----------------------------------------------------------------------
+local function check_task2()
+    local lines = {}
+    local sender = T("my_story_msg_liman_sender")
+    local expected = T("st_ms_unknown_full_name")
+    local icon = (ms_utils and ms_utils.unknown_icon and ms_utils.unknown_icon()) or "?"
+
+    lines[#lines + 1] = string.format(T("st_ms_vf_sender"), sender)
+    lines[#lines + 1] = string.format(T("st_ms_vf_icon"), icon)
+    lines[#lines + 1] = T("st_ms_vf_test_sent")
+
+    local state = (sender == expected and icon ~= "ui_my_story_task_stalker" and icon ~= "?") and OK or FAIL
+    emit(T("st_ms_vf_t2_title"), state, lines)
+
+    -- тестовое уведомление «как в игре»
+    CreateTimeEvent("ms_patch_verify_test", "liman" .. tostring(time_global()), 8.0, function()
+        if db.actor and dynamic_news_helper and dynamic_news_helper.send_tip then
+            pcall(dynamic_news_helper.send_tip, T("my_story_msg_liman_text"), sender, nil, 10, icon, nil, "npc")
+            pcall(xr_sound.set_sound_play, db.actor:id(), "pda_tips")
+        end
+        return true
+    end)
+end
+
+-- ----------------------------------------------------------------------
+-- задача 3
+-- ----------------------------------------------------------------------
+local function check_task3()
+    local lines = {}
+    local mark = has_alife_info("ms_signal_novikov_mark")
+    local deal = has_alife_info("my_story_novikov_deal_done")
+    local id = safe(function() return ms_novikov_marker.get_novikov_id() end)
+    local present = id and ms_novikov_marker.spot_present(id) or false
+    local want = mark and not deal
+
+    lines[#lines + 1] = string.format(T("st_ms_vf_mark_given"), yn(mark))
+    lines[#lines + 1] = string.format(T("st_ms_vf_deal"), yn(deal))
+    lines[#lines + 1] = string.format(T("st_ms_vf_novikov_id"), id and tostring(id) or T("st_ms_vf_no"))
+    lines[#lines + 1] = string.format(T("st_ms_vf_spot"), yn(present), yn(want))
+
+    local descr = safe(function() return ms_novikov_marker.get_task_description() end)
+    if descr and descr ~= "" then
+        lines[#lines + 1] = string.format(T("st_ms_vf_descr"), descr)
+    else
+        lines[#lines + 1] = T("st_ms_vf_descr_none")
+    end
+
+    local state
+    if (not mark) and (not deal) then
+        state = WAIT
+    elseif not id then
+        state = WAIT
+    elseif present == want then
+        state = OK
+    else
+        state = FAIL
+    end
+    emit(T("st_ms_vf_t3_title"), state, lines)
+end
+
+-- ----------------------------------------------------------------------
+-- задача 4
+-- ----------------------------------------------------------------------
+local function check_task4()
+    local lines = {}
+    local have_fn = (field_store and type(field_store.echo_news_crisis) == "function")
+    local icon = have_fn and safe(function() return field_store.echo_icon() end) or "?"
+    local has_file = safe(function() return getFS():exist("$game_textures$", "ui\\ui_fs_echo_news.dds") ~= nil end)
+
+    lines[#lines + 1] = string.format(T("st_ms_vf_echo_fn"), yn(have_fn))
+    lines[#lines + 1] = string.format(T("st_ms_vf_echo_icon"), tostring(icon))
+    lines[#lines + 1] = string.format(T("st_ms_vf_echo_file"), yn(has_file))
+    lines[#lines + 1] = T("st_ms_vf_test_sent")
+
+    local state = have_fn and OK or FAIL
+    emit(T("st_ms_vf_t4_title"), state, lines)
+
+    if have_fn then
+        CreateTimeEvent("ms_patch_verify_test", "echo" .. tostring(time_global()), 12.0, function()
+            pcall(field_store.echo_news_crisis)
+            return true
+        end)
+        CreateTimeEvent("ms_patch_verify_test", "echo2" .. tostring(time_global()), 17.0, function()
+            pcall(field_store.echo_news_normal)
+            return true
+        end)
+    end
+end
+
+-- ----------------------------------------------------------------------
+-- запуск
+-- ----------------------------------------------------------------------
+function run_report()
+    if not db.actor then return end
+    seq = 0
+    printf("[MS_PATCH_VERIFY] ===== report =====")
+    local ok, err = pcall(check_task1)
+    if not ok then printf("[MS_PATCH_VERIFY] task1 error: %s", tostring(err)) end
+    ok, err = pcall(check_task2)
+    if not ok then printf("[MS_PATCH_VERIFY] task2 error: %s", tostring(err)) end
+    ok, err = pcall(check_task3)
+    if not ok then printf("[MS_PATCH_VERIFY] task3 error: %s", tostring(err)) end
+    ok, err = pcall(check_task4)
+    if not ok then printf("[MS_PATCH_VERIFY] task4 error: %s", tostring(err)) end
+end
+
+local function on_key_press(key)
+    if key == DIK_keys[REPORT_KEY] then
+        run_report()
+    end
+end
+
+local function on_first_update()
+    if SHOW_HINT_ON_LOAD then
+        CreateTimeEvent("ms_patch_verify_hint", "hint", 6.0, function()
+            if db.actor then
+                db.actor:give_game_news(T("st_ms_vf_title"), T("st_ms_vf_hint"), "ui_inGame2_Radiopomehi", 0, 7000)
+            end
+            return true
+        end)
+    end
+end
+
+function on_game_start()
+    RegisterScriptCallback("on_key_press", on_key_press)
+    RegisterScriptCallback("actor_on_first_update", on_first_update)
+end

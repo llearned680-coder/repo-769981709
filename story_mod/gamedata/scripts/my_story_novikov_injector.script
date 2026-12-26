@@ -1,0 +1,148 @@
+local deal_timer = 0
+local deal_pending = false
+
+-- [MS-PATCH] Все допустимые КПК игрока (порядок = приоритет при сдаче Новикову)
+local PDA_SECTIONS = {
+    "device_pda_actor",
+    "device_pda_new",
+    "device_pda_getac",
+    "device_pda_milspec",
+    "device_pda_4",
+    "device_pda_3",
+    "device_pda_2",
+    "device_pda_1",
+    "device_pda_0",
+    "device_pda_mobile",
+    "device_pda"
+}
+
+-- Возвращает объект КПК и его секцию (или nil)
+local function find_actor_pda()
+    -- [MS-PATCH v2: all_pda] универсальный поиск КПК (device_pda_*, itm_pda_*, FE-секции, class = D_PDA)
+    return ms_pda_utils.find_actor_pda()
+end
+
+function on_game_start()
+    RegisterScriptCallback("npc_on_update", npc_on_update)
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+end
+
+function npc_on_update(npc)
+    if npc:profile_name() == "mar_base_stalker_tech" then
+        if not db.actor then return end
+        
+        -- Условие: чат в ПДА завершен, но КПК еще не отдан
+        local need_dialog = db.actor:has_info("my_story_tech_target_found") and not db.actor:has_info("my_story_novikov_deal_done")
+        
+        if need_dialog then
+            npc:set_start_dialog(pick_dialog())
+        else
+            npc:restore_default_start_dialog()
+        end
+    end
+end
+
+-- Выбор стартового диалога: первая беседа или «ну чего, решил?» при повторной встрече
+function pick_dialog()
+    if not db.actor:has_info("my_story_novikov_intro_seen") then
+        return "my_story_novikov_dialog"
+    end
+    if db.actor:money() < 20000 then
+        return "my_story_novikov_return_money"
+    end
+    if not has_any_pda() then
+        return "my_story_novikov_return_pda"
+    end
+    return "my_story_novikov_return_ready"
+end
+
+-- Вызывается из диалога, когда Новиков назвал условия: беседу игрок уже прочитал
+function mark_intro_seen(first_speaker, second_speaker)
+    if db.actor and not db.actor:has_info("my_story_novikov_intro_seen") then
+        db.actor:give_info_portion("my_story_novikov_intro_seen")
+    end
+end
+
+-- Проверка: есть ли у игрока ХОТЯ БЫ ОДИН КПК в инвентаре
+function has_any_pda()
+    -- [MS-PATCH] find_actor_pda: учитываются все модели КПК, включая device_pda_0
+    local item = find_actor_pda()
+    return item ~= nil
+end
+
+-- Проверка: есть ли у игрока 20 000 RU
+function has_20k(first_speaker, second_speaker)
+    return db.actor:money() >= 20000
+end
+
+-- Проверка: у игрока МЕНЬШЕ 20 000 RU
+function no_20k(first_speaker, second_speaker)
+    return db.actor:money() < 20000
+end
+
+-- Проверка: деньги есть, но КПК выкинут/отсутствует
+function has_20k_but_no_pda(first_speaker, second_speaker)
+    return has_20k() and not has_any_pda()
+end
+
+-- Запуск таймера сделки (вызывается при закрытии диалога)
+function start_deal_delay(first_speaker, second_speaker)
+    deal_pending = true
+    deal_timer = time_global() + 800
+end
+
+-- Постоянный апдейт игрока для отслеживания таймера
+function actor_on_update()
+    if deal_pending and time_global() >= deal_timer then
+        deal_pending = false
+        execute_deal()
+    end
+end
+
+-- Сама физическая сделка
+function execute_deal()
+    -- [MS-PATCH] return_original_pda: запоминаем оригинальный КПК игрока
+    if not db.actor then return end
+
+    -- 1. Списываем деньги напрямую
+    db.actor:give_money(-20000)
+    news_manager.relocate_money(db.actor, "out", 20000)
+
+    -- 2. Ищем КПК в инвентаре, ЗАПОМИНАЕМ его модель/состояние и удаляем из игры
+    local item, sec = find_actor_pda()
+    if item then
+        save_var(db.actor, "ms_novikov_pda_sec", sec)
+        save_var(db.actor, "ms_novikov_pda_cond", item:condition())
+        news_manager.relocate_item(db.actor, "out", sec, 1)
+        local se_obj = alife_object(item:id())
+        if se_obj then
+            alife():release(se_obj, true)
+        end
+    end
+
+    -- 3. Выдаем финальный инфопоршень сделки
+    db.actor:give_info_portion("my_story_novikov_deal_done")
+
+    -- [MS-PATCH v2: marker_off] КПК отдан - метка на Новикове исчезает, задание остаётся
+    if ms_novikov_marker then ms_novikov_marker.update_now() end
+end
+
+-- [MS-PATCH] Возврат оригинального КПК (вызывается Холодом после задания на вышке)
+function return_original_pda()
+    if not db.actor then return end
+
+    local sec = load_var(db.actor, "ms_novikov_pda_sec", "")
+    if not sec or sec == "" or not ini_sys:section_exist(sec) then
+        sec = "device_pda_1" -- запасной вариант для старых сохранений
+    end
+
+    local cond = tonumber(load_var(db.actor, "ms_novikov_pda_cond", 1.0)) or 1.0
+    if cond < 0.05 then cond = 0.05 end
+    if cond > 1.0 then cond = 1.0 end
+
+    alife_create_item(sec, db.actor, { cond = cond })
+    news_manager.relocate_item(db.actor, "in", sec, 1)
+
+    -- Сбрасываем запись, чтобы КПК не выдался дважды
+    save_var(db.actor, "ms_novikov_pda_sec", "")
+end
