@@ -1,0 +1,143 @@
+-- = ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+-- СЮЖЕТНЫЙ МОД: ФИНАЛ ПЕРЕХВАТА - V6 (NEW QUEST DELAY)
+-- = ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+local voice_actor_duration = 10 
+local response_delay = 60      
+local voice_liman_duration = 39 
+
+local ms_sub_ui = nil
+local finale_started = false
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+end
+
+function actor_on_update()
+    ensure_followups()
+    if not has_alife_info("st_ms_liman_scene_done") or finale_started then return end
+    if has_alife_info("st_ms_pda_monitor_failed") then return end
+
+    local saved_day = load_var(db.actor, "st_ms_liman_scene_day")
+    if not saved_day or ms_utils.game_day() <= saved_day then return end
+
+    local hour = level.get_time_hours()
+    if hour == 6 then
+        local intercept = _G["ms_pda_intercept"]
+        if intercept and #intercept.get_message_queue() == 0 and #intercept.get_chat_history() >= 8 then
+            finale_started = true
+            CreateTimeEvent("ms_pda_finale_pause", "start", 5.0, function()
+                start_pda_finale_chain()
+                return true
+            end)
+        end
+    end
+end
+
+function start_pda_finale_chain()
+    local snd = sound_object([[scripts\my_story\ms_actor_report_freedom]])
+    if snd then snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+    ms_show_subtitles("st_ms_actor_pda_report", voice_actor_duration)
+    
+    db.actor:give_game_news(game.translate_string("st_ms_system_sender"), game.translate_string("st_ms_voice_msg_sent"), "ui_inGame2_Radiopomehi", 0, 5000)
+    
+    CreateTimeEvent("ms_pda_ui_fix", "file_sent", 2.0, function()
+        db.actor:give_game_news(game.translate_string("st_ms_system_sender"), game.translate_string("st_ms_pda_file_sent"), "ui_inGame2_Radiopomehi", 0, 5000)
+        return true
+    end)
+
+    CreateTimeEvent("ms_pda_wait", "liman_response", voice_actor_duration + response_delay, function()
+        trigger_liman_instruction()
+        return true
+    end)
+end
+
+function trigger_liman_instruction()
+    local snd = sound_object([[scripts\my_story\ms_liman_final_orders]])
+    if snd then snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+    ms_show_subtitles("st_ms_liman_pda_instruction", voice_liman_duration)
+    
+    local liman_name = game.translate_string("st_ms_liman_name") or "Лиман"
+    local received_text = game.translate_string("st_ms_voice_msg_received") or "Входящее голосовое сообщение"
+    db.actor:give_game_news(liman_name, received_text, "ui_inGame2_neutral_2_mask", 0, 8000)
+    
+    xr_sound.set_sound_play(db.actor:id(), "pda_news")
+    
+    -- Завершаем квест мониторинга в менеджере задач и инфопоршнем
+    db.actor:give_info_portion("st_ms_freedom_infil_start")
+    save_var(db.actor, "ms_freedom_followup", true)
+    local tm = task_manager.get_task_manager()
+    if tm then
+        if tm.task_info["ms_pda_monitor_quest"] then
+            tm:set_task_completed("ms_pda_monitor_quest")
+        elseif tm.task_info["ms_pda_monitor_task"] then
+            tm:set_task_completed("ms_pda_monitor_task")
+        end
+    end
+
+    -- 1. ВЫДАЧА НОВОГО СЮЖЕТНОГО ЗАДАНИЯ (ЧЕРЕЗ 20 СЕКУНД)
+    schedule_followup_task(20.0)
+
+    -- 2. ВЫПЛАТА НАГРАДЫ (ЧЕРЕЗ 5 СЕКУНД ПОСЛЕ РЕЧИ)
+    schedule_followup_reward(voice_liman_duration + 5.0)
+end
+
+function ms_show_subtitles(text_id, duration)
+    local hud = get_hud()
+    if not (hud and text_id) then return end
+    if not ms_sub_ui then
+        ms_sub_ui = CUITextWnd()
+        ms_sub_ui:SetWndRect(Frect():set(0, 640, 1024, 60))
+        ms_sub_ui:SetFont(GetFontLetterica18Russian())
+        ms_sub_ui:SetTextColor(GetARGB(255, 255, 255, 255))
+        ms_sub_ui:SetTextAlignment(2)
+        ms_sub_ui:SetTextComplexMode(true)
+    end
+    ms_sub_ui:SetText(game.translate_string(text_id))
+    hud:AddDialogToRender(ms_sub_ui)
+    RemoveTimeEvent("ms_pda_subs", "clear")
+    CreateTimeEvent("ms_pda_subs", "clear", duration, function()
+        hud:RemoveDialogToRender(ms_sub_ui)
+        return true
+    end)
+end
+
+-- [FIX] Награда/задание после финала перехвата - переживают сохранение/загрузку
+local followup_next_check = 0
+
+function check_followups_done()
+    if load_var(db.actor, "ms_freedom_task_given") and load_var(db.actor, "ms_freedom_reward_given") then
+        save_var(db.actor, "ms_freedom_followup", nil)
+    end
+end
+
+function schedule_followup_task(delay)
+    CreateTimeEvent("ms_freedom_quest_timer", "give_task", delay, function()
+        local tm = task_manager.get_task_manager()
+        if tm and not tm.task_info["ms_freedom_base_infiltration"] then
+            tm:give_task("ms_freedom_base_infiltration")
+        end
+        save_var(db.actor, "ms_freedom_task_given", true)
+        check_followups_done()
+        return true
+    end)
+end
+
+function schedule_followup_reward(delay)
+    CreateTimeEvent("ms_reward_timer", "give_money", delay, function()
+        db.actor:give_money(15000)
+        db.actor:give_game_news(game.translate_string("st_ms_system_sender"), game.translate_string("st_ms_money_reward_msg"), "ui_inGame2_Put_v_center", 0, 7000)
+        save_var(db.actor, "ms_freedom_reward_given", true)
+        check_followups_done()
+        return true
+    end)
+end
+
+function ensure_followups()
+    local tg = time_global()
+    if tg < followup_next_check then return end
+    followup_next_check = tg + 2000
+    if not (db.actor and load_var(db.actor, "ms_freedom_followup")) then return end
+    if not load_var(db.actor, "ms_freedom_task_given") then schedule_followup_task(3.0) end
+    if not load_var(db.actor, "ms_freedom_reward_given") then schedule_followup_reward(5.0) end
+end

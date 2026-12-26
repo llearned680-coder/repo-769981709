@@ -1,0 +1,253 @@
+-- = ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+-- СЮЖЕТНЫЙ МОД: МНОГОКАНАЛЬНЫЙ ПЕРЕХВАТ ПДА - V8 (ROBUST DAY CHECK)
+-- = ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+
+local chat_history = {}      
+local message_queue = {}     
+local current_hour = -1      
+local next_msg_time = 0
+local pda_hijacked = false
+local ui_chat = nil
+local freedom_expired = false 
+
+
+local CHANNELS_DATA = {
+    [0] = { prefix = "bandit", participants = { [1] = { name = "st_ms_ch_name_bandit_1", icon = "ui_inGame2_Bandit_1", color = "%c[255,255,160,160]" }, [2] = { name = "st_ms_ch_name_bandit_2", icon = "ui_inGame2_Bandit_2", color = "%c[255,200,150,150]" }, [3] = { name = "st_ms_ch_name_bandit_3", icon = "ui_inGame2_Bandit_3", color = "%c[255,180,140,140]" } }, sequence = { 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2 } },
+    [1] = { prefix = "rookie", participants = { [1] = { name = "st_ms_ch_name_rookie_1", icon = "ui_inGame2_neutral_1", color = "%c[255,100,255,100]" }, [2] = { name = "st_ms_ch_name_rookie_2", icon = "ui_inGame2_neutral_2", color = "%c[255,150,250,150]" }, [3] = { name = "st_ms_ch_name_rookie_3", icon = "ui_inGame2_neutral_3", color = "%c[255,200,255,200]" } }, sequence = { 1, 2, 3, 1, 2, 3, 1, 3, 1, 1, 2, 3 } },
+    [2] = { prefix = "spam", participants = { [1] = { name = "st_ms_ch_name_spam_1", icon = "ui_inGame2_trader", color = "%c[255,255,255,0]" }, [2] = { name = "st_ms_ch_name_spam_2", icon = "ui_inGame2_Merc_1", color = "%c[255,255,50,50]" }, [3] = { name = "st_ms_ch_name_spam_3", icon = "ui_inGame2_neutral_3", color = "%c[255,50,150,255]" }, [4] = { name = "st_ms_ch_name_spam_4", icon = "ui_inGame2_Merc_2", color = "%c[255,200,200,200]" }, [5] = { name = "st_ms_ch_name_spam_5", icon = "ui_inGame2_Stalker_1", color = "%c[255,255,255,255]" }, [6] = { name = "st_ms_ch_name_spam_6", icon = "ui_inGame2_Stalker_2", color = "%c[255,255,200,0]" }, [7] = { name = "st_ms_ch_name_spam_7", icon = "ui_inGame2_Ecolog", color = "%c[255,200,255,100]" }, [8] = { name = "st_ms_ch_name_spam_8", icon = "ui_inGame2_Stalker_3", color = "%c[255,255,100,0]" }, [9] = { name = "st_ms_ch_name_spam_9", icon = "ui_inGame2_Stalker_4", color = "%c[255,100,255,255]" }, [10] = { name = "st_ms_ch_name_spam_10", icon = "ui_inGame2_Stalker_1", color = "%c[255,150,150,150]" } }, sequence = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 } },
+    [3] = { prefix = "drunk", participants = { [1] = { name = "st_ms_ch_name_drunk_1", icon = "ui_inGame2_neutral_2", color = "%c[255,255,200,100]" }, [2] = { name = "st_ms_ch_name_drunk_2", icon = "ui_inGame2_neutral_1", color = "%c[255,200,255,200]" } }, sequence = { 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2 } },
+    [4] = { prefix = "mono", participants = { [1] = { name = "st_ms_ch_name_mono_1", icon = "ui_inGame2_Monolith_1", color = "%c[255,255,50,255]" }, [2] = { name = "st_ms_ch_name_mono_2", icon = "ui_inGame2_Monolith_2", color = "%c[255,200,0,0]" } }, sequence = { 1, 2, 1, 2, 1, 2, 1, 2 } },
+    [5] = { prefix = "dev", participants = { [1] = { name = "st_ms_ch_name_liman", icon = "ui_inGame2_neutral_2_mask", color = "%c[255,100,100,255]" }, [2] = { name = "st_ms_ch_name_ntrance", icon = "ui_inGame2_neutral_3", color = "%c[255,255,255,0]" } }, sequence = { 1, 2, 1, 2, 1, 2, 1, 2 } },
+    [6] = { prefix = "freedom", participants = { [1] = { name = "st_ms_ch_name_lukash", icon = "ui_inGame2_Freedom_4", color = "%c[255,150,255,150]" }, [2] = { name = "st_ms_ch_name_screw", icon = "ui_inGame2_Freedom_3", color = "%c[255,200,255,100]" }, [3] = { name = "st_ms_ch_name_cap", icon = "ui_inGame2_Freedom_2", color = "%c[255,100,255,100]" } }, sequence = { 1, 2, 3, 1, 2, 1, 2, 1 } },
+}
+
+local function fail_monitor_quest(reason_text_id)
+    if has_alife_info("st_ms_pda_monitor_failed") or has_alife_info("st_ms_freedom_infil_start") then 
+        return 
+    end
+
+    db.actor:give_info_portion("st_ms_pda_monitor_failed")
+
+    local tm = task_manager.get_task_manager()
+    if tm then
+        if tm.task_info["ms_pda_monitor_quest"] then
+            tm:set_task_failed("ms_pda_monitor_quest")
+        elseif tm.task_info["ms_pda_monitor_task"] then
+            tm:set_task_failed("ms_pda_monitor_task")
+        end
+    end
+
+    if pda_hijacked then
+        restore_pda_logs()
+    end
+
+    xr_sound.set_sound_play(db.actor:id(), "pda_task")
+
+    local system_sender = game.translate_string("st_ms_system_sender")
+    local fail_msg = game.translate_string(reason_text_id)
+    db.actor:give_game_news(system_sender, fail_msg, "ui_inGame2_Radiopomehi", 0, 9000)
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", on_actor_update)
+end
+
+function on_actor_update()
+    if not has_alife_info("st_ms_liman_scene_done") then return end
+    
+    -- Если квест уже завершен успехом или уже зафиксирован провал — выходим
+    if has_alife_info("st_ms_freedom_infil_start") or has_alife_info("st_ms_pda_monitor_failed") then
+        if pda_hijacked then restore_pda_logs() end
+        return
+    end
+
+    -- ПРАВИЛЬНАЯ ПРОВЕРКА ДНЯ
+    local saved_day = load_var(db.actor, "st_ms_liman_scene_day")
+    if not saved_day then
+        -- Если день не сохранен, значит сюжет закончился только что. Сохраняем "сегодня"
+        save_var(db.actor, "st_ms_liman_scene_day", ms_utils.game_day())
+        return
+    end
+
+    local current_day = ms_utils.game_day()
+    local hour = level.get_time_hours()
+
+    -- Если текущий день всё еще равен дню завершения квеста — блокируем (дожидаемся следующих суток)
+    if current_day <= saved_day then 
+        return 
+    end
+
+    -- [ПРОВЕРКА ПРОВАЛА: ПРОПУСК СУТОК]
+    -- Если игрок проспал или прогулял больше одних суток
+    if current_day > (saved_day + 1) then
+        fail_monitor_quest("st_ms_pda_monitor_fail_skipped")
+        return
+    end
+
+    -- [ПРОВЕРКА ПРОВАЛА: ПРОСПАЛ ВСЮ НОЧЬ]
+    -- Сеансы идут с 00:00 до 07:00 (канал Свободы завершается к 07:00).
+    -- Если уже 7 утра и более (hour >= 7), а игрок ночью ни разу не заглянул в перехват:
+    local session_started = load_var(db.actor, "ms_pda_session_started")
+    if hour >= 7 and not session_started then
+        fail_monitor_quest("st_ms_pda_monitor_fail_skipped")
+        return
+    end
+
+    -- [ПРОВЕРКА ПРОВАЛА: ДЕДЛАЙН В ПОЛДЕНЬ]
+    -- Если игрок был на ночных каналах, но пропустил/не принял канал Свободы к 12:00:
+    if hour >= 12 and not has_alife_info("st_ms_freedom_infil_start") then
+        fail_monitor_quest("st_ms_pda_monitor_fail_noon")
+        return
+    end
+
+    local has_channel_data = CHANNELS_DATA[hour] ~= nil
+    if hour == 6 and freedom_expired then has_channel_data = false end
+
+    if hour ~= current_hour then
+        switch_pda_channel(hour)
+        if hour == 6 then freedom_expired = false end
+    end
+
+    local tg = time_global()
+    if #message_queue > 0 and tg >= next_msg_time then
+        local msg = table.remove(message_queue, 1)
+        
+        -- Запоминаем текущее игровое время (часы и минуты) для этого сообщения
+        msg.h = level.get_time_hours()
+        msg.m = level.get_time_minutes()
+        
+        table.insert(chat_history, msg)
+        xr_sound.set_sound_play(db.actor:id(), "pda_news")
+        if ui_chat then ui_chat:RefreshChat() end
+        
+        if #message_queue > 0 then
+            next_msg_time = tg + math.random(6000, 11000)
+        elseif hour == 6 then
+            CreateTimeEvent("ms_freedom_auto_close", "logic", 10, function()
+                freedom_expired = true
+                if pda_hijacked then restore_pda_logs() end
+                return true
+            end)
+        end
+    end
+
+    local pda_menu = ActorMenu.get_pda_menu()
+    if pda_menu and pda_menu:IsShown() and pda_menu:GetActiveSection() == "eptLogs" and has_channel_data then
+        if not pda_hijacked then hijack_pda_logs(pda_menu) end
+    else
+        if pda_hijacked then restore_pda_logs() end
+    end
+end
+
+function switch_pda_channel(hour)
+    current_hour = hour
+    chat_history = {}
+    message_queue = {}
+    local data = CHANNELS_DATA[hour]
+    if data then
+        for i, p_idx in ipairs(data.sequence) do
+            local person = data.participants[p_idx]
+            local msg_id = "st_ms_ch_msg_" .. data.prefix .. "_" .. i
+            table.insert(message_queue, { sender = game.translate_string(person.name), text = game.translate_string(msg_id), icon = person.icon, color = person.color })
+        end
+        next_msg_time = time_global() + 3000
+    end
+end
+
+function hijack_pda_logs(pda_menu)
+    pda_hijacked = true
+    
+    -- Фиксируем факт подключения игрока к перехвату
+    if not load_var(db.actor, "ms_pda_session_started") then
+        save_var(db.actor, "ms_pda_session_started", true)
+    end
+
+    if ui_pda_logs_tab and ui_pda_logs_tab.get_ui then
+        local logs_ui = ui_pda_logs_tab.get_ui()
+        if logs_ui then logs_ui:Show(false) end
+    end
+    if not ui_chat then ui_chat = UIMultiChannelChat() end
+    pda_menu:AttachChild(ui_chat)
+    ui_chat:Show(true)
+    ui_chat:RefreshChat()
+end
+
+function restore_pda_logs()
+    pda_hijacked = false
+    local pda_menu = ActorMenu.get_pda_menu()
+    if pda_menu and ui_chat then pda_menu:DetachChild(ui_chat) ui_chat = nil end
+    if ui_pda_logs_tab and ui_pda_logs_tab.get_ui then local logs_ui = ui_pda_logs_tab.get_ui() if logs_ui then logs_ui:Show(true) end end
+end
+
+function get_message_queue() return message_queue end
+function get_chat_history() return chat_history end
+
+function debug_activate_intercept()
+    if db.actor then
+        -- 1. Снимаем блокировку по сюжету
+        db.actor:give_info_portion("st_ms_liman_scene_done")
+        
+        -- Сброс меток провала и сессий для чистого теста
+        db.actor:disable_info_portion("st_ms_pda_monitor_failed")
+        db.actor:disable_info_portion("st_ms_freedom_infil_start")
+        save_var(db.actor, "ms_pda_session_started", nil)
+        freedom_expired = false
+        
+        -- 2. Ставим вчерашний день, чтобы условие суток сработало немедленно
+        save_var(db.actor, "st_ms_liman_scene_day", ms_utils.game_day() - 1)
+        
+        -- 3. Выдаем задание на мониторинг
+        task_manager.get_task_manager():give_task("ms_pda_monitor_quest")
+        
+        -- 4. Сброс текущего часа для мгновенного обновления логики
+        current_hour = -1 
+        
+        printf("--- MS DEBUG: PDA Intercept Started! Current Day: %s, Saved Day: %s ---", ms_utils.game_day(), load_var(db.actor, "st_ms_liman_scene_day"))
+    end
+end
+
+class "UIMultiChannelChat" (CUIScriptWnd)
+function UIMultiChannelChat:__init() super()
+    self:SetWndRect(Frect():set(0, 0, 1024, 768))
+    self:SetAutoDelete(true)
+    self.xml = CScriptXmlInit()
+    self.xml:ParseFile("ui_my_story_dark_chat.xml")
+    self.dialog = self.xml:InitStatic("main_dialog", self)
+    self.xml:InitStatic("main_dialog:bg_full", self.dialog)
+    self.xml:InitStatic("main_dialog:bg_line", self.dialog)
+    self.scroll = self.xml:InitScrollView("main_dialog:chat_scroll", self.dialog)
+    local btn = self.xml:Init3tButton("main_dialog:btn_send", self.dialog)
+    if btn then btn:Show(false) end
+end
+
+function UIMultiChannelChat:RefreshChat()
+    if not self.scroll then return end
+    self.scroll:Clear()
+    for _, msg in ipairs(chat_history) do 
+        self:AddChatItem(msg.sender, msg.text, msg.icon, msg.color, msg.h, msg.m) 
+    end
+    self.scroll:ScrollToEnd()
+end
+
+function UIMultiChannelChat:AddChatItem(sender, text, icon_tex, color, msg_h, msg_m)
+    local item = self.xml:InitStatic("chat_item", nil)
+    local icon = self.xml:InitStatic("chat_item:icon", item)
+    local text_wnd = self.xml:InitTextWnd("chat_item:text_wnd", item)
+    icon:InitTexture(icon_tex or "ui_inGame2_no_data")
+    icon:SetStretchTexture(true)
+    
+    -- Используем переданное время сообщения, если оно есть, иначе текущее
+    local h = msg_h or level.get_time_hours()
+    local m = msg_m or level.get_time_minutes()
+    local time_str = string.format("%02d:%02d", h, m)
+    
+    text_wnd:SetTextComplexMode(true)
+    text_wnd:SetWndSize(vector2():set(700, 10)) 
+    local full_text = "%c[255,130,130,130]" .. time_str .. " - " .. color .. sender .. "\\n%c[default]" .. text
+    text_wnd:SetText(full_text)
+    text_wnd:AdjustHeightToText()
+    local new_h = math.max(80, text_wnd:GetHeight() + 25)
+    item:SetWndSize(vector2():set(930, new_h))
+    self.scroll:AddWindow(item, true)
+end

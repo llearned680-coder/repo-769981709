@@ -1,0 +1,231 @@
+-- ============================================================================
+--  no_escape_from_rads.script                                   [PROT_RAD v1.0]
+--
+--  "Radiation penetration": a small part of every radiation hit leaks through
+--  the protection of the player.
+--
+--  WHAT WAS WRONG (v0)
+--     leak = hit * amount / (1 + protection * defense * 100)
+--     The divisor is always finite, so even with 100% radiation protection a
+--     constant leak (~3% of the raw hit, ~10 hits per second) was added with
+--     change_radiation(). Natural recovery of the actor is only 0.00001/s, the
+--     leak is ~100x bigger -> the background always grew up to the maximum.
+--     Artefacts / boosters used a different unit than the inventory bar.
+--     The engine hit immunity of the game difficulty was ignored.
+--
+--  WHAT IT DOES NOW
+--     1. protection ratio  = (outfit + helmet + artefacts + boosters)
+--                           / (radio_zone_max_power * immunity factor)
+--        -> exactly the number of the protection bar (1.0 == 100%)
+--     2. ratio >= 1.0  -> the radiation hit is blocked completely
+--     3. ratio  < 1.0  -> leak = hit * amount * (1 - ratio) ^ (1 + 1.25 * defense) * actor_immunity
+--        (0% protection = full leak, 50% = 25%, 80% = 4%, 100% = 0%)
+--     4. negative ratio (artefacts that weaken protection) raises the leak up to x2
+--
+--  MCM (arszi_radiation): radiationPenetration, radiationPenetrationAmount,
+--  radiationPenetrationDefense keep their meaning.
+-- ============================================================================
+
+local DEBUG = false
+
+-- tunables ------------------------------------------------------------------
+local FULL_PROTECTION_RATIO      = 1.0    -- ratio (1.0 == 100% in inventory) from which radiation is blocked completely
+local MAX_VULNERABILITY_FACTOR   = 2.0    -- cap of the leak multiplier for negative protection
+local EXPONENT_BASE              = 1.0    -- (1 - ratio) ^ (EXPONENT_BASE + EXPONENT_PER_DEFENSE * defense)
+local EXPONENT_PER_DEFENSE       = 1.25
+local DEFAULT_DEFENSE            = 0.8
+local DEFAULT_AMOUNT             = 0.15
+local FALLBACK_MAX_POWER         = 0.055  -- actor_condition.radio_zone_max_power
+local CACHE_TIME_MS              = 200    -- protection ratio is cached (hits come ~10 times per second)
+
+local function dbg(fmt, ...)
+	if DEBUG then
+		printf("[PROT_RAD] " .. fmt, ...)
+	end
+end
+
+local function get_mcm()
+	return arszi_radiation and arszi_radiation.settings or nil
+end
+
+-- ---------------------------------------------------------------------------
+--  protection / immunity of the actor
+-- ---------------------------------------------------------------------------
+local function get_rad_max_power()
+	local v = SYS_GetParam(2, "actor_condition", "radio_zone_max_power", FALLBACK_MAX_POWER)
+	if (not v) or v <= 0 then
+		return FALLBACK_MAX_POWER
+	end
+	return v
+end
+
+-- engine multiplier of every radiation hit: difficulty immunity minus the booster immunity
+function get_actor_rad_immunity()
+	local imm = 1
+	local ok, diff = pcall(function() return get_console():get_string("g_game_difficulty") end)
+	if ok and diff and diff ~= "" then
+		imm = SYS_GetParam(2, "actor_immunities_" .. diff, "radiation_immunity", 1) or 1
+	end
+
+	local boost_imm = 0
+	local actor = db.actor
+	if actor then
+		actor:cast_Actor():conditions():BoosterForEach(function(booster_type, booster_time, booster_value)
+			if booster_type == BoosterID["RadiationImmunity"] then
+				boost_imm = boost_imm + booster_value
+			end
+		end)
+	end
+	return imm, boost_imm
+end
+
+-- raw protection in engine units, split by source
+function get_rad_protection_parts()
+	local hit_type_rad = HitTypeID["Radiation"]
+	local actor = db.actor
+	local outfit_prot, helmet_prot, artefact_prot, booster_prot = 0, 0, 0, 0
+	if not actor then
+		return outfit_prot, helmet_prot, artefact_prot, booster_prot
+	end
+
+	-- Outfit protection (condition and upgrades are included by the engine)
+	local outfit = actor:item_in_slot(7)
+	if outfit then
+		local c_obj = outfit:cast_CustomOutfit()
+		outfit_prot = c_obj and c_obj:GetDefHitTypeProtection(hit_type_rad) or 0
+	end
+
+	-- Helmet protection
+	local helm = actor:item_in_slot(12)
+	if helm then
+		local c_obj = helm:cast_Helmet()
+		helmet_prot = c_obj and c_obj:GetDefHitTypeProtection(hit_type_rad) or 0
+	end
+
+	-- Artefacts protection (positive radiation_immunity protects, negative weakens)
+	actor:iterate_belt(function(owner, obj)
+		local sec = obj:section()
+		local cond = obj:condition()
+		local immunities_sec = SYS_GetParam(0, sec, "hit_absorbation_sect", sec)
+		artefact_prot = artefact_prot + (SYS_GetParam(2, immunities_sec, "radiation_immunity", 0) or 0) * cond
+	end)
+
+	-- Booster protection
+	actor:cast_Actor():conditions():BoosterForEach(function(booster_type, booster_time, booster_value)
+		if booster_type == BoosterID["RadiationProtection"] then
+			booster_prot = booster_prot + booster_value
+		end
+	end)
+
+	return outfit_prot, helmet_prot, artefact_prot, booster_prot
+end
+
+-- protection ratio, 1.0 == 100% on the protection bar of the inventory
+local cache_ratio = 0
+local cache_until = 0
+function get_rad_protection_ratio(force)
+	local tg = time_global()
+	if (not force) and tg < cache_until then
+		return cache_ratio
+	end
+
+	local o, h, a, b = get_rad_protection_parts()
+	local imm, boost_imm = get_actor_rad_immunity()
+	local k = 1
+	if imm ~= 0 then
+		k = (imm - boost_imm) / imm
+	end
+	if k < 0.01 then k = 0.01 end
+
+	cache_ratio = (o + h + a + b) / (get_rad_max_power() * k)
+	cache_until = tg + CACHE_TIME_MS
+	dbg("outfit %.5f helmet %.5f artefacts %.5f boosters %.5f -> ratio %.3f", o, h, a, b, cache_ratio)
+	return cache_ratio
+end
+
+-- multiplier (0..MAX_VULNERABILITY_FACTOR) of the leaking part of a hit
+function get_leak_factor(ratio, defense)
+	if ratio >= FULL_PROTECTION_RATIO then
+		return 0
+	end
+	if ratio <= 0 then
+		return math.min(1 - ratio, MAX_VULNERABILITY_FACTOR)
+	end
+	local exponent = EXPONENT_BASE + EXPONENT_PER_DEFENSE * (defense or DEFAULT_DEFENSE)
+	return (1 - ratio) ^ exponent
+end
+
+-- kept for compatibility with other scripts: old "divisor" semantics (leak = hit / divisor)
+function get_rad_protection()
+	local factor = get_leak_factor(get_rad_protection_ratio(), (get_mcm() and get_mcm().radiationPenetrationDefense) or DEFAULT_DEFENSE)
+	if factor <= 0.000001 then
+		return 1000000
+	end
+	return 1 / factor
+end
+
+-- ---------------------------------------------------------------------------
+--  hit callback
+-- ---------------------------------------------------------------------------
+function actor_on_before_hit(s_hit)
+	if (not s_hit) or s_hit.type ~= HitTypeID["Radiation"] or s_hit.power <= 0 then
+		return
+	end
+
+	local actor = db.actor
+	if not actor then
+		return
+	end
+
+	local ratio = get_rad_protection_ratio()
+
+	-- 100% protection (full bar) means no radiation at all - not even the engine remainder of strong zones in wind
+	if ratio >= FULL_PROTECTION_RATIO then
+		s_hit.power = 0
+		return
+	end
+
+	-- Check for Arszi Radiation Demonized Edition MCM
+	local mcm = get_mcm()
+	if mcm and not mcm.radiationPenetration then
+		return
+	end
+
+	if get_console_cmd and get_console_cmd(1, "g_god") then
+		return
+	end
+
+	local amount = (mcm and mcm.radiationPenetrationAmount) or DEFAULT_AMOUNT
+	local defense = (mcm and mcm.radiationPenetrationDefense) or DEFAULT_DEFENSE
+
+	-- s_hit.power is already modified by arszi_radiation (wind, rain, water ...)
+	local leak = s_hit.power * amount * get_leak_factor(ratio, defense)
+
+	-- the engine multiplies every radiation hit by the immunity of the actor, the leak must follow
+	local imm, boost_imm = get_actor_rad_immunity()
+	leak = leak * math.max(0, imm - boost_imm)
+
+	dbg("hit %.6f ratio %.3f leak %.6f", s_hit.power, ratio, leak)
+	if leak > 0 then
+		actor:change_radiation(leak)
+	end
+end
+
+local enabled = true
+if arszi_radiation then
+	if not arszi_radiation.prot_rad_wrapped then
+		arszi_radiation.prot_rad_wrapped = true
+		local arszi_before_hit = arszi_radiation.actor_on_before_hit
+		arszi_radiation.actor_on_before_hit = function(s_hit, ...)
+			arszi_before_hit(s_hit, ...)
+			actor_on_before_hit(s_hit)
+		end
+	end
+	enabled = false
+end
+
+function on_game_start()
+	if enabled then
+		RegisterScriptCallback("actor_on_before_hit", actor_on_before_hit)
+	end
+end
