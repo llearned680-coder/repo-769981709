@@ -1,0 +1,218 @@
+-- = ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+-- СЮЖЕТНЫЙ МОД: ВСТРЕЧА С МОРАНОМ (LOAD/SAVE FIX)
+-- = ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+local TRIGGER_POS = vector():set(-112.18, 0.55, -304.46) 
+local SPAWN_POS   = vector():set(-119.33, 0.75, -301.77) 
+local DIST_TRIGGER = 3.0   
+local DIST_PAUSE = 10.0    
+
+local scene_started = false
+local scene_done = false
+local is_paused = false
+local moran_id = nil
+local current_step = 0
+local step_timer = 0
+local last_snd_obj = nil 
+local last_npc_snd_obj = nil 
+local recover_tried = false
+
+local PHRASES = {
+    [1] = { type = "npc",   snd = [[scripts\my_story\moran_msg_1]],      sub = "st_ms_marsh_scene_p1", dur = 5500 }, 
+    [2] = { type = "actor", snd = [[scripts\my_story\actor_marsh_reply_1]], sub = "st_ms_marsh_scene_p2", dur = 4500 }, 
+    [3] = { type = "npc",   snd = [[scripts\my_story\moran_msg_2]],      sub = "st_ms_marsh_scene_p3", dur = 5500 }, 
+    [4] = { type = "actor", snd = [[scripts\my_story\actor_marsh_reply_2]], sub = "st_ms_marsh_scene_p4", dur = 4500 }, 
+    [5] = { type = "npc",   snd = [[scripts\my_story\moran_msg_3]],      sub = "st_ms_marsh_scene_p5", dur = 5500 }, 
+    [6] = { type = "actor", snd = [[scripts\my_story\actor_marsh_thought]], sub = "st_ms_marsh_scene_p6", dur = 6500 }
+}
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+end
+
+-- [FIX] сброс локального состояния при каждой загрузке сейва
+function actor_on_first_update()
+    scene_started = false
+    scene_done = false
+    is_paused = false
+    moran_id = nil
+    current_step = 0
+    step_timer = 0
+    recover_tried = false
+end
+
+function actor_on_update()
+    if not db.actor or has_alife_info("mar_ms_moran_met") then return end
+    local tg = time_global()
+
+    -- ВОССТАНОВЛЕНИЕ ПОСЛЕ ЗАГРУЗКИ
+    if not scene_started and has_alife_info("mar_ms_moran_spawned") then
+        recover_context()
+    end
+
+    if not scene_started then
+        -- Сцена сработает только если квест Холода полностью завершен и сдан
+        if has_alife_info("my_story_kholod_quest_done") and level.name() == "k00_marsh" then
+            if db.actor:position():distance_to(TRIGGER_POS) <= DIST_TRIGGER then
+                if not has_alife_info("mar_ms_moran_met") then
+                    start_moran_scene()
+                end
+            end
+        end
+    else
+        process_scene_logic(tg)
+    end
+end
+
+-- Новая функция для поиска существующего Морана после загрузки
+function recover_context()
+    if recover_tried then return end -- [FIX] ищем ровно один раз
+    recover_tried = true
+
+    local se = get_story_se_object("mar_my_story_moran")
+    if not se then
+        for i = 1, 65534 do
+            local obj = alife_object(i)
+            if obj and obj:section_name() == "mar_my_story_moran" then
+                se = obj
+                break
+            end
+        end
+    end
+
+    if se then
+        moran_id = se.id
+        scene_started = true
+        current_step = load_var(db.actor, "ms_moran_step") or 0
+        if current_step == 0 then schedule_first_phrase(moran_id) end
+    else
+        -- Моран пропал - разрешаем запустить сцену заново
+        db.actor:disable_info_portion("mar_ms_moran_spawned")
+    end
+end
+
+function schedule_first_phrase(id)
+    CreateTimeEvent("ms_moran_init", "delay_first_phrase", 0.5, function()
+        if current_step > 0 then return true end
+        if level.object_by_id(id) then
+            next_step()
+            return true
+        end
+        return false
+    end)
+end
+
+function process_scene_logic(tg)
+    if current_step < 6 then
+        local npc = moran_id and level.object_by_id(moran_id)
+        if npc and db.actor:position():distance_to(npc:position()) > DIST_PAUSE then
+            if not is_paused then
+                is_paused = true
+                stop_all_sounds()
+                local sl = _G["my_story_after_td_logic"]
+                if sl and sl.update_subtitle then sl.update_subtitle("st_ms_marsh_scene_paused") end
+            end
+            return
+        elseif is_paused then
+            is_paused = false
+            play_step(current_step)
+        end
+    end
+
+    if current_step > 0 and current_step <= #PHRASES and tg > step_timer then
+        next_step()
+    end
+end
+
+function start_moran_scene()
+    if has_alife_info("mar_ms_moran_spawned") then return end -- Защита от дублей
+    
+    scene_started = true
+    local se_obj = alife_create("mar_my_story_moran", SPAWN_POS, 84669, 138)
+    if se_obj then
+        moran_id = se_obj.id
+        db.actor:give_info_portion("mar_ms_moran_spawned") -- Метка, что NPC создан
+        save_var(db.actor, "ms_moran_step", 0)
+        
+        schedule_first_phrase(se_obj.id)
+    end
+end
+
+function next_step()
+    current_step = current_step + 1
+    save_var(db.actor, "ms_moran_step", current_step) -- Сохраняем шаг
+    
+    if current_step == 6 then
+        db.actor:give_info_portion("mar_ms_moran_scene_done")
+    end
+    if current_step > #PHRASES then
+        finish_scene()
+        return
+    end
+    play_step(current_step)
+end
+
+function play_step(idx)
+    local data = PHRASES[idx]
+    if not data then return end
+    step_timer = time_global() + data.dur
+    
+    -- Выдаем инфопоршень, если началась фраза moran_msg_3 (это 5-й шаг в таблице PHRASES)
+    if idx == 5 then
+        db.actor:give_info_portion("mar_ms_moran_msg_3_heard")
+    end
+    
+    local sl = _G["my_story_after_td_logic"]
+    if sl and sl.update_subtitle then sl.update_subtitle(data.sub) end
+
+    if data.type == "npc" then
+        local npc = moran_id and level.object_by_id(moran_id)
+        if npc then
+            if last_npc_snd_obj then last_npc_snd_obj:stop() end
+            last_npc_snd_obj = sound_object(data.snd)
+            if last_npc_snd_obj then last_npc_snd_obj:play_at_pos(npc, npc:position():add(vector():set(0, 1.5, 0))) end
+            state_mgr.set_state(npc, "talk_default", nil, nil, {look_object = db.actor})
+            
+            -- Моран открывает рот
+            if ms_face_anim then
+                ms_face_anim.play_talk(npc, data.dur / 1000)
+            end
+        end
+    else
+        if last_snd_obj then last_snd_obj:stop() end
+        last_snd_obj = sound_object(data.snd)
+        if last_snd_obj then last_snd_obj:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+    end
+end
+
+function stop_all_sounds()
+    if last_npc_snd_obj then last_npc_snd_obj:stop() end
+    if last_snd_obj then last_snd_obj:stop() end
+end
+
+function finish_scene()
+    scene_done = true
+    db.actor:give_info_portion("mar_ms_moran_met")
+    local sl = _G["my_story_after_td_logic"]
+    if sl and sl.clear_subtitle then sl.clear_subtitle() end
+    
+    CreateTimeEvent("ms_event_queue", "give_bar_task", 10, function()
+        task_manager.get_task_manager():give_task("ms_bar_contact_quest")
+        return true
+    end)
+
+    CreateTimeEvent("ms_event_queue", "send_moran_msg", 60, function()
+        local name = game.translate_string("st_ms_moran_strange_msg_sender")
+        local text = game.translate_string("st_ms_moran_strange_msg_text")
+        xr_sound.set_sound_play(db.actor:id(), "pda_tips")
+        db.actor:give_game_news(name, text, "ui_inGame2_Soldier_2", 0, 10000)
+        return true
+    end)
+end
+
+function ms_bar_marker_functor(task_id, field, p)
+    if field == "target" then
+        return get_story_object_id("bar_visitors")
+    end
+end

@@ -1,0 +1,414 @@
+-- whenever talk to an NPC - create up to 3 barter items stored in global storage, when barter is made remove the item, wipe when entity is released
+-- create barter based on community 
+-- 1 is give (what npc gives), 2 is take (what npc takes)
+local barters = {}
+local barter_types = {"ammo","food","med","misc","loot"}
+local barter_table = ini_file("items\\settings\\barter.ltx")
+local DEBUG = false
+local defaults = {
+    ["food"] = "bread",
+    ["med"] = "bandage",
+    ["misc"] = "sharpening_stones",
+    ["loot"] = "jewelry_box",
+}
+local ammo_defaults = {
+    ["ammo_primary"] = {"ammo_5.45x39_fmj,2","ammo_5.56x45_fmj,2","ammo_12x70_buck,2"},
+    ["ammo_secondary"] = {"ammo_9x18_fmj,1","ammo_9x19_fmj,1","ammo_11.43x23_fmj,1"}
+}
+local loot_cache = {}
+
+-- [PATCH] barters[id] gets holes after a trade, so the '#' operator is unreliable. Count real entries.
+local function count_barters(id)
+    local list = barters[id]
+    if type(list) ~= "table" then return 0 end
+    local n = 0
+    for _ in pairs(list) do n = n + 1 end
+    return n
+end
+
+--TODO evaluate based on rep
+local chance = DEBUG and 100 or 60
+function print_dbg(txt, ...)
+	if DEBUG then
+		printf("barter | %s | " .. txt, time_global(), ...)
+	end
+end
+
+local function bts(s)
+    local k = str_explode(s, ",")
+    print_dbg("bts: %s", k[2] .. " " .. ui_item.get_sec_name(k[1]))
+    return k[2] .. " " .. ui_item.get_sec_name(k[1])
+end
+
+local function build_barter_string(id)
+    local num = count_barters(id)
+    local base = num > 0 and game.translate_string("st_stalker_barter_dialog_reply_base") or game.translate_string("st_stalker_barter_dialog_reply_nothing")
+
+    -- for i = 1, num do
+    for k,v in pairs(barters[id]) do        
+        print_dbg("Barter key: %s. Barter items: Give %s, Take %s", id, v[1], v[2])
+        base = base .. strformat(game.translate_string("st_stalker_barter_dialog_reply_addon"), bts(v[1]), bts(v[2]))
+    end
+    return base
+end
+
+-- create triple of ammo type and quantity
+local ammo_table = { 
+    "grenade_rgd5,1",
+    "grenade_f1,1",
+    "ammo_secondary,1",
+    "ammo_primary,2" }
+
+-- novices have only a single weapon, return first weapon found
+local function is_primary_weapon(weapon, ignore)
+    return ignore or not IsPistol(nil,weapon:clsid())
+end
+local function is_secondary_weapon(weapon, ignore)
+    return ignore or IsPistol(nil,weapon:clsid())
+end
+
+local function is_appropriate_weapon(itm, npc_rank, is_eco, ammo_type)
+    local ignore = npc_rank == "novice" or is_eco
+    return (ammo_type == "ammo_primary" and is_primary_weapon(itm, ignore)) or (ammo_type == "ammo_secondary" and is_secondary_weapon(itm, ignore))
+end
+local function create_ammo_barter(npc, is_take)
+    local roll = math.random(5)
+    if roll == 5 then roll = 4 end
+    local npc_rank = ranks.get_obj_rank_name(npc)
+    print_dbg("Trade character rank: %s, community: %s", npc_rank, character_community(npc))
+    local is_ecologist = character_community(npc) == "ecolog"
+    local ammo_type, sec, amt = nil,nil,nil
+    local tbl, ammo_class, default_ammo -- [PATCH] were accidental globals
+    if roll < 3 then 
+        tbl = str_explode(ammo_table[roll], ",")
+        sec = tbl[1]
+        amt = tbl[2]
+    else
+        tbl = str_explode(ammo_table[roll], ",")
+        ammo_type = tbl[1]
+        amt = tbl[2]
+        local function itr(npc, itm) 
+            if IsWeapon(nil, itm:clsid()) then print_dbg("Found weapon %s", itm:section()) end
+            if (not sec and IsWeapon(nil,itm:clsid()) and not IsMelee(nil, itm:clsid()) and is_appropriate_weapon(itm,npc_rank, is_ecologist, ammo_type)) then
+                ammo_class = parse_list(ini_sys,itm:section(),"ammo_class")
+                -- randomly spawn only 1 ammo type per found weapon
+                if (#ammo_class > 0) then
+                    sec = ammo_class[math.random(1,#ammo_class)]
+                end
+            end
+        end
+    	npc:iterate_inventory(itr,npc) 
+    end
+    if not sec then
+        print_dbg("No weapons found. rolling default ammo type")
+        default_ammo = str_explode(ammo_defaults[ammo_type][math.random(3)], ",")
+        sec = default_ammo[1]
+        amt = default_ammo[2]
+    end
+    -- npc won't ask for bad ammo, automatically upgrade to good
+    if is_take then
+        if string.find(sec, "_bad") then sec = string.gsub(sec, "_bad", "") end
+        if string.find(sec, "_verybad") then sec = string.gsub(sec, "_verybad", "") end
+    end
+    return sec, amt
+end
+
+local function read_to_cache(section, force)
+    if loot_cache[section] and not force then return end
+    print_dbg("Reading section %s", section)
+    local n = barter_table:line_count(section)
+    loot_cache[section] = {}
+    local result, id, value = nil, "", "" -- [PATCH] result was a global
+    for i=0,n-1 do
+        result, id, value = barter_table:r_line_ex(section,i,"","")
+        print_dbg("%s: Caching %s, %s", section, id, value)
+        loot_cache[section][i+1] = id..","..value
+    end
+end
+
+local function pick_from_section(npc, section, is_take)
+    -- [PATCH] unknown section guard
+    if not section or (section ~= "ammo" and not barter_table:section_exist(section)) then return nil, nil end
+    if section == "ammo" then return create_ammo_barter(npc, is_take) 
+    else
+        if not loot_cache[section] then read_to_cache(section, true) end
+        if #loot_cache[section] == 0 then return nil, nil end -- [PATCH] empty section guard
+        local loot = str_explode(loot_cache[section][math.random(#loot_cache[section])], ",")
+        print_dbg("Returning %s with amount %s", loot[1], loot[2])
+        if not tonumber(loot[2]) then 
+            loot[2] = 1
+        end
+        return loot[1], loot[2]
+    end
+end
+
+-- Pick random section for give and take items, balanced by weight
+local function random_section(npc, give, take)
+    local give_sec, give_amt = pick_from_section(npc, give, false)
+    local take_sec, take_amt = pick_from_section(npc, take, true)
+
+    give_amt = type(give_amt) == "number" and give_amt or tonumber(give_amt) or 1 -- fucking implicit type conversion
+    take_amt = type(take_amt) == "number" and take_amt or tonumber(take_amt) or 1 
+    if not give_sec then 
+        print_dbg("No give section found, defaulting")
+        give_sec = defaults[str_explode(give or "food", "_")[1]] or "bread"
+        give_amt = 1
+    end
+    if not take_sec then 
+        print_dbg("No take section found, defaulting")
+        take_sec = defaults[str_explode(take or "food", "_")[1]] or "bread"
+        take_amt = 1
+    end
+
+    -- 5% chance for the guy to rip you off and demand double give, needs to be done via rank
+    if math.random(20) == 1 then 
+        give_amt = give_amt * 2 
+        print_dbg("Scammed for %s, %s %s", give_sec, type(give_amt), type(take_amt))
+    end
+
+    -- balance out exchange ratio
+    if (give_amt > take_amt) then
+        take_amt = give_amt / take_amt
+        give_amt = 1
+    elseif (give_amt < take_amt) then
+        give_amt = take_amt / give_amt
+        take_amt = 1
+    else
+        give_amt = 1
+        take_amt = 1
+    end
+
+    -- [PATCH] integer amounts only
+    give_amt = math.max(1, math.floor(give_amt + 0.5))
+    take_amt = math.max(1, math.floor(take_amt + 0.5))
+
+    if (string.find(give_sec, "_patch")) then
+        give_amt = give_amt * 4
+    end
+    return {give_sec..","..give_amt, take_sec..","..take_amt}
+end
+
+-- create dialog with up to 3 swaps, create 3 options to accept the swaps
+function start_barter(a, b)
+    local npc = dialogs.who_is_npc(a, b)
+    local id = npc:id()
+    if barters[id] == false then
+        return false
+    elseif barters[id] then
+        -- load barters
+        return build_barter_string(id)
+    else
+        barters[id] = {}
+        -- not talked to yet, create barters
+        for i = 1,math.random(5) do
+            -- roll random number from 10 to 49, first digit is take index, second is give index
+            -- stalkers can give you loot for supplies
+            local barternum = math.random(10,50)
+            local take_num = math.floor(barternum/10)
+            local take = barter_types[take_num]
+            local give_num = (barternum % 10) + 1
+            if give_num > 5 then give_num = give_num - 5 end
+            if give_num == take_num then
+                give_num = give_num + math.random(4)
+                if give_num > 5 then give_num = give_num - 5 end
+            end
+            local give = barter_types[give_num]
+            
+            local community = character_community(npc)
+            print_dbg("Iteration %s, give_num = %s, take_num = %s", i, give, take)
+            local give_section = give == "ammo" and give or barter_table:r_string_ex(community, give) or barter_table:r_string_ex("common", give)
+            local take_section = take == "ammo" and take or barter_table:r_string_ex(community, take) or barter_table:r_string_ex("common", take)
+            barters[id][i] = random_section(npc, give_section, take_section)
+            print_dbg("Created barter %s for NPC %s, give: %s, take: %s", i, id, barters[id][i][1],barters[id][i][2])
+        end
+        return build_barter_string(id)
+    end
+end
+local chance = DEBUG and 100 or 60
+
+-- true if stalker accepts barter, and mark
+function accept_barter(a, b)
+    local init_items = true
+    local npc = dialogs.who_is_npc(a, b)
+	if (barters[npc:id()] == nil) then
+		init_items = (math.random(100) <= chance) and true or false
+    end
+    if not init_items then barters[npc:id()] = false end
+    if barters[npc:id()] ~= false then print_dbg("NPC accepted barter") end
+    return (barters[npc:id()] ~= false) and true or false
+end
+
+function decline_barter(a, b)
+	local npc = dialogs.who_is_npc(a, b)
+    local id = npc:id()
+    if barters[npc:id()] == false then print_dbg("NPC declined barter") end
+    return (barters[npc:id()] == false) and true or false
+end
+
+local function accept(a,b,num)
+    local npc = dialogs.who_is_npc(a, b)
+    local id = npc:id()
+    print_dbg("Accept "..strformat(game.translate_string("st_stalker_barter_dialog_accept"), bts(barters[id][num][1]), bts(barters[id][num][2])))
+    return strformat(game.translate_string("st_stalker_barter_dialog_accept"), bts(barters[id][num][1]), bts(barters[id][num][2]))
+end
+
+function accept_1(a, b)
+    return accept(a, b,1)
+end
+function accept_2(a, b)
+    return accept(a, b,2)
+end
+function accept_3(a, b)
+    return accept(a, b,3)
+end
+function accept_4(a, b)
+    return accept(a, b,4)
+end
+function accept_5(a, b)
+    return accept(a, b,5)
+end
+
+-- there are three types of soviet cigarettes with the same name, collapsing them into one to avoid confusion
+-- [PATCH] must be declared BEFORE get_amount, otherwise get_amount sees a nil global
+local function item_is_cigarette(item)
+    return item == "cigar1" or item == "cigar2" or item == "cigar3"
+end
+
+-- [PATCH] only "full" items take part in barter: untouched multiuse items and full ammo boxes
+local function is_full_item(obj)
+    if IsItem("multiuse", nil, obj) then
+        return obj:get_remaining_uses() == ini_sys:r_float_ex(obj:section(), "max_uses")
+    elseif obj:is_ammo() then
+        return obj:ammo_get_count() == obj:ammo_box_size()
+    end
+    return true
+end
+
+local function matches_item(obj, section, is_cigarettes)
+    local sec = obj:section()
+    return sec == section or (is_cigarettes and item_is_cigarette(sec)) or false
+end
+
+-- modified from utils_item to count multiuse items with full use
+function get_amount(npc, section, is_cigarettes)
+    local amount = 0
+    local function itr(temp, obj)
+        if matches_item(obj, section, is_cigarettes) and is_full_item(obj) then
+            amount = amount + 1
+        end
+    end
+    npc:iterate_inventory(itr, nil)
+    return amount
+end
+
+local function can_trade(a, b, num)
+    local npc = dialogs.who_is_npc(a, b)
+    -- [PATCH] barters[id] can be nil/false, indexing it would raise "attempt to index a boolean value"
+    local list = barters[npc:id()]
+    if type(list) ~= "table" or not list[num] then return false end
+
+    local item = str_explode(list[num][2], ",")
+    local need = tonumber(item[2]) or 1
+    print_dbg("Checking for item %s", item[1])
+    -- check if player has those items in that quantity, assume full usage for multiuse items
+    if get_amount(db.actor, item[1], item_is_cigarette(item[1])) >= need then
+        return true
+    end
+    print_dbg("Player lacks trade items for trade %s", num)
+    return false
+end
+
+function can_trade_1(a, b)
+    return can_trade(a, b, 1)
+end
+function can_trade_2(a, b)
+    return can_trade(a, b, 2)
+end
+function can_trade_3(a, b)
+    return can_trade(a, b, 3)
+end
+function can_trade_4(a, b)
+    return can_trade(a, b, 4)
+end
+function can_trade_5(a, b)
+    return can_trade(a, b, 5)
+end
+
+local function trade(a, b, num)
+    local npc = dialogs.who_is_npc(a, b)
+    local id = npc:id()
+    local list = barters[id]
+    if type(list) ~= "table" or not list[num] then return false end
+
+    if not can_trade(a, b, num) then
+        print_dbg("Player can't make this trade")
+        return false
+    end
+
+    local give = str_explode(list[num][1], ",")
+    local take = str_explode(list[num][2], ",")
+    local give_cnt = tonumber(give[2]) or 1
+    local take_cnt = tonumber(take[2]) or 1
+    local take_cig = item_is_cigarette(take[1])
+
+    print_dbg("Player is making trade")
+    -- [PATCH] collect first, modify afterwards: changing the inventory while iterating it is unsafe.
+    -- Partial ammo boxes / used multiuse items are skipped (they are not counted in get_amount either).
+    local to_take = {}
+    local function itr(obj)
+        if #to_take < take_cnt and matches_item(obj, take[1], take_cig) and is_full_item(obj) then
+            to_take[#to_take + 1] = obj
+        end
+        return false
+    end
+    db.actor:inventory_for_each(itr)
+
+    for i = 1, #to_take do
+        db.actor:transfer_item(to_take[i], npc)
+    end
+    -- [PATCH] 'actor' is not a global in Anomaly, and the count was already decremented to 0 here
+    news_manager.relocate_item(db.actor, "out", take[1], #to_take)
+
+    -- spawn give items
+    for i = 1, give_cnt do
+        alife_create_item(give[1], db.actor)
+    end
+    news_manager.relocate_item(db.actor, "in", give[1], give_cnt)
+
+    list[num] = nil
+    if count_barters(id) == 0 then barters[id] = false end
+    return true
+end
+
+function trade_1(a, b)
+    return trade(a, b, 1)
+end
+function trade_2(a, b)
+    return trade(a, b, 2)
+end
+function trade_3(a, b)
+    return trade(a, b, 3)
+end
+function trade_4(a, b)
+    return trade(a, b, 4)
+end
+function trade_5(a, b)
+    return trade(a, b, 5)
+end
+
+-- [PATCH] the callbacks were never registered, so the barters table was never cleaned
+local function npc_on_death_callback(npc, who)
+    if npc and barters[npc:id()] ~= nil then
+        barters[npc:id()] = nil
+    end
+end
+
+-- barters live only in memory: drop them when the player leaves the level / loads another save
+local function actor_on_net_destroy()
+    barters = {}
+end
+
+function on_game_start()
+    RegisterScriptCallback("npc_on_death_callback", npc_on_death_callback)
+    RegisterScriptCallback("actor_on_net_destroy", actor_on_net_destroy)
+end

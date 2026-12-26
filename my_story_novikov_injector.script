@@ -1,0 +1,122 @@
+local deal_timer = 0
+local deal_pending = false
+
+function on_game_start()
+    RegisterScriptCallback("npc_on_update", npc_on_update)
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+end
+
+function npc_on_update(npc)
+    if npc:profile_name() == "mar_base_stalker_tech" then
+        if not db.actor then return end
+        
+        -- Условие: чат в ПДА завершен, но КПК еще не отдан
+        local need_dialog = db.actor:has_info("my_story_tech_target_found") and not db.actor:has_info("my_story_novikov_deal_done")
+        
+        if need_dialog then
+            npc:set_start_dialog(pick_dialog())
+        else
+            npc:restore_default_start_dialog()
+        end
+    end
+end
+
+-- Выбор стартового диалога: первая беседа или «ну чего, решил?» при повторной встрече
+function pick_dialog()
+    if not db.actor:has_info("my_story_novikov_intro_seen") then
+        return "my_story_novikov_dialog"
+    end
+    if db.actor:money() < 20000 then
+        return "my_story_novikov_return_money"
+    end
+    if not has_any_pda() then
+        return "my_story_novikov_return_pda"
+    end
+    return "my_story_novikov_return_ready"
+end
+
+-- Вызывается из диалога, когда Новиков назвал условия: беседу игрок уже прочитал
+function mark_intro_seen(first_speaker, second_speaker)
+    if db.actor and not db.actor:has_info("my_story_novikov_intro_seen") then
+        db.actor:give_info_portion("my_story_novikov_intro_seen")
+    end
+end
+
+-- Проверка: есть ли у игрока ХОТЯ БЫ ОДИН КПК в инвентаре
+function has_any_pda()
+    local pda_sections = {
+        "device_pda_3", 
+        "device_pda_2", 
+        "device_pda_1", 
+        "device_pda_mobile", 
+        "device_pda"
+    }
+    for _, sec in ipairs(pda_sections) do
+        if db.actor:object(sec) then
+            return true
+        end
+    end
+    return false
+end
+
+-- Проверка: есть ли у игрока 20 000 RU
+function has_20k(first_speaker, second_speaker)
+    return db.actor:money() >= 20000
+end
+
+-- Проверка: у игрока МЕНЬШЕ 20 000 RU
+function no_20k(first_speaker, second_speaker)
+    return db.actor:money() < 20000
+end
+
+-- Проверка: деньги есть, но КПК выкинут/отсутствует
+function has_20k_but_no_pda(first_speaker, second_speaker)
+    return has_20k() and not has_any_pda()
+end
+
+-- Запуск таймера сделки (вызывается при закрытии диалога)
+function start_deal_delay(first_speaker, second_speaker)
+    deal_pending = true
+    deal_timer = time_global() + 800
+end
+
+-- Постоянный апдейт игрока для отслеживания таймера
+function actor_on_update()
+    if deal_pending and time_global() >= deal_timer then
+        deal_pending = false
+        execute_deal()
+    end
+end
+
+-- Сама физическая сделка
+function execute_deal()
+    if not db.actor then return end
+    
+    -- 1. Списываем деньги напрямую
+    db.actor:give_money(-20000)
+    news_manager.relocate_money(db.actor, "out", 20000)
+    
+    -- 2. Ищем КПК в инвентаре и удаляем его из игры
+    local pda_sections = {
+        "device_pda_3", 
+        "device_pda_2", 
+        "device_pda_1", 
+        "device_pda_mobile", 
+        "device_pda"
+    }
+    
+    for _, sec in ipairs(pda_sections) do
+        local item = db.actor:object(sec)
+        if item then
+            news_manager.relocate_item(db.actor, "out", sec, 1)
+            local se_obj = alife_object(item:id())
+            if se_obj then
+                alife():release(se_obj, true)
+            end
+            break
+        end
+    end
+    
+    -- 3. Выдаем финальный инфопоршень сделки
+    db.actor:give_info_portion("my_story_novikov_deal_done")
+end

@@ -1,0 +1,79 @@
+-- This script fixes a bug caused by some mods with bad or old code that modify pda code. 
+-- The bug caused npc pdas to show the map with missing tabs instead of the npc UI.
+-- Made by Utjan
+
+function is_obj_npc_pda(obj)
+	local sec = obj and obj:section()
+	if not sec then
+		dbgprint("NPC PDA sec not found")
+		return
+	end
+	return item_device.device_npc_pda[sec]
+end
+
+local debug = false
+function dbgprint(...)
+    if debug then
+        printf(...)
+    end
+end
+
+function on_game_start()
+	-- Wait for npc pda object to become active before starting UI
+	_use_view = ui_pda_npc_tab.use_view
+	ui_pda_npc_tab.use_view = function(obj)
+		local p = obj:parent()
+		if not (p and p:id() == AC_ID) then
+			return _use_view(obj)
+		end
+
+		if (get_console_cmd(1,"g_3d_pda")) then
+			db.actor:make_item_active(obj)
+			local tg = time_global()
+			CreateTimeEvent("pda_hacking", "delay_3d_pda_draw", 0.25, function(start_time) 
+				dbgprint("delaying pda UI draw")
+				local active_obj = db.actor:active_item()
+				if active_obj and is_obj_npc_pda(active_obj) then
+					dbgprint("delay to obj: " .. active_obj:section())
+					ActorMenu.get_pda_menu():SetActiveSubdialog("eptNPC") 
+					return true
+				elseif time_global() > (start_time + 3000) then
+					printf("!PDA Hacking error: 3d pda draw timeout")
+					ActorMenu.get_pda_menu():SetActiveSubdialog("eptNPC") 
+					return true
+				end
+			end, tg )
+			return
+		end
+		return _use_view(obj)
+	end
+
+	-- Fix for code in other mods (ZCP) messing with NPC pda ui
+	_set_active_subdialog = pda.set_active_subdialog 
+	pda.set_active_subdialog = function(section)
+		dbgprint("npc pda patch: start " .. section)
+		dbgprint("active item " .. (db.actor:active_item() and db.actor:active_item():section() or "none") .. "  in slot " .. (db.actor:item_in_slot(14) and db.actor:item_in_slot(14):section() or "none"))
+
+		if section == "eptNPC" then
+			local obj 
+			if is_obj_npc_pda(db.actor:active_item()) then
+				dbgprint("found npc pda in active slot")
+				obj = db.actor:active_item()
+			elseif is_obj_npc_pda(db.actor:item_in_slot(14)) then
+				dbgprint("found npc pda in slot 14")
+				obj = db.actor:item_in_slot(14)
+			else
+				dbgprint("PDA obj not npc: fallback to eptTasks")
+				ActorMenu.get_pda_menu():SetActiveSubdialog("eptTasks")
+				return
+			end
+
+			dbgprint("npc pda patch: is npc pda. Opening npc UI")
+			RemoveTimeEvent("pda_hacking", "delay_3d_pda_draw")
+			return ui_pda_npc_tab.get_ui( se_load_var(obj:id(), obj:name(), "info") )
+		end
+
+		dbgprint("npc pda patch: end")
+		return _set_active_subdialog(section)
+	end 
+end

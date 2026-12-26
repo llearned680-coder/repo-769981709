@@ -1,0 +1,60 @@
+-- ======================================================================
+-- ms_utils.script  -  общие утилиты мода «Иллюзия Реальности» (my_story / ms)
+-- Добавлен патчем. Подключать ничего не нужно: Anomaly сам подгрузит
+-- скрипт при первом обращении ms_utils.xxx из других файлов мода.
+-- ======================================================================
+
+-- Алгоритм «days from civil» (григорианский календарь) - монотонный счётчик
+-- суток. level.get_time_days() возвращает ДЕНЬ МЕСЯЦА (1..31), из-за чего
+-- любые сравнения «сейчас >= дедлайн» ломались на границе месяцев.
+local function days_from_civil(y, m, d)
+    if m <= 2 then y = y - 1 end
+    local era = math.floor(y / 400)
+    local yoe = y - era * 400
+    local mp  = (m + 9) % 12
+    local doy = math.floor((153 * mp + 2) / 5) + d - 1
+    local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+    return era * 146097 + doe
+end
+
+local EPOCH_DAYS = days_from_civil(2010, 1, 1)
+
+-- Сутки от 01.01.2010 (монотонно растёт, не обнуляется в начале месяца)
+function game_day()
+    local Y, M, D, h, m, s, ms = 0, 0, 0, 0, 0, 0, 0
+    Y, M, D, h, m, s, ms = game.get_game_time():get(Y, M, D, h, m, s, ms)
+    return days_from_civil(Y, M, D) - EPOCH_DAYS
+end
+
+-- Игровые минуты от 01.01.2010 (влезают в float32 без потери точности)
+function game_minutes()
+    local Y, M, D, h, m, s, ms = 0, 0, 0, 0, 0, 0, 0
+    Y, M, D, h, m, s, ms = game.get_game_time():get(Y, M, D, h, m, s, ms)
+    return (days_from_civil(Y, M, D) - EPOCH_DAYS) * 1440 + h * 60 + m
+end
+
+-- time_global() обнуляется при перезапуске игры, а дедлайны хранятся в
+-- save_var. Если сохранённый дедлайн дальше максимально возможной задержки -
+-- значит он «из прошлой сессии»: сжимаем его до допустимого максимума.
+function fix_deadline(deadline, max_delay_ms)
+    if not deadline then return nil end
+    local tg = time_global()
+    if deadline - tg > max_delay_ms then
+        return tg + max_delay_ms
+    end
+    return deadline
+end
+
+-- Безопасно удаляет серверный объект с данным story_id (если он есть).
+-- Нужен, чтобы повторный спавн сюжетного НПС не оставлял «двойника»:
+-- story_objects.register() игнорирует второй объект с тем же story_id.
+function release_story(story_id)
+    local se = get_story_se_object(story_id)
+    if not se then return false end
+    if safe_release_manager and safe_release_manager.release then
+        safe_release_manager.release(se)
+    else
+        alife():release(se, true)
+    end
+    return true
+end
