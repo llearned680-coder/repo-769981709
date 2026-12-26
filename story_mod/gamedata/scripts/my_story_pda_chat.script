@@ -1,0 +1,272 @@
+-- ======================================================================
+-- ГЛОБАЛЬНЫЕ ДАННЫЕ ЧАТА (Сохраняются при закрытии ПДА)
+-- ======================================================================
+local chat_history = {}      -- История уже отправленных сообщений
+local message_queue = {}     -- Очередь сообщений, которые должны прийти
+local is_chat_started = false
+local next_msg_time = 0
+
+-- UI переменные
+local ui_chat = nil
+local update_timer = 0
+local pda_hijacked = false
+
+-- Переменные задержки закрытия и монолога
+local chat_end_timer = 0
+local waiting_for_end = false
+local monologue_timer = 0
+local waiting_for_monologue = false
+
+-- Инициализация стартовых сообщений (Фургон и Азот)
+local function init_chat_history()
+    if #chat_history > 0 then return end
+    
+    table.insert(chat_history, {
+        sender = game.translate_string("my_story_name_furgon"),
+        text = game.translate_string("my_story_chat_init_1"),
+        icon = "ui_inGame2_loner_tech",
+        color = "%c[255,200,200,200]" -- Серый
+    })
+    
+    table.insert(chat_history, {
+        sender = game.translate_string("my_story_name_azot"),
+        text = game.translate_string("my_story_chat_init_2"),
+        icon = "ui_inGame2_Azot",
+        color = "%c[255,100,150,200]" -- Голубоватый
+    })
+end
+
+-- ======================================================================
+-- АПДЕЙТ И УПРАВЛЕНИЕ ОЧЕРЕДЬЮ (РАБОТАЕТ ДАЖЕ ПРИ ЗАКРЫТОМ ПДА)
+-- ======================================================================
+function on_actor_update()
+    local tg = time_global()
+    if tg < update_timer then return end
+    update_timer = tg + 200
+
+    -- 1. ПРОГРЕСС ОЧЕРЕДИ СООБЩЕНИЙ
+    if is_chat_started then
+        if #message_queue > 0 then
+            if tg >= next_msg_time then
+                local msg = table.remove(message_queue, 1)
+                msg.time = string.format("%02d:%02d", level.get_time_hours(), level.get_time_minutes())
+                table.insert(chat_history, msg)
+                
+                -- Звук приходящего сообщения
+                xr_sound.set_sound_play(db.actor:id(), "pda_news")
+                
+                if ui_chat then ui_chat:RefreshChat() end
+
+                if #message_queue > 0 then
+                    next_msg_time = tg + message_queue[1].delay
+                else
+                    -- Сообщения кончились! Включаем режим ожидания закрытия (3 сек)
+                    waiting_for_end = true
+                    chat_end_timer = tg + 3000
+                end
+            end
+        elseif waiting_for_end then
+            -- Прошло 3 секунды после последнего сообщения?
+            if tg >= chat_end_timer then
+                waiting_for_end = false
+                give_info("my_story_tech_target_found")
+                
+                -- ЗАПУСК ТАЙМЕРА КУЛДАУНА (10 СЕКУНД) ПЕРЕД МОНОЛОГОМ
+                waiting_for_monologue = true
+                monologue_timer = tg + 10000
+            end
+        elseif waiting_for_monologue then
+            -- Прошло 10 секунд кулдауна? Запускаем озвучку
+            if tg >= monologue_timer then
+                waiting_for_monologue = false
+                play_post_chat_monologue()
+            end
+        end
+    end
+
+    -- 2. УПРАВЛЕНИЕ ИНТЕРФЕЙСОМ ПДА
+    if not has_alife_info("my_story_liman_msg_done") or has_alife_info("my_story_tech_target_found") then
+        if pda_hijacked then restore_vanilla_pda() end
+        return
+    end
+
+    local pda_menu = ActorMenu.get_pda_menu()
+    local pda_is_shown = (pda_menu and pda_menu:IsShown())
+
+    if pda_is_shown and pda_menu:GetActiveSection() == "eptLogs" then
+        if not pda_hijacked then
+            hijack_pda(pda_menu)
+        end
+        
+        if ui_pda_logs_tab and ui_pda_logs_tab.get_ui then
+            local logs_ui = ui_pda_logs_tab.get_ui()
+            if logs_ui and logs_ui:IsShown() then
+                logs_ui:Show(false)
+            end
+        end
+    else
+        if pda_hijacked then
+            restore_vanilla_pda()
+        end
+    end
+end
+
+-- ======================================================================
+-- ЛОГИКА ПЕРЕХВАТА ИНТЕРФЕЙСА
+-- ======================================================================
+function hijack_pda(pda_menu)
+    pda_hijacked = true
+    init_chat_history()
+
+    if ui_pda_logs_tab and ui_pda_logs_tab.get_ui then
+        local logs_ui = ui_pda_logs_tab.get_ui()
+        if logs_ui then logs_ui:Show(false) end
+    end
+
+    if not ui_chat then
+        ui_chat = UIMyStoryChat()
+    end
+    pda_menu:AttachChild(ui_chat)
+    ui_chat:Show(true)
+end
+
+function restore_vanilla_pda()
+    pda_hijacked = false
+    local pda_menu = ActorMenu.get_pda_menu()
+    
+    if pda_menu and ui_chat then
+        pda_menu:DetachChild(ui_chat)
+        ui_chat = nil
+    end
+
+    if ui_pda_logs_tab and ui_pda_logs_tab.get_ui then
+        local logs_ui = ui_pda_logs_tab.get_ui()
+        if logs_ui then logs_ui:Show(true) end
+    end
+end
+
+-- ======================================================================
+-- ОБНОВЛЕННАЯ ФУНКЦИЯ ОЗВУЧКИ И СУБТИТРОВ (НОВЫЕ ТАЙМИНГИ)
+-- ======================================================================
+function play_post_chat_monologue()
+    local snd = sound_object("scripts\\my_story\\actor_monologue_2")
+    if snd then
+        snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 0.7, 1.0)
+    end
+
+    local sub_logic = my_story_after_td_logic
+    if sub_logic then
+        -- (0:00) Ёлки-палки, идти к технику...
+        CreateTimeEvent("ms_mono_swamp", "p1", 0, function() 
+            sub_logic.update_subtitle("st_ms_mono_swamp_p1") 
+            ms_novikov_marker.on_swamp_phrase() -- [MS-PATCH v2: novikov_mark]
+            return true 
+        end)
+        
+        -- (0:13) Ладно чё, придётся топать... (ОБНОВЛЕНО С 11 НА 13)
+        CreateTimeEvent("ms_mono_swamp", "p2", 13, function() 
+            sub_logic.update_subtitle("st_ms_mono_swamp_p2") 
+            return true 
+        end)
+        
+        -- Очистка через 18 секунд
+        CreateTimeEvent("ms_mono_swamp", "clear", 18, function() 
+            sub_logic.clear_subtitle() 
+            return true 
+        end)
+    end
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", on_actor_update)
+end
+
+-- ======================================================================
+-- КЛАСС ОКНА ЧАТА (UI)
+-- ======================================================================
+class "UIMyStoryChat" (CUIScriptWnd)
+
+function UIMyStoryChat:__init() super()
+    self:SetWndRect(Frect():set(0, 0, 1024, 768))
+    self:SetAutoDelete(true)
+    self.xml = CScriptXmlInit()
+    self.xml:ParseFile("ui_my_story_dark_chat.xml")
+
+    self.dialog = self.xml:InitStatic("main_dialog", self)
+    self.xml:InitStatic("main_dialog:bg_full", self.dialog)
+    self.xml:InitStatic("main_dialog:bg_line", self.dialog)
+    self.scroll = self.xml:InitScrollView("main_dialog:chat_scroll", self.dialog)
+    
+    self.btn_send = self.xml:Init3tButton("main_dialog:btn_send", self.dialog)
+    self:Register(self.btn_send, "btn_send")
+    self:AddCallback("btn_send", ui_events.BUTTON_CLICKED, self.OnSendClicked, self)
+
+    self:RefreshChat()
+end
+
+function UIMyStoryChat:RefreshChat()
+    self.scroll:Clear()
+    
+    for _, msg in ipairs(chat_history) do
+        if not msg.time then msg.time = string.format("%02d:%02d", level.get_time_hours(), level.get_time_minutes()) end
+        self:AddChatItem(msg.sender, msg.text, msg.icon, msg.color, msg.time)
+    end
+
+    if is_chat_started then
+        self.btn_send:Show(false)
+    end
+    
+    self.scroll:ScrollToEnd()
+end
+
+function UIMyStoryChat:AddChatItem(sender, text, icon_tex, color, time_str_in)
+    local item = self.xml:InitStatic("chat_item", nil)
+    local icon = self.xml:InitStatic("chat_item:icon", item)
+    local text_wnd = self.xml:InitTextWnd("chat_item:text_wnd", item)
+
+    if icon_tex and icon_tex ~= "" then
+        icon:InitTexture(icon_tex)
+    else
+        icon:InitTexture("ui_inGame2_no_data")
+    end
+    icon:Show(true)
+    
+    local time_str = time_str_in or string.format("%02d:%02d", level.get_time_hours(), level.get_time_minutes())
+    local full_text = "%c[255,150,150,150]" .. time_str .. " - " .. color .. sender .. "\\n%c[default]" .. text
+    
+    text_wnd:SetText(full_text)
+    text_wnd:AdjustHeightToText()
+    
+    local new_h = math.max(55, text_wnd:GetHeight() + 5)
+    item:SetWndSize(vector2():set(930, new_h))
+
+    self.scroll:AddWindow(item, true)
+end
+
+function UIMyStoryChat:OnSendClicked()
+    self.btn_send:Show(false)
+    
+    -- Сообщение игрока
+    table.insert(chat_history, {
+        sender = db.actor:character_name(),
+        text = game.translate_string("my_story_chat_actor_msg"),
+        icon = db.actor:character_icon(),
+        color = "%c[255,50,250,50]" -- Зеленый
+    })
+    self:RefreshChat()
+    xr_sound.set_sound_play(db.actor:id(), "pda_tips")
+
+    -- ПОЛНАЯ ОЧЕРЕДЬ ОТВЕТОВ С УЧЕТОМ НОВЫХ СООБЩЕНИЙ
+    message_queue = {
+        { sender = game.translate_string("my_story_name_kardan"), text = game.translate_string("my_story_chat_reply_1"), icon = "ui_inGame2_Kardan", color = "%c[255,200,150,50]", delay = 4000 },
+        { sender = game.translate_string("my_story_name_shurup"), text = game.translate_string("my_story_chat_reply_2"), icon = "ui_inGame2_freedom_tech", color = "%c[255,50,200,50]", delay = 3500 },
+        { sender = game.translate_string("my_story_name_furgon"), text = game.translate_string("my_story_chat_reply_3"), icon = "ui_inGame2_loner_tech", color = "%c[255,200,200,200]", delay = 3000 },
+        { sender = game.translate_string("my_story_name_novikov"), text = game.translate_string("my_story_chat_reply_4"), icon = "ui_inGame2_Novikov", color = "%c[255,50,150,255]", delay = 7000 },
+        { sender = game.translate_string("my_story_name_azot"),   text = game.translate_string("my_story_chat_reply_5"), icon = "ui_inGame2_Azot", color = "%c[255,100,150,200]", delay = 4000 },
+        { sender = game.translate_string("my_story_name_azot"),   text = game.translate_string("my_story_chat_reply_6"), icon = "ui_inGame2_Azot", color = "%c[255,100,150,200]", delay = 3000 },
+        { sender = game.translate_string("my_story_name_system"), text = game.translate_string("my_story_chat_system_msg"), icon = "ui_inGame2_no_data", color = "%c[255,255,50,50]", delay = 2500 }
+    }
+
+    is_chat_started = true
+    next_msg_time = time_global() + message_queue[1].delay
+end

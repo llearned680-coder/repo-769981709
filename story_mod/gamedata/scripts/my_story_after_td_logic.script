@@ -1,0 +1,204 @@
+-- = ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+-- СЮЖЕТНЫЙ МОД: МАСТЕР-ЛОГИКА (V40 - FIXED TABLE ORDER)
+-- = ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+-- 1. СНАЧАЛА ОБЪЯВЛЯЕМ ТАБЛИЦУ ДАННЫХ (Чтобы не было вылета nil value)
+local DIALOG_DATA = {
+    [0] = { -- Сообщение 1 (Неизвестный)
+        snd = "scripts\\my_story\\msg_unknown_1",
+        show_pda = true,
+        duration = 13,
+        phrases = {
+            {t = 0, id = "st_ms_v1_p1"},
+            {t = 5, id = "st_ms_v1_p2"},
+            {t = 9, id = "st_ms_v1_p3"}
+        }
+    },
+    [1] = { -- Сообщение 2 (ГГ)
+        snd = "scripts\\my_story\\msg_actor_1",
+        show_pda = false,
+        duration = 17,
+        phrases = {
+            {t = 0,  id = "st_ms_v2_p1"},
+            {t = 3,  id = "st_ms_v2_p2"},
+            {t = 6,  id = "st_ms_v2_p3"},
+            {t = 9,  id = "st_ms_v2_p4"},
+            {t = 11, id = "st_ms_v2_p5"},
+            {t = 13, id = "st_ms_v2_p6"},
+            {t = 16, id = "st_ms_v2_p7"}
+        }
+    },
+    [2] = { -- Сообщение 3 (Неизвестный)
+        snd = "scripts\\my_story\\msg_unknown_2",
+        show_pda = true,
+        duration = 20,
+        phrases = {
+            {t = 0,  id = "st_ms_v3_p1"},
+            {t = 7,  id = "st_ms_v3_p2"},
+            {t = 9,  id = "st_ms_v3_p3"},
+            {t = 14, id = "st_ms_v3_p4"},
+            {t = 17, id = "st_ms_v3_p5"}
+        }
+    },
+    [3] = { -- Сообщение 4 (ГГ)
+        snd = "scripts\\my_story\\msg_actor_2",
+        show_pda = false,
+        duration = 8,
+        phrases = {
+            {t = 0, id = "st_ms_v4_p1"}
+        }
+    }
+}
+
+-- 2. ПЕРЕМЕННЫЕ СОСТОЯНИЯ
+local dialog_step = 0
+local next_msg_time = 0
+local is_event_active = false
+local startup_delay_set = false
+local st_ui = nil
+
+-- [НАСТРОЙКИ СИГНАЛА N]
+local BEACON_DELAY = 720
+local BEACON_SOUND = [[scripts\my_story\ms_emergency_beacon_n]]
+local BEACON_TEXT = "st_ms_beacon_n_subtitle" 
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+end
+
+function actor_on_update()
+    if not db.actor then return end
+    local tg = time_global()
+    beacon_tick(tg)
+
+    -- Логика ожидания начала ивента
+    if not is_event_active and level.name() ~= "l04_darkvalley" 
+       and has_alife_info("st_ms_ambush_triggered") 
+       and not has_alife_info("st_ms_after_td_dialog_done") then
+        
+        if not startup_delay_set then
+            next_msg_time = tg + 15000 
+            startup_delay_set = true
+        end
+
+        if tg >= next_msg_time then
+            is_event_active = true
+            dialog_step = 0
+        end
+        return
+    end
+
+    -- Логика шагов диалога
+    if is_event_active and tg >= next_msg_time then
+        local data = DIALOG_DATA[dialog_step]
+        if data then
+            play_step(data)
+            next_msg_time = tg + (data.duration * 1000) + 2000
+            dialog_step = dialog_step + 1
+            
+            if dialog_step > 3 then
+                db.actor:give_info_portion("st_ms_after_td_dialog_done")
+                is_event_active = false
+                start_beacon_timer()
+            end
+        end
+    end
+end
+
+-- [ЛОГИКА СИГНАЛА N]
+function start_beacon_timer()
+    save_var(db.actor, "ms_beacon_deadline", time_global() + BEACON_DELAY * 1000)
+end
+
+-- [FIX] опрос дедлайна маяка (переживает сохранение/загрузку)
+function beacon_tick(tg)
+    if not has_alife_info("st_ms_after_td_dialog_done") then return end
+    if has_alife_info("st_ms_tower_cutscene_done") then return end
+    local count = load_var(db.actor, "ms_beacon_count", 0) or 0
+    if count >= 3 then return end
+    local deadline = load_var(db.actor, "ms_beacon_deadline")
+    if not deadline then
+        save_var(db.actor, "ms_beacon_deadline", tg + BEACON_DELAY * 1000)
+        return
+    end
+    deadline = ms_utils.fix_deadline(deadline, BEACON_DELAY * 1000)
+    if tg >= deadline then
+        save_var(db.actor, "ms_beacon_deadline", nil)
+        process_beacon_cycle()
+    end
+end
+
+function process_beacon_cycle()
+    -- Прекращаем, если игрок уже завершил сцену на вышке
+    if has_alife_info("st_ms_tower_cutscene_done") then return end
+
+    local count = load_var(db.actor, "ms_beacon_count", 0)
+    if count < 3 then
+        local snd = sound_object(BEACON_SOUND)
+        if snd then snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+        
+        update_subtitle(BEACON_TEXT)
+        CreateTimeEvent("ms_beacon_logic", "clear_sub", 10, function()
+            clear_subtitle()
+            return true
+        end)
+
+        -- Активируем возможность сюжета на вышке
+        if not has_alife_info("st_ms_tower_access_granted") then
+            db.actor:give_info_portion("st_ms_tower_access_granted")
+        end
+
+        count = count + 1
+        save_var(db.actor, "ms_beacon_count", count)
+
+        if count < 3 then
+            save_var(db.actor, "ms_beacon_deadline", time_global() + BEACON_DELAY * 1000)
+        end
+    end
+end
+
+-- [ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ]
+function play_step(data)
+    local snd = sound_object(data.snd)
+    if snd then snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+
+    if data.show_pda then
+        db.actor:give_game_news(game.translate_string("my_story_msg_1_sender"), game.translate_string("my_story_msg_1_text"), "ui_inGame2_Radiopomehi", 0, 10000)
+    end
+
+    for _, phrase in ipairs(data.phrases) do
+        CreateTimeEvent("ms_subs_" .. dialog_step, "p_" .. phrase.id, phrase.t, function()
+            update_subtitle(phrase.id)
+            return true
+        end)
+    end
+
+    CreateTimeEvent("ms_subs_" .. dialog_step, "clear", data.duration, function()
+        clear_subtitle()
+        return true
+    end)
+end
+
+function update_subtitle(text_id)
+    local hud = get_hud()
+    if not hud then return end
+
+    if not st_ui then
+        st_ui = CUITextWnd()
+        st_ui:SetWndRect(Frect():set(0, 630, 1024, 100))
+        st_ui:SetFont(GetFontLetterica18Russian())
+        st_ui:SetTextAlignment(2)
+        st_ui:SetTextComplexMode(true)
+    end
+
+    st_ui:SetText(game.translate_string(text_id))
+    st_ui:SetTextColor(GetARGB(255, 255, 255, 255))
+    hud:AddDialogToRender(st_ui)
+end
+
+function clear_subtitle()
+    local hud = get_hud()
+    if hud and st_ui then
+        hud:RemoveDialogToRender(st_ui)
+    end
+end

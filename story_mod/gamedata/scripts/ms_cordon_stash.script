@@ -1,0 +1,175 @@
+-- ======================================================================
+-- СЮЖЕТНЫЙ МОД: ТАЙНИК НА КОРДОНЕ (заметка «IMG_0042_DECRYPTED.bin»)
+-- ======================================================================
+-- Логика:
+--   1. Игрок выполняет задание на вышке, через пару часов приходит сообщение
+--      «Неизвестного» и в Справочнике КПК появляется заметка с фото дерева
+--      (см. ms_signal_handler.finish_pda_download).
+--   2. С этого момента скрипт убирает СТАРЫЙ тайник на Кордоне (всё, что лежит
+--      рядом с точкой в радиусе CLEAN_RADIUS: ящики/рюкзаки и предметы
+--      из списка), а также тайник, созданный прошлой версией этого скрипта.
+--   3. Вместо него создаётся НОВЫЙ тайник по координатам со скриншота
+--      (Pos / Lvid / Gvid) с нужным содержимым.
+--   4. Тайник создаётся один раз (инфопоршень ms_cordon_stash_spawned),
+--      id хранится в save_var, поэтому всё переживает сохранение/загрузку.
+-- Тайник в Тёмной Долине (my_story_stage_2_logic.TARGET_BOX_ID) НЕ затрагивается.
+-- ======================================================================
+
+local STASH_SECTION = "inv_backpack"
+local STASH_LEVEL   = "l01_escape"
+local STASH_POS     = vector():set(344.4910, 15.6661, 215.1453)
+local STASH_LVID    = 616370
+local STASH_GVID    = 391
+local CLEAN_RADIUS  = 3.0000
+local NO_PARENT     = 65535
+
+-- Содержимое нового тайника: { секция, количество }
+local STASH_LOOT = {
+    { "stick_bred", 1 },
+    { "stick_kolbasa_bred", 1 },
+    { "energy_drink", 1 },
+}
+
+-- Секции, которые считаются «старым тайником» и удаляются рядом с точкой
+-- (кроме них удаляются любые inventory_box без story_id)
+local REMOVE_SECTIONS = {
+    inv_backpack = true,
+    stick_bred = true,
+    stick_kolbasa_bred = true,
+    energy_drink = true,
+}
+
+local INFO_UNLOCK  = "ms_cordon_stash_unlocked"
+local INFO_SPAWNED = "ms_cordon_stash_spawned"
+local INFO_OPENED  = "ms_cordon_stash_opened"
+local NOTE_INFO    = "encyclopedia__notes_ms_photo"
+local VAR_STASH_ID = "ms_cordon_stash_id"
+
+local next_poll = 0
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    RegisterScriptCallback("actor_on_item_take_from_box", actor_on_item_take_from_box)
+end
+
+-- Заметка с деревом появилась (для старых сохранений достаточно инфо заметки)
+local function is_unlocked()
+    return has_alife_info(INFO_UNLOCK) or has_alife_info(NOTE_INFO)
+end
+
+-- Вызывается из ms_signal_handler.finish_pda_download сразу после появления заметки
+function on_note_unlocked()
+    if not db.actor then return end
+    if not has_alife_info(INFO_UNLOCK) then
+        db.actor:give_info_portion(INFO_UNLOCK)
+    end
+    try_spawn()
+end
+
+-- Объект рядом с точкой, который нужно убрать
+local function is_foreign_stash(se, keep_id)
+    if not se or se.id == keep_id then return false end
+    if se.parent_id ~= NO_PARENT then return false end -- дети уйдут вместе с контейнером
+    if se.position:distance_to(STASH_POS) > CLEAN_RADIUS then return false end
+    if get_object_story_id(se.id) then return false end
+    local sec = se:section_name()
+    if not (REMOVE_SECTIONS[sec] or se:clsid() == clsid.inventory_box) then return false end
+    return true
+end
+
+-- Убираем тайник, созданный прошлой версией скрипта
+local function remove_previous_own_stash()
+    local old_id = load_var(db.actor, VAR_STASH_ID)
+    if old_id then
+        local se_old = alife_object(old_id)
+        if se_old then alife():release(se_old, true) end
+        save_var(db.actor, VAR_STASH_ID, nil)
+    end
+end
+
+-- Убираем текущий (старый) тайник на этом месте Кордона
+local function remove_old_stash()
+    local gg = game_graph()
+    local target_level = gg:vertex(STASH_GVID):level_id()
+    local victims = {}
+
+    alife():iterate_objects(function(se)
+        if se and se.parent_id == NO_PARENT and is_foreign_stash(se, nil) then
+            if gg:vertex(se.m_game_vertex_id):level_id() == target_level then
+                victims[#victims + 1] = se
+            end
+        end
+        return false
+    end)
+
+    for _, se in ipairs(victims) do
+        printf("[MS_CORDON_STASH] remove old stash object: id=%s section=%s", tostring(se.id), tostring(se:section_name()))
+        alife():release(se, true)
+    end
+end
+
+function try_spawn()
+    if not db.actor then return false end
+    if has_alife_info(INFO_SPAWNED) then return true end
+    if not is_unlocked() then return false end
+
+    remove_previous_own_stash()
+    local ok, err = pcall(remove_old_stash)
+    if not ok then printf("[MS_CORDON_STASH] cleanup failed: %s", tostring(err)) end
+
+    local se_box = alife_create(STASH_SECTION, STASH_POS, STASH_LVID, STASH_GVID)
+    if not se_box then
+        printf("[MS_CORDON_STASH] alife_create failed")
+        return false
+    end
+
+    for _, entry in ipairs(STASH_LOOT) do
+        for _ = 1, entry[2] do
+            alife_create_item(entry[1], se_box)
+        end
+    end
+
+    save_var(db.actor, VAR_STASH_ID, se_box.id)
+    db.actor:give_info_portion(INFO_SPAWNED)
+    printf("[MS_CORDON_STASH] new stash spawned: id=%s", tostring(se_box.id))
+    return true
+end
+
+-- Самолечение: тайник пропал (чужой мод/чистка), но ещё не вскрыт — создаём заново
+local function heal_if_missing()
+    if not has_alife_info(INFO_SPAWNED) or has_alife_info(INFO_OPENED) then return end
+    if level.name() ~= STASH_LEVEL then return end
+    local id = load_var(db.actor, VAR_STASH_ID)
+    if id and alife_object(id) then return end
+    db.actor:disable_info_portion(INFO_SPAWNED)
+    try_spawn()
+end
+
+function actor_on_first_update()
+    if not db.actor then return end
+    if is_unlocked() and not has_alife_info(INFO_SPAWNED) then
+        try_spawn()
+    end
+end
+
+function actor_on_update()
+    if not db.actor then return end
+    local tg = time_global()
+    if tg < next_poll then return end
+    next_poll = tg + 2000
+
+    if not has_alife_info(INFO_SPAWNED) then
+        if is_unlocked() then try_spawn() end
+    else
+        heal_if_missing()
+    end
+end
+
+function actor_on_item_take_from_box(box, item)
+    if not box or has_alife_info(INFO_OPENED) then return end
+    local id = load_var(db.actor, VAR_STASH_ID)
+    if id and box:id() == id then
+        db.actor:give_info_portion(INFO_OPENED)
+    end
+end
