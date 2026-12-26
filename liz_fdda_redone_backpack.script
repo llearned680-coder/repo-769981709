@@ -1,0 +1,909 @@
+--[[
+    FDDA Redone Backpack (Final Rock-Solid Solution + Craft/Repair/Cooking UI Fix)
+    - Instant inventory UI opening
+    - Zero flicker / Zero bone teleportation (Unified idle pose)
+    - Full consumable item compatibility (Food/Drink/Meds animations never cut off)
+    - Instant backpack clearance on secondary GUI open (Cooking, Repair, Workshop, Sleep)
+    - Safe weapon restoration after closing any window
+    - Engine-safe HUD motion stop (Reality GM / Anomaly part index compatibility)
+    - Safe cam effector calls (No CTD on options/menus/dialogs closing)
+    - [XRMD-V2] MCM (FDDA): скорость анимации ОТКРЫТИЯ рюкзака (EA_settings/backpack_open_speed)
+    - [XRMD-V2] Совместимость с анимациями экипировки брони/плит/нашивок/рюкзака (руки отдаются lam)
+--]]
+
+is_ui_inventory_open = false
+local ini_eff = nil -- [XRMD-BP04]
+local mcm_backpack_enable = true
+local mcm_backpack_max_speed = 1.3
+local mcm_backpack_min_speed = 1.0
+local mcm_backpack_speed_mode = 0
+-- [XRMD-V2] MCM (вкладка FDDA): EA_settings/backpack_open_speed - множитель скорости анимации ОТКРЫТИЯ рюкзака
+local BP_OPEN_MULT_MIN  = 0.25
+local BP_OPEN_MULT_MAX  = 3.0
+-- абсолютные пределы итоговой скорости клипа (после всех множителей: MCM, стиль EFT/S2, вес рюкзака)
+local BP_SPEED_ABS_MIN  = 0.2
+local BP_SPEED_ABS_MAX  = 4.0
+-- [XRMD-V2] Совместимость с анимациями экипировки (броня / плиты / нашивки / рюкзак / осмотр - всё играет lam):
+-- пока equip_anim_hold == true, руки принадлежат lam; рюкзак не трогает hud-клип и не возвращает оружие.
+local equip_anim_hold       = false
+local equip_anim_hold_since = 0
+local EQUIP_HOLD_MIN_MS     = 350   -- lam запускает действие через ~50-100 мс после вызова
+local EQUIP_HOLD_MAX_MS     = 12000 -- аварийный предел, чтобы оружие не «потерялось» навсегда
+local current_backpack_id = -1
+local is_force_close = false
+local item_in_use = false
+-- [NBP-ANIM] Новая анимация рюкзака (взять → удержание → убрать).
+-- false = поведение как раньше: рюкзак сразу в позе удержания, без анимации «взять».
+local NBP_USE_OPEN_ANIM = true
+-- [XRMD-HUDFIX] ---------------------------------------------------------------------------------
+-- Плавная цепочка рюкзака: взять (open) -> удержание (idle) -> убрать (close).
+--
+-- ДВИЖОК (патч xrmd_engine_hud_fix.patch, рекомендуется):
+--   * game.hold_hud_motion(true) - клип НЕ снимается движком в конце: руки и рюкзак замирают на последнем кадре,
+--     никаких «пустых» кадров между клипами, снятие делаем сами (game.stop_hud_motion()).
+--   * модель рюкзака не пересоздаётся между клипами -> руки и рюкзак кроссфейдятся одинаково.
+--   * у новой модели нет «мусорных» матриц предыдущего кадра (SSS motion blur / TAA давали вспышку на 1 кадр).
+-- СТАНДАРТНЫЙ движок (без патча): скрипт сам стартует следующий клип за ~2 кадра до конца текущего
+--   (по часам движка time_global()), клипы цепочки играют БЕЗ смешивания (mixIn=false): руки и модель
+--   привязаны к одной и той же позе, а не «руки плывут, рюкзак уже на месте».
+--
+-- Набор анимаций: "hoc" - оригинальные клипы Heart of Chernobyl, "nbp" - клипы nbp_a_* (если они есть в игре).
+local BP_ANIM_SET           = "hoc"
+-- Коридор скорости рук. 8-й аргумент add_cam_effector(..., power, speed) ускоряет камеру вместе с руками.
+local BP_SPEED_MIN          = 0.85
+local BP_SPEED_MAX          = 1.8
+local BP_SPEED_CAM_MIN      = 0.9
+local BP_SPEED_CAM_MAX      = 1.6
+local BP_SPEED_CAM_SAFE_MIN = 0.92
+local BP_SPEED_CAM_SAFE_MAX = 1.08
+-- hud_affect камерного эффектора. true (по умолчанию в движке) двигает ещё и HUD-камеру: руки/рюкзак едут вместе
+-- с .anm и в последних кадрах .anm «возвращаются в ноль» = рывок. lam2 вызывает add_cam_effector(..., 0, false).
+local BP_CAM_HUD_AFFECT     = false
+-- Только для движка БЕЗ патча: за сколько кадров до конца клипа стартовать следующий (в пределах MIN..MAX мс)
+local BP_HANDOFF_FRAMES     = 2.0
+local BP_HANDOFF_MIN_MS     = 20
+local BP_HANDOFF_MAX_MS     = 120
+-- Закрытие без патча: ждать, пока движок сам снимет клип, но не дольше (мс)
+local BP_FAILSAFE_MS        = 250
+-- true = использовать game.hold_hud_motion, если он есть в движке
+local BP_USE_HOLD           = true
+-- true = писать в лог (xray_*.log) хронологию клипов: старт, длина, mixIn, hold
+local BP_DEBUG              = false
+-- true, пока hud-цепочка рюкзака уже на экране (open -> idle -> close)
+local bp_chain_active       = false
+-- nil = ещё не проверяли, true/false = движок принял / не принял speed у камерного эффектора
+local bp_cam_speed_ok       = nil
+local bp_dt_peak_ms         = 16
+local bp_last_tick_ms       = 0
+local bp_hold_supported     = nil
+
+
+-- Переменные надежного восстановления экипировки и отслеживания худа
+local saved_weapon_slot = nil
+local saved_detector = false
+local item_use_check_time = nil
+local is_other_gui_open = false
+local is_backpack_hud_active = false
+
+-- [XRMD-BP05a] Защита от гонки «рюкзак <-> FDDA-анимация предмета».
+-- true, пока играет анимация использования предмета (Enhanced Animations / FDDA)
+-- плюс короткий хвост, пока EA не вернёт слот через call_my_slot_back().
+local pending_restore = false
+local fdda_anim_seen = false
+local fdda_busy_until = 0
+
+-- [XRMD-F06] защита от "залипшего" enhanced_animations.used_item
+local fdda_busy_since = nil
+local FDDA_BUSY_MAX_MS = 20000
+
+function is_fdda_item_anim_busy()
+    local now = time_global()
+    if enhanced_animations and enhanced_animations.used_item then
+        if not fdda_busy_since then fdda_busy_since = now end
+        if now - fdda_busy_since > FDDA_BUSY_MAX_MS then
+            printf("![liz_fdda_redone_backpack] enhanced_animations.used_item (%s) залип, принудительный сброс", tostring(enhanced_animations.used_item))
+            enhanced_animations.used_item = nil
+            fdda_busy_since = nil
+            fdda_anim_seen = false
+            return false
+        end
+        fdda_anim_seen = true
+        return true
+    end
+    fdda_busy_since = nil
+    if fdda_anim_seen then
+        fdda_anim_seen = false
+        fdda_busy_until = now + 500
+    end
+    return now < fdda_busy_until
+end
+
+function on_game_start()
+    RegisterScriptCallback("on_game_load", initialize)
+    RegisterScriptCallback("on_option_change", initialize)
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    RegisterScriptCallback("actor_on_item_use", actor_on_item_use)
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+end
+
+function initialize()
+    ini_eff = ini_file("items\\items\\animations_settings.ltx")
+    if liz_fdda_redone_mcm and liz_fdda_redone_mcm.get_config then
+        mcm_backpack_enable = liz_fdda_redone_mcm.get_config("backpack/enable")
+        mcm_backpack_max_speed = liz_fdda_redone_mcm.get_config("backpack/max_speed") or 1.3
+        mcm_backpack_speed_mode = liz_fdda_redone_mcm.get_config("backpack/type") or 0
+    else
+        mcm_backpack_enable = true
+        mcm_backpack_max_speed = 1.3
+        mcm_backpack_speed_mode = 0
+    end
+end
+
+function actor_on_first_update()
+    RegisterScriptCallback("GUI_on_show", GUI_on_show)
+    RegisterScriptCallback("GUI_on_hide", GUI_on_hide)
+    RegisterScriptCallback("actor_item_to_slot", on_item_to_slot)
+    RegisterScriptCallback("actor_item_to_ruck", on_item_to_ruck)
+    RegisterScriptCallback("actor_on_item_drop", on_item_to_ruck)
+
+    local equipped_backpack = db.actor:item_in_slot(13)
+    current_backpack_id = equipped_backpack and equipped_backpack:id() or -1
+end
+
+-- Безопасное снятие эффектора камеры без вылетов в меню/паузе
+local function safe_remove_cam_effector(id)
+    if level and db.actor then
+        pcall(level.remove_cam_effector, id)
+    end
+end
+
+local function safe_add_cam_effector(path, speed)
+    if not path or path == "" then return end
+    if not (level and db.actor) then return end
+    speed = tonumber(speed) or 1.0
+    if bp_cam_speed_ok ~= false then
+        local ok = pcall(level.add_cam_effector, path, 2190, false, "", 0, BP_CAM_HUD_AFFECT, 1.0, speed)
+        if ok then
+            bp_cam_speed_ok = true
+            return
+        end
+        bp_cam_speed_ok = false
+    end
+    if pcall(level.add_cam_effector, path, 2190, false, "", 0, BP_CAM_HUD_AFFECT) then return end
+    pcall(level.add_cam_effector, path, 2190, false, "")
+end
+
+local function safe_stop_hud_motion()
+    -- цепочка прервана: следующий клип снова стартует как первый
+    bp_chain_active = false
+    if not is_backpack_hud_active then return end
+    is_backpack_hud_active = false
+
+    if db.actor and game then
+        -- [XRMD-F07] не останавливаем то, что не играет (иначе спам "invalid script_anim_part 255")
+        if game.hud_motion_allowed then
+            local ok, allowed = pcall(game.hud_motion_allowed)
+            if ok and allowed ~= false then return end
+        end
+        pcall(game.stop_hud_motion) -- [XRMD-BP03]
+    end
+end
+
+-- Надежный возврат оружия и детектора в руки
+local function restore_saved_equipment()
+    if not db.actor or not db.actor:alive() then return end
+
+    -- [XRMD-BP05b] FDDA ещё играет анимацию предмета: отложить возврат экипировки
+    -- [XRMD-V2] руки заняты анимацией экипировки (lam): оружие вернёт bp_update_equip_hold() уже после неё
+    if equip_anim_hold then return end
+
+    if is_fdda_item_anim_busy() then
+        pending_restore = true
+        return
+    end
+
+    if saved_detector then
+        local wpn = db.actor:active_slot()
+        db.actor:show_detector(wpn and wpn ~= 0)
+        saved_detector = false
+    end
+
+    if saved_weapon_slot and saved_weapon_slot ~= 0 then
+        if db.actor:active_slot() == 0 then
+            db.actor:activate_slot(saved_weapon_slot)
+        end
+        saved_weapon_slot = nil
+    end
+end
+
+function force_stop_backpack(restore_eq)
+    safe_stop_hud_motion()
+    safe_remove_cam_effector(2190)
+
+    if lam2 and lam2.snd_obj then
+        lam2.snd_obj:stop()
+    end
+
+    local ca = lam2 and lam2.get_current_action and lam2.get_current_action()
+    if ca and (ca.tag == "backpack_open" or ca.tag == "backpack_try_open") then
+        ca.anm = nil
+        ca.can_skip = true
+        lam2.stop_current_action()
+    end
+
+    is_force_close = true
+    item_in_use = false
+
+    if restore_eq then
+        restore_saved_equipment()
+    end
+end
+
+function release_backpack_for_item()
+    item_in_use = true
+    is_force_close = true
+
+    -- Фиксируем текущее оружие перед прерыванием действий
+    if not saved_weapon_slot or saved_weapon_slot == 0 then
+        if lam2 and lam2.cur_slot and lam2.cur_slot ~= 0 then
+            saved_weapon_slot = lam2.cur_slot
+        elseif db.actor:active_slot() ~= 0 then
+            saved_weapon_slot = db.actor:active_slot()
+        end
+    end
+
+    if lam2 and lam2.det_active then
+        saved_detector = true
+    end
+
+    -- Мгновенно гасим худ рюкзака, чтобы движок X-Ray выгрузил его OGF-модель
+    safe_stop_hud_motion()
+    safe_remove_cam_effector(2190)
+
+    if lam2 and lam2.snd_obj then
+        lam2.snd_obj:stop()
+    end
+
+    if lam2 then
+        local ca = lam2.get_current_action and lam2.get_current_action()
+        if ca and (ca.tag == "backpack_open" or ca.tag == "backpack_try_open") then
+            ca.can_skip = true
+            lam2.stop_current_action()
+        end
+    end
+
+    -- Защитный сторожевой таймер
+    item_use_check_time = time_global() + 300
+end
+
+-- [XRMD-V2] ---------------------------------------------------------------------------------------
+-- Совместимость с анимациями экипировки (броня / плиты / нашивки / рюкзак / осмотр - все играются через lam).
+--
+-- Причина старого бага: при надевании брони с открытым инвентарём рюкзак (open/idle/close, клип «удержан» через
+-- game.hold_hud_motion) продолжал владеть руками:
+--   1) закрывающий клип рюкзака в конце делал game.stop_hud_motion() и снимал уже запущенный hud-клип брони;
+--   2) restore_saved_equipment() / lam2.show_items_in_hands возвращали оружие в руки, пока lam ждал свободные руки
+--      (wait_for_free_hands_te -> до 5 секунд) - анимация брони не появлялась вовсе.
+-- Без рюкзака (backpack_empty) hud-клипов нет, поэтому раньше всё работало.
+-- Решение: на время анимации экипировки рюкзак полностью отдаёт руки lam и возвращает оружие ПОСЛЕ неё.
+
+-- true, пока рюкзак держит руки (идёт цепочка open/idle/close либо открыт инвентарь)
+function is_backpack_chain_busy()
+    if is_backpack_hud_active or bp_chain_active then return true end
+    -- инвентарь открыт и рюкзак экипирован = lam2 ведёт цепочку open/idle/close (без рюкзака hud-клипов нет)
+    if is_ui_inventory_open and current_backpack_id ~= -1 then return true end
+    if lam2 and lam2.is_running and lam2.is_running() then
+        if lam2.get_action_with_tag("backpack_open") or lam2.get_action_with_tag("backpack_try_open") then
+            return true
+        end
+    end
+    return false
+end
+
+function is_equip_anim_hold()
+    return equip_anim_hold
+end
+
+-- Вызывается ПЕРЕД стартом анимации экипировки (outfit_animations*, lam.try_play_action / add_action_to_queue).
+-- Возвращает true, если рюкзак отдал руки.
+function yield_hands_to_equip_anim()
+    if not db.actor or not db.actor:alive() then return false end
+    if equip_anim_hold then
+        equip_anim_hold_since = time_global()
+        return true
+    end
+    if not is_backpack_chain_busy() then return false end
+
+    -- запомнить оружие/детектор (из lam2 или из рук), погасить клип/камеру/звук рюкзака, остановить действие lam2
+    release_backpack_for_item()
+
+    -- lam2 сам вернул бы оружие, когда очередь опустеет (show_items_in_hands): возвращать будем мы, после lam
+    if lam2 then
+        lam2.cur_slot = nil
+        lam2.det_active = nil
+    end
+
+    -- клип рюкзака больше не «удерживается»: новый hud-клип (броня) стартует на чистом слое
+    if game and game.hold_hud_motion then pcall(game.hold_hud_motion, false) end
+    bp_chain_active = false
+    is_backpack_hud_active = false
+
+    equip_anim_hold = true
+    equip_anim_hold_since = time_global()
+    item_use_check_time = nil -- возврат оружия делает bp_update_equip_hold(), сторожевой таймер не нужен
+    return true
+end
+
+-- Раз в кадр из actor_on_update, пока equip_anim_hold == true
+function bp_update_equip_hold()
+    if not db.actor or not db.actor:alive() then
+        equip_anim_hold = false
+        item_in_use = false
+        saved_weapon_slot = nil
+        saved_detector = false
+        return
+    end
+    local elapsed = time_global() - equip_anim_hold_since
+    if elapsed < EQUIP_HOLD_MIN_MS then return end
+    local lam_busy = lam and lam.is_playing and lam.is_playing()
+    if lam_busy and elapsed < EQUIP_HOLD_MAX_MS then return end
+
+    -- анимация экипировки закончилась (или не стартовала): возвращаем оружие/детектор
+    equip_anim_hold = false
+    item_in_use = false
+    if is_ui_inventory_open or is_other_gui_open then return end -- инвентарь открыли снова: вернём при закрытии
+    restore_saved_equipment()
+end
+
+function on_item_to_slot(obj)
+    if IsHeadgear and IsHeadgear(obj) then
+        release_backpack_for_item()
+        force_stop_backpack(false)
+    end
+    if IsItem("backpack", nil, obj) and obj:id() ~= current_backpack_id then
+        current_backpack_id = obj:id()
+    end
+end
+
+function on_item_to_ruck(obj)
+    if IsHeadgear and IsHeadgear(obj) then
+        release_backpack_for_item()
+        force_stop_backpack(false)
+    end
+    if IsItem("backpack", nil, obj) and obj:id() == current_backpack_id then
+        current_backpack_id = -1
+    end
+end
+
+
+-- Перехват момента клика по предмету
+local original_AOIBU = itms_manager and itms_manager.actor_on_item_before_use
+if itms_manager then
+    itms_manager.actor_on_item_before_use = function(obj, flags)
+        if obj and obj:section() ~= "items_anm_dummy" then
+            if is_ui_inventory_open or (lam2 and lam2.get_action_with_tag("backpack_open")) then
+                release_backpack_for_item()
+            end
+        end
+        if original_AOIBU then
+            original_AOIBU(obj, flags)
+        end
+    end
+end
+
+function actor_on_item_use(item)
+    if item and item:section() ~= "items_anm_dummy" then
+        if is_ui_inventory_open or (lam2 and lam2.get_action_with_tag("backpack_open")) then
+            release_backpack_for_item()
+        end
+    end
+end
+
+function GUI_on_show(name)
+    if name == "UIInventory" then
+        local gui = ui_inventory.GUI
+        if gui and gui.mode == "inventory" then
+            is_ui_inventory_open = true
+            is_force_close = false
+            item_in_use = false
+            is_other_gui_open = false
+
+            -- Запоминаем слот оружия до убирания рук в рюкзак
+            if not saved_weapon_slot or saved_weapon_slot == 0 then
+                local active_slot = db.actor:active_slot()
+                if active_slot ~= 0 then
+                    saved_weapon_slot = active_slot
+                elseif lam2 and lam2.cur_slot and lam2.cur_slot ~= 0 then
+                    saved_weapon_slot = lam2.cur_slot
+                end
+                saved_detector = (db.actor:active_detector() ~= nil) or (lam2 and lam2.det_active ~= nil)
+            end
+
+            local b = db.actor:item_in_slot(13)
+            current_backpack_id = b and b:id() or -1
+
+            safe_remove_cam_effector(2190)
+            try_open_backpack()
+        end
+    else
+        -- Реагируем только если рюкзак был открыт или находился в процессе анимации
+        if is_ui_inventory_open or is_backpack_hud_active or (lam2 and (lam2.get_action_with_tag("backpack_open") or lam2.get_action_with_tag("backpack_try_open"))) then
+            is_other_gui_open = true
+            is_ui_inventory_open = false
+            force_stop_backpack(false)
+        end
+    end
+end
+
+function GUI_on_hide(name)
+    if name == "UIInventory" then
+        is_ui_inventory_open = false
+        safe_remove_cam_effector(2190)
+
+        -- Если инвентарь закрыт из-за клика по предмету, анимацию закрытия не запускаем
+        if item_in_use then
+            is_force_close = true
+            return
+        end
+
+        is_force_close = true
+    else
+        -- Реагируем на закрытие вторичного окна ТОЛЬКО если оно перебило рюкзак
+        if is_other_gui_open then
+            is_other_gui_open = false
+            safe_remove_cam_effector(2190)
+
+            -- Если инвентарь также закрыт и очередь действий свободна — восстанавливаем экипировку
+            if not is_ui_inventory_open then
+                if not (lam2 and lam2.is_running and lam2.is_running()) then
+                    item_in_use = false
+                    restore_saved_equipment()
+                end
+            end
+        end
+    end
+end
+
+-- [XRMD-BP01] Удалён дубликат actor_on_update: второе определение перекрывало первое.
+
+function actor_on_update()
+    bp_track_frame()
+    if equip_anim_hold then bp_update_equip_hold() end -- [XRMD-V2]
+    -- очередь lam2 остановлена (смерть / abort / recover_queue), а клип рюкзака ещё «удержан» - снимаем его
+    if bp_chain_active and not bp_lam_running() then
+        safe_stop_hud_motion()
+    end
+
+    -- [XRMD-BP05d] отложенное восстановление экипировки после FDDA-анимации предмета
+    if pending_restore and not is_fdda_item_anim_busy() then
+        pending_restore = false
+        if not is_ui_inventory_open and not is_other_gui_open then
+            local ca = lam2 and lam2.is_running and lam2.is_running() and lam2.get_current_action and lam2.get_current_action()
+            -- если lam2 сама возвращает предметы (show_items_in_hands) - не дублируем
+            if not (ca and ca.tag == "show_items_in_hands") then
+                item_in_use = false
+                restore_saved_equipment()
+            end
+        end
+    end
+
+    if item_use_check_time and time_global() >= item_use_check_time then
+        item_use_check_time = nil
+
+        local is_anim_running = false
+        if lam2 and lam2.is_running and lam2.is_running() then
+            local ca = lam2.get_current_action and lam2.get_current_action()
+            if ca and ca.tag ~= "backpack_open" and ca.tag ~= "backpack_try_open" then
+                is_anim_running = true
+            end
+        end
+
+        -- Если предмет не запустил новую анимацию (готовка, ремонт, крафт или предмет без анимации)
+        -- [XRMD-BP05e] FDDA-анимация предмета не проходит через lam2 - проверяем её отдельно
+        if not is_anim_running and is_fdda_item_anim_busy() then
+            pending_restore = true
+            is_anim_running = true
+        end
+
+        if not is_anim_running then
+            safe_stop_hud_motion()
+            safe_remove_cam_effector(2190)
+
+            if not is_ui_inventory_open and not is_other_gui_open then
+                item_in_use = false
+                restore_saved_equipment()
+            end
+        end
+    end
+end
+
+-- [XRMD-SMOOTH-02] ------------------------------------------------------------------------------
+-- Вспомогательные функции плавной цепочки open -> idle -> close
+
+-- Ключ с учётом набора анимаций: anm_ea_show -> anm_ea_show_nbp (если выбран набор "nbp" и ключ существует)
+function bp_pick_key(ini, sec, base)
+    if BP_ANIM_SET == "nbp" and ini and ini:line_exist(sec, base .. "_nbp") then
+        return base .. "_nbp"
+    end
+    return base
+end
+
+-- Ограничение скорости. Камерный эффектор ускоряется вместе с руками - коридор широкий;
+-- узкий включается, только если движок отверг speed (bp_cam_speed_ok == false).
+function bp_clamp_speed(speed, has_cam)
+    if has_cam then
+        if bp_cam_speed_ok == false then
+            return clamp(speed, BP_SPEED_CAM_SAFE_MIN, BP_SPEED_CAM_SAFE_MAX)
+        end
+        return clamp(speed, BP_SPEED_CAM_MIN, BP_SPEED_CAM_MAX)
+    end
+    return clamp(speed, BP_SPEED_MIN, BP_SPEED_MAX)
+end
+
+-- Сглаженный «пик» времени кадра (мс). Нужен только движку без патча (упреждение смены клипов).
+function bp_track_frame()
+    local now = time_global()
+    if bp_last_tick_ms > 0 then
+        local dt = now - bp_last_tick_ms
+        if dt > 0 and dt < 500 then
+            if dt > bp_dt_peak_ms then
+                bp_dt_peak_ms = dt
+            else
+                bp_dt_peak_ms = bp_dt_peak_ms * 0.98 + dt * 0.02
+            end
+        end
+    end
+    bp_last_tick_ms = now
+end
+
+-- За сколько мс до конца клипа стартовать следующий. С патчем движка - 0 (клип держится сколько нужно).
+function bp_handoff_lead_ms()
+    if bp_engine_hold_ok() then return 0 end
+    return clamp(bp_dt_peak_ms * BP_HANDOFF_FRAMES, BP_HANDOFF_MIN_MS, BP_HANDOFF_MAX_MS)
+end
+
+-- Клип «удержан»: движок не снимает его в конце, руки и рюкзак остаются на последнем кадре.
+function bp_hold_motion(on)
+    if not bp_engine_hold_ok() then return false end
+    return pcall(game.hold_hud_motion, on and true or false)
+end
+
+-- Запуск hud-клипа рюкзака. Возвращает: mixIn, конец клипа по time_global() (мс), длину клипа (мс).
+-- Первый клип цепочки - ВСЕГДА без смешивания: при mixIn=true руки «вытягиваются» из старой позы (по accrue-времени),
+-- а свежая модель рюкзака уже на 100% в первом кадре -> руки в воздухе, рюкзак «телепортируется».
+-- Дальше (с патчем движка) клипы кроссфейдятся и у рук, и у рюкзака; без патча - снова без смешивания.
+-- fallback_ms - длина из animations_settings (tm), если клип в .omf не помечен StopAtEnd (движок вернёт 0).
+function bp_play_motion(sec, anm, speed, force_mix, fallback_ms)
+    local mix_in = false
+    if bp_chain_active then mix_in = bp_engine_hold_ok() end
+    if force_mix ~= nil then mix_in = force_mix end
+    bp_chain_active = true
+    is_backpack_hud_active = true
+    local len_ms = tonumber(game.play_hud_motion(2, sec, anm, mix_in, speed)) or 0
+    local engine_len = len_ms
+    if len_ms <= 0 then
+        len_ms = tonumber(game.get_motion_length(sec, anm, speed)) or 0
+    end
+    if len_ms <= 0 then
+        len_ms = (tonumber(fallback_ms) or 0) / math.max(speed or 1.0, 0.1)
+    end
+    if BP_DEBUG then
+        printf("[nbp] play %s / %s mix=%s speed=%.2f engine_len=%d use_len=%d hold=%s",
+            tostring(sec), tostring(anm), tostring(mix_in), speed or 1.0, engine_len, len_ms, tostring(bp_engine_hold_ok()))
+    end
+    return mix_in, time_global() + len_ms, len_ms
+end
+
+
+function bp_lam_running()
+    return (lam2 and lam2.is_running and lam2.is_running()) and true or false
+end
+
+-- true, если в движке есть game.hold_hud_motion (патч xrmd_engine_hud_fix.patch)
+function bp_engine_hold_ok()
+    if not BP_USE_HOLD then return false end
+    if bp_hold_supported == nil then
+        bp_hold_supported = (game ~= nil and game.hold_hud_motion ~= nil) and true or false
+        if BP_DEBUG then printf("[nbp] engine hold_hud_motion: %s", tostring(bp_hold_supported)) end
+    end
+    return bp_hold_supported
+end
+
+
+function try_open_backpack()
+    if not mcm_backpack_enable then return end
+    if item_in_use then return end
+    if equip_anim_hold then return end -- [XRMD-V2]
+    if not lam2.get_action_with_tag("backpack_try_open") and not lam2.get_action_with_tag("backpack_open") then
+        lam2.add_action(get_template_action_backpack_try_open())
+    end
+end
+
+-- [XRMD-V2] Множитель скорости анимации ОТКРЫТИЯ рюкзака. MCM: вкладка FDDA -> "Скорость анимации открытия рюкзака"
+-- Читается при каждом открытии инвентаря, поэтому изменение слайдера действует сразу, без перезагрузки.
+function get_open_speed_mult()
+    local v = 1.0
+    if ui_mcm and ui_mcm.get then
+        local ok, res = pcall(ui_mcm.get, "EA_settings/backpack_open_speed")
+        if ok and res ~= nil then v = tonumber(res) or 1.0 end
+    end
+    return clamp(v, BP_OPEN_MULT_MIN, BP_OPEN_MULT_MAX)
+end
+
+function get_backpack_speed(kind, has_cam) -- [NBP-EFT-01] kind = "open" | "close"
+    local speed = mcm_backpack_min_speed
+    if mcm_backpack_speed_mode == 0 then
+        speed = mcm_backpack_max_speed
+    elseif mcm_backpack_speed_mode == 1 then
+        local is_overweight, tot_weight, max_weight = actor_status.get_overweight(false)
+        if max_weight and max_weight > 0 then
+            local bonus = clamp(tot_weight / max_weight, 0.5, 1.5)
+            speed = mcm_backpack_max_speed / bonus
+        end
+    end
+    speed = speed or 1.2
+    -- [NBP-EFT-02] множитель стиля EFT / STALKER 2 (zzz_nbp_eft_s2_fx)
+    if zzz_nbp_eft_s2_fx and zzz_nbp_eft_s2_fx.get_speed_mult then
+        local ok, mult = pcall(zzz_nbp_eft_s2_fx.get_speed_mult, kind)
+        if ok and mult then speed = speed * mult end
+    end
+    speed = bp_clamp_speed(speed, has_cam)
+    if kind == "open" then -- [XRMD-V2]
+        speed = clamp(speed * get_open_speed_mult(), BP_SPEED_ABS_MIN, BP_SPEED_ABS_MAX)
+    end
+    return speed
+end
+
+---------------------------------------------------------------------------------
+-- LAM2 Actions
+---------------------------------------------------------------------------------
+
+function get_template_action_backpack_try_open()
+    local a = {}
+    a.tag = "backpack_try_open"
+    a.hands = 2
+    a.execute = function (self, time)
+        if item_in_use then return lam2.states.fail end
+        if is_ui_inventory_open and not lam2.get_action_with_tag("backpack_open") then
+            if current_backpack_id ~= -1 then
+                local player_faction = character_community(db.actor):sub(7) or "stalker"
+                lam2.add_action_first(get_template_action_backpack_open(player_faction)) -- [NBP-ANIM]
+            else
+                lam2.add_action_first(get_template_action_backpack_empty())
+            end
+            return lam2.states.success
+        end
+        return lam2.states.fail
+    end
+    return a
+end
+
+-- [NBP-ANIM] Анимация «взять рюкзак» (anm_ea_show секции *_open_*_hud), затем автоматически удержание.
+function get_template_action_backpack_open(player_faction)
+    if not NBP_USE_OPEN_ANIM then
+        return get_template_action_backpack_idle(player_faction)
+    end
+
+    local section = "backpack_open_" .. player_faction
+    if not (ini_eff and ini_eff:section_exist(section)) then
+        section = "backpack_open_stalker"
+    end
+
+    local anm_name = ini_eff and ini_eff:r_string_ex(section, "anm")
+    if not anm_name or not ini_sys:section_exist(anm_name .. "_hud") then
+        return get_template_action_backpack_idle(player_faction)
+    end
+
+    local hud_sec = anm_name .. "_hud"
+    local cam_key = bp_pick_key(ini_eff, section, "cam")
+    local cam = ini_eff:r_string_ex(section, cam_key)
+    local has_cam = (cam ~= nil and cam ~= "")
+
+    local a = {}
+    a.tag = "backpack_open"
+    a.name = "backpack_open_in"
+    a.sec = hud_sec
+    a.anm = bp_pick_key(ini_sys, hud_sec, "anm_ea_show")
+    a.snd = ini_eff:r_string_ex(section, "snd")
+    a.cam = cam
+    a.tm = tonumber(ini_eff:r_string_ex(section, bp_pick_key(ini_eff, section, "tm"))) or 0
+    a.speed = get_backpack_speed("open", has_cam) -- [NBP-EFT-03]
+    a.hands = 2
+    a.can_skip = true
+    a.duration = 0
+    a.clip_end = 0
+
+    a.enter = function(self)
+        safe_remove_cam_effector(2190)
+        -- первый клип цепочки: mixIn=false (см. bp_play_motion)
+        local _, clip_end, len_ms = bp_play_motion(self.sec, self.anm, self.speed, nil, self.tm)
+        self.clip_end = clip_end
+        self.duration = len_ms / 1000
+        bp_hold_motion(true) -- последний кадр «взять» держится, пока не стартует удержание
+        safe_add_cam_effector(self.cam, self.speed)
+
+        if self.snd then
+            lam2.snd_obj = sound_object(self.snd)
+            lam2.snd_obj:play(db.actor, 0, sound_object.s2d)
+        end
+    end
+
+    a.execute = function(self, time)
+        if item_in_use then
+            return lam2.states.fail
+        end
+        -- инвентарь закрыли, пока рюкзак ещё «берут»: закрываем из ТЕКУЩЕЙ позы, без промежуточного кадра idle
+        if not is_ui_inventory_open or is_force_close then
+            lam2.add_action_first(get_template_action_backpack_close(player_faction))
+            return lam2.states.success
+        end
+        -- Движок с патчем: клип держится на последнем кадре, переходим сразу как дошли до конца.
+        -- Без патча: стартуем удержание за ~2 кадра до того, как движок снимет клип сам (по часам движка).
+        if time_global() >= self.clip_end - bp_handoff_lead_ms() then
+            lam2.add_action_first(get_template_action_backpack_idle(player_faction))
+            return lam2.states.success
+        end
+        return lam2.states.running
+    end
+
+    return a
+end
+
+-- Стабильное удержание рюкзака
+function get_template_action_backpack_idle(player_faction)
+    local section = "item_ea_backpack_open_" .. player_faction .. "_hud"
+    if not ini_sys:section_exist(section) then
+        section = "item_ea_backpack_open_stalker_hud"
+    end
+    -- [NBP-EFT-05] нет секции - не вызываем play_hud_motion вхолостую
+    if not ini_sys:section_exist(section) then
+        return get_template_action_backpack_empty()
+    end
+
+    local a = {}
+    a.tag = "backpack_open"
+    a.name = "backpack_idle"
+    a.sec = section
+    a.anm = bp_pick_key(ini_sys, section, "anm_ea_idle")
+    a.speed = 1.0
+    a.hands = 2
+    a.can_skip = true
+    a.duration = 0
+    a.clip_end = 0
+    a.restartable = false
+
+    a.enter = function(self)
+        local _, clip_end, len_ms = bp_play_motion(self.sec, self.anm, self.speed)
+        self.clip_end = clip_end
+        self.duration = len_ms / 1000
+        -- клип удержания в .omf обычно зациклен (движок вернёт 0 и не снимет его); если же он помечен StopAtEnd,
+        -- с патчем движка он держится на последнем кадре, а без патча перезапускаем его ДО конца клипа
+        self.restartable = (not bp_engine_hold_ok()) and len_ms > 200
+        bp_hold_motion(true)
+        -- Камерный эффектор «взять рюкзак» НЕ снимаем: он доигрывается сам (обрыв на входе в idle давал рывок камеры)
+    end
+
+    a.execute = function(self, time)
+        if item_in_use then
+            return lam2.states.fail
+        end
+        if lam2.has_queued_actions() then
+            is_force_close = true
+        end
+        if not is_ui_inventory_open or is_force_close then
+            lam2.add_action_first(get_template_action_backpack_close(player_faction))
+            return lam2.states.success
+        end
+        if self.restartable and time_global() >= self.clip_end - bp_handoff_lead_ms() then
+            local _, clip_end = bp_play_motion(self.sec, self.anm, self.speed, true)
+            self.clip_end = clip_end
+        end
+        return lam2.states.running
+    end
+
+    return a
+end
+
+-- Анимация закрытия рюкзака
+function get_template_action_backpack_close(player_faction)
+    local section = "backpack_close_" .. player_faction
+    if not (ini_eff and ini_eff:section_exist(section)) then
+        section = "backpack_close_stalker"
+    end
+
+    local anm_name = ini_eff and ini_eff:r_string_ex(section, "anm")
+    if not anm_name or not ini_sys:section_exist(anm_name .. "_hud") then -- [XRMD-BP02] [NBP-EFT-06]
+        return get_template_action_backpack_empty()
+    end
+
+    local hud_sec = anm_name .. "_hud"
+    local cam_key = bp_pick_key(ini_eff, section, "cam")
+    local cam = ini_eff:r_string_ex(section, cam_key) -- [NBP-ANIM]
+    local has_cam = (cam ~= nil and cam ~= "")
+
+    local a = {}
+    a.tag = "backpack_open"
+    a.name = "backpack_close"
+    a.sec = hud_sec
+    a.anm = bp_pick_key(ini_sys, hud_sec, "anm_ea_show")
+    a.snd = ini_eff:r_string_ex(section, "snd")
+    a.cam = cam
+    a.tm = tonumber(ini_eff:r_string_ex(section, bp_pick_key(ini_eff, section, "tm"))) or 0
+    a.speed = get_backpack_speed("close", has_cam) -- [NBP-EFT-04]
+    a.hands = 2
+    a.can_skip = true
+    a.duration = 0
+    a.clip_end = 0
+
+    a.enter = function(self)
+        safe_remove_cam_effector(2190)
+        -- из удержания: клип «убрать» (с патчем движка - кроссфейд рук И рюкзака)
+        local _, clip_end, len_ms = bp_play_motion(self.sec, self.anm, self.speed, nil, self.tm)
+        self.clip_end = clip_end
+        self.duration = len_ms / 1000
+        bp_hold_motion(true) -- последний кадр держится до явного снятия (см. execute): без «пустых» кадров
+        safe_add_cam_effector(self.cam, self.speed)
+
+        if self.snd then
+            lam2.snd_obj = sound_object(self.snd)
+            lam2.snd_obj:play(db.actor, 0, sound_object.s2d)
+        end
+    end
+
+    a.execute = function(self, time)
+        if item_in_use then
+            return lam2.states.fail
+        end
+        local now = time_global()
+        if now < self.clip_end then
+            return lam2.states.running
+        end
+        if bp_engine_hold_ok() then
+            -- клип дошёл до конца и держится: снимаем руки И рюкзак в один кадр, прямо перед выходом оружия
+            safe_stop_hud_motion()
+            return lam2.states.success
+        end
+        -- движок без патча: выходим, как только он сам снял клип (hud_motion_allowed() == true)
+        local allowed = true
+        if game.hud_motion_allowed then
+            local ok, res = pcall(game.hud_motion_allowed)
+            if ok and res == false then allowed = false end
+        end
+        if allowed or now >= self.clip_end + BP_FAILSAFE_MS then
+            return lam2.states.success
+        end
+        return lam2.states.running
+    end
+
+    a.exit = function(self)
+        is_backpack_hud_active = false
+        bp_chain_active = false
+        -- камерный эффектор закрытия доигрывается сам (раньше обрывался на выходе)
+        is_force_close = false
+        restore_saved_equipment()
+    end
+
+    return a
+end
+
+function get_template_action_backpack_empty()
+    local a = {}
+    a.tag = "backpack_open"
+    a.name = "backpack_empty"
+    a.can_skip = true
+    a.execute = function(self, time)
+        if item_in_use then
+            return lam2.states.fail
+        end
+        if lam2.has_queued_actions() then
+            is_force_close = true
+        end
+        if not is_ui_inventory_open or is_force_close then
+            is_force_close = false
+            restore_saved_equipment()
+            return lam2.states.success
+        end
+        return lam2.states.running
+    end
+    return a
+end

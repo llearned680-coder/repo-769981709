@@ -1,0 +1,377 @@
+-- Extended Debug Tools v1.9.0-RC6 runtime extensions.
+-- Restores the green item section variable, removes the companion 30 kg limit,
+-- and optionally exposes grenade/binocular/bolt slots as extra weapon slots.
+
+edt_runtime_extensions = edt_runtime_extensions or {}
+local M = edt_runtime_extensions
+
+local CFG_SECTION = "edt_runtime_v18"
+local KEY_NPC_WEIGHT = "npc_unlimited_carry"
+local KEY_EXTRA_SLOTS = "extra_weapon_slots"
+local state = { npc_unlimited_carry=false, extra_weapon_slots=false }
+local menu_registered = false
+local menu_entries = {}
+local retry_at = 0
+local ui_item_patched = false
+local companion_patched = false
+local generic_weight_patched = false
+local inventory_patched = false
+local cell_bar_patched = false
+local slot_widget_xml = nil
+
+local function tr(id, fallback)
+    if game and game.translate_string then
+        local ok, v = pcall(game.translate_string, id)
+        if ok and v and v ~= "" and v ~= id then return v end
+    end
+    return fallback or id
+end
+
+local function log(fmt, ...)
+    local msg = tostring(fmt or "")
+    if select('#', ...) > 0 then
+        local ok, out = pcall(string.format, msg, ...)
+        if ok then msg = out end
+    end
+    printf("[EDT][RUNTIME] %s", msg)
+end
+
+local function say(msg)
+    if ui_debug_launcher and ui_debug_launcher.send_output then
+        if pcall(ui_debug_launcher.send_output, "~[EDT] " .. tostring(msg)) then return end
+    end
+    log("%s", tostring(msg))
+end
+
+local function cfg_read(key, def)
+    if axr_main and axr_main.config and axr_main.config.r_value then
+        local ok, v = pcall(function() return axr_main.config:r_value(CFG_SECTION, key, 1, def) end)
+        if ok then return v and true or false end
+    end
+    return def
+end
+
+local function cfg_write(key, value)
+    if axr_main and axr_main.config and axr_main.config.w_value then
+        pcall(function()
+            axr_main.config:w_value(CFG_SECTION, key, value and true or false)
+            if axr_main.config.save then axr_main.config:save() end
+        end)
+    end
+end
+
+local function load_state()
+    state.npc_unlimited_carry = cfg_read(KEY_NPC_WEIGHT, false)
+    state.extra_weapon_slots = cfg_read(KEY_EXTRA_SLOTS, false)
+end
+
+local function append_item_variable(str, sec)
+    str = tostring(str or "")
+    sec = tostring(sec or "")
+    if sec == "" then return str end
+    if string.find(str, "[EDT_VAR]", 1, true) then return str end
+    local green = "%c[0,120,235,145]"
+    if utils_xml and utils_xml.get_color then
+        local ok, c = pcall(utils_xml.get_color, "d_green")
+        if ok and c and c ~= "" then green = c end
+    end
+    return str .. "\\n \\n" .. green .. "[EDT_VAR] " .. tr("edt_runtime_item_variable", "ID") .. ": " .. sec
+end
+
+local function patch_ui_item()
+    if ui_item_patched then return true end
+    if type(ui_item) ~= "table" then return false end
+    if type(ui_item.item_description) ~= "function" or type(ui_item.get_sec_desc) ~= "function" then return false end
+
+    if not ui_item._edt_v18_orig_item_description then
+        ui_item._edt_v18_orig_item_description = ui_item.item_description
+        ui_item.item_description = function(obj, str)
+            local out = ui_item._edt_v18_orig_item_description(obj, str)
+            local sec = nil
+            if obj then pcall(function() sec = obj:section() end) end
+            return append_item_variable(out, sec)
+        end
+    end
+    if not ui_item._edt_v18_orig_get_sec_desc then
+        ui_item._edt_v18_orig_get_sec_desc = ui_item.get_sec_desc
+        ui_item.get_sec_desc = function(sec)
+            local out = ui_item._edt_v18_orig_get_sec_desc(sec)
+            return append_item_variable(out, sec)
+        end
+    end
+    ui_item_patched = true
+    log("item variable hook installed color=green field=section")
+    return true
+end
+
+local function patch_companion_weight()
+    if companion_patched then return true end
+    if type(axr_companions) ~= "table" or type(axr_companions.is_overweight) ~= "function" then return false end
+
+    if not axr_companions._edt_v18_orig_is_overweight then
+        axr_companions._edt_v18_orig_is_overweight = axr_companions.is_overweight
+        axr_companions.is_overweight = function(npc, npc_id, comp_weight)
+            if not state.npc_unlimited_carry then
+                return axr_companions._edt_v18_orig_is_overweight(npc, npc_id, comp_weight)
+            end
+            if comp_weight ~= nil then return false end
+            local ok, over, total = pcall(axr_companions._edt_v18_orig_is_overweight, npc, npc_id, comp_weight)
+            if not ok then return false, 0, 999999 end
+            return false, tonumber(total) or 0, 999999
+        end
+    end
+
+    if type(axr_companions.can_handle_all_items) == "function" and not axr_companions._edt_v18_orig_can_handle_all_items then
+        axr_companions._edt_v18_orig_can_handle_all_items = axr_companions.can_handle_all_items
+        axr_companions.can_handle_all_items = function(a,b)
+            if state.npc_unlimited_carry then return true end
+            return axr_companions._edt_v18_orig_can_handle_all_items(a,b)
+        end
+    end
+
+    companion_patched = true
+    log("companion weight hook installed vanilla_limit_bypass=true")
+    return true
+end
+
+
+local function patch_generic_npc_weight()
+    if generic_weight_patched then return true end
+    if type(utils_item) ~= "table" or type(utils_item.is_overweight) ~= "function" then return false end
+    if not utils_item._edt_v18_orig_is_overweight then
+        utils_item._edt_v18_orig_is_overweight = utils_item.is_overweight
+        utils_item.is_overweight = function(npc, npc_id, comp_weight)
+            if not state.npc_unlimited_carry then
+                return utils_item._edt_v18_orig_is_overweight(npc, npc_id, comp_weight)
+            end
+            if comp_weight ~= nil then return false end
+            local ok, over, total = pcall(utils_item._edt_v18_orig_is_overweight, npc, npc_id, comp_weight)
+            if not ok then return false, 0, 999999 end
+            return false, tonumber(total) or 0, 999999
+        end
+    end
+    generic_weight_patched = true
+    log("generic NPC weight hook installed gather+loot_limit_bypass=true")
+    return true
+end
+
+-- Native InitProgressBar asserts on a missing node: pcall cannot catch that.
+-- Supply only the missing widget, preserving the installed inventory layout.
+local function patch_extra_slot_bars()
+    if cell_bar_patched then return true end
+    local cls=utils_ui and utils_ui.UICellItem
+    if not cls or type(cls.Add_ProgressBar)~="function" then return false end
+    if not cls._edt_v19_orig_Add_ProgressBar then
+        cls._edt_v19_orig_Add_ProgressBar=cls.Add_ProgressBar
+        cls.Add_ProgressBar=function(self,xml,obj,sec,clsid,...)
+            local slot=tonumber(self.indx)
+            if self.manual and self.path=="equipment:cont_equ" and slot and slot>=4 and slot<=6
+                and not self.bar and self.showcase==0 and not self.disable_bar and obj and IsWeapon(obj,clsid) then
+                local source=xml or self:GetXML()
+                local node=self.path..":"..self.cx..":bar"
+                if not source:NodeExist(node,0) then
+                    if not slot_widget_xml then
+                        slot_widget_xml=CScriptXmlInit(); slot_widget_xml:ParseFile("ui_edt_extra_slots.xml")
+                    end
+                    self.bar=slot_widget_xml:InitProgressBar("extra_slot:bar",self.cell)
+                    local width=math.max(1,self.cell:GetWidth()-4)
+                    self.bar:SetWndSize(vector2():set(width,4))
+                    self.bar:SetWndPos(vector2():set(2,math.max(0,self.cell:GetHeight()-5)))
+                    log("extra slot condition widget created slot=%s native_node_missing=true",tostring(slot))
+                end
+            end
+            return cls._edt_v19_orig_Add_ProgressBar(self,xml,obj,sec,clsid,...)
+        end
+    end
+    cell_bar_patched=true
+    log("extra slot XML guard installed native_assert_prevention=true")
+    return true
+end
+
+local function extend_slot_map(self)
+    if not (self and type(self.slot_cell) == "table") then return end
+    if self._edt_extra_slots_map~=self.slot_cell then
+        self._edt_extra_slots_map=self.slot_cell
+        self._edt_extra_slots_state=nil; self._edt_added_slots={}
+    end
+    if self._edt_extra_slots_state==state.extra_weapon_slots then return end
+    if not state.extra_weapon_slots then
+        for _,pair in ipairs(self._edt_added_slots or {}) do
+            local t=self.slot_cell[pair[1]]
+            if type(t)=="table" then for i=#t,1,-1 do if t[i]==pair[2] then table.remove(t,i); break end end end
+        end
+        self._edt_added_slots={}; self._edt_extra_slots_state=false
+        return
+    end
+    self._edt_added_slots={}
+    local function add(slot_base, slot_extra)
+        local t = self.slot_cell[slot_base]
+        if type(t) ~= "table" then return end
+        for _, v in ipairs(t) do if v == slot_extra then return end end
+        t[#t+1] = slot_extra
+        self._edt_added_slots[#self._edt_added_slots+1]={slot_base,slot_extra}
+    end
+    for _, base in ipairs({1,2,3,4,5,6}) do
+        add(base, 4)
+        add(base, 5)
+        add(base, 6)
+    end
+    self._edt_extra_slots_state=true
+end
+
+local function patch_inventory_slots()
+    if inventory_patched then return true end
+    if type(ui_inventory) ~= "table" or not ui_inventory.UIInventory then return false end
+    local cls = ui_inventory.UIInventory
+    if type(cls.InitControls) ~= "function" then return false end
+
+    if not cls._edt_v18_orig_InitControls then
+        cls._edt_v18_orig_InitControls = cls.InitControls
+        cls.InitControls = function(self, ...)
+            local ret = cls._edt_v18_orig_InitControls(self, ...)
+            extend_slot_map(self)
+            return ret
+        end
+    end
+
+    -- every time it opens, so synchronize on Reset and on drag/drop too.
+    if type(cls.Reset)=="function" and not cls._edt_v19_orig_Reset then
+        cls._edt_v19_orig_Reset=cls.Reset
+        cls.Reset=function(self,...)
+            extend_slot_map(self)
+            return cls._edt_v19_orig_Reset(self,...)
+        end
+    end
+    if type(cls.On_CC_DragDrop)=="function" and not cls._edt_v19_orig_DragDrop then
+        cls._edt_v19_orig_DragDrop=cls.On_CC_DragDrop
+        cls.On_CC_DragDrop=function(self,...)
+            extend_slot_map(self)
+            return cls._edt_v19_orig_DragDrop(self,...)
+        end
+    end
+    if type(cls.UpdateWeight) == "function" and not cls._edt_v18_orig_UpdateWeight then
+        cls._edt_v18_orig_UpdateWeight = cls.UpdateWeight
+        cls.UpdateWeight = function(self, ...)
+            local ret = cls._edt_v18_orig_UpdateWeight(self, ...)
+            if state.npc_unlimited_carry and self and self.npc_weight_max and self.GetPartner then
+                local npc = self:GetPartner()
+                if npc then
+                    local is_stalker = false
+                    if IsStalker then local ok,v=pcall(IsStalker,npc); is_stalker=ok and v==true end
+                    if is_stalker then pcall(function() self.npc_weight_max:SetText("(max INF)") end) end
+                end
+            end
+            return ret
+        end
+    end
+    -- Stock Picker_Toggle dereferences hold.ico before the first drag has
+    -- created it. Body-search addons open the picker during Reset.
+    if cls.Picker_Toggle and not cls._edt_rc11_Picker_Toggle then
+        cls._edt_rc11_Picker_Toggle=cls.Picker_Toggle
+        cls.Picker_Toggle=function(self,...)
+            local cc=self.CC and self.CC.picker
+            if cc and cc.hold and not cc.hold.ico and cc.xml and cc.path and cc.owner then
+                cc.hold.ico=cc.xml:InitStatic(cc.path..":cell:pic",cc.owner)
+                cc.hold.ico:Show(false)
+            end
+            return cls._edt_rc11_Picker_Toggle(self,...)
+        end
+    end
+    inventory_patched = true
+    log("inventory slot hook installed weapon_slots=grenade+binocular+bolt reversible=true singleton_refresh=true")
+    return true
+end
+
+local function refresh_menu()
+    if edt_debug_tools and edt_debug_tools.rebuild_unified_menu then pcall(edt_debug_tools.rebuild_unified_menu) end
+    if edt_debug_tools and edt_debug_tools.update_dynamic_names then pcall(edt_debug_tools.update_dynamic_names) end
+end
+
+local function toggle_npc_weight()
+    state.npc_unlimited_carry = not state.npc_unlimited_carry
+    cfg_write(KEY_NPC_WEIGHT, state.npc_unlimited_carry)
+    say(tr(state.npc_unlimited_carry and "edt_runtime_npc_weight_on" or "edt_runtime_npc_weight_off",
+        state.npc_unlimited_carry and "NPC carry limit disabled." or "NPC carry limit restored."))
+    refresh_menu()
+end
+
+local function toggle_extra_slots()
+    state.extra_weapon_slots = not state.extra_weapon_slots
+    cfg_write(KEY_EXTRA_SLOTS, state.extra_weapon_slots)
+    if ui_inventory and ui_inventory.GUI then extend_slot_map(ui_inventory.GUI) end
+    say(tr(state.extra_weapon_slots and "edt_runtime_extra_slots_on" or "edt_runtime_extra_slots_off",
+        state.extra_weapon_slots and "Grenade, binocular and bolt slots accept weapons." or "Extra weapon slots disabled."))
+    refresh_menu()
+end
+
+function M.is_npc_unlimited_carry() return state.npc_unlimited_carry end
+function M.is_extra_weapon_slots() return state.extra_weapon_slots end
+function M.toggle_npc_unlimited_carry() return toggle_npc_weight() end
+function M.toggle_extra_weapon_slots() return toggle_extra_slots() end
+
+-- Called before each menu rebuild: stock prepare() or another addon may
+-- replace content after on_game_start. Keep stable rows and deduplicate IDs.
+function M.ensure_menu()
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return false end
+    local list = ui_debug_launcher.content.toggle
+    if type(list)~="table" then return false end
+
+    local defs = {
+        { id="npc_unlimited_carry", name=tr("edt_runtime_npc_weight", "NPC: unlimited carry weight"), fn=toggle_npc_weight },
+        { id="extra_weapon_slots", name=tr("edt_runtime_extra_slots", "Weapons in grenade/binocular/bolt slots"), fn=toggle_extra_slots },
+    }
+    for _, d in ipairs(defs) do
+        local row=menu_entries[d.id]
+        local found=false
+        for _,pane in ipairs({"target","action","toggle","editor"}) do
+            local rows=ui_debug_launcher.content[pane] or {}
+            for i=#rows,1,-1 do
+                local e=rows[i]
+                if type(e)=="table" and e._edt_ext_id==d.id then
+                    if found then table.remove(rows,i)
+                    else row=e; found=true end
+                end
+            end
+        end
+        row=row or {_edt_ext_id=d.id}
+        local enabled=d.id=="extra_weapon_slots" and state.extra_weapon_slots or (d.id=="npc_unlimited_carry" and state.npc_unlimited_carry)
+        row.name=d.name.." - "..tr(enabled and "edt_state_on" or "edt_state_off",enabled and "ON" or "OFF")
+        row.functor={d.fn}; row.func=nil; row.hide_ui=0
+        menu_entries[d.id]=row
+        if not found then list[#list+1]=row end
+    end
+    return true
+end
+
+local function register_menu()
+    if menu_registered then return true end
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return false end
+    if not ui_debug_launcher.content.toggle and ui_debug_launcher.prepare then pcall(ui_debug_launcher.prepare) end
+    if not M.ensure_menu() then return false end
+    menu_registered = true
+    refresh_menu()
+    log("menu rows injected npc_weight=true extra_slots=true")
+    return true
+end
+
+local function update()
+    if not cell_bar_patched then patch_extra_slot_bars() end
+    if not ui_item_patched then patch_ui_item() end
+    if not companion_patched then patch_companion_weight() end
+    if not generic_weight_patched then patch_generic_npc_weight() end
+    if not inventory_patched then patch_inventory_slots() end
+    if menu_registered then return end
+    local now = time_global and time_global() or 0
+    if now < retry_at then return end
+    if not register_menu() then retry_at = now + 1000 end
+end
+
+function on_game_start()
+    load_state()
+    menu_registered=false; retry_at=0
+    ui_item_patched=false; companion_patched=false; generic_weight_patched=false; inventory_patched=false
+    cell_bar_patched=false
+    patch_extra_slot_bars(); patch_ui_item(); patch_companion_weight(); patch_generic_npc_weight(); patch_inventory_slots(); register_menu()
+    RegisterScriptCallback("actor_on_update", update)
+    log("v1.9.0-RC6 initialized npc_unlimited=%s extra_slots=%s", tostring(state.npc_unlimited_carry), tostring(state.extra_weapon_slots))
+end
