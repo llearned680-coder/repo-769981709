@@ -1,0 +1,682 @@
+-----------------------------------------------------------------------------------------------------------------------------------------------
+-- Author: Orleon
+-- Last Edit: 26.01.2024
+-- Treasure Detector for Tresure Hunter Skill (Base Skills Pack Mod)
+-- The principle of operation is the same as that of the RF Receiver, but no frequency and scans predefined position coordinates on the level
+-----------------------------------------------------------------------------------------------------------------------------------------------
+
+
+local dev_mode = false
+
+devices = {}
+local current_level = nil
+local translate_string = game.translate_string
+local action_keybind = key_bindings.kUSE
+
+local dt_xml = CScriptXmlInit()
+dt_xml:ParseFile("ui_detector_treasure.xml")
+
+
+--------------------------------------------------------------------------------
+-- HUD Use Caption (Like a tutorial)
+--------------------------------------------------------------------------------
+local function on_key_press(key)
+	local bind = dik_to_bind(key)
+	if (bind == action_keybind) then
+		activate_nearest_target()
+	end
+end
+
+HUD = nil
+function activate_tutorial(txt)
+	if HUD ~= nil then
+		return
+	end
+	
+	RegisterScriptCallback("actor_on_net_destroy", deactivate_tutorial)
+	RegisterScriptCallback("on_key_press", on_key_press)
+	
+	HUD = UIDetectorScanningTutorial(txt)
+	get_hud():AddDialogToRender(HUD)
+end
+
+function deactivate_tutorial()
+	if HUD == nil then
+		return
+	end
+	
+	get_hud():RemoveDialogToRender(HUD)
+	HUD = nil
+	
+	UnregisterScriptCallback("actor_on_net_destroy", deactivate_tutorial)
+	UnregisterScriptCallback("on_key_press", on_key_press)
+end
+
+-- Class "UIDetectorScanningTutorial"
+class "UIDetectorScanningTutorial" (CUIScriptWnd)
+
+function UIDetectorScanningTutorial:__init(text) super()
+	local str_action = translate_string("st_detector_treasure_action_use_tutorial")
+	self.text = text and translate_string(text) .. " " .. str_action or str_action
+	self:InitControls()
+end
+
+function UIDetectorScanningTutorial:__finalize()
+end
+
+function UIDetectorScanningTutorial:InitControls()
+	self.tutorial = dt_xml:InitTextWnd("target_action_tutorial_text", self)
+	self.tutorial:SetText(self.text)
+end
+
+
+--------------------------------------------------------------------------------
+-- Detector Scanning Treasure Controls
+--------------------------------------------------------------------------------
+local det_snd = {
+	start = sound_object("detectors\\treasure\\on"),
+	stop = sound_object("detectors\\treasure\\off"),
+	beep = sound_object("detectors\\treasure\\beep")
+}
+local max_distance = 75
+local update_scan = 0
+local scan_time = 5000
+local update_beep = 0
+local last_nearest_target = nil
+local online_scanning_positions = {}
+
+--------------------------------------------------------------------------------
+-- level_name:		need to specify only the current level location
+-- target:			unique key
+-- pos:				{x, y, z}
+-- dist:			signal detection distance (maximum = 75)
+-- dist_to_use:		distance to trigger an event when finding a position (minimum = 1)
+-- func: 			{script_name, functor} - calls your function when the "Use" button is triggered, if the distance is less than "dist_to_use". Return arguments: level_name, target
+-- str_use:			text to display the activator inscription on the screen, if the distance is less than "dist_to_use"
+--------------------------------------------------------------------------------
+function add_scanning_position(level_name, target, pos, dist, dist_to_use, func, str_use)
+	local curr_level = current_level or level.name()
+	if not curr_level or curr_level ~= level_name then
+		return
+	end
+	
+	if not online_scanning_positions[target] then
+		local t = {}
+		local can_add = true
+		
+		if pos and pos.x and pos.y and pos.z then
+			t.pos = vector():set(pos.x, pos.y, pos.z)
+		else
+			can_add = false
+		end
+		
+		if dist then
+			t.dist = dist > max_distance and max_distance or dist
+		else
+			can_add = false
+		end
+		
+		if dist_to_use then
+			t.dist_to_use = dist_to_use < 1 and 1 or dist_to_use
+			if dist and dist_to_use > dist then
+				can_add = false
+			end
+		else
+			can_add = false
+		end
+		
+		if func and func[1] and func[2] then
+			t.func = func
+		else
+			can_add = false
+		end
+		
+		if str_use then
+			t.str_use = str_use
+		else
+			can_add = false
+		end
+		
+		if can_add then
+			online_scanning_positions[target] = t
+		end
+	end
+end
+
+function remove_scanning_position(target)
+	if online_scanning_positions[target] then
+		online_scanning_positions[target] = nil
+		refresh_detector_scanning()
+	end
+end
+
+-- Unused
+local function distance_to_target(a, b)
+	local x = a.x - b.x
+	local y = a.y - b.y
+	local z = a.z - b.z
+	return math.sqrt(x^2 + y^2 + z^2)
+end
+
+local time_g
+function update_detector_scanning()
+	if (GetEvent("surge", "state") or GetEvent("psi_storm", "state")) then
+		refresh_detector_scanning()
+		return
+	end
+	
+	-- Scanning Nearest Target
+	time_g = time_global()
+	if time_g > update_scan then
+		update_scan = time_g + scan_time
+		scan_online_targets()
+	end
+	
+	-- Update Nearest Target
+	if last_nearest_target ~= nil then
+		local target = online_scanning_positions[last_nearest_target]
+		local dist = db.actor:position():distance_to(target.pos)
+		if dist <= target.dist_to_use then
+			activate_tutorial(target.str_use)
+		else
+			deactivate_tutorial()
+		end
+		
+		time_g = time_global()
+		if time_g > update_beep then
+			update_beep = time_g + clamp((dist / target.dist) * 3000, 200, 3000)
+			det_snd.beep:play(db.actor, 0, sound_object.s2d)
+		end
+	else
+		deactivate_tutorial()
+	end
+end
+
+function scan_online_targets()
+	last_nearest_target = nil
+	local ac_pos = db.actor:position()
+	local smallest_dist = max_distance
+	for key,v in pairs(online_scanning_positions) do
+		local dist = ac_pos:distance_to(v.pos)
+		if dist < v.dist and dist < smallest_dist then
+			smallest_dist = dist
+			last_nearest_target = key
+		end
+	end
+end
+
+function activate_nearest_target()
+	if last_nearest_target == nil then
+		return
+	end
+	
+	local func = online_scanning_positions[last_nearest_target].func
+	local to_remove = execute_func(func[1], func[2], current_level, last_nearest_target)
+	if to_remove == true then
+		remove_scanning_position(last_nearest_target)
+	end
+end
+
+function refresh_detector_scanning()
+	last_nearest_target = nil
+	deactivate_tutorial()
+end
+
+local detector_scanning_state = false
+function start_scanning_treasure()
+	if not detector_scanning_state then
+		RegisterScriptCallback("actor_on_update", update_detector_scanning)
+		detector_scanning_state = true
+		det_snd.start:play(db.actor, 0, sound_object.s2d)
+	end
+end
+
+function stop_scanning_treasure()
+	if detector_scanning_state then
+		UnregisterScriptCallback("actor_on_update", update_detector_scanning)
+		refresh_detector_scanning()
+		detector_scanning_state = false
+		det_snd.stop:play(db.actor, 0, sound_object.s2d)
+	end
+end
+
+
+--------------------------------------------------------------------------------
+-- Detector Controls
+--------------------------------------------------------------------------------
+local device_battery			= "batteries_dead"
+local device_section			= "detector_treasure"
+local amper_factor				= 1000
+local condition_critical		= 0.05
+local condition_zero			= 0.0001
+local condition_full			= 0.9999
+local condition_drain			= ini_sys:r_float_ex(device_section, "power_consumption")
+
+function enable_device(id)
+	if devices[id] and not devices[id].enable then
+		devices[id].enable = true
+		start_scanning_treasure()
+	end
+end
+
+function disable_device(id)
+	if devices[id] and devices[id].enable then
+		devices[id].enable = false
+		stop_scanning_treasure()
+	end
+end
+
+function set_device_condition(obj, value)
+	obj:set_condition(value)
+	devices[obj:id()].cond = value
+end
+
+function drain_device_power(obj)
+	local cond = obj:condition()
+	if (cond <= condition_critical) then
+		disable_device(obj:id())
+		return
+	end
+	
+	local loss = (condition_drain * game_difficulties.get_eco_factor("battery_consumption")) / amper_factor
+	local cond_n = clamp(cond - loss, condition_zero, condition_full)
+	set_device_condition(obj, cond_n)
+end
+
+function disable_all_devices()
+	stop_scanning_treasure()
+	for id,v in pairs(devices) do
+		devices[id].enable = false
+	end
+end
+
+function disable_other_devices(ignorid)
+	for id,v in pairs(devices) do
+		if id ~= ignorid and v.enable then
+			disable_device(id)
+		end
+	end
+end
+
+
+--------------------------------------------------------------------------------
+-- Callbacks
+--------------------------------------------------------------------------------
+local function actor_on_first_update()
+	current_level = level.name()
+	
+	local need_scan = false
+	for id,v in pairs(devices) do
+		if v.enable then
+			local obj = level.object_by_id(id)
+			local p = obj and obj:parent()
+			local actor_is_parent = p and p:id() == AC_ID or false
+			if obj and actor_is_parent and v.cond > condition_critical and not need_scan then
+				need_scan = true
+			else
+				devices[id].enable = false
+			end
+		end
+	end
+	if need_scan then
+		start_scanning_treasure()
+	end
+	if dev_mode then
+		add_debug_hud()
+	end
+end
+
+local function actor_on_item_drop(obj)
+	local id = obj:id()
+	if devices[id] and devices[id].enable then
+		disable_device(id)
+	end
+end
+
+local temp_con = {}
+local function ActorMenu_on_trade_closed()
+	if is_empty(temp_con) then
+		return
+	end
+
+	for id,v in pairs(temp_con) do
+		local obj = level.object_by_id(id)
+		if obj then
+			local p = obj:parent()
+			if (p and p:id() == AC_ID) then
+				set_device_condition(obj, v[1])
+				if v[2] then
+					enable_device(id)
+				end
+			end
+		end
+	end
+	empty_table(temp_con)
+end
+
+local function ActorMenu_on_trade_started()
+	db.actor:iterate_inventory(function(temp, obj)
+		local id = obj:id()
+		if devices[id] then
+			temp_con[id] = {}
+			temp_con[id][1] = obj:condition()
+			if devices[id].enable then
+				disable_device(id)
+				temp_con[id][2] = true
+			end
+			set_device_condition(obj, condition_full)
+		end
+	end)
+end
+
+local function ActorMenu_on_item_drag_drop(obj_1, obj_2, slot_from, slot_to)
+	if not (slot_from == EDDListType.iActorBag and slot_to == EDDListType.iActorBag) then
+        return
+    end
+	
+	-- obj_1 = battery
+	-- obj_2 = device
+	
+	if (obj_1:section() == device_battery and devices[obj_2:id()]) then
+		local batt_cond = obj_1:condition()
+		local dev_cond = obj_2:condition()
+		
+		if (dev_cond > batt_cond) then
+			actor_menu.set_msg(1, translate_string("ui_st_battery_more_power"))
+			return
+		end
+		
+		if (dev_cond > condition_critical) then
+			alife_create_item(device_battery, db.actor, {cond = dev_cond})
+		end
+		
+		alife_release(obj_1)
+		set_device_condition(obj_2, batt_cond)
+		
+		actor_effects.play_item_fx(device_battery)
+		utils_obj.play_sound("interface\\inv_batt")
+	end
+end
+
+local function server_entity_on_unregister(se_obj)
+	local id = se_obj.id
+	if devices[id] then
+		if devices[id].enable then
+			disable_device(id)
+		end
+		devices[id] = nil
+	end
+end
+
+local function save_state(m_data)
+	m_data.detector_treasure_condition = devices
+end
+
+local function load_state(m_data)
+	devices = m_data.detector_treasure_condition or {}
+end
+
+function on_game_start()
+	_ITM["device"][device_section] = true
+	if item_device.dev_consumption_tot then
+		item_device.dev_consumption_tot[device_section] = condition_drain
+	end
+	
+	RegisterScriptCallback("save_state", save_state)
+	RegisterScriptCallback("load_state", load_state)
+	RegisterScriptCallback("server_entity_on_unregister", server_entity_on_unregister)
+	RegisterScriptCallback("ActorMenu_on_item_drag_drop", ActorMenu_on_item_drag_drop)
+	RegisterScriptCallback("ActorMenu_on_trade_started", ActorMenu_on_trade_started)
+	RegisterScriptCallback("ActorMenu_on_trade_closed", ActorMenu_on_trade_closed)
+	RegisterScriptCallback("actor_on_item_drop", actor_on_item_drop)
+	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+end
+
+--------------------------------------------------------------------------------
+-- Item property
+--------------------------------------------------------------------------------
+function menu_detector_switch_state(obj)
+	local p = obj:parent()
+	local id = obj:id()
+	if not (p and p:id() == AC_ID and devices[id]) then
+		return
+	end
+	
+	if (obj:condition() > condition_critical) then
+		local state = devices[id].enable and "disable" or "enable"
+		return translate_string("st_detector_treasure_properties_"..state)
+	end
+end
+
+function func_detector_switch_state(obj)
+	local p = obj:parent()
+	local id = obj:id()
+	if not (p and p:id() == AC_ID and devices[id]) then
+		return
+	end
+	
+	if (obj:condition() > condition_critical) then
+		disable_other_devices(id)
+		if devices[id].enable then
+			disable_device(id)
+		else
+			enable_device(id)
+		end
+	end
+end
+
+function menu_battery(obj)
+	local p = obj:parent()
+	if not (p and p:id() == AC_ID and devices[obj:id()]) then
+		return
+	end
+	
+	if (obj:condition() > condition_critical) then
+		return translate_string("st_item_unpack_battery")
+	end
+end
+
+function func_battery(obj)
+	local p = obj:parent()
+	local id = obj:id()
+	if not (p and p:id() == AC_ID and devices[id]) then
+		return
+	end
+	
+	if (obj:condition() > condition_critical) then
+		alife_create_item(device_battery, db.actor, {cond = obj:condition()})
+		set_device_condition(obj, condition_zero)
+		actor_effects.play_item_fx(device_battery)
+		utils_obj.play_sound("interface\\inv_batt")
+	end
+end
+
+
+--------------------------------------------------------------------------------
+-- Class "detector_treasure_binder"
+--------------------------------------------------------------------------------
+function bind(obj)
+	obj:bind_object(detector_treasure_binder(obj))
+end
+
+class "detector_treasure_binder" (object_binder)
+
+function detector_treasure_binder:__init(obj) super(obj)
+	self.id = self.object:id()
+	self.tg = 0
+	self.to_update = 0
+	self.update_interval = 1000
+	self.first_update = false
+end
+
+function detector_treasure_binder:update(delta)
+    object_binder.update(self, delta)
+	
+	if not self.first_update then
+		if not devices[self.id] then
+			devices[self.id] = { enable = false, cond = self.object:condition() }
+		else
+			self.object:set_condition(devices[self.id].cond)
+		end
+		self.first_update = true
+		return
+	end
+	
+	if not devices[self.id].enable then
+		return
+	end
+	
+	self.tg = time_global()
+	if self.tg > self.to_update then
+		self.to_update = self.tg + self.update_interval
+		drain_device_power(self.object)
+	end
+end
+
+function detector_treasure_binder:reload(section)
+    object_binder.reload(self, section)
+end
+
+function detector_treasure_binder:reinit()
+    object_binder.reinit(self)
+end
+
+function detector_treasure_binder:net_spawn(se_abstract)
+    if not (object_binder.net_spawn(self, se_abstract)) then
+        return false
+    end
+    return true
+end
+
+function detector_treasure_binder:net_destroy()
+	object_binder.net_destroy(self)
+end
+
+function detector_treasure_binder:save(stpk)
+end
+
+function detector_treasure_binder:load(stpk)
+end
+
+
+--------------------------------------------------------------------------------
+-- Monkey patch to display the status of the detector in the description
+--------------------------------------------------------------------------------
+local clr_g = utils_xml.get_color("d_green")
+local clr_o = utils_xml.get_color("d_orange")
+local clr_2 = utils_xml.get_color("ui_gray_1")
+local BuildDescHeaderOriginal = ui_item.build_desc_header
+ui_item.build_desc_header = function(obj, sec, str)
+	local id = obj:id()
+	if not devices[id] then
+		return BuildDescHeaderOriginal(obj, sec, str)
+	end
+	
+	local clr,state_str
+	local str = BuildDescHeaderOriginal(obj, sec, str)
+	
+	if devices[id].enable then
+		clr = clr_g
+		state_str = translate_string("st_detector_treasure_state_enabled")
+	else
+		clr = clr_o
+		state_str = translate_string("st_detector_treasure_state_disabled")
+	end
+	
+	local _str = clr .. " • " .. clr_2 .. translate_string("st_condition") .. ": " .. clr .. state_str .. "\\n \\n" .. clr_2
+	str = _str .. str
+	
+	return str
+end
+
+
+--------------------------------------------------------------------------------
+-- Debug HUD
+--------------------------------------------------------------------------------
+local debug_treasures = {}
+local function check_debug_positions()
+	for id,v in pairs(online_scanning_positions) do
+		if not debug_treasures[id] then
+			debug_treasures[id] = TreasuresPositionViewer(id, v.pos)
+		end
+	end
+	for id in pairs(debug_treasures) do
+		if not online_scanning_positions[id] then
+			debug_treasures[id]:Destroy()
+			debug_treasures[id] = nil
+		end
+	end
+end
+
+local max_limited_zone = 300
+local limited_zone_mode = false
+local function limit_treasure_visibility(key)
+	if key == DIK_keys.DIK_LMENU then
+		if limited_zone_mode then
+			limited_zone_mode = false
+			actor_menu.set_msg(2, "Treasure Visibility Distance: Unlimited")
+		else
+			limited_zone_mode = true
+			actor_menu.set_msg(2, strformat("Treasure Visibility Distance: %s", max_limited_zone))
+		end
+	end
+end
+
+local debug_hud_activated = false
+function add_debug_hud()
+	if not debug_hud_activated then
+		RegisterScriptCallback("actor_on_update", check_debug_positions)
+		RegisterScriptCallback("on_key_press", limit_treasure_visibility)
+		debug_hud_activated = true
+	end
+end
+
+function remove_debug_hud()
+	if debug_hud_activated then
+		UnregisterScriptCallback("actor_on_update", check_debug_positions)
+		UnregisterScriptCallback("on_key_press", limit_treasure_visibility)
+		for id in pairs(debug_treasures) do
+			debug_treasures[id]:Destroy()
+			debug_treasures[id] = nil
+		end
+		debug_hud_activated = false
+	end
+end
+
+class "TreasuresPositionViewer" (CUIScriptWnd)
+function TreasuresPositionViewer:__init(id, position) super()
+	self.description = dt_xml:InitTextWnd("debug_treasure_range_text", self)
+	self.description:SetTextColor(GetARGB(255, math.random(160,250), math.random(160,250), math.random(160,250)))
+	self.id = id
+	self.position = position
+	
+	get_hud():AddDialogToRender(self)
+	RegisterScriptCallback("actor_on_update", self)
+	RegisterScriptCallback("actor_on_net_destroy", self)
+end
+
+function TreasuresPositionViewer:__finalize()
+end
+
+function TreasuresPositionViewer:Destroy()
+	UnregisterScriptCallback("actor_on_update", self)
+	UnregisterScriptCallback("actor_on_net_destroy", self)
+	get_hud():RemoveDialogToRender(self)
+end
+
+function TreasuresPositionViewer:actor_on_update()
+	local dist = db.actor:position():distance_to(self.position)
+	if limited_zone_mode and dist > max_limited_zone then
+		self.description:Show(false)
+		return
+	end
+	self.description:Show(true)
+	self.description:SetText(self.id .. " (" .. math.floor(dist*10)/10 .. ")")
+	self.description:AdjustWidthToText()
+	local pos = game.world2ui(self.position)
+	self.description:SetWndPos(pos)
+end
+
+function TreasuresPositionViewer:actor_on_net_destroy()
+	self:Destroy()
+end

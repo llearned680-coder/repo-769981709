@@ -1,0 +1,613 @@
+-- ======================================================================
+-- СЮЖЕТНЫЙ МОД: ТАЙНИК НА КОРДОНЕ (заметка «IMG_0042_DECRYPTED.bin»)   [PATCH v3]
+-- ======================================================================
+-- ЧТО ИСПРАВЛЕНО В v3 (по сравнению с v2):
+--   1. В ТАЙНИКЕ БОЛЬШЕ НЕТ ПОСТОРОННИХ ПРЕДМЕТОВ.
+--      Причины «зелёных жуков» и лишних аддонов:
+--        а) STASH_LOOT содержал анимационные секции stick_bred /
+--           stick_kolbasa_bred (items_anim.ltx) - у них нет иконки
+--           (отсюда «жуки»), они служебные и в инвентарь попадать не должны;
+--        б) purge_wrong() переносил в очередь ВСЁ содержимое «левых» ящиков
+--           (в т.ч. вещи из ящика 896);
+--        в) treasure_manager при загрузке игры заносит КАЖДЫЙ inventory_box
+--           в пул «caches» и может заполнить его случайным лутом
+--           (set_random_stash). Наш тайник теперь исключён из этого пула
+--           (обёртка над treasure_manager.set_random_stash);
+--        г) контейнер inv_backpack имеет custom_data = treasure_inventory_box.ltx.
+--           Теперь используется собственная секция ms_hidden_stash
+--           (без custom_data), inv_backpack - только запасной вариант.
+--   2. Строгий белый список содержимого: novikov_blueprint и ms_plethysmograph.
+--      Всё остальное удаляется (в старых сейвах - при первой загрузке, пока
+--      тайник не вскрыт; после вскрытия удаляется только заведомый мусор).
+--   3. В тайник кладётся новый квестовый предмет «Устройство «Плетизмограф ПЛ-18»»
+--      (секция ms_plethysmograph). Выдаётся один раз (info ms_pleth_delivered),
+--      старые сейвы лечатся автоматически.
+--   4. Спам в логе по-прежнему отсутствует: ограниченное число попыток,
+--      одна строка на событие.
+-- Тайник в Тёмной Долине (my_story_stage_2_logic.TARGET_BOX_ID) НЕ затрагивается.
+-- ======================================================================
+
+local DEBUG = false -- true -> подробный лог в консоль (по умолчанию тишина)
+
+-- ---------------- настройки -------------------------------------------
+-- порядок важен: первая существующая секция-контейнер будет использована
+local STASH_SECTIONS  = { "ms_hidden_stash", "inv_backpack", "inventory_box" }
+local STASH_LEVEL     = "l01_escape"
+local STASH_POS       = vector():set(344.4910, 15.6661, 215.1453)
+local STASH_LVID      = 616370
+local STASH_GVID      = 391
+local CLEAN_RADIUS    = 3.0000   -- чистка старого тайника вокруг точки
+local POS_TOLERANCE   = 1.5000   -- насколько «правильный» тайник может отстоять от точки
+local NO_PARENT       = 65535
+
+local BLUEPRINT_SECTION = "novikov_blueprint"
+local DEVICE_SECTION    = "ms_plethysmograph"
+
+-- Ящики, которых быть не должно (id из all.spawn). 896 = inventory_box на Кордоне
+local WRONG_STASH_IDS = { 896 }
+
+-- БЕЛЫЙ СПИСОК: только это может лежать в тайнике до вскрытия
+local ALLOWED_SECTIONS = {
+    [BLUEPRINT_SECTION] = true,
+    [DEVICE_SECTION]    = true,
+}
+
+-- Заведомый мусор (удаляется даже после вскрытия тайника)
+local KNOWN_JUNK = {
+    stick_bred         = true,
+    stick_kolbasa_bred = true,
+    stick_kolbasa      = true,
+    energy_drink       = true,
+}
+
+-- Секции, которые считаются «старым тайником» рядом с точкой
+local REMOVE_SECTIONS = {
+    inv_backpack       = true,
+    stick_bred         = true,
+    stick_kolbasa_bred = true,
+    stick_kolbasa      = true,
+    energy_drink       = true,
+}
+
+-- Секции, которые являются контейнерами
+local CONTAINER_SECTIONS = {
+    inventory_box   = true,
+    inv_backpack    = true,
+    ms_hidden_stash = true,
+}
+
+-- Типы меток, которые надо снимать с «левых» ящиков и с нового тайника
+local SPOT_TYPES = {
+    "red_location", "blue_location", "green_location",
+    "treasure", "treasure_new", "treasure_found", "treasure_unknown",
+    "treasure_searched", "treasure_unique", "stash",
+    "crlc_small", "crlc_mdl", "crlc_big",
+    "storyline_task_location", "secondary_task_location",
+    "primary_object", "secondary_object",
+}
+
+local MAX_ATTEMPTS = 4      -- максимум попыток создать тайник за сессию
+local POLL_PERIOD  = 3000   -- мс между проверками (тихими)
+
+local INFO_UNLOCK  = "ms_cordon_stash_unlocked"
+local INFO_SPAWNED = "ms_cordon_stash_spawned"
+local INFO_OPENED  = "ms_cordon_stash_opened"
+local INFO_DEVICE  = "ms_pleth_delivered"
+local NOTE_INFO    = "encyclopedia__notes_ms_photo"
+local VAR_STASH_ID = "ms_cordon_stash_id"
+local VAR_PENDING  = "ms_cordon_stash_pending" -- очередь предметов "sec:count;sec:count"
+
+-- ---------------- состояние сессии ------------------------------------
+local next_poll   = 0
+local retry_at    = 0
+local attempts    = 0
+local verified    = false -- проверка/лечение старого сейва уже выполнена
+local logged      = {}
+local tm_patched  = false
+
+-- ---------------- логирование -----------------------------------------
+local function fmt(f, ...)
+    local ok, s = pcall(string.format, f, ...)
+    return ok and s or tostring(f)
+end
+
+local function dlog(f, ...)
+    if DEBUG then printf("%s", "[MS_CORDON_STASH] " .. fmt(f, ...)) end
+end
+
+-- одна строка на ключ за сессию - никакого спама
+local function log_once(key, f, ...)
+    if logged[key] then return end
+    logged[key] = true
+    printf("%s", "[MS_CORDON_STASH] " .. fmt(f, ...))
+end
+
+-- ---------------- вспомогательные (объявлены заранее) ------------------
+local function get_own_id()
+    if not db.actor then return nil end
+    return load_var(db.actor, VAR_STASH_ID)
+end
+
+-- ---------------- защита от treasure_manager --------------------------
+-- treasure_manager.on_game_load добавляет ВСЕ inventory_box в пул caches, а
+-- create_random_stash()/set_random_stash() наполняет случайный ящик лутом.
+-- Оборачиваем set_random_stash: для нашего тайника он ничего не делает.
+local function patch_treasure_manager()
+    if tm_patched then return end
+    if not (treasure_manager and type(treasure_manager.set_random_stash) == "function") then return end
+    tm_patched = true
+
+    local orig = treasure_manager.set_random_stash
+    treasure_manager.set_random_stash = function(no_spot, hint, bonus_items, id, ...)
+        local ok, own = pcall(get_own_id)
+        if ok and own and id and own == id then
+            dlog("treasure_manager.set_random_stash blocked for stash id=%s", tostring(id))
+            return
+        end
+        return orig(no_spot, hint, bonus_items, id, ...)
+    end
+end
+
+-- ---------------- старт ----------------------------------------------
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    RegisterScriptCallback("actor_on_item_take_from_box", actor_on_item_take_from_box)
+    pcall(patch_treasure_manager)
+end
+
+-- ---------------- вспомогательные -------------------------------------
+-- Заметка с деревом появилась (для старых сохранений достаточно инфо заметки)
+local function is_unlocked()
+    return has_alife_info(INFO_UNLOCK) or has_alife_info(NOTE_INFO)
+end
+
+-- Контейнер ли серверный объект. Намеренно НЕ полагаемся на сравнение
+-- se:clsid() == clsid.inventory_box: на ревизии из лога такая проверка
+-- отвергала даже inventory_box. Достаточно секции из списка или class = O_INVBOX/S_INVBOX.
+local function is_container(se)
+    if not se then return false end
+    local sec = se:section_name()
+    if CONTAINER_SECTIONS[sec] then return true end
+    local ok, res = pcall(function()
+        local ini = system_ini()
+        if not (ini:section_exist(sec) and ini:line_exist(sec, "class")) then return false end
+        local cls = ini:r_string(sec, "class")
+        return cls == "O_INVBOX" or cls == "S_INVBOX"
+    end)
+    return ok and res == true
+end
+
+local function stash_level_id()
+    local ok, id = pcall(function() return game_graph():vertex(STASH_GVID):level_id() end)
+    return ok and id or nil
+end
+
+local function se_level_id(se)
+    local ok, id = pcall(function() return game_graph():vertex(se.m_game_vertex_id):level_id() end)
+    return ok and id or nil
+end
+
+local function has_spot(id, spot)
+    local r = level.map_has_object_spot(id, spot)
+    if r == true then return true end
+    return type(r) == "number" and r ~= 0
+end
+
+-- Снять с объекта все метки карты
+local function strip_spots(id)
+    if not id then return end
+    for _, spot in ipairs(SPOT_TYPES) do
+        pcall(function()
+            local n = 0
+            while n < 4 and has_spot(id, spot) do
+                level.map_remove_object_spot(id, spot)
+                n = n + 1
+            end
+        end)
+    end
+end
+
+local function release_se(se)
+    if not se then return false end
+    local id = se.id
+    local ok, err = pcall(function()
+        if alife_release then alife_release(se) else alife():release(se, true) end
+    end)
+    if not ok then
+        log_once("release_" .. tostring(id), "release failed id=%s: %s", tostring(id), tostring(err))
+    end
+    return ok
+end
+
+-- Все серверные объекты, лежащие внутри контейнера
+local function children_of(box_id)
+    local list = {}
+    alife():iterate_objects(function(se)
+        if se and se.parent_id == box_id then list[#list + 1] = se end
+        return false
+    end)
+    return list
+end
+
+-- ---------------- очередь предметов (строка "sec:count;sec:count") ----
+local function pending_get()
+    local list = {}
+    local raw = db.actor and load_var(db.actor, VAR_PENDING)
+    if type(raw) ~= "string" or raw == "" then return list end
+    for sec, cnt in string.gmatch(raw, "([%w_%-%.]+):(%d+)") do
+        list[#list + 1] = { sec, tonumber(cnt) or 1 }
+    end
+    return list
+end
+
+local function pending_set(list)
+    if not db.actor then return end
+    if not list or #list == 0 then
+        save_var(db.actor, VAR_PENDING, nil)
+        return
+    end
+    local parts = {}
+    for _, e in ipairs(list) do parts[#parts + 1] = e[1] .. ":" .. tostring(e[2]) end
+    save_var(db.actor, VAR_PENDING, table.concat(parts, ";"))
+end
+
+-- В очередь попадают ТОЛЬКО разрешённые секции (белый список)
+local function list_add(list, sec, cnt)
+    if not ALLOWED_SECTIONS[sec] then return end
+    cnt = cnt or 1
+    for _, e in ipairs(list) do
+        if e[1] == sec then e[2] = math.min(e[2] + cnt, 1) return end
+    end
+    list[#list + 1] = { sec, math.min(cnt, 1) }
+end
+
+local function pending_add(sec, cnt)
+    local list = pending_get()
+    list_add(list, sec, cnt)
+    pending_set(list)
+end
+
+-- Создать предмет СТРОГО внутри контейнера (parent_id = id контейнера)
+local function put_item_in_box(section, se_box)
+    if not (section and se_box) then return nil end
+    if not ini_sys:section_exist(section) then
+        log_once("nosec_" .. section, "section not found: %s", section)
+        return nil
+    end
+    local ok, se_item = pcall(function()
+        return alife():create(section, se_box.position, se_box.m_level_vertex_id, se_box.m_game_vertex_id, se_box.id)
+    end)
+    if not ok or not se_item then
+        log_once("createfail_" .. section, "cannot create %s inside stash: %s", section, tostring(se_item))
+        return nil
+    end
+    return se_item
+end
+
+-- ---------------- поиск «лишних» тайников -----------------------------
+-- Подходит ли объект под «старый тайник» рядом с нужной точкой
+local function is_foreign_near_point(se, keep_id)
+    if not se or se.id == keep_id then return false end
+    if se.parent_id ~= NO_PARENT then return false end -- дети уйдут вместе с контейнером
+    if se.position:distance_to(STASH_POS) > CLEAN_RADIUS then return false end
+    if get_object_story_id(se.id) then return false end
+    if REMOVE_SECTIONS[se:section_name()] or is_container(se) then return true end
+    return false
+end
+
+-- Собирает список «лишних» тайников. scan_world=true - ещё и ищет по радиусу
+-- вокруг точки (дорого: перебор серверных объектов, делается один раз).
+local function find_wrong(scan_world, keep_id)
+    local victims, seen = {}, {}
+    local function add(se)
+        if se and not seen[se.id] and se.id ~= keep_id then
+            seen[se.id] = true
+            victims[#victims + 1] = se
+        end
+    end
+
+    local target_level = stash_level_id()
+
+    -- 1) ящики с известным id (inventory_box #896)
+    for _, id in ipairs(WRONG_STASH_IDS) do
+        local se = alife_object(id)
+        if se and is_container(se) and not get_object_story_id(se.id) then
+            if target_level == nil or se_level_id(se) == target_level then
+                add(se)
+            end
+        end
+    end
+
+    -- 2) тайник прошлой версии скрипта, если он стоит не на точке
+    local own_id = get_own_id()
+    if own_id and own_id ~= keep_id then
+        local se_own = alife_object(own_id)
+        if se_own and se_own.position:distance_to(STASH_POS) > POS_TOLERANCE then
+            add(se_own)
+        end
+    end
+
+    -- 3) всё лишнее вокруг точки
+    if scan_world then
+        alife():iterate_objects(function(se)
+            if se and is_foreign_near_point(se, keep_id) then
+                if target_level == nil or se_level_id(se) == target_level then add(se) end
+            end
+            return false
+        end)
+    end
+
+    return victims
+end
+
+-- Удаляет «левые» тайники + метки.
+-- v3: содержимое НЕ переносится (кроме чертежа/устройства - белый список).
+-- Возвращает количество удалённых контейнеров.
+local function purge_wrong(scan_world, keep_id)
+    local ok_find, victims = pcall(find_wrong, scan_world, keep_id)
+    if not ok_find then
+        log_once("find_wrong", "cleanup failed: %s", tostring(victims))
+        return 0
+    end
+    if #victims == 0 then return 0 end
+
+    local victim_ids, loose = {}, {}
+    for _, se in ipairs(victims) do
+        if is_container(se) then victim_ids[se.id] = true else loose[#loose + 1] = se end
+    end
+
+    -- содержимое контейнеров
+    local children = {}
+    if next(victim_ids) ~= nil then
+        alife():iterate_objects(function(se)
+            if se and victim_ids[se.parent_id] then children[#children + 1] = se end
+            return false
+        end)
+    end
+
+    -- переезжают только чертёж и устройство; остальное - выбрасывается
+    local moved = pending_get()
+    for _, se in ipairs(children) do list_add(moved, se:section_name(), 1) end
+    for _, se in ipairs(loose) do list_add(moved, se:section_name(), 1) end
+    pending_set(moved)
+
+    local own_id = get_own_id()
+    for _, se in ipairs(children) do release_se(alife_object(se.id)) end
+    for _, se in ipairs(loose) do release_se(alife_object(se.id)) end
+    local removed = 0
+    for _, se in ipairs(victims) do
+        if victim_ids[se.id] then
+            strip_spots(se.id)
+            printf("%s", fmt("[MS_CORDON_STASH] removed wrong stash: id=%s section=%s", tostring(se.id), tostring(se:section_name())))
+            if release_se(alife_object(se.id)) then removed = removed + 1 end
+            if own_id and own_id == se.id then save_var(db.actor, VAR_STASH_ID, nil) end
+        end
+    end
+    return removed
+end
+
+-- ---------------- создание настоящего тайника -------------------------
+local function create_container()
+    for _, sec in ipairs(STASH_SECTIONS) do
+        if ini_sys:section_exist(sec) then
+            local ok, se = pcall(alife_create, sec, STASH_POS, STASH_LVID, STASH_GVID)
+            if ok and se then
+                if is_container(se) then return se, sec end
+                -- создали не контейнер - убираем и пробуем следующую секцию (без спама)
+                release_se(se)
+                dlog("section %s is not a container, skipping", sec)
+            else
+                dlog("alife_create(%s) failed: %s", sec, tostring(se))
+            end
+        else
+            dlog("section %s does not exist, skipping", sec)
+        end
+    end
+    return nil
+end
+
+-- Положить устройство (один раз за прохождение)
+local function give_device(se_box)
+    if not se_box or has_alife_info(INFO_DEVICE) then return false end
+    local se_item = put_item_in_box(DEVICE_SECTION, se_box)
+    if not se_item then return false end
+    db.actor:give_info_portion(INFO_DEVICE)
+    return true
+end
+
+-- Выдаёт содержимое: очередь (чертёж и т.п., только белый список) + устройство.
+-- Никакого другого лута.
+local function fill_container(se_box)
+    local content = pending_get()
+    local left = {}
+    for _, e in ipairs(content) do
+        if ALLOWED_SECTIONS[e[1]] then
+            if not put_item_in_box(e[1], se_box) then left[#left + 1] = e end
+        end
+    end
+    pending_set(#left > 0 and left or nil)
+    give_device(se_box)
+end
+
+-- Удаляет посторонние предметы из тайника.
+-- До вскрытия - всё, чего нет в белом списке. После вскрытия - только известный мусор.
+local function sanitize_stash(se_box)
+    if not se_box then return 0 end
+    local opened = has_alife_info(INFO_OPENED)
+    local removed = 0
+    for _, se in ipairs(children_of(se_box.id)) do
+        local sec = se:section_name()
+        local junk
+        if opened then junk = KNOWN_JUNK[sec] == true else junk = not ALLOWED_SECTIONS[sec] end
+        if junk then
+            if release_se(alife_object(se.id)) then removed = removed + 1 end
+        end
+    end
+    if removed > 0 then
+        printf("%s", fmt("[MS_CORDON_STASH] removed %d foreign item(s) from stash id=%s", removed, tostring(se_box.id)))
+    end
+    return removed
+end
+
+-- Тайник уже существует и стоит где надо
+local function stash_is_valid()
+    local id = get_own_id()
+    if not id then return false end
+    local se = alife_object(id)
+    if not se then return false end
+    return se.position:distance_to(STASH_POS) <= POS_TOLERANCE
+end
+
+-- Вызывается из ms_signal_handler.finish_pda_download сразу после появления заметки
+function on_note_unlocked()
+    if not db.actor then return end
+    if not has_alife_info(INFO_UNLOCK) then
+        db.actor:give_info_portion(INFO_UNLOCK)
+    end
+    try_spawn()
+end
+
+function try_spawn()
+    if not db.actor then return false end
+    if has_alife_info(INFO_SPAWNED) and stash_is_valid() then return true end
+    -- уже вскрыт игроком: заново не создаём
+    if has_alife_info(INFO_SPAWNED) and has_alife_info(INFO_OPENED) then return true end
+    if not is_unlocked() then return false end
+    if attempts >= MAX_ATTEMPTS then return false end
+
+    local tg = time_global()
+    if tg < retry_at then return false end
+    attempts = attempts + 1
+    -- нарастающая пауза между попытками: 5с, 10с, 15с ...
+    retry_at = tg + 5000 * attempts
+
+    -- убираем «левые» тайники/метки (чужое содержимое отбрасывается)
+    purge_wrong(true, nil)
+
+    local se_box, sec = create_container()
+    if not se_box then
+        log_once("create_failed_" .. attempts,
+            "cannot create stash container (attempt %d/%d)", attempts, MAX_ATTEMPTS)
+        return false
+    end
+
+    strip_spots(se_box.id)
+    -- запоминаем контейнер ДО наполнения: treasure_manager-обёртка узнаёт его по id
+    save_var(db.actor, VAR_STASH_ID, se_box.id)
+    fill_container(se_box)
+    if not has_alife_info(INFO_SPAWNED) then db.actor:give_info_portion(INFO_SPAWNED) end
+    attempts = 0
+    printf("%s", fmt("[MS_CORDON_STASH] stash ready: id=%s section=%s pos=%.4f,%.4f,%.4f",
+        tostring(se_box.id), tostring(sec), STASH_POS.x, STASH_POS.y, STASH_POS.z))
+    return true
+end
+
+-- ---------------- публичный API ---------------------------------------
+-- Положить предмет в настоящий тайник (используется ms_radio_handler вместо ящика 896)
+-- Принимаются только разрешённые секции. Возвращает true, если предмет принят
+-- (в тайник или в очередь).
+function deliver_item(section, count)
+    if not db.actor or not section then return false end
+    if not ALLOWED_SECTIONS[section] then
+        log_once("deny_" .. tostring(section), "deliver_item: section %s is not allowed in stash", tostring(section))
+        return false
+    end
+    local id = get_own_id()
+    local se = id and alife_object(id)
+    if se and stash_is_valid() then
+        if put_item_in_box(section, se) then return true end
+    end
+    pending_add(section, 1)
+    return true
+end
+
+function get_stash_id()
+    return get_own_id()
+end
+
+-- Для ms_blueprint_stash (совместимость): тайник не вскрыт?
+function is_stash_untouched()
+    return not has_alife_info(INFO_OPENED)
+end
+
+-- ---------------- обслуживание ----------------------------------------
+-- Самолечение: тайник пропал (чужой мод/чистка), но ещё не вскрыт - создаём заново
+local function heal_if_missing()
+    if not has_alife_info(INFO_SPAWNED) or has_alife_info(INFO_OPENED) then return end
+    if level.name() ~= STASH_LEVEL then return end
+    if stash_is_valid() then return end
+    db.actor:disable_info_portion(INFO_SPAWNED)
+    try_spawn()
+end
+
+-- Одноразовая проверка при загрузке: убираем ящик 896 и его метку,
+-- лечим сейвы, где тайник стоит не там или в нём лежит мусор
+local function verify_once()
+    if verified then return end
+    verified = true
+
+    pcall(patch_treasure_manager)
+
+    local removed = purge_wrong(false, get_own_id())
+    if removed > 0 then dlog("cleanup removed %d wrong stash(es)", removed) end
+
+    -- если в сейве записан «spawned», но тайник стоит не на точке - пересоздадим
+    if has_alife_info(INFO_SPAWNED) and not has_alife_info(INFO_OPENED) and not stash_is_valid() then
+        db.actor:disable_info_portion(INFO_SPAWNED)
+    end
+
+    local own_id = get_own_id()
+    local se_own = own_id and alife_object(own_id)
+    if se_own then
+        -- на настоящем тайнике не должно быть метки
+        strip_spots(own_id)
+        -- лечим старые сейвы: выбрасываем постороннее
+        sanitize_stash(se_own)
+        -- дослать то, что осталось в очереди, и выдать устройство
+        if stash_is_valid() then
+            local left, pend = {}, pending_get()
+            for _, e in ipairs(pend) do
+                if not put_item_in_box(e[1], se_own) then left[#left + 1] = e end
+            end
+            pending_set(#left > 0 and left or nil)
+            give_device(se_own)
+        end
+    end
+end
+
+function actor_on_first_update()
+    if not db.actor then return end
+    attempts = 0
+    retry_at = 0
+    next_poll = 0
+    verified = false
+    local ok, err = pcall(verify_once)
+    if not ok then log_once("verify", "verify failed: %s", tostring(err)) end
+    if is_unlocked() and not has_alife_info(INFO_SPAWNED) then
+        try_spawn()
+    end
+end
+
+function actor_on_update()
+    if not db.actor then return end
+    local tg = time_global()
+    if tg < next_poll then return end
+    next_poll = tg + POLL_PERIOD
+
+    if not verified then pcall(verify_once) end
+
+    if not has_alife_info(INFO_SPAWNED) then
+        if is_unlocked() then try_spawn() end
+    else
+        heal_if_missing()
+    end
+end
+
+function actor_on_item_take_from_box(box, item)
+    if not box or has_alife_info(INFO_OPENED) then return end
+    local id = get_own_id()
+    if id and box:id() == id then
+        db.actor:give_info_portion(INFO_OPENED)
+    end
+end
