@@ -1,0 +1,244 @@
+-- ======================================================================
+-- VAsgen's Cozy Spots: Poppy Field — летящие лепестки мака
+--
+-- Метод как в Arrival (arrival_environmental_particles): держим объекты
+-- particles_object и включаем их рядом с игроком. Отличия:
+--   1) у Arrival один эмиттер ездит за камерой и семена летят везде; у нас
+--      эмиттеры стоят на месте — сетка по следу макового поля из level.details,
+--      за полем лепестков нет;
+--   2) лепестки быстрее: целевая скорость 2.2 м/с против 0.2 у семян Arrival;
+--   3) направление полёта не постоянное. Скорость в самой частице направлена
+--      по +Z, а эмиттер поворачивается через move_to — значит, куда «дует»,
+--      туда и летят.
+--
+-- Плавность: лепесток рождается прозрачным, проявляется за первые 18% жизни и
+-- растворяется с 55% до конца (два действия targetcolor в .pe). Эмиттеры
+-- включаются за 70 м, то есть далеко за пределами видимости отдельного
+-- лепестка, а выключаются через stop_deffered — уже рождённые доживают и гаснут
+-- сами. Поэтому «щелчка» появления и исчезновения нет.
+-- ======================================================================
+
+local LEVEL      = "l01_escape"
+-- варианты по яркости: 1 -- день (исходные .pe), дальше темнее; делает
+-- _dev\poppy_artifact\make_petal_light_variants.py
+local PARTICLES  = { "vasgen\\poppy_petals", "vasgen\\poppy_petals_d1", "vasgen\\poppy_petals_d2",
+                     "vasgen\\poppy_petals_d3", "vasgen\\poppy_petals_d4" }
+local BRIGHT     = { 1.00, 0.65, 0.40, 0.22, 0.12 }
+local HEIGHT     = 1.5        -- центр коробки над землёй; коробка даёт -1..+5
+local RADIUS     = 70.0       -- ближе этого эмиттер играет
+local ACTIVE_MIN = 8          -- сколько эмиттеров звучит в безветрие
+local ACTIVE_MAX = 14          -- и сколько на сильном ветру
+local CHECK_MS   = 500
+local GUST_MS    = 4500       -- как часто перекладывать ветер
+local WIND_FULL  = 400.0      -- wind_velocity, которую считаем «сильным ветром»
+
+local EMIT = {
+    {  -290.12,  18.77,   479.46 },   -- маковых слотов рядом: 48
+    {  -289.49,  16.25,   507.68 },   -- маковых слотов рядом: 41
+    {  -288.00,  15.78,   528.29 },   -- маковых слотов рядом: 14
+    {  -272.53,  12.80,   464.95 },   -- маковых слотов рядом: 38
+    {  -273.00,  14.36,   481.00 },   -- маковых слотов рядом: 169
+    {  -273.00,  18.06,   507.00 },   -- маковых слотов рядом: 169
+    {  -272.76,  15.67,   530.80 },   -- маковых слотов рядом: 140
+    {  -246.15,   6.21,   465.36 },   -- маковых слотов рядом: 33
+    {  -247.00,   6.59,   481.00 },   -- маковых слотов рядом: 169
+    {  -247.00,   7.65,   507.00 },   -- маковых слотов рядом: 169
+    {  -246.74,  13.80,   531.22 },   -- маковых слотов рядом: 145
+    {  -221.96,   8.75,   465.72 },   -- маковых слотов рядом: 25
+    {  -221.00,   9.40,   481.00 },   -- маковых слотов рядом: 169
+    {  -221.00,   7.65,   507.00 },   -- маковых слотов рядом: 169
+    {  -221.33,  13.46,   529.98 },   -- маковых слотов рядом: 129
+    {  -189.72,   0.80,   460.45 },   -- маковых слотов рядом: 58
+    {  -195.00,   4.70,   481.00 },   -- маковых слотов рядом: 169
+    {  -195.00,   5.87,   507.00 },   -- маковых слотов рядом: 169
+    {  -194.48,  15.30,   531.38 },   -- маковых слотов рядом: 147
+    {  -162.67,   5.06,   437.67 },   -- маковых слотов рядом: 30
+    {  -165.37,   6.34,   455.19 },   -- маковых слотов рядом: 97
+    {  -171.73,   6.35,   481.62 },   -- маковых слотов рядом: 109
+    {  -169.28,   6.96,   507.25 },   -- маковых слотов рядом: 165
+    {  -168.93,   7.79,   532.93 },   -- маковых слотов рядом: 168
+    {  -164.06,  13.97,   549.82 },   -- маковых слотов рядом: 34
+    {  -142.76,   6.52,   437.48 },   -- маковых слотов рядом: 58
+    {  -143.00,   6.52,   455.00 },   -- маковых слотов рядом: 169
+    {  -142.53,   6.52,   480.57 },   -- маковых слотов рядом: 162
+    {  -141.98,   6.52,   506.70 },   -- маковых слотов рядом: 108
+    {  -144.64,   9.63,   533.81 },   -- маковых слотов рядом: 145
+    {  -147.13,   8.46,   550.69 },   -- маковых слотов рядом: 45
+    {  -121.94,   6.52,   437.94 },   -- маковых слотов рядом: 36
+    {  -117.20,   6.52,   455.20 },   -- маковых слотов рядом: 166
+    {  -117.00,   6.52,   481.00 },   -- маковых слотов рядом: 169
+    {  -117.25,   6.52,   506.52 },   -- маковых слотов рядом: 162
+    {   -98.07,   6.52,   459.85 },   -- маковых слотов рядом: 54
+    {   -93.94,   9.89,   480.97 },   -- маковых слотов рядом: 130
+    {   -95.64,   6.52,   506.02 },   -- маковых слотов рядом: 106
+}
+local objs   = {}             -- [i][lvl] = particles_object, живут до перезагрузки
+local active = {}             -- [i] = lvl, если эмиттер сейчас играет
+local jitter = {}             -- [i] = свой разброс угла, чтобы не строем
+local last, last_gust = 0, 0
+local wind_ang  = math.random() * 6.2832
+local wind_str  = 0.3
+local cur_level
+local light_lvl = 1           -- текущий вариант яркости (индекс в PARTICLES)
+
+local function here()
+    if cur_level == nil then cur_level = level.name() end
+    return cur_level == LEVEL
+end
+
+-- Шейдер лепестков (particles\blend) освещение не учитывает, поэтому яркость
+-- подбираем сами. Мерило -- ambient_color текущей погоды: у Atmospherics он
+-- одинаково ведёт себя во всех пресетах (день ~0.05, закат ~0.028, ночь ~0.011),
+-- а hemisphere ночью бывает выше полуденного. Без modded exes -- по часам.
+local function light_now()
+    local ok, v = pcall(function() return weather.get_value_vector("ambient_color") end)
+    if ok and v then
+        local l = 0.2126 * v.x + 0.7152 * v.y + 0.0722 * v.z
+        return (l - 0.008) / 0.042
+    end
+    local h = level.get_time_hours() + level.get_time_minutes() / 60
+    if h >= 7 and h <= 19 then return 1 end
+    if h < 5 or h > 21 then return 0 end
+    if h < 7 then return (h - 5) / 2 end
+    return (21 - h) / 2
+end
+
+-- Ближайший уровень, с запасом 0.05, чтобы на границе не дёргалось.
+local function pick_level(b)
+    local best, bd = light_lvl, math.abs(BRIGHT[light_lvl] - b)
+    for k = 1, #BRIGHT do
+        local d = math.abs(BRIGHT[k] - b)
+        if d + 0.05 < bd then best, bd = k, d end
+    end
+    return best
+end
+
+local function get_obj(i, lvl)
+    objs[i] = objs[i] or {}
+    local o = objs[i][lvl]
+    if o == nil then
+        o = particles_object(PARTICLES[lvl])
+        objs[i][lvl] = o
+    end
+    return o
+end
+
+-- Ветер берём из текущего пресета погоды: секция на текущий час, иначе
+-- ближайшая раньше. Раз на порыв, а не каждый кадр.
+local weather_ini, weather_name
+local function wind_now()
+    local w = level.get_weather()
+    if w == nil then return 0.3, nil end
+    if w ~= weather_name then
+        weather_name = w
+        weather_ini = ini_file("environment" .. [[\]] .. "weathers" .. [[\]] .. w .. ".ltx")
+    end
+    if not weather_ini then return 0.3, nil end
+    local h = level.get_time_hours()
+    local vel, dir
+    for k = 0, 23 do
+        local sec = string.format("%02d:00:00", (h - k) % 24)
+        if weather_ini:section_exist(sec) then
+            vel = weather_ini:r_float_ex(sec, "wind_velocity")
+            dir = weather_ini:r_float_ex(sec, "wind_direction")
+            break
+        end
+    end
+    if vel == nil then return 0.3, dir end
+    local s = vel / WIND_FULL
+    if s < 0 then s = 0 elseif s > 1 then s = 1 end
+    return s, dir
+end
+
+local function stop_all()
+    for i, lv in pairs(objs) do
+        for _, o in pairs(lv) do
+            if o:playing() then o:stop_deffered() end
+        end
+        active[i] = nil
+    end
+end
+
+-- Порыв: новое направление ветра и разброс эмиттеров вокруг него.
+local function gust()
+    local s, dir = wind_now()
+    wind_str = s
+    if dir and dir ~= 0 then
+        wind_ang = math.rad(dir)
+    else
+        wind_ang = wind_ang + (math.random() - 0.5) * (0.35 + 1.10 * s)
+    end
+    for i = 1, #EMIT do
+        jitter[i] = (math.random() - 0.5) * (0.7 + 0.5 * s)
+    end
+end
+
+local function aim(i)
+    local a = wind_ang + (jitter[i] or 0)
+    return vector():set(math.sin(a), -0.06 - 0.05 * wind_str, math.cos(a))
+end
+
+local function on_update()
+    if not here() then return end
+    local tg = time_global()                 -- сначала дешёвый таймер, потом движок
+    if tg < last + CHECK_MS then return end
+    last = tg
+    if not (db.actor and db.actor:alive()) then return end
+    if tg > last_gust + GUST_MS then
+        last_gust = tg
+        gust()
+    end
+    light_lvl = pick_level(light_now())
+
+    local cam = device().cam_pos
+    local near = {}
+    for i = 1, #EMIT do
+        local e = EMIT[i]
+        local dx, dz = cam.x - e[1], cam.z - e[3]
+        local d2 = dx * dx + dz * dz
+        if d2 <= RADIUS * RADIUS then
+            near[#near + 1] = { i, d2 }
+        end
+    end
+    if #near == 0 then
+        stop_all()
+        return
+    end
+    table.sort(near, function(a, b) return a[2] < b[2] end)
+
+    local limit = math.floor(ACTIVE_MIN + (ACTIVE_MAX - ACTIVE_MIN) * wind_str + 0.5)
+    local want = {}
+    for k = 1, math.min(limit, #near) do
+        want[near[k][1]] = true
+    end
+
+    for i in pairs(want) do
+        -- сменилась яркость: старый вариант гаснет сам (летящие лепестки
+        -- долетают), новый начинает рождать лепестки рядом -- без щелчка
+        if active[i] and active[i] ~= light_lvl then
+            local old = objs[i] and objs[i][active[i]]
+            if old and old:playing() then old:stop_deffered() end
+            active[i] = nil
+        end
+        local o = get_obj(i, light_lvl)
+        local e = EMIT[i]
+        local pos = vector():set(e[1], e[2] + HEIGHT, e[3])
+        if not o:playing() then
+            o:play_at_pos(pos)
+        end
+        active[i] = light_lvl
+        o:move_to(pos, aim(i))          -- позиция та же, меняем только направление
+    end
+    for i, lvl in pairs(active) do
+        if not want[i] then
+            local o = objs[i] and objs[i][lvl]
+            if o and o:playing() then o:stop_deffered() end
+            active[i] = nil
+        end
+    end
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", on_update)
+    RegisterScriptCallback("actor_on_net_destroy", stop_all)
+end
