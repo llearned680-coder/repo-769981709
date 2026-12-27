@@ -1,0 +1,58 @@
+-- This file determines the behavior of your ammo check.
+-- Default: Use custom key 23 (kCUSTOM23, "Check Ammo" in the Controls menu) to check ammo.
+--
+-- v2 (reliability fix):
+--   * every error is written to the game log (it used to be swallowed silently)
+--   * the key is also recognised when another action shares it (dik_to_bind returns only ONE action)
+--   * presses are ignored while any UI window (inventory, PDA, dialog ...) is open
+--   * the real work is done in ammo_check_mcm.checkAmmo, which now buffers the press while the weapon is busy
+
+local function check_bind()
+    return key_bindings.kCUSTOM23
+end
+
+local function log_err(fmt, ...)
+    printf("![AC] " .. fmt, ...)
+end
+
+local function is_check_key(key)
+    local ok, bind = pcall(dik_to_bind, key)
+    if ok and bind == check_bind() then
+        return true
+    end
+
+    -- another action may be bound to the same key and "win" in dik_to_bind: compare with the primary key of our action
+    if type(bind_to_dik) == "function" then
+        local ok2, dik = pcall(bind_to_dik, check_bind())
+        if ok2 and type(dik) == "number" and dik > 0 and dik == key then
+            return true
+        end
+    end
+
+    return false
+end
+
+function on_key_press(key)
+    if not is_check_key(key) then
+        return
+    end
+
+    if not db.actor then
+        return
+    end
+
+    -- do not hide the weapon while a menu / dialog is open
+    local ok_ui, receiver = pcall(level.main_input_receiver)
+    if ok_ui and receiver then
+        return
+    end
+
+    local success, err = pcall(ammo_check_mcm.checkAmmo)
+    if not success then
+        log_err("checkAmmo error: %s", tostring(err))
+    end
+end
+
+function on_game_start()
+    RegisterScriptCallback("on_key_press", on_key_press)
+end

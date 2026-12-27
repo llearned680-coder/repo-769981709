@@ -1,0 +1,306 @@
+edt_alife_manager = edt_alife_manager or {}
+local ext = edt_alife_manager
+-- X-Ray scripts run in separate namespaces: the major-camp helpers are defined in
+-- edt_debug_tools, so they must be resolved through that module (a bare name is nil here).
+local core = setmetatable({}, {__index = function(_, k)
+    local m = edt_debug_tools
+    return m and m[k] or nil
+end})
+local SELECT_KEY = "edt_v16_selected_major_camp"
+local rows = {}
+local registered, retry_at = false, 0
+
+local function tr(id, fallback)
+    if game and game.translate_string then
+        local ok, v = pcall(game.translate_string, id)
+        if ok and v and v ~= "" and v ~= id then return v end
+    end
+    return fallback or id
+end
+
+local function say(msg)
+    if ui_debug_launcher and ui_debug_launcher.send_output then
+        if pcall(ui_debug_launcher.send_output, "~[EDT] " .. tostring(msg)) then return end
+    end
+    printf("[EDT][ALIFE] %s", tostring(msg))
+end
+
+local function record(action, result)
+    if edt_loot_extended and edt_loot_extended.record then pcall(edt_loot_extended.record, "alife", action, result) end
+end
+
+local function actor_level_id()
+    if get_player_level_id then
+        local ok, id = pcall(get_player_level_id)
+        if ok then return id end
+    end
+    if db and db.actor and game_graph then
+        local ok, id = pcall(function() return game_graph():vertex(db.actor:game_vertex_id()):level_id() end)
+        if ok then return id end
+    end
+    return nil
+end
+
+local function bases()
+    local result = {}
+    if not (SIMBOARD and SIMBOARD.smarts_by_names and core.edt_major_camp_registry and core.edt_major_camp_is_actor_level) then return result end
+    local lid = actor_level_id()
+    if lid == nil then return result end
+    local registry = core.edt_major_camp_registry()
+    for name, source in pairs(registry or {}) do
+        local smart = SIMBOARD.smarts_by_names[name]
+        if smart and core.edt_major_camp_is_actor_level(smart, lid) then result[#result+1] = {name=name, source=source, smart=smart} end
+    end
+    table.sort(result, function(a,b) return tostring(a.name) < tostring(b.name) end)
+    return result
+end
+
+local function saved_name()
+    if not (db and db.actor and load_var) then return nil end
+    local ok, v = pcall(load_var, db.actor, SELECT_KEY, nil)
+    return ok and v and tostring(v) or nil
+end
+
+local function save_name(name)
+    if db and db.actor and save_var then pcall(save_var, db.actor, SELECT_KEY, name) end
+end
+
+local function selected()
+    local list = bases()
+    if #list == 0 then return nil, list, 0 end
+    local want = saved_name()
+    local idx = 1
+    if want then for i,v in ipairs(list) do if tostring(v.name) == want then idx=i; break end end end
+    if not want or tostring(list[idx].name) ~= tostring(want) then save_name(list[idx].name) end
+    return list[idx], list, idx
+end
+
+local function selection_label(item, idx, count)
+    if not item then return tr("edt_alx_none", "No major base on current level") end
+    return string.format("%s [%s/%s]", tostring(item.name), tostring(idx), tostring(count))
+end
+
+local function cycle(delta)
+    local item, list, idx = selected()
+    if #list == 0 then say(tr("edt_alx_none", "No major base on current level.")); return end
+    idx = ((idx - 1 + delta) % #list) + 1
+    save_name(list[idx].name)
+    update_names()
+    record("select", tostring(list[idx].name))
+    say(string.format(tr("edt_alx_selected", "Selected base: %s [%s/%s]."), tostring(list[idx].name), tostring(idx), tostring(#list)))
+end
+
+local function smart_faction(smart)
+    return smart and (smart.faction or smart.default_faction) or nil
+end
+
+local function target_population(smart, mode)
+    mode = mode or "all"
+    local targets, total = {}, 0
+    if not (smart and smart.respawn_params and core.edt_major_camp_spawn_target) then return targets, total end
+    if not smart.faction then smart.faction = smart.default_faction end
+    for prop_name, params in pairs(smart.respawn_params) do
+        local faction_ok = (smart.faction_controlled == nil) or (smart.faction ~= nil and params and params.faction == smart.faction)
+        if params and params.squads and #params.squads > 0 and faction_ok and (not core.edt_respawn_params_has_kind or core.edt_respawn_params_has_kind(params, mode)) then
+            local target = core.edt_major_camp_spawn_target(smart, params)
+            if target > 0 then targets[prop_name] = target; total = total + target end
+        end
+    end
+    local max_population = tonumber(smart.max_population) or 0
+    if max_population > 0 then total = math.min(total, max_population) end
+    total = math.min(total, tonumber(core.EDT_MAJOR_CAMP_PER_SMART_CAP) or 8)
+    return targets, total
+end
+
+local function status()
+    local item, list, idx = selected()
+    if not item then say(tr("edt_alx_none", "No major base on current level.")); return end
+    local smart = item.smart
+    local occupancy, per_prop, radius = 0, {}, 0
+    if core.edt_major_camp_physical_occupancy then occupancy, per_prop, radius = core.edt_major_camp_physical_occupancy(smart) end
+    local targets, desired = target_population(smart, "all")
+    local prop_count = 0; for _ in pairs(targets) do prop_count = prop_count + 1 end
+    local assigned, targeting = 0, 0
+    if SIMBOARD and SIMBOARD.squads then
+        for sid in pairs(SIMBOARD.squads) do
+            local squad = alife_object and alife_object(sid) or nil
+            if squad then
+                if tonumber(squad.smart_id) == tonumber(smart.id) then assigned = assigned + 1 end
+                if tonumber(squad.current_target_id) == tonumber(smart.id) or tonumber(squad.assigned_target_id) == tonumber(smart.id) then targeting = targeting + 1 end
+            end
+        end
+    end
+    printf("[EDT][ALIFE] base=%s source=%s index=%s/%s id=%s faction=%s occupancy=%s desired=%s assigned_squads=%s targeting_squads=%s radius=%s max_population=%s respawn_props=%s disabled=%s",
+        tostring(item.name), tostring(item.source), tostring(idx), tostring(#list), tostring(smart.id), tostring(smart_faction(smart)), tostring(occupancy), tostring(desired), tostring(assigned), tostring(targeting), tostring(radius), tostring(smart.max_population or "-"), tostring(prop_count), tostring(smart.disabled == true))
+    for prop_name, target in pairs(targets) do printf("[EDT][ALIFE]   prop=%s target=%s present=%s", tostring(prop_name), tostring(target), tostring(per_prop[tostring(prop_name)] or 0)) end
+    record("status", tostring(item.name))
+    say(string.format(tr("edt_alx_status_done", "Base status written to xray log: %s | occupancy=%s/%s | incoming=%s."), tostring(item.name), tostring(occupancy), tostring(desired), tostring(targeting)))
+end
+
+local function refill_selected(mode)
+    mode = mode or "all"
+    local item = selected()
+    if not item then say(tr("edt_alx_none", "No major base on current level.")); return end
+    local smart = item.smart
+    local available = not (simulation_objects and simulation_objects.available_by_id and simulation_objects.available_by_id[smart.id] == false)
+    if not available or smart.disabled or not smart.respawn_params or not smart.already_spawned then
+        say(string.format(tr("edt_alx_refill_blocked", "Base cannot be refilled safely: %s."), tostring(item.name)))
+        record("refill_"..mode, "blocked " .. tostring(item.name)); return
+    end
+    if not smart.faction then smart.faction = smart.default_faction end
+    local occupancy, per_prop = core.edt_major_camp_physical_occupancy(smart, mode)
+    local targets, desired = target_population(smart, mode)
+    local budget = math.max(0, desired - occupancy)
+    budget = math.min(budget, tonumber(core.EDT_MAJOR_CAMP_PER_SMART_CAP) or 8)
+    local spawned, failures = 0, 0
+    for prop_name, target in pairs(targets) do
+        if budget <= 0 then break end
+        local params = smart.respawn_params[prop_name]
+        local current = tonumber(per_prop[tostring(prop_name)]) or 0
+        local missing = math.min(math.max(0, target-current), budget)
+        for _=1,missing do
+            local ok, why = core.edt_major_camp_spawn_one(smart, prop_name, params, mode)
+            if not ok then failures=failures+1; printf("! [EDT][ALIFE] base=%s mode=%s prop=%s spawn failed=%s", tostring(item.name), tostring(mode), tostring(prop_name), tostring(why)); break end
+            spawned=spawned+1; budget=budget-1
+        end
+    end
+    local mode_label = tr(mode == "npc" and "edt_population_mode_npc" or mode == "mutant" and "edt_population_mode_mutant" or "edt_population_mode_all", mode)
+    record("refill_"..mode, string.format("base=%s mode=%s spawned=%s failures=%s", tostring(item.name), tostring(mode), tostring(spawned), tostring(failures)))
+    say(string.format(tr("edt_alx_refilled_mode", "Selected base refilled (%s): %s | spawned=%s | failures=%s."), tostring(mode_label), tostring(item.name), tostring(spawned), tostring(failures)))
+end
+
+local function squad_community(squad)
+    if not squad then return nil end
+    local ok, v = pcall(function() return squad:get_squad_community() end)
+    if ok and v then return tostring(v) end
+    return squad.player_id and tostring(squad.player_id) or nil
+end
+
+local function same_level(a,b)
+    if core.edt_major_camp_same_level then return core.edt_major_camp_same_level(a,b) end
+    return true
+end
+
+local function distance_sq(a,b)
+    if core.edt_major_camp_distance_sq then return core.edt_major_camp_distance_sq(a,b) end
+    local ok, v = pcall(function() return a.position:distance_to_sqr(b.position) end)
+    return ok and v or nil
+end
+
+local function safe_reinforcement_candidate(smart)
+    if not (smart and SIMBOARD and SIMBOARD.squads) then return nil end
+    local faction = smart_faction(smart)
+    if not faction or faction == "none" then return nil end
+    local best, best_d = nil, nil
+    for sid in pairs(SIMBOARD.squads) do
+        local squad = alife_object and alife_object(sid) or nil
+        if squad and squad ~= smart and same_level(squad, smart) and squad_community(squad) == faction then
+            local alive = false; pcall(function() alive = squad:npc_count() > 0 end)
+            local companion = axr_companions and axr_companions.companion_squads and axr_companions.companion_squads[squad.id]
+            local scripted = nil; pcall(function() scripted = squad:get_script_target() end)
+            local already = tonumber(squad.smart_id) == tonumber(smart.id) or tonumber(squad.current_target_id) == tonumber(smart.id) or tonumber(squad.assigned_target_id) == tonumber(smart.id)
+            local sec = ""; pcall(function() sec = tostring(squad:section_name() or "") end)
+            local generic = sec:find("sim_default_", 1, true) ~= nil and not squad.story_id
+            if alive and generic and not companion and not scripted and not squad.stay_time and not already then
+                local d = distance_sq(squad, smart) or math.huge
+                if not best or d < best_d then best, best_d = squad, d end
+            end
+        end
+    end
+    return best, best_d
+end
+
+local function send_reinforcement()
+    local item = selected()
+    if not item then say(tr("edt_alx_none", "No major base on current level.")); return end
+    local smart = item.smart
+    local squad, d2 = safe_reinforcement_candidate(smart)
+    if not squad then say(string.format(tr("edt_alx_no_reinforcement", "No safe idle same-faction squad is available to reinforce %s."), tostring(item.name))); record("reinforce", "none "..tostring(item.name)); return end
+    local ok, err
+    local warfare_mode = false
+    if IsWarfare then pcall(function() warfare_mode = IsWarfare() == true end) end
+    if warfare_mode and sim_squad_warfare and sim_squad_warfare.set_target then
+        ok, err = pcall(sim_squad_warfare.set_target, squad, smart.id)
+    else
+        ok, err = pcall(function()
+            squad.assigned_target_id = smart.id
+            squad.current_target_id = smart.id
+            squad.current_action = 0
+            squad.stay_time = nil
+        end)
+    end
+    if not ok then printf("! [EDT][ALIFE] reinforcement error=%s", tostring(err)); say(tr("edt_alx_reinforcement_failed", "Could not assign the reinforcement target.")); record("reinforce", "failed "..tostring(item.name)); return end
+    record("reinforce", string.format("base=%s squad=%s warfare=%s", tostring(item.name), tostring(squad.id), tostring(warfare_mode)))
+    say(string.format(tr("edt_alx_reinforcement_sent", "Reinforcement assigned: squad #%s -> %s (distance %.0f m)."), tostring(squad.id), tostring(item.name), math.sqrt(tonumber(d2) or 0)))
+end
+
+local function inspect_squads()
+    local item = selected()
+    if not item then say(tr("edt_alx_none", "No major base on current level.")); return end
+    local smart, count = item.smart, 0
+    printf("[EDT][ALIFE][SQUADS] base=%s id=%s faction=%s", tostring(item.name), tostring(smart.id), tostring(smart_faction(smart)))
+    if SIMBOARD and SIMBOARD.squads then
+        for sid in pairs(SIMBOARD.squads) do
+            local squad = alife_object and alife_object(sid) or nil
+            if squad and same_level(squad,smart) then
+                local at = tonumber(squad.smart_id) == tonumber(smart.id)
+                local targeting = tonumber(squad.current_target_id) == tonumber(smart.id) or tonumber(squad.assigned_target_id) == tonumber(smart.id)
+                if at or targeting then
+                    count=count+1
+                    local n=0; pcall(function() n=squad:npc_count() end)
+                    local sec, scripted = "-", "-"
+                    pcall(function() sec = tostring(squad:section_name() or "-") end)
+                    pcall(function() scripted = tostring(squad:get_script_target() or "-") end)
+                    printf("[EDT][ALIFE][SQUADS] squad=%s section=%s faction=%s npc=%s at_base=%s targeting=%s current_target=%s assigned_target=%s scripted=%s",
+                        tostring(squad.id), tostring(sec), tostring(squad_community(squad)), tostring(n), tostring(at), tostring(targeting), tostring(squad.current_target_id or "-"), tostring(squad.assigned_target_id or "-"), tostring(scripted))
+                end
+            end
+        end
+    end
+    record("squads", string.format("base=%s count=%s", tostring(item.name), tostring(count)))
+    say(string.format(tr("edt_alx_squads_done", "Squad inspector written to xray log: %s | squads=%s."), tostring(item.name), tostring(count)))
+end
+
+local definitions = {
+    {"prev","alifex_prev",function() cycle(-1) end,"edt_alx_prev"},
+    {"next","alifex_next",function() cycle(1) end,"edt_alx_next"},
+    {"status","alifex_status",status,"edt_alx_status"},
+    {"refill_npc","alifex_refill_npc",function() refill_selected("npc") end,"edt_alx_refill_npc"},
+    {"refill_mutant","alifex_refill_mutant",function() refill_selected("mutant") end,"edt_alx_refill_mutant"},
+    {"reinforce","alifex_reinforce",send_reinforcement,"edt_alx_reinforce"},
+    {"squads","alifex_squads",inspect_squads,"edt_alx_squads"},
+}
+
+function update_names()
+    local item,list,idx=selected()
+    for _,d in ipairs(definitions) do if rows[d[1]] then rows[d[1]].name=tr(d[4],d[4]) end end
+    if rows.status and item then rows.status.name=tr("edt_alx_status","A-Life: selected base status").." ["..selection_label(item,idx,#list).."]" end
+end
+
+local function register_rows()
+    if registered then return true end
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return false end
+    if not ui_debug_launcher.content.editor and ui_debug_launcher.prepare then pcall(ui_debug_launcher.prepare) end
+    if not ui_debug_launcher.content.editor then return false end
+    local rebuild = edt_debug_tools and edt_debug_tools.rebuild_unified_menu
+    if type(rebuild) ~= "function" then return false end
+    local list=ui_debug_launcher.content.editor
+    for _,d in ipairs(definitions) do
+        local row=nil
+        for _,e in ipairs(list) do if e and e._edt_ext_id==d[2] then row=e; break end end
+        if not row then row={name="",functor={d[3]},hide_ui=0,_edt_ext_id=d[2]}; table.insert(list,row) end
+        rows[d[1]]=row
+    end
+    update_names(); registered=true; rebuild()
+    printf("[EDT][ALIFE] v1.7 selected-base manager injected (7 actions)")
+    return true
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update",function()
+        if not registered then local now=time_global and time_global() or 0; if now>=retry_at then retry_at=now+1000; register_rows() end end
+    end)
+    RegisterScriptCallback("on_localization_change",update_names)
+    RegisterScriptCallback("actor_on_first_update",update_names)
+    printf("[EDT][ALIFE] selected-base A-Life manager initialized")
+end
