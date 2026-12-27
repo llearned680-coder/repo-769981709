@@ -1,0 +1,91 @@
+-- Defense settings are kept on a separate sheet; actors remain in the constructor.
+local B=edt_battle_builder.api
+local D=edt_battle_defense.api
+local S=edt_battle_storage.api
+local C=edt_world_common.api
+local active=nil
+local function tr(key) return C.tr('edt_battle_'..key,key) end
+local function caption(w,value) w:TextControl():SetText(value) end
+class 'EDTDefenseSetup' (CUIScriptWnd)
+function EDTDefenseSetup:__init() super()
+ self.plan=B.plan();self.plan.mode='defense';self.plan.defense=self.plan.defense or D.defaults()
+ self.level_name=level.name();self.loading=true
+ self:SetWndRect(Frect():set(0,0,1024,768));self:AllowMovement(false)
+ local x=CScriptXmlInit();x:ParseFile('ui_edt_defense.xml');self.xml=x
+ self.panel=x:InitStatic('panel',self);x:InitStatic('panel:frame',self.panel)
+ for _,key in ipairs({'title','intro','base_label','waves_label','interval_label','radius_label','approach_label','capture_label','guard_hint'}) do
+  local w=x:InitTextWnd('panel:'..key,self.panel);w:SetText(tr('def_'..key))
+ end
+ self.anchor=x:InitTextWnd('panel:anchor',self.panel);self.status=x:InitTextWnd('panel:status',self.panel)
+ self.bases=x:InitComboBox('panel:bases',self.panel);self.base_rows=D.bases()
+ self.bases:AddItem(tr('choose_base'),0)
+ local index=0
+ for i,r in ipairs(self.base_rows) do self.bases:AddItem(r.label,i);if r.id==self.plan.defense.base_id then index=i end end
+ self.bases:SetCurrentIdx(index)
+ self.numbers={};self.numeric={}
+ for _,r in ipairs({{key='waves',min=1,max=6,integer=true},{key='interval',min=5,max=120,integer=true},
+  {key='radius',min=10,max=35,integer=true},{key='approach',min=30,max=80,integer=true},{key='capture',min=10,max=60,integer=true}}) do
+  local f=x:InitEditBox('panel:'..r.key,self.panel);f:SetText(tostring(self.plan.defense[r.key]));self.numbers[r.key]=f
+  local b=edt_ui_controls.api.bind(x,'panel:'..r.key..'_slider',self.panel,f,r);if b then self.numeric[#self.numeric+1]=b end
+ end
+ self.buttons={}
+ for _,key in ipairs({'here','bind','groups','save','cancel'}) do
+  local w=x:Init3tButton('panel:'..key,self.panel);self.buttons[key]=w;caption(w,tr('def_'..key))
+  self:Register(w,key);self:AddCallback(key,ui_events.BUTTON_CLICKED,function() self:Action(key) end,self)
+ end
+ self.loading=false;self:Anchor()
+end
+function EDTDefenseSetup:Anchor()
+ local d=self.plan.defense
+ self.anchor:SetText(d.center and tr('bound_to')..' '..(d.anchor_name or tr('anchor_player')) or tr('defense_anchor'))
+end
+function EDTDefenseSetup:Commit(write)
+ for key,f in pairs(self.numbers) do self.plan.defense[key]=tonumber(f:GetText()) end
+ local ok,why=D.validate(self.plan,true);if not ok then return false,why end
+ -- Validate a complete first/all-wave layout before reporting that setup is ready.
+ local queues,err,points=D.queues(self.plan,B.snap);if not queues then return false,err end
+ for i,pt in pairs(points) do self.plan.groups[i].point=pt end
+ self.plan.level=level.name()
+ if write==false then return true,'defense_positions_ok' end
+ return B.set_plan(self.plan)
+end
+function EDTDefenseSetup:Action(key)
+ if key=='cancel' then self:Close();edt_battle_ui.open();return end
+ local ok,why=true,nil
+ if key=='here' then ok,why=D.bind_here(self.plan,B.snap);self:Anchor()
+ elseif key=='bind' then ok,why=D.bind_base(self.plan,self.base_rows[self.bases:GetCurrentIdx()],B.snap);self:Anchor()
+ else
+  ok,why=self:Commit(key~='groups')
+  if ok and key~='groups' then self:Close();edt_battle_ui.open();return end
+ end
+ self.status:SetText(tr(why or (ok and 'anchor_bound' or 'defense_settings')))
+end
+function EDTDefenseSetup:Update()
+ CUIScriptWnd.Update(self)
+ if not db.actor or not db.actor:alive() or self.level_name~=level.name() then self:Close();return end
+ edt_ui_controls.api.update(self.numeric)
+end
+function EDTDefenseSetup:Close()
+ self:HideDialog();self:Show(false);if Unregister_UI then Unregister_UI('EDTDefenseSetup') end
+ active=nil;GUI=nil
+end
+function EDTDefenseSetup:OnKeyboard(key,event)
+ if event==ui_events.WINDOW_KEY_PRESSED and key==DIK_keys.DIK_ESCAPE then self:Action('cancel');return true end
+ return CUIScriptWnd.OnKeyboard(self,key,event)
+end
+function open()
+ if active then return true end
+ if B.busy() then C.say(tr('busy'));return false end
+ local ok,why=pcall(function()
+  active=EDTDefenseSetup();GUI=active;active:ShowDialog(true)
+  if Register_UI then Register_UI('EDTDefenseSetup','edt_defense_ui','GUI') end
+ end)
+ if not ok then active=nil;GUI=nil;printf('[EDT][DEFENSE-UI] %s',tostring(why));C.say(tr('ui_failed'));return false end
+ return true
+end
+function on_game_start()
+ local function clear() if active then pcall(active.Close,active) end;active=nil;GUI=nil end
+ RegisterScriptCallback('actor_on_first_update',clear)
+ RegisterScriptCallback('on_before_level_changing',clear)
+ RegisterScriptCallback('on_before_load_input',clear)
+end
