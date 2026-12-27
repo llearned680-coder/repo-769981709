@@ -1,0 +1,235 @@
+-- ======================================================================
+-- СЮЖЕТНЫЙ МОД: ТАЙНИК НОВИКОВА НА КОРДОНЕ (чертёж novikov_blueprint)  v1
+-- ======================================================================
+-- Проблема старой версии (ms_radio_handler.action_give_pda_start):
+--   * использовался жёсткий id тайника alife():object(896). Если объекта с таким
+--     id нет (другая сборка / другой сейв / тайник уже удалён скриптом
+--     ms_cordon_stash), срабатывал запасной вариант -> alife_create_item(..., db.actor),
+--     то есть чертёж появлялся прямо в инвентаре игрока;
+--   * alife_create_item() принимает game_object-получателя, а в него передавался
+--     серверный объект (se_obj) - родитель определялся неверно.
+--
+-- Что делает этот модуль:
+--   1. Ищет контейнер на Кордоне в таком порядке:
+--        а) ранее сохранённый id (save_var) - если контейнер ещё существует;
+--        б) легаси-тайник с id 896 (только если он контейнер и лежит на Кордоне);
+--        в) создаёт СВОЙ контейнер рядом с точкой тайника на Кордоне.
+--   2. Кладёт чертёж НАПРЯМУЮ в контейнер: alife():create(..., parent_id = id контейнера).
+--      В инвентарь игрока предмет НИКОГДА не выдаётся.
+--   3. Если по какой-то причине сразу не вышло - ставит флаг ожидания и
+--      повторяет попытку из actor_on_update (раз в 3 секунды).
+--   4. Ставит метку тайника на карте и убирает её, когда чертёж забран.
+--   5. Миграция: если в старом сохранении чертёж уже оказался в инвентаре
+--      (и игрок его ещё не изучал) - он переносится в тайник.
+--   6. Защищает контейнер от очистки ms_cordon_stash.remove_old_stash()
+--      (is_protected), пока чертёж не забран.
+-- ======================================================================
+
+local STASH_LEVEL     = "l01_escape"
+local STASH_GVID      = 391
+local STASH_LVID      = 616370
+-- рядом с тайником фотографии (ms_cordon_stash), но не в той же точке
+local BOX_POS         = vector():set(345.8910, 15.6661, 215.1453)
+local LEGACY_STASH_ID = 896
+local NO_PARENT       = 65535
+
+local BP_SECTION      = "novikov_blueprint"
+local STASH_SECTIONS  = { "inv_backpack", "inventory_box" }
+local MAP_SPOT        = "red_location"
+
+local VAR_STASH_ID    = "ms_bp_stash_id"
+local INFO_DELIVERED  = "ms_bp_delivered"   -- чертёж лежит в тайнике
+local INFO_PENDING    = "ms_bp_pending"     -- доставка не удалась, повторяем
+local INFO_TAKEN      = "ms_bp_taken"       -- игрок забрал чертёж из тайника
+local INFO_MIGRATED   = "ms_bp_migrated"    -- миграция старого сейва выполнена
+
+local next_poll = 0
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("actor_on_item_take_from_box", actor_on_item_take_from_box)
+end
+
+-- ----------------------------------------------------------------------
+-- вспомогательные функции
+-- ----------------------------------------------------------------------
+local function release_se(se)
+    if not se then return end
+    if alife_release then
+        alife_release(se)
+    else
+        alife():release(se, true)
+    end
+end
+
+-- Контейнер ли это (inventory_box или секция-контейнер)
+local function is_container(se)
+    if not se then return false end
+    if se:clsid() == clsid.inventory_box then return true end
+    local sec = se:section_name()
+    return sec == "inv_backpack" or sec == "inventory_box"
+end
+
+-- Лежит ли серверный объект на Кордоне
+local function on_stash_level(se)
+    local ok, res = pcall(function()
+        local gg = game_graph()
+        return gg:vertex(se.m_game_vertex_id):level_id() == gg:vertex(STASH_GVID):level_id()
+    end)
+    return ok and res == true
+end
+
+-- Создать предмет СТРОГО внутри контейнера (parent_id = id контейнера)
+local function put_item_in_box(section, se_box)
+    if not (section and se_box) then return nil end
+    if not ini_sys:section_exist(section) then
+        printf("[MS_BP_STASH] section not found: %s", tostring(section))
+        return nil
+    end
+    local ok, se_item = pcall(function()
+        return alife():create(section, se_box.position, se_box.m_level_vertex_id, se_box.m_game_vertex_id, se_box.id)
+    end)
+    if not ok or not se_item then
+        printf("[MS_BP_STASH] create failed (%s): %s", tostring(section), tostring(se_item))
+        return nil
+    end
+    return se_item
+end
+
+-- Создать собственный контейнер на Кордоне
+local function create_container()
+    for _, sec in ipairs(STASH_SECTIONS) do
+        if ini_sys:section_exist(sec) then
+            local se = alife_create(sec, BOX_POS, STASH_LVID, STASH_GVID)
+            if se then
+                if is_container(se) then
+                    return se
+                end
+                printf("[MS_BP_STASH] section %s is not a container, trying next", sec)
+                release_se(se)
+            end
+        end
+    end
+    return nil
+end
+
+-- Поиск контейнера для чертежа. Возвращает se_box или nil.
+local function find_stash()
+    -- а) сохранённый id
+    local saved = load_var(db.actor, VAR_STASH_ID)
+    if saved then
+        local se = alife_object(saved)
+        if se and is_container(se) then return se end
+    end
+
+    -- б) легаси-тайник (id 896) - только настоящий контейнер на Кордоне
+    local legacy = alife_object(LEGACY_STASH_ID)
+    if legacy and is_container(legacy) and legacy.parent_id == NO_PARENT and on_stash_level(legacy) then
+        return legacy
+    end
+
+    -- в) свой контейнер
+    return create_container()
+end
+
+local function add_map_spot(id)
+    if not id then return end
+    pcall(function()
+        if level.map_has_object_spot(id, MAP_SPOT) == 0 then
+            level.map_add_object_spot_ser(id, MAP_SPOT, "st_ms_blueprint_stash_hint")
+        end
+    end)
+end
+
+local function remove_map_spot(id)
+    if not id then return end
+    pcall(function()
+        if level.map_has_object_spot(id, MAP_SPOT) ~= 0 then
+            level.map_remove_object_spot(id, MAP_SPOT)
+        end
+    end)
+end
+
+-- ----------------------------------------------------------------------
+-- публичные функции
+-- ----------------------------------------------------------------------
+
+-- Положить чертёж в тайник на Кордоне. true - готово.
+function deliver_blueprint()
+    if not db.actor then return false end
+    if has_alife_info(INFO_DELIVERED) then return true end
+
+    local se_box = find_stash()
+    if not se_box then
+        printf("[MS_BP_STASH] no container yet, will retry")
+        if not has_alife_info(INFO_PENDING) then db.actor:give_info_portion(INFO_PENDING) end
+        return false
+    end
+
+    -- запоминаем контейнер сразу: при повторной попытке используем его же
+    save_var(db.actor, VAR_STASH_ID, se_box.id)
+
+    local se_item = put_item_in_box(BP_SECTION, se_box)
+    if not se_item then
+        if not has_alife_info(INFO_PENDING) then db.actor:give_info_portion(INFO_PENDING) end
+        return false
+    end
+
+    if has_alife_info(INFO_PENDING) then db.actor:disable_info_portion(INFO_PENDING) end
+    db.actor:give_info_portion(INFO_DELIVERED)
+    add_map_spot(se_box.id)
+    actor_menu.set_msg(1, game.translate_string("st_ms_blueprint_stash_msg"), 8)
+    printf("[MS_BP_STASH] blueprint placed in stash id=%s (parent of item=%s)", tostring(se_box.id), tostring(se_item.parent_id))
+    return true
+end
+
+-- Для ms_cordon_stash: не удалять этот контейнер, пока чертёж не забран
+function is_protected(id)
+    if not (id and db.actor) then return false end
+    if has_alife_info(INFO_TAKEN) then return false end
+    local saved = load_var(db.actor, VAR_STASH_ID)
+    return saved ~= nil and saved == id
+end
+
+-- ----------------------------------------------------------------------
+-- миграция старых сохранений и повторные попытки
+-- ----------------------------------------------------------------------
+local function migrate_from_inventory()
+    if has_alife_info(INFO_MIGRATED) or has_alife_info(INFO_DELIVERED) or has_alife_info(INFO_TAKEN) then return end
+    if not has_alife_info("my_story_kholod_quest_started") then return end
+
+    db.actor:give_info_portion(INFO_MIGRATED)
+    if has_alife_info("my_story_blueprint_viewed") then return end
+
+    local itm = db.actor:object(BP_SECTION)
+    if not itm then return end
+
+    local se = alife_object(itm:id())
+    if se then
+        printf("[MS_BP_STASH] migrating blueprint from actor inventory to Cordon stash")
+        release_se(se)
+        deliver_blueprint()
+    end
+end
+
+function actor_on_update()
+    if not db.actor then return end
+    local tg = time_global()
+    if tg < next_poll then return end
+    next_poll = tg + 3000
+
+    if has_alife_info(INFO_PENDING) and not has_alife_info(INFO_DELIVERED) then
+        deliver_blueprint()
+        return
+    end
+    migrate_from_inventory()
+end
+
+function actor_on_item_take_from_box(box, item)
+    if not (box and item) then return end
+    if item:section() ~= BP_SECTION then return end
+    if has_alife_info(INFO_TAKEN) then return end
+    db.actor:give_info_portion(INFO_TAKEN)
+    remove_map_spot(box:id())
+    printf("[MS_BP_STASH] blueprint taken from stash id=%s", tostring(box:id()))
+end

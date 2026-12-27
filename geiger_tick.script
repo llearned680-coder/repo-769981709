@@ -1,0 +1,114 @@
+local geiger_radius = geiger_tick_mcm.get_config("tick_dist")
+
+local level_restr = {}
+local nearest_restr = {}
+
+-- get all clouds on level
+function actor_on_first_update()
+	for i = 1, 65534 do
+		local se_obj = alife_object(i)
+		if se_obj and (string.find(se_obj:section_name(), "zone_field_radioactive") or string.find(se_obj:section_name(), "zone_radioactive"))  then
+			local ac_lid = game_graph():vertex(alife():actor().m_game_vertex_id):level_id()
+			local se_obj_lid = game_graph():vertex(se_obj.m_game_vertex_id):level_id()
+			if ac_lid == se_obj_lid then
+				level_restr[#level_restr + 1] = se_obj.id
+			end
+		end
+	end
+
+end
+
+-- update and keep just a few clouds that are 200m away
+local upd_clouds_tmr
+function update_nearest_clouds()
+	local tg = time_global()
+	if (upd_clouds_tmr and tg < upd_clouds_tmr) then return end
+	upd_clouds_tmr = tg + 5000
+
+	nearest_restr = {}
+
+
+	local ac_pos = db.actor:position()
+	for i = 1, #level_restr do
+		local cloud = level_restr[i] and alife_object(level_restr[i])
+		local cloud_pos = cloud and cloud.position
+		if cloud_pos and ac_pos:distance_to(cloud_pos) < 200 then
+			nearest_restr[#nearest_restr + 1] = level_restr[i]
+		end
+	end
+
+end
+
+-- check dist between actor and picked clouds
+local dist_check_tmr
+function check_dist_to_cloud()
+	local tg = time_global()
+	if (dist_check_tmr and tg < dist_check_tmr) then return end
+	dist_check_tmr = tg + 400
+
+	for i = 1, #nearest_restr do
+		local cloud = nearest_restr[i] and alife_object(nearest_restr[i])
+		local data = cloud and utils_stpk.get_anom_zone_data(cloud)
+		local ac_pos = db.actor:position()
+		if (data and data.shapes and data.shapes[1] and data.shapes[1].radius) and check_geiger() then
+			if not arszi_radiation then
+				if ac_pos:distance_to(cloud.position) < geiger_radius + data.shapes[1].radius then
+					-- play geiger sound every 0.5s
+					CreateTimeEvent("xcvb_geiger_e", "xcvb_geiger_a", 0.5, play_geiger_snd)
+			--		news_manager.send_tip(db.actor, string.format("near cloud, dist: %s", db.actor:position():distance_to(cloud.position) - data.shapes[1].radius), 0, nil, 1500)
+			--		printf("near cloud, dist: %s", db.actor:position():distance_to(cloud.position) - data.shapes[1].radius)
+				end
+			else
+				local maximum_radius_without_wind = arszi_radiation.get_max_radius_without_wind(data.shapes[1].radius)
+				local current_radius = maximum_radius_without_wind and arszi_radiation.get_current_radius_of_radioactive_zone(maximum_radius_without_wind)
+				local wind_direction = arszi_radiation.radiation_table and arszi_radiation.radiation_table.last_wind_direction
+				local current_center_with_wind = maximum_radius_without_wind and wind_direction and arszi_radiation.get_current_center_of_radioactive_zone(maximum_radius_without_wind, cloud.position, wind_direction)
+				local actor_distance_from_current_position = current_center_with_wind and db.actor:position():distance_to(current_center_with_wind)
+				local actor_distance_from_original_position = cloud.position and db.actor:position():distance_to(cloud.position)
+
+				local current_weather = arszi_radiation.get_current_weather()
+				if (current_weather == "rain" or current_weather == "storm" or current_weather == "foggy") then
+					local original_radius = arszi_radiation.get_original_radius_of_radiation_zone(data.shapes[1].radius)
+					current_radius = original_radius
+					actor_distance_from_current_position = actor_distance_from_original_position
+				end
+
+				if current_radius and current_center_with_wind and actor_distance_from_current_position < geiger_radius + current_radius then
+					-- play geiger sound every 0.5s
+					CreateTimeEvent("xcvb_geiger_e", "xcvb_geiger_a", 0.5, play_geiger_snd)
+			--		news_manager.send_tip(db.actor, string.format("near arszi cloud, dist: %s", db.actor:position():distance_to(current_center_with_wind) - current_radius), 0, nil, 1500)
+			--		printf("near arszi cloud, dist: %s", actor_distance_from_current_position - current_radius)
+				end
+			end
+		end
+	end
+
+end
+
+function play_geiger_snd()
+	local snd = sound_object("detectors\\geiger_1")
+	snd:play(db.actor, 0, sound_object.s2d)
+	return true
+end
+
+-- from Arszi's rad, return false if player does not have a geiger counter or battery is dead
+function check_geiger()
+	local itm_geiger = item_device.device_geiger
+	local obj_geiger = itm_geiger and db.actor:object(itm_geiger)
+	if obj_geiger and obj_geiger:condition() > 0.09 then
+		return true
+	end
+
+	return false
+end
+
+function on_option_change()
+	geiger_radius = geiger_tick_mcm.get_config("tick_dist")
+end
+
+function on_game_start()
+	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+	RegisterScriptCallback("actor_on_update", update_nearest_clouds)
+	RegisterScriptCallback("actor_on_update", check_dist_to_cloud)
+	RegisterScriptCallback("on_option_change", on_option_change)
+end

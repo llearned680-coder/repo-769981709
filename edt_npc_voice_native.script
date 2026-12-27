@@ -1,0 +1,186 @@
+-- Extended Debug Tools 1.9.0-RC7: primary native NPC voice collections.
+-- Contract: CAI_Stalker::LoadSounds and CSoundPlayer (Anomaly/Monolith).
+-- IDs 0..26 are engine reactions; script sound IDs are NOT removed.
+edt_npc_voice_native = edt_npc_voice_native or {}
+local N = edt_npc_voice_native
+local cache = {}
+local reactions = {
+    {id=0, key="sound_death", kind="monster_die", priority=0, mask=4294967295, combat=true, path="fight\\death\\death_"},
+    {id=1, key="sound_anomaly_death", kind="monster_die", priority=0, mask=4294967295, combat=false, path="fight\\death\\anomaly_"},
+    {id=2, key="sound_hit", kind="monster_injure", priority=1, mask=4294967295, combat=true, path="fight\\hit\\hit_"},
+    {id=3, key="sound_humming", kind="monster_talk", priority=6, mask=3758096385, combat=false, path="states\\idle\\idle_"},
+    {id=4, key="sound_alarm", kind="monster_talk", priority=5, mask=3489660929, combat=true, path="fight\\enemy\\enemy_"},
+    {id=5, key="sound_attack_no_allies", kind="monster_talk", priority=5, mask=3489660930, combat=true, path="fight\\fire\\fire_,fight\\threat\\threat_distant_"},
+    {id=6, key="sound_attack_allies_single_enemy", kind="monster_talk", priority=5, mask=3489660932, combat=true, path="fight\\attack\\attack_,fight\\attack\\attack_one_,fight\\fire\\fire_"},
+    {id=7, key="sound_attack_allies_several_enemies", kind="monster_talk", priority=5, mask=3489660936, combat=true, path="fight\\attack\\attack_,fight\\attack\\attack_many_,fight\\fire\\fire_"},
+    {id=8, key="sound_backup", kind="monster_talk", priority=5, mask=3489660944, combat=true, path="fight\\backup\\backup_,fight\\threat\\threat_close_"},
+    {id=9, key="sound_detour", kind="monster_talk", priority=5, mask=3489660960, combat=true, path="fight\\detour\\detour_,fight\\fire\\fire_,fight\\threat\\threat_close_"},
+    {id=10, key="sound_search1_with_allies", kind="monster_talk", priority=5, mask=3489661056, combat=true, path="fight\\searching_enemy\\search_"},
+    {id=11, key="sound_search1_no_allies", kind="monster_talk", priority=5, mask=3489660992, combat=true, path="fight\\threat\\threat_distant_"},
+    {id=12, key="sound_enemy_lost_no_allies", kind="monster_talk", priority=5, mask=3489661184, combat=true, path=""},
+    {id=13, key="sound_enemy_lost_with_allies", kind="monster_talk", priority=5, mask=3489661440, combat=true, path="fight\\searching_enemy\\enemy_lost_"},
+    {id=14, key="sound_friendly_fire", kind="monster_injure", priority=1, mask=4294967295, combat=true, path="fight\\friendly_fire\\friendly_fire_"},
+    {id=15, key="sound_panic_human", kind="monster_talk", priority=2, mask=3489660928, combat=true, path="states\\panic_human\\panic_human_"},
+    {id=16, key="sound_panic_monster", kind="monster_talk", priority=2, mask=3489660928, combat=true, path="states\\panic_monster\\panic_monster_"},
+    {id=17, key="sound_tolls", kind="monster_talk", priority=4, mask=3489660928, combat=true, path="fight\\tolls\\tolls_"},
+    {id=18, key="sound_wounded", kind="monster_talk", priority=4, mask=3489660928, combat=true, path="fight\\friend_hitted\\hit_friend_"},
+    {id=19, key="sound_grenade_alarm", kind="monster_talk", priority=3, mask=3489660928, combat=true, path="fight\\grenade\\grenade_1"},
+    {id=20, key="sound_friendly_grenade_alarm", kind="monster_talk", priority=3, mask=3489660928, combat=true, path="fight\\friendly_grenade\\friendly_grenade_1"},
+    {id=21, key="sound_need_backup", kind="monster_talk", priority=4, mask=3489661952, combat=true, path="fight\\cover_fire\\cover_fire_"},
+    {id=22, key="sound_running_in_danger", kind="monster_talk", priority=6, mask=3489662976, combat=true, path=""},
+    {id=23, key="sound_kill_wounded", kind="monster_talk", priority=5, mask=3489665024, combat=true, path="help\\wounded\\kill_wounded_"},
+    {id=24, key="sound_enemy_critically_wounded", kind="monster_talk", priority=4, mask=3489669120, combat=true, path="fight\\enemy_hit\\enemy_hit_"},
+    {id=25, key="sound_enemy_killed_or_wounded", kind="monster_talk", priority=4, mask=3489677312, combat=true, path="fight\\enemy_down\\enemy_down_"},
+    {id=26, key="sound_throw_grenade", kind="monster_talk", priority=5, mask=3489665024, combat=true, path="fight\\grenade\\grenade_ready_1"},
+}
+
+local function normalize(s) return tostring(s or ""):gsub("/","\\"):lower() end
+function N.clear_cache() cache={} end
+
+-- Native collection lookup: exact file AND variants 0..99, including gaps.
+function N.variants(prefix,paths)
+    local key=normalize(prefix).."|"..normalize(paths)
+    if cache[key] then return cache[key] end
+    local out,seen={},{}
+    local fs=getFS and getFS()
+    if fs then
+        for tail in tostring(paths or ""):gmatch("[^,]+") do
+            tail=tail:match("^%s*(.-)%s*$")
+            if tail~="" then
+                local base=tostring(prefix)..tail
+                local function add(path)
+                    if not seen[path] and fs:exist("$game_sounds$",path..".ogg") then
+                        seen[path]=true;out[#out+1]=path
+                    end
+                end
+                add(base)
+                for i=0,99 do add(base..tostring(i)) end
+            end
+        end
+    end
+    cache[key]=out
+    return out
+end
+
+local fallback = {
+    pain={"fight\\hit\\hit_","fight\\death\\death_","fight\\death\\anomaly_","states\\panic_monster\\panic_monster_"},
+    death={"fight\\death\\death_","fight\\death\\anomaly_","fight\\hit\\hit_"},
+    battle={"fight\\enemy_down\\enemy_down_","fight\\enemy_hit\\enemy_hit_","fight\\tolls\\tolls_","fight\\fire\\fire_","fight\\backup\\backup_","fight\\searching_enemy\\search_"},
+    greet={"meet\\hello_","meet\\meet_hello_","states\\idle\\idle_"},
+    idle={"states\\idle\\idle_","states\\sleep\\sleep_"},
+}
+local function group(path)
+    path=normalize(path)
+    if path:find("death",1,true) or path:find("anomaly",1,true) then return "death" end
+    if path:find("hit",1,true) or path:find("wounded",1,true) then return "pain" end
+    if path:find("meet",1,true) or path:find("hello",1,true) then return "greet" end
+    if path:find("fight",1,true) or path:find("panic",1,true) then return "battle" end
+    return "idle"
+end
+
+function N.resolve(prefix,path,allow_fallback)
+    local files=N.variants(prefix,path)
+    if #files>0 then return tostring(path),files,false end
+    if allow_fallback and path and path~="" then
+        for _,tail in ipairs(fallback[group(path)]) do
+            local choices=N.variants(prefix,tail)
+            if #choices>0 then return tail,choices,true end
+        end
+        -- Sparse zombie packs may contain moans only. Never borrow old speech.
+        for _,tail in ipairs(fallback.idle) do
+            local choices=N.variants(prefix,tail)
+            if #choices>0 then return tail,choices,true end
+        end
+    end
+    return "",{},false
+end
+
+function N.theme_variants(prefix,path)
+    local _,files=N.resolve(prefix,path,true)
+    return files
+end
+
+function N.plan(npc,prefix,allow_fallback)
+    if not (stalker_ids and stalker_ids.sound_die==0 and stalker_ids.sound_injuring==2
+        and stalker_ids.sound_kill_wounded==23 and stalker_ids.sound_script==27) then
+        return nil,"native_voice_contract_unavailable"
+    end
+    if not (snd_type and snd_type.monster_die and snd_type.monster_injure and snd_type.monster_talk) then
+        return nil,"native_voice_sound_types_unavailable"
+    end
+    local ok,ini=pcall(function() return system_ini() end)
+    local ok_sec,section=pcall(function() return npc:section() end)
+    if not ok or not ini or not ok_sec or not section then return nil,"native_voice_config_unavailable" end
+    if not ini:line_exist(section,"bone_head") then return nil,"native_voice_bone_unavailable" end
+    local bone=ini:r_string(section,"bone_head")
+    if not bone or bone=="" then return nil,"native_voice_bone_unavailable" end
+    local plan={prefix=prefix,bone=bone,rows={},mapped=0,silent=0,total=0}
+    for _,row in ipairs(reactions) do
+        if not ini:line_exist(section,row.key) then return nil,"native_voice_config_missing:"..row.key end
+        local path=ini:r_string(section,row.key) or ""
+        local resolved,files,mapped=N.resolve(prefix,path,allow_fallback)
+        local copy={id=row.id,key=row.key,priority=row.priority,mask=row.mask,combat=row.combat,
+            type=snd_type[row.kind],path=resolved,count=#files,mapped=mapped}
+        plan.rows[#plan.rows+1]=copy
+        plan.total=plan.total+#files
+        if mapped then plan.mapped=plan.mapped+1 end
+        if #files==0 then plan.silent=plan.silent+1 end
+    end
+    return plan
+end
+
+function N.apply(npc,plan)
+    local ok,why=pcall(function()
+        if not npc:alive() then error("native_voice_target_dead") end
+        npc:set_sound_mask(4294967295);npc:set_sound_mask(0)
+        npc:sound_prefix(plan.prefix)
+        if normalize(npc:sound_prefix())~=normalize(plan.prefix) then error("native_voice_prefix_verify_failed") end
+        for _,row in ipairs(plan.rows) do
+            -- remove_sound VERIFYs absent IDs: pcall cannot catch that crash.
+            -- add(empty,0) guarantees existence even after another addon has
+            -- removed a category. Existing collections return 0 unchanged.
+            npc:add_sound("",0,row.type,row.priority,row.mask,row.id,plan.bone)
+            npc:remove_sound(row.id)
+            local count
+            if row.combat then
+                count=npc:add_combat_sound(row.path,100,row.type,row.priority,row.mask,row.id,plan.bone)
+            else
+                count=npc:add_sound(row.path,100,row.type,row.priority,row.mask,row.id,plan.bone)
+            end
+            if type(count)~="number" or (row.count>0 and count<=0) then
+                error("native_voice_register_failed:"..row.key)
+            end
+        end
+    end)
+    return ok,why
+end
+
+function N.reaction_catalog()
+    local out={}
+    for _,row in ipairs(reactions) do out[#out+1]={section=row.key,path=row.path,combat=row.combat,native=true} end
+    return out
+end
+
+local discovered=nil
+function N.voice_prefixes()
+    if discovered then return discovered end
+    discovered={}
+    if not (FS and FS.FS_ListFolders and FS.FS_RootOnly and getFS) then return discovered end
+    local fs=getFS()
+    -- file_list_open wraps a null pointer for absent roots; Size() would crash
+    -- in native code. Check the indexed directory before creating that wrapper.
+    if not fs:exist("$game_sounds$","characters_voice\\human\\") then return discovered end
+    local ok,list=pcall(function() return fs:file_list_open("$game_sounds$","characters_voice\\human\\",FS.FS_ListFolders+FS.FS_RootOnly) end)
+    if not ok or not list then return discovered end
+    pcall(function()
+        for i=0,list:Size()-1 do
+            local name=normalize(list:GetAt(i)):gsub("\\+$",""):match("([^\\]+)$")
+            if name and name~="" and name~="." and name~=".." then
+                discovered[#discovered+1]="characters_voice\\human\\"..name.."\\"
+            end
+        end
+    end)
+    pcall(function() list:Free() end)
+    table.sort(discovered)
+    return discovered
+end

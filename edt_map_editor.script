@@ -1,0 +1,377 @@
+-- In-game scene editor. The compiled level/AI mesh is never rewritten.
+api={}
+local A=api
+local S=edt_map_storage.api
+local K=edt_map_catalog.api
+local C=edt_world_common.api
+local TAG='edt_map_owner_v114'
+local rows=nil
+local job=nil
+local selected=nil
+local undo,redo={},{}
+local restored={}
+local release_requests={}
+local restore_queue={}
+local next_tick=0
+local revision=0
+local external_watch={}
+local watch_at=0
+local watch_index=1
+local last='ready'
+local journal_error=false
+local function tr(k) return C.tr('edt_map_'..k,k) end
+local function message(k) last=k;C.say(tr(k)) end
+local function v(p) return vector():set(p.x,p.y,p.z) end
+local function ensure()
+ if rows then return not journal_error end
+ rows=S.journal();if not rows then rows={};journal_error=true;message('journal_bad');return false end
+ return true
+end
+local function find(uid) for _,r in ipairs(rows or {}) do if r.uid==uid then return r end end end
+local function match(se,r)
+ return se and se.id==r.id and se:name()==r.name and se:section_name()==r.section
+  and se_load_var(r.id,r.name,TAG)==r.token
+end
+local function live(r)
+ local obj=level.object_by_id(r.id)
+ return obj and obj:name()==r.name and obj:section()==r.section and match(alife_object(r.id),r) and obj or nil
+end
+-- Native game_object has no Lua __eq operator. Binder callbacks and level
+-- lookups may return different wrappers for the same C++ object.
+local function tracked_object(obj,r)
+ return obj and obj:id()==r.id and obj:name()==r.name and obj:section()==r.section and live(r)~=nil
+end
+local function persist(before)
+ if S.journal(rows) then revision=revision+1;return true end
+ rows=before;message('storage');return false
+end
+local function hist(c) undo[#undo+1]=c;if #undo>32 then table.remove(undo,1) end;redo={} end
+local function degree(a) return (a*180/math.pi+180)%360-180 end
+local function readpose(obj)
+ local p=obj:position();local a=obj:angle()
+ return {x=p.x,y=p.y,z=p.z,h=degree(a.x),p=degree(a.y),b=degree(a.z)}
+end
+local function fixed(obj)
+ local sh=obj:get_physics_shell();if not sh then return nil end
+ local n=sh:get_elements_number();if n<1 or n>64 then return nil end
+ local flags={};for i=0,n-1 do flags[#flags+1]=sh:get_element_by_order(i):is_fixed() and '1' or '0' end
+ return table.concat(flags)
+end
+local function transform(obj,r)
+ if not (obj.force_set_position and obj.angle and (obj.force_set_rotation or obj.force_set_angle) and obj.get_physics_shell) then error('api_missing') end
+ local sh=obj:get_physics_shell();if not sh then return false end
+ local count=sh:get_elements_number();if count<1 or count>64 then error('complex_object') end
+ for i=0,count-1 do sh:get_element_by_order(i):fix() end
+ if sh.set_linear_vel then sh:set_linear_vel(vector():set(0,0,0)) end
+ if sh.set_angular_vel then sh:set_angular_vel(vector():set(0,0,0)) end
+ obj:force_set_position(v(r.pose),false)
+ local angle=vector():set(r.pose.h*math.pi/180,r.pose.p*math.pi/180,r.pose.b*math.pi/180)
+ if obj.force_set_rotation then obj:force_set_rotation(angle,false) else obj:force_set_angle(angle,false) end
+ if obj:position():distance_to_sqr(v(r.pose))>.0025 then error('transform_failed') end
+ local got=obj:angle()
+ for _,pair in ipairs({{degree(got.x),r.pose.h},{degree(got.y),r.pose.p},{degree(got.z),r.pose.b}}) do
+  if math.abs((pair[1]-pair[2]+180)%360-180)>.5 then error('transform_failed') end
+ end
+ if not r.pinned then
+  for i=0,count-1 do if r.fixed:sub(i+1,i+1)~='1' then sh:get_element_by_order(i):release_fixed() end end
+ end
+ return true
+end
+function A.ground(p)
+ if not db.actor or not S.pose(p) or v(p):distance_to_sqr(db.actor:position())>120^2 or math.abs(p.y-db.actor:position().y)>50 then return nil,'range' end
+ local lv=level.vertex_id(v(p))
+ if type(lv)~='number' or lv<0 or lv>=4294967295 then return nil,'ground' end
+ local pt=level.vertex_position(lv)
+ if not pt or (pt.x-p.x)^2+(pt.z-p.z)^2>16 then return nil,'ground' end
+ return {lvid=lv,gvid=db.actor:game_vertex_id()}
+end
+function A.aim()
+ if not db.actor then return nil,'ground' end
+ local d=device();local distance=level.get_target_dist and level.get_target_dist()
+ if not S.finite(distance) or distance<1 or distance>100 then return nil,'ground' end
+ local p=vector():set(d.cam_pos):add(vector():set(d.cam_dir):mul(distance))
+ return {x=p.x,y=p.y,z=p.z,h=0,p=0,b=0}
+end
+function A.records()
+ ensure();local out={}
+ for _,r in ipairs(rows) do if r.level==level.name() and not r.removing then out[#out+1]=S.copy(r) end end
+ return out
+end
+function A.status()
+ ensure();return {persistence=S.available(),busy=job~=nil,phase=job and job.kind or 'idle',count=#rows,selected=selected,revision=revision,message=last,
+ progress=job and #job.created or 0,total=job and #job.layouts or 0,undo=#undo,redo=#redo,preview3d=level.add_attachment~=nil and level.get_attachment~=nil and level.remove_attachment~=nil}
+end
+function A.select(uid) ensure();if find(uid) then selected=uid;return true end;return false,'no_object' end
+local function external(obj)
+ if not obj or not obj.get_physics_shell or not obj.angle or not obj.force_set_position or not (obj.force_set_rotation or obj.force_set_angle) then return nil,'protected' end
+ if db.actor and obj:id()==db.actor:id() or IsStalker(obj) or IsMonster(obj) or C.story(obj:id(),obj) then return nil,'protected' end
+ local se=alife_object(obj:id());if not se or se.parent_id and se.parent_id~=65535 then return nil,'protected' end
+ local ini=system_ini();local sec=obj:section();local cls=ini:r_string_ex(sec,'class')
+ if cls~='O_PHYSIC' and cls~='O_PHYS_S' and cls~='P_DSTRBL' and cls~='O_DSTR_S' then return nil,'protected' end
+ if ini:r_string_ex(sec,'story_id') or ini:r_string_ex(sec,'custom_data') then return nil,'protected' end
+ local spawn=obj:spawn_ini();if spawn and spawn:section_exist('logic') then return nil,'protected' end
+ local sh=obj:get_physics_shell();if not sh or sh:get_joints_number()>0 then return nil,'protected' end
+ local asset=K.from_visual(obj:get_visual_name());if not asset then return nil,'not_catalog' end
+ local flags=fixed(obj);if not flags then return nil,'complex_object' end
+ return {id=obj:id(),name=obj:name(),section=sec,asset=asset.key,level=level.name(),owned=false,pinned=false,fixed=flags,pose=readpose(obj),origin=readpose(obj)},nil
+end
+local function serial()
+ local previous=tonumber(S.read('edt_map_serial_v114')) or 0
+ if not S.finite(previous) or previous<0 or previous>=2147483647 or previous~=math.floor(previous) then return nil end
+ local n=previous+1
+ if not S.write('edt_map_serial_v114',tostring(n)) then return nil end
+ return tostring(n)
+end
+function A.adopt(obj)
+ if not ensure() then return false,'journal_bad' end;if job then return false,'busy' end
+ for _,r in ipairs(rows) do if tracked_object(obj,r) then selected=r.uid;return true end end
+ if #rows>=S.limit then return false,'limit' end
+ local r,why=external(obj);if not r then return false,why end
+ local uid=serial();if not uid then return false,'storage' end
+ r.uid=uid;r.token='map:'..uid
+ local oldtag=se_load_var(r.id,r.name,TAG)
+ local ok=pcall(se_save_var,r.id,r.name,TAG,r.token)
+ if not ok or se_load_var(r.id,r.name,TAG)~=r.token then return false,'storage' end
+ local before=S.copy(rows);rows[#rows+1]=r
+ if not persist(before) then pcall(se_save_var,r.id,r.name,TAG,oldtag);return false,'storage' end
+ selected=r.uid;external_watch[#external_watch+1]=r.uid;return true
+end
+function A.set_pose(uid,p,pin,no_history)
+ if not ensure() then return false,'journal_bad' end;if job then return false,'busy' end
+ local r=find(uid);if not r or r.removing or r.level~=level.name() then return false,'no_object' end
+ local obj=live(r);if not obj then return false,'missing' end
+ if not S.pose(p) then return false,'bad_pose' end
+ local nav,why=A.ground(p);if not nav then return false,why end
+ local before=S.copy(rows);local previous=S.copy(r.pose);local waspin=r.pinned
+ r.pose=S.copy(p);r.pinned=pin~=false
+ if not persist(before) then return false,'storage' end
+ local ok,applied=pcall(transform,obj,r)
+ if not ok or not applied then
+  rows=before;S.journal(rows);local prior=find(uid);pcall(transform,obj,prior)
+  return false,ok and 'not_online' or tostring(applied):match('([%w_]+)$') or 'transform_failed'
+ end
+ local se=alife_object(r.id);if match(se,r) then se.position=v(r.pose);se.angle=vector():set(r.pose.h*math.pi/180,r.pose.p*math.pi/180,r.pose.b*math.pi/180);se.m_level_vertex_id=nav.lvid;se.m_game_vertex_id=nav.gvid end
+ if not no_history then hist({kind='pose',uid=uid,before=previous,after=S.copy(p),beforepin=waspin,afterpin=r.pinned}) end
+ message('applied');return true
+end
+function A.restore_original(uid)
+ local r=find(uid);if not r or r.owned then return false,'external_only' end
+ return A.set_pose(uid,r.origin,false)
+end
+local function layouts_valid(layouts)
+ if type(layouts)~='table' or #layouts<1 or #layouts>S.limit then return false,'empty' end
+ for _,l in ipairs(layouts) do
+  if not K.find(l.asset) then return false,'asset_missing' end
+  if not S.pose(l.pose) then return false,'bad_pose' end
+  local pt,why=A.ground(l.pose);if not pt then return false,why end
+ end
+ return true
+end
+function A.spawn(layouts,command)
+ if not ensure() then return false,'journal_bad' end;if job then return false,'busy' end
+ local ok,why=layouts_valid(layouts);if not ok then return false,why end
+ if #rows+#layouts>S.limit then return false,'limit' end
+ if not S.journal(rows) then return false,'storage' end
+ job={kind='spawn',layouts=S.copy(layouts),at=1,created={},started=time_global(),command=command};message('spawning');return true
+end
+local function remove_uids(uids,command)
+ if job then return false,'busy' end
+ if not ensure() then return false,'journal_bad' end
+ local before=S.copy(rows);local layouts={}
+ for _,uid in ipairs(uids) do local r=find(uid)
+  if not r or not r.owned then rows=before;return false,'owned_only' end
+  layouts[#layouts+1]={asset=r.asset,pose=S.copy(r.pose)};r.removing=true
+ end
+ if not persist(before) then return false,'storage' end
+ job={kind='remove',layouts=layouts,created=S.copy(uids),started=time_global(),command=command};return true
+end
+function A.remove(uid) ensure();return remove_uids({uid}) end
+function A.clear()
+ ensure();local ids={};for _,r in ipairs(rows) do if r.owned and r.level==level.name() and not r.removing then ids[#ids+1]=r.uid end end
+ if #ids==0 then return false,'empty' end;return remove_uids(ids)
+end
+function A.duplicate(uid)
+ local r=find(uid);if not r or r.removing then return false,'no_object' end
+ local pose=S.copy(r.pose);pose.x=pose.x+1
+ return A.spawn({{asset=r.asset,pose=pose}})
+end
+local function history(direction)
+ if job then return false,'busy' end
+ local source=direction=='undo' and undo or redo;local target=direction=='undo' and redo or undo
+ local c=source[#source];if not c then return false,'history_empty' end
+ local ok,why
+ if c.kind=='pose' then
+  local pin=c.afterpin;if direction=='undo' then pin=c.beforepin end
+  ok,why=A.set_pose(c.uid,direction=='undo' and c.before or c.after,pin,true)
+ else
+  local create=direction=='undo' and c.kind=='remove' or direction=='redo' and c.kind=='spawn'
+  if create then ok,why=A.spawn(c.layouts,c) else ok,why=remove_uids(c.uids,c) end
+ end
+ if ok then table.remove(source);target[#target+1]=c;if job then job.history_direction=direction end end
+ return ok,why
+end
+function A.undo() return history('undo') end
+function A.redo() return history('redo') end
+function A.make_plan(name)
+ if not S.name(name) then return nil,'bad_name' end
+ local origin=db.actor:position();local out={name=name,level=level.name(),rows={}}
+ for _,r in ipairs(A.records()) do
+  local p=S.copy(r.pose);p.x=p.x-origin.x;p.y=p.y-origin.y;p.z=p.z-origin.z
+  out.rows[#out.rows+1]={asset=r.asset,pose=p}
+ end
+ if #out.rows==0 then return nil,'empty' end
+ return out
+end
+function A.save_preset(name)
+ if job then return false,'busy' end
+ local plan,why=A.make_plan(name);if not plan then return false,why end
+ return S.save_plan(plan)
+end
+function A.load_preset(index)
+ local p=S.get_plan(index);if not p then return false,'select_preset' end
+ local origin=db.actor:position()
+ for _,r in ipairs(p.rows) do r.pose.x=r.pose.x+origin.x;r.pose.y=r.pose.y+origin.y;r.pose.z=r.pose.z+origin.z end
+ return A.spawn(p.rows)
+end
+function A.export(name) local p,why=A.make_plan(name);if not p then return false,why end;return S.export(p) end
+function A.restore_object(obj)
+ if not obj or not db.actor or not ensure() then return false end
+ for _,r in ipairs(rows) do
+  if r.level==level.name() and not r.removing and tracked_object(obj,r) then
+   if not r.owned and not r.pinned then restored[r.uid]=true;return true end
+   local ok,value=pcall(transform,obj,r)
+   if ok and value then restored[r.uid]=true;return true end
+   return false
+  end
+ end
+ return false
+end
+local function repair_history(j)
+ if not j.command or not j.history_direction then return end
+ local source=j.history_direction=='undo' and undo or redo
+ local target=j.history_direction=='undo' and redo or undo
+ if target[#target]==j.command then table.remove(target);source[#source+1]=j.command end
+end
+local function finish_job()
+ local j=job;job=nil
+ if j.command then j.command.uids=S.copy(j.created)
+ else hist({kind=j.kind,layouts=j.layouts,uids=S.copy(j.created)}) end
+ if #j.created>0 and j.kind=='spawn' then selected=j.created[#j.created] end
+ message('done')
+end
+local function cleanup()
+ local before=S.copy(rows);local remaining={};local removed={};local changed=false;local n=0
+ for _,r in ipairs(rows) do
+  if r.removing then
+   local se=alife_object(r.id)
+   if match(se,r) or r.unverified and se and se.id==r.id and se:name()==r.name and se:section_name()==r.section then
+    remaining[#remaining+1]=r
+    if n<4 and time_global()-(r.release_at or -1000)>=500 then
+     r.release_at=time_global();local ok=pcall(function() alife():release(se,true) end)
+     if ok then release_requests[r.uid]=true end;n=n+1
+    end
+   else
+    local obj=level.object_by_id(r.id)
+    if not se and obj and obj:name()==r.name then remaining[#remaining+1]=r else changed=true;removed[#removed+1]=r.uid end
+   end
+  else remaining[#remaining+1]=r end
+ end
+ if changed then rows=remaining;if not persist(before) then return false end
+  for _,uid in ipairs(removed) do
+   if release_requests[uid] and type(alife_record)=='function' then pcall(alife_record,nil,false) end
+   release_requests[uid]=nil
+  end
+  if selected and not find(selected) then selected=nil end end
+ for _,r in ipairs(rows) do if r.removing then return false end end
+ return true
+end
+function A.cancel_job()
+ if not job or job.kind~='spawn' then return false,'busy' end
+ for _,uid in ipairs(job.created) do local r=find(uid);if r then r.removing=true end end
+ -- Rollback must stop allocation even when persistence itself is failing.
+ -- Keep ownership in memory, retry its journal while waiting for native teardown.
+ job.kind='rollback';revision=revision+1
+ S.journal(rows);message('cancelled');return true
+end
+function A.update()
+ if not db.actor or not db.actor:alive() then return end
+ if time_global()<next_tick then return end;next_tick=time_global()+100
+ ensure()
+ if job and job.kind=='spawn' then
+  if time_global()-(job.progress_at or job.started)>30000 then A.cancel_job();return end
+  if job.at<=#job.layouts then
+   local l=job.layouts[job.at];local asset=K.find(l.asset);local pt,why=A.ground(l.pose)
+   if not asset or not pt then error(why or 'asset_missing') end
+   local uid=serial();if not uid then error('storage') end
+   local se=alife_create(asset.section,v(l.pose),pt.lvid,pt.gvid)
+   if not se then error('spawn_failed') end
+   local r={uid=uid,id=se.id,name=se:name(),section=se:section_name(),asset=l.asset,level=level.name(),owned=true,pinned=true,token='map:'..uid,fixed='',pose=S.copy(l.pose),origin=S.copy(l.pose)}
+   -- Retain the new actor in memory before any fallible tag/journal writes.
+   local before=S.copy(rows);rows[#rows+1]=r;job.created[#job.created+1]=uid
+   local tagged=pcall(se_save_var,r.id,r.name,TAG,r.token)
+   if not tagged or se_load_var(r.id,r.name,TAG)~=r.token then r.unverified=true;error('storage') end
+   se.angle=vector():set(r.pose.h*math.pi/180,r.pose.p*math.pi/180,r.pose.b*math.pi/180)
+   if not persist(before) then
+    rows[#rows+1]=r;r.removing=true;local ok=pcall(function() alife():release(se,true) end);if ok then release_requests[r.uid]=true end
+    error('storage')
+   end
+   job.at=job.at+1;job.progress_at=time_global()
+  end
+  local all=true
+  for _,uid in ipairs(job.created) do local r=find(uid);local obj=r and live(r)
+   if not obj or not restored[uid] and not A.restore_object(obj) then all=false end
+  end
+  if job.at>#job.layouts and all then finish_job() end
+ elseif job then
+  if cleanup() then if job.kind=='rollback' then repair_history(job);job=nil;message('cancelled') else finish_job() end end
+ else
+  local has=false;for _,r in ipairs(rows) do if r.removing then has=true;break end end
+  if has then cleanup() end
+ end
+ -- Original props keep their own binders. Check at most four pinned refs/sec,
+ -- without retaining native userdata or scanning the world; restore if re-online.
+ if time_global()>=watch_at and #external_watch>0 then
+  watch_at=time_global()+1000
+  for _=1,math.min(4,#external_watch) do
+   if watch_index>#external_watch then watch_index=1 end
+   local r=find(external_watch[watch_index]);watch_index=watch_index+1
+   local obj=r and r.pinned and not r.removing and r.level==level.name() and live(r)
+   if obj then
+    local flags=fixed(obj)
+    if flags and flags:find('0',1,true) then A.restore_object(obj) end
+   end
+  end
+ end
+ -- Recovery is bounded and only scheduled once after load/level entry.
+ for _=1,4 do local uid=table.remove(restore_queue,1);if not uid then break end
+  local r=find(uid);local obj=r and live(r)
+  if obj then A.restore_object(obj) end
+ end
+end
+local function guarded_update()
+ local ok,why=pcall(A.update)
+ if not ok then
+  printf('[EDT][MAP] operation failed: %s',tostring(why))
+  if job and job.kind=='spawn' then A.cancel_job() end
+  message('operation_failed')
+ end
+end
+function A.install() return C.row('editor','map_editor',tr('title'),function() return edt_map_ui.open() end,2) end
+function A.reset()
+ rows=nil;journal_error=false;job=nil;undo={};redo={};selected=nil;release_requests={};restored={};restore_queue={};external_watch={};watch_at=0;watch_index=1;next_tick=0;revision=revision+1
+ if ensure() then for _,r in ipairs(rows) do if r.level==level.name() and not r.removing then
+  restore_queue[#restore_queue+1]=r.uid;if not r.owned then external_watch[#external_watch+1]=r.uid end
+ end end end
+end
+function on_game_start()
+ rows=nil;journal_error=false;job=nil;undo={};redo={};restored={};restore_queue={}
+ RegisterScriptCallback('actor_on_first_update',function() A.reset();K.reset();A.install() end)
+ RegisterScriptCallback('actor_on_update',guarded_update)
+ RegisterScriptCallback('on_before_load_input',function() rows=nil;job=nil;undo={};redo={};restore_queue={} end)
+ RegisterScriptCallback('on_before_level_changing',function()
+  if job and job.kind=='spawn' then A.cancel_job() end
+  rows=nil;job=nil;undo={};redo={};restore_queue={};external_watch={}
+ end)
+ RegisterScriptCallback('on_before_save_input',function(flags) if job then flags.ret=true;C.say(tr('busy')) end end)
+ printf('[EDT][MAP] v1.14.1-rc1 scene_editor=true max_objects=96 presets=12 idle_world_scans=0 identity=scalar')
+end
