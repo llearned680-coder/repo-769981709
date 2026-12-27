@@ -1,0 +1,343 @@
+-- ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+-- СЮЖЕТНЫЙ МОД: ИНТЕРФЕЙС ДИАЛОГА (UNIVERSAL PAUSE V44 - INTRO INTEGRATED)
+-- ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+local ms_ui = nil
+local DIST_PAUSE = 5.0 
+
+-- Вступительная сцена
+local intro_config = {
+    [1] = { snd = "scripts\\my_story\\ms_freedom_guard_stop",  sub = "st_ms_freedom_guard_warning", d = 3.5 },
+    [2] = { snd = "scripts\\my_story\\ms_voice_n",            sub = "st_ms_freedom_actor_reply",   d = 7.5 },
+    [3] = { snd = "scripts\\my_story\\ms_freedom_guard_final", sub = "st_ms_freedom_guard_final",   d = 5.5 }
+}
+
+local dialogue_config = {
+    [1] = { 
+        [1] = { a_id = "st_ms_actor_distraction",      a_dur = 26, g_id = "st_ms_freedom_guard_response",       g_dur = 6 },
+        [2] = { a_id = "st_ms_freedom_stage1_option3", a_dur = 24, g_id = "st_ms_freedom_guard_watch_reply",    g_dur = 9 },
+        [3] = { a_id = "st_ms_actor_watch_comment",    a_dur = 20, g_id = "st_ms_freedom_guard_stage1_success_reply", g_dur = 13 }
+    },
+    [2] = { 
+        [1] = { a_id = "st_ms_freedom_stage2_option1", a_dur = 14, g_id = "st_ms_freedom_guard_stage2_reply_1", g_dur = 11 },
+        [2] = { a_id = "st_ms_freedom_stage2_option2", a_dur = 19, g_id = "st_ms_freedom_guard_stage2_reply_2", g_dur = 12 },
+        [3] = { a_id = "st_ms_freedom_stage2_option3", a_dur = 20, g_id = "st_ms_freedom_guard_stage2_reply_3", g_dur = 15 }
+    },
+    [3] = { 
+        [1] = { a_id = "st_ms_freedom_stage3_option1", a_dur = 12, g_id = "st_ms_freedom_guard_stage3_reply_1", g_dur = 11 },
+        [2] = { a_id = "st_ms_freedom_stage3_option2", a_dur = 22, g_id = "st_ms_freedom_guard_stage3_reply_2", g_dur = 12 },
+        [3] = { a_id = "st_ms_freedom_stage3_option3", a_dur = 24, g_id = "st_ms_freedom_guard_stage3_reply_3", g_dur = 15 }
+    }
+}
+
+class "ms_dialogue_window" (CUIScriptWnd)
+
+function ms_dialogue_window:__init() super()
+    self.stage = 0 
+    self.intro_step = 1
+    self.choice_idx = 0
+    self.is_busy = true 
+    self.is_paused = false
+    self.waiting_for_liman = false 
+    self.dialogue_phase = 0 
+    self.step_timer = 0
+    self.current_snd = nil
+    
+    _G.ms_block_pda_news = true 
+    
+    -- Даем сигнал скрипту охраны перевести центрального в стойку ward
+    save_var(db.actor, "ms_guard_relaxed", true)
+
+    self:InitControls()
+    self:PlayIntroStep(1)
+end
+
+function ms_dialogue_window:InitControls()
+    self:SetWndRect(Frect():set(0, 0, 1024, 768))
+
+    -- Подложка диалога (X: 262, Y: 530, W: 500, H: 220)
+    self.back = CUIStatic()
+    self.back:SetAutoDelete(true)
+    self.back:InitTexture("ui_inGame2_white_rect")
+    self.back:SetTextureColor(GetARGB(220, 0, 0, 0)) 
+    self.back:SetWndRect(Frect():set(262, 530, 262 + 500, 530 + 220))
+    self:AttachChild(self.back)
+    self.back:Show(false)
+
+    self.btn = {}
+    self.text_uids = {}
+    local start_y = 550
+    local btn_x = 312
+    local btn_w = 400
+    local btn_h = 45
+
+    for i = 1, 3 do
+        local btn_y = start_y + (i - 1) * 60
+        local btn_rect = Frect():set(btn_x, btn_y, btn_x + btn_w, btn_y + btn_h)
+
+        -- Кнопка выбора с встроенным текстом и реакцией на наведение мыши
+        self.btn[i] = CUI3tButton()
+        self.btn[i]:SetAutoDelete(true)
+        self.btn[i]:InitTexture("ui_button_main02_e") 
+        self.btn[i]:SetWndRect(btn_rect)
+        self.btn[i]:SetTextureColor(GetARGB(150, 255, 255, 255)) 
+        
+        -- Безопасная настройка шрифта и цвета текста кнопки
+        if self.btn[i].TextControl then
+            local tc = self.btn[i]:TextControl()
+            if tc then
+                if tc.SetFont then tc:SetFont(GetFontLetterica18Russian()) end
+                if tc.SetTextColor then tc:SetTextColor(GetARGB(255, 255, 255, 255)) end
+            end
+        end
+
+        self:Register(self.btn[i], "btn_" .. i)
+        self:AddCallback("btn_" .. i, ui_events.BUTTON_CLICKED, function() self:OnChoice(i) end)
+        self:AttachChild(self.btn[i])
+
+        -- Резервный статик текста
+        self.text_uids[i] = CUITextWnd()
+        self.text_uids[i]:SetAutoDelete(true)
+        self.text_uids[i]:SetWndRect(btn_rect)
+        self.text_uids[i]:SetFont(GetFontLetterica18Russian())
+        self.text_uids[i]:SetTextColor(GetARGB(255, 255, 255, 255))
+        self.text_uids[i]:SetTextAlignment(2)
+        self:AttachChild(self.text_uids[i])
+        
+        self.btn[i]:Show(false)
+        self.text_uids[i]:Show(false)
+    end
+end
+
+function ms_dialogue_window:PlayIntroStep(idx)
+    local cfg = intro_config[idx]
+    if not cfg then 
+        self:FinishIntro()
+        return 
+    end
+
+    if self.current_snd then self.current_snd:stop() end
+    self.current_snd = sound_object(cfg.snd)
+    if self.current_snd then self.current_snd:play(db.actor, 0, sound_object.s2d) end
+    
+    ms_freedom_base_logic.ms_show_subtitle(cfg.sub, cfg.d)
+    self.step_timer = time_global() + (cfg.d * 1000)
+end
+
+function ms_dialogue_window:FinishIntro()
+    self.stage = 1
+    self.waiting_for_liman = true
+    self.is_busy = false
+    save_var(db.actor, "ms_guard_relaxed", true)
+    ms_freedom_base_logic.send_liman_pda_news()
+end
+
+function ms_dialogue_window:Update()
+    CUIScriptWnd.Update(self)
+
+    if self.waiting_for_liman then
+        if has_alife_info("ms_liman_audio_finished") then
+            self.waiting_for_liman = false
+            self.is_busy = false
+            self:UpdateStageTexts()
+        end
+        return 
+    end
+    
+    local g2_id = load_var(db.actor, "ms_guard_2")
+    local npc = g2_id and level.object_by_id(g2_id)
+    if not npc then return end
+
+    local dist = db.actor:position():distance_to(npc:position())
+    local tg = time_global()
+
+    if dist > DIST_PAUSE then
+        if not self.is_paused then
+            self.is_paused = true
+            if self.current_snd then self.current_snd:stop() end
+            ms_freedom_base_logic.ms_show_subtitle("st_ms_marsh_scene_paused", 999999)
+        end
+        return
+    elseif self.is_paused then
+        self.is_paused = false
+        if self.stage == 0 then self:PlayIntroStep(self.intro_step)
+        else self:PlayStep(self.dialogue_phase) end
+    end
+
+    if tg > self.step_timer then
+        if self.stage == 0 then
+            self.intro_step = self.intro_step + 1
+            self:PlayIntroStep(self.intro_step)
+        elseif self.dialogue_phase == 1 then 
+            self:PlayStep(2)
+        elseif self.dialogue_phase == 2 then 
+            if self.stage == 3 and self.choice_idx == 3 then
+                self.dialogue_phase = 2.5
+                self.step_timer = tg + 6000 
+            elseif self.choice_idx ~= 3 then 
+                self:PlayStep(3)
+            else 
+                self:NextStage() 
+            end
+        elseif self.dialogue_phase == 2.5 then
+            self:PlayStep(5) -- Озвучка N
+        elseif self.dialogue_phase == 3 then 
+            self:PlayStep(4)
+        elseif self.dialogue_phase == 4 then 
+            self:FailTask()
+        elseif self.dialogue_phase == 5 then -- Озвучка N закончена
+            save_var(db.actor, "ms_barrier_free", true) -- УДАЛЯЕМ БАРЬЕР
+            ms_freedom_base_logic.start_post_dialogue_sequence()
+            self:CloseDialog()
+            return -- Выходим из апдейта
+        end
+    end
+end
+
+function ms_dialogue_window:PlayStep(phase)
+    self.dialogue_phase = phase
+    local cfg = dialogue_config[self.stage] and dialogue_config[self.stage][self.choice_idx]
+    local snd_path, sub_id, duration = "", "", 0
+
+    if phase == 1 then
+        snd_path = "scripts\\my_story\\ms_v_actor_s" .. self.stage .. "_o" .. self.choice_idx
+        sub_id, duration = cfg.a_id, cfg.a_dur
+        if self.stage == 3 and self.choice_idx == 3 then
+            ms_freedom_base_logic.spawn_liman_scene()
+        end
+    elseif phase == 2 then
+        snd_path = "scripts\\my_story\\ms_v_guard_s" .. self.stage .. "_r" .. self.choice_idx
+        sub_id, duration = cfg.g_id, cfg.g_dur
+    elseif phase == 3 then
+        sub_id, duration = "", 3.0 
+    elseif phase == 4 then
+        snd_path = "scripts\\my_story\\ms_v_guard_fail_final"
+        sub_id, duration = "st_ms_freedom_guard_fail_msg", 7.0
+    elseif phase == 5 then
+        snd_path = "scripts\\my_story\\ms_v_guard_final_pass"
+        sub_id, duration = "st_ms_freedom_guard_final_pass", 6.0
+    elseif phase == 6 then
+        snd_path = "scripts\\my_story\\ms_v_liman_final_instr"
+        sub_id, duration = "st_ms_liman_final_instr", 8.0
+        
+        -- ДИНАМИЧЕСКОЕ СООБЩЕНИЕ (PDA)
+        local header = game.translate_string("st_ms_liman_name")
+        local log_text = game.translate_string("st_ms_voice_msg_received")
+        db.actor:give_game_news(header, log_text, "ui_inGame2_Strelok", 0, 10000)
+        xr_sound.set_sound_play(db.actor:id(), "pda_tips")
+    elseif phase == 7 then
+        snd_path = "scripts\\my_story\\ms_v_actor_where_are_you"
+        sub_id, duration = "st_ms_actor_where_are_you", 2.0
+        db.actor:give_game_news(game.translate_string("st_ms_system_sender"), game.translate_string("st_ms_voice_msg_sent"), "ui_inGame2_Radiopomehi", 0, 5000)
+    end
+
+    if self.current_snd then self.current_snd:stop() end
+    if snd_path ~= "" then
+        self.current_snd = sound_object(snd_path)
+        if self.current_snd then self.current_snd:play(db.actor, 0, sound_object.s2d) end
+    end
+
+    if sub_id ~= "" then ms_freedom_base_logic.ms_show_subtitle(sub_id, duration) end
+    self.step_timer = time_global() + (duration * 1000)
+end
+
+function ms_dialogue_window:OnChoice(idx)
+    if self.is_busy then return end
+    self.is_busy = true
+    self.choice_idx = idx
+    
+    self.back:Show(false)
+    for i=1, 3 do 
+        self.btn[i]:Show(false) 
+        self.text_uids[i]:Show(false)
+    end
+    
+    self:PlayStep(1)
+end
+
+function ms_dialogue_window:NextStage()
+    self.stage = self.stage + 1
+    self.dialogue_phase = 0
+    if self.stage > 3 then
+        self:CloseDialog()
+    else
+        self.is_busy = false
+        self:UpdateStageTexts()
+    end
+end
+
+function ms_dialogue_window:FailTask()
+    local tm = task_manager.get_task_manager()
+    if tm.task_info["ms_freedom_base_infiltration"] then
+        tm:set_task_failed("ms_freedom_base_infiltration")
+    end
+    self:CloseDialog()
+end
+
+function ms_dialogue_window:UpdateStageTexts()
+    self.back:Show(true)
+    for i = 1, 3 do
+        local xml_id = "st_ms_btn_s" .. self.stage .. "_" .. i
+        local localized = game.translate_string(xml_id)
+        local btn_text = "[" .. i .. "] " .. localized
+
+        if self.btn[i] then
+            if self.btn[i].TextControl then
+                local tc = self.btn[i]:TextControl()
+                if tc and tc.SetText then
+                    tc:SetText(btn_text)
+                end
+            end
+            self.btn[i]:Show(true)
+            self.btn[i]:Enable(true)
+        end
+
+        if self.text_uids[i] then
+            self.text_uids[i]:SetText(btn_text)
+            self.text_uids[i]:Show(false)
+        end
+    end
+end
+
+function ms_dialogue_window:OnKeyboard(dik, keyboard_action)
+    CUIScriptWnd.OnKeyboard(self, dik, keyboard_action)
+    if keyboard_action == ui_events.WINDOW_KEY_PRESSED then
+        if dik == DIK_keys.DIK_1 or dik == DIK_keys.DIK_NUMPAD1 then self:OnChoice(1)
+        elseif dik == DIK_keys.DIK_2 or dik == DIK_keys.DIK_NUMPAD2 then self:OnChoice(2)
+        elseif dik == DIK_keys.DIK_3 or dik == DIK_keys.DIK_NUMPAD3 then self:OnChoice(3) end
+    end
+    return true
+end
+
+function ms_dialogue_window:OnMouseAction(x, y, event)
+    CUIScriptWnd.OnMouseAction(self, x, y, event)
+    if event == ui_events.WINDOW_LBUTTON_DOWN then
+        if not self.is_busy and self.btn then
+            for i = 1, 3 do
+                local b = self.btn[i]
+                if b and b:IsShown() and b:IsEnabled() then
+                    local pos = b:GetWndPos()
+                    local w = b:GetWidth()
+                    local h = b:GetHeight()
+                    if x >= pos.x and x <= (pos.x + w) and y >= pos.y and y <= (pos.y + h) then
+                        self:OnChoice(i)
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return true
+end
+
+function ms_dialogue_window:CloseDialog()
+    if self.current_snd then self.current_snd:stop() end
+    _G.ms_block_pda_news = false
+    self:HideDialog()
+    ms_ui = nil
+end
+
+function start_ms_dialogue()
+    if not ms_ui then ms_ui = ms_dialogue_window() end
+    ms_ui:ShowDialog(true)
+end

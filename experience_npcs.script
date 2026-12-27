@@ -1,0 +1,829 @@
+----------------------------------------------------
+-- Experience Framework
+-- NPC Leveling System Handler
+----------------------------------------------------
+
+
+local NPCs = {}
+
+local DAMAGE_SYSTEM_STATE       = false
+local DIFF_LEVEL_STAGE          = 5
+local DIFF_EXP_MULT_PER_STAGE   = 0.2
+local DIFF_DMG_MULT_PER_STAGE   = 0.08
+
+local HUD_DISPLAY_MODE          = 1
+local SHOW_FAKE_HEALTH          = false
+local TARGET_HUD_NAME_MODE      = 4
+local HUD_FADE_TIME             = 2000
+
+
+local function write_dbg(text, ...)
+    experience_dbg.WriteDebug(6, "[NLS] | " .. text, ...)
+end
+
+local function round_diff(val)
+	return val < 0 and math.ceil(val) or math.floor(val)
+end
+
+
+----------------------------------------------------
+-- Registering NPC and Leveling Controls
+----------------------------------------------------
+local reg_stalkers_rank_mult = {
+    ["novice"]          = 1,
+    ["trainee"]         = 1.05,
+    ["experienced"]     = 1.1,
+    ["professional"]    = 1.15,
+    ["veteran"]         = 1.2,
+    ["expert"]          = 1.25,
+    ["master"]          = 1.3,
+    ["legend"]          = 1.35
+}
+local function register_new_npc(npc)
+    local id = npc:id()
+    local cls = npc:clsid()
+    local lvl,exp,exp_cap
+
+    if IsStalker(nil, cls) then
+        local rank = ranks.get_obj_rank_name(npc)
+        lvl = clamp(math.floor(GetBaseNPCLevel() * (reg_stalkers_rank_mult[rank] or 1)), 0, get_npc_max_level())
+        exp_cap = experience_utils.GetNextLevelExperience(lvl)
+        exp = math.random(0, exp_cap)
+
+    elseif IsMonster(nil, cls) then
+        lvl = GetBaseNPCLevel()
+        exp_cap = experience_utils.GetNextLevelExperience(lvl)
+        exp = math.random(0, exp_cap)
+    end
+
+    if (lvl and exp and exp_cap) then
+        NPCs[id] = experience_utils.GetNPCProperties()
+        NPCs[id].level = lvl
+        NPCs[id].experience = exp
+        NPCs[id].experience_cap = exp_cap
+        NPCs[id].name = get_npc_name(id)
+        write_dbg("NPC Is Initialized! | ID: %s, Name: %s, Level: %s, Current XP: %s, XP Cap: %s", id, NPCs[id].name, NPCs[id].level, NPCs[id].experience, NPCs[id].experience_cap)
+    end
+end
+
+local function try_npc_level_up(id)
+    if not (NPCs[id].experience >= NPCs[id].experience_cap and NPCs[id].level < get_npc_max_level()) then
+        return
+    end
+
+    local npc = NPCs[id]
+    npc.level = npc.level + 1
+    npc.experience = npc.experience - npc.experience_cap
+    npc.experience_cap = experience_utils.GetNextLevelExperience(npc.level)
+    write_dbg("NPC Level Up! | ID: %s, Level: %s, Current XP: %s, XP Cap: %s", id, npc.level, npc.experience, npc.experience_cap)
+
+    local npc_obj = level.object_by_id(id)
+    if (npc_obj and npc_obj:alive()) then
+	    npc_obj.health = 1
+	    npc_obj.power = 1
+	    npc_obj.radiation = 0
+	    npc_obj.bleeding = 1
+    end
+
+    try_npc_level_up(id)
+end
+
+function increase_npc_exp(id, amount)
+    if not (NPCs[id] and NPCs[id].level < get_npc_max_level() and amount > 0) then
+        return
+    end
+
+    local exp = amount * (experience_options.Get("Main/GLOBAL_EXPERIENCE_MULT") * 3)    -- NPCs, unlike the player, are leveled 3 times faster
+    NPCs[id].experience = NPCs[id].experience + exp
+    write_dbg("NPC Gained Experience! | ID: %s, Amount: %s", id, exp)
+    try_npc_level_up(id)
+end
+
+function process_killing_npcs(killer_id, victim_id)
+    if not (NPCs[killer_id] and NPCs[victim_id]) then
+        return
+    end
+
+    local exp = experience_options.Get("XP/" .. NPCs[victim_id].name) * GetDifferenceEXPMultiplier(NPCs[killer_id].level, NPCs[victim_id].level)
+    increase_npc_exp(killer_id, exp)
+end
+
+
+-- Called from patched _G.CActor__BeforeHitCallback
+function Actor_OnBeforeHit(shit, bone_id)
+    if not DAMAGE_SYSTEM_STATE then
+        return
+    end
+
+    local id = shit.draftsman and shit.draftsman:id()
+    if not (id and id ~= 0 and NPCs[id]) then
+        return
+    end
+
+    shit.power = shit.power * GetDifferenceDMGMultiplier(NPCs[id].level, experience_utils.GetActorLevel())
+end
+
+-- Called from patched _G.CAI_Stalker__BeforeHitCallback
+function Stalker_OnBeforeHit(npc, shit, bone_id)
+    if not DAMAGE_SYSTEM_STATE then
+        return
+    end
+
+    if not npc:alive() then
+        return
+    end
+
+    local victim_id = npc:id()
+    local attacker_id = shit.draftsman and shit.draftsman:id()
+    if not (attacker_id and attacker_id ~= victim_id and NPCs[victim_id]) then
+        return
+    end
+
+    local attacker_lvl = attacker_id == 0 and experience_utils.GetActorLevel() or NPCs[attacker_id] and NPCs[attacker_id].level
+    if not attacker_lvl then
+        return
+    end
+
+    shit.power = shit.power * GetDifferenceDMGMultiplier(attacker_lvl, NPCs[victim_id].level)
+end
+
+-- Called from patched _G.CBaseMonster__BeforeHitCallback
+function Monster_OnBeforeHit(monster, shit, bone_id)
+    Stalker_OnBeforeHit(monster, shit, bone_id)
+end
+
+
+----------------------------------------------------
+-- Callbacks
+----------------------------------------------------
+local function save_state(m_data)
+	if not m_data.experience_framework_savedata then
+		m_data.experience_framework_savedata = {}
+	end
+	m_data.experience_framework_savedata.nls_storage = NPCs
+end
+
+local function load_state(m_data)
+	if m_data.experience_framework_savedata then
+        NPCs = m_data.experience_framework_savedata.nls_storage or {}
+	end
+end
+
+local function server_entity_on_unregister(se_obj)
+    local id = se_obj.id
+    if NPCs[id] then
+        write_dbg("Removing NPC... | ID: %s, Level: %s, Name: %s", id, NPCs[id].level, NPCs[id].name)
+        NPCs[id] = nil
+    end
+end
+
+function npc_on_net_spawn(npc)
+    if not CanRegisterNPC(npc) then
+        return
+    end
+    register_new_npc(npc)
+end
+
+local function npc_on_death_callback(victim, who)
+    local victim_id = victim:id()
+    local who_id = who and who:id()
+    if not (who_id and who_id ~= victim_id and who_id ~= 0) then
+        return
+    end
+    process_killing_npcs(who_id, victim_id)
+end
+
+local function experience_on_option_change()
+    DAMAGE_SYSTEM_STATE     = experience_options.Get("NLS/ENABLE_DMG_SYS")
+    DIFF_LEVEL_STAGE        = experience_options.Get("NLS/DIFF_LEVEL_STAGE")
+    DIFF_EXP_MULT_PER_STAGE = experience_options.Get("NLS/DIFF_LEVEL_STAGE_EXP_MULT") / 100
+    DIFF_DMG_MULT_PER_STAGE = experience_options.Get("NLS/DIFF_LEVEL_STAGE_DMG_MULT") / 100
+    SHOW_FAKE_HEALTH        = experience_options.Get("NLS/SHOW_FAKE_HEALTH")
+    TARGET_HUD_NAME_MODE    = experience_options.Get("NLS/TARGET_HUD_NAME_MODE")
+    HUD_FADE_TIME           = experience_options.Get("NLS/HUD_FADE_TIME") * 1000
+    HUD_DISPLAY_MODE        = experience_options.Get("NLS/TARGET_HUD_DISPLAY_MODE")
+
+    if experience_options.Get("NLS/ENABLE_TARGET_HUD") then
+        activate_target_hud()
+    else
+        deactivate_target_hud()
+    end
+end
+
+function azazel_on_before_resurrect(se_azazel)
+    if not experience_options.Get("Main/AZAZEL_NEW_PROGRESS") then
+        return
+    end
+
+    local id = se_azazel.id
+    if NPCs[id] then
+        replace_azazel_progress(id)
+    else
+        experience_utils.CreateRandomProgress(true, 45)
+    end
+    experience_tasks.GetXPTasks():Refresh()
+end
+
+local function actor_on_first_update()
+    experience_on_option_change()
+
+    if (gamemode_azazel.CAN_SEND_AZAZEL_CALLBACK and IsAzazelMode()) then
+        RegisterScriptCallback("azazel_on_before_resurrect", azazel_on_before_resurrect)
+    end
+end
+
+local function experience_on_destroy()
+    UnregisterScriptCallback("save_state", save_state)
+    UnregisterScriptCallback("load_state", load_state)
+    UnregisterScriptCallback("server_entity_on_unregister", server_entity_on_unregister)
+    UnregisterScriptCallback("npc_on_net_spawn", npc_on_net_spawn)
+    UnregisterScriptCallback("monster_on_net_spawn", npc_on_net_spawn)
+    UnregisterScriptCallback("npc_on_death_callback", npc_on_death_callback)
+    UnregisterScriptCallback("monster_on_death_callback", npc_on_death_callback)
+    UnregisterScriptCallback("experience_on_option_change", experience_on_option_change)
+    UnregisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    deactivate_target_hud()
+end
+
+function on_game_start()
+    if experience_utils.CanStartFramework() then
+        RegisterScriptCallback("save_state", save_state)
+        RegisterScriptCallback("load_state", load_state)
+        RegisterScriptCallback("server_entity_on_unregister", server_entity_on_unregister)
+        RegisterScriptCallback("npc_on_net_spawn", npc_on_net_spawn)
+        RegisterScriptCallback("monster_on_net_spawn", npc_on_net_spawn)
+        RegisterScriptCallback("npc_on_death_callback", npc_on_death_callback)
+        RegisterScriptCallback("monster_on_death_callback", npc_on_death_callback)
+        RegisterScriptCallback("experience_on_option_change", experience_on_option_change)
+        RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+        experience_error.SetRemover(experience_on_destroy)
+    end
+end
+
+
+----------------------------------------------------
+-- Utilities
+----------------------------------------------------
+function replace_azazel_progress(id)
+    experience_potions.remove_xp_buff()
+    experience_utils.ResetAllSkills(true)
+    experience_utils.SetActorPrestige(math.random(0, experience_options.Get("Main/G_MAX_PRESTIGE")))
+    experience_utils.SetActorLevel(NPCs[id].level)
+    experience_core.XP.experience = experience_core.XP.experience + NPCs[id].experience
+
+    local skill_list = experience_core.GetLoadedSkills()
+    if is_not_empty(skill_list) then
+        for i=1, experience_utils.GetActorSkillpoints() do
+            if math.random(100) <= 45 then
+                local skill_id = random_key_table(skill_list)
+                if experience_utils.CanLearnSkill(skill_id) then
+                    experience_utils.IncreaseSkillLevel(skill_id, true)
+                end
+            end
+        end
+    end
+end
+
+function get_npc_name(id)
+	local se_obj = alife_object(id)
+	if not se_obj then
+		return
+	end
+
+	local cls = se_obj:clsid()
+    return IsStalker(nil, cls) and se_obj:community() or IsMonster(nil, cls) and experience_utils.GetMutantName(se_obj)
+end
+
+function get_npc_props(id)
+    return NPCs[id] and dup_table(NPCs[id])
+end
+
+function get_npc_level(id)
+    return NPCs[id] and NPCs[id].level
+end
+
+function get_npc_max_level()
+    return experience_utils.GetActorMaxLevel()
+end
+
+local valid_npcs = {
+    ["stalker"]         = true,
+    ["bandit"]          = true,
+    ["csky"]            = true,
+    ["army"]            = true,
+    ["freedom"]         = true,
+    ["dolg"]            = true,
+    ["ecolog"]          = true,
+    ["killer"]          = true,
+    ["monolith"]        = true,
+    ["greh"]            = true,
+    ["renegade"]        = true,
+    ["isg"]             = true,
+    ["zombied"]         = true,
+    ["bloodsucker"]     = true,
+    ["boar"]            = true,
+    ["burer"]           = true,
+    ["chimera"]         = true,
+    ["controller"]      = true,
+    ["dog"]             = true,
+    ["flesh"]           = true,
+    ["gigant"]          = true,
+    ["poltergeist"]     = true,
+    ["pyrogeist"]       = true,
+    ["pseudogeist"]     = true,
+    ["psy_dog"]         = true,
+    ["pseudodog"]       = true,
+    ["snork"]           = true,
+    ["tushkano"]        = true,
+    ["cat"]             = true,
+    ["fracture"]        = true,
+    ["zombie"]          = true,
+    ["karlik"]          = true,
+    ["psysucker"]       = true,
+    ["lurker"]          = true
+}
+function CanRegisterNPC(npc)
+    local id = npc:id()
+    if NPCs[id] then
+        return false
+    end
+
+    local name = get_npc_name(id)
+    if (name and valid_npcs[name]) then
+        return true
+    end
+    return false
+end
+
+function GetFakeCurrMaxNPCHealth(npc)
+    local id = npc and npc:id()
+    if not (id and NPCs[id]) then
+        return
+    end
+
+    local health = npc.health * 100
+    local max_hp = 75 + 75 * NPCs[id].level     -- 75 hp per level
+    local curr_hp = math.ceil((health * max_hp) / 100)
+    return curr_hp, max_hp
+end
+
+function GetBaseNPCLevel()
+    local level_name = level.name()
+	local min = experience_options.Get("NLS/base_lvl_" .. level_name .. "_min", 1)
+    local max = experience_options.Get("NLS/base_lvl_" .. level_name .. "_max", 35)
+    local lvl_cap = experience_options.Get("Main/G_MAX_LEVEL")
+    local add = experience_options.Get("Main/G_ADD_LEVEL_PER_PRESTIGE") * experience_utils.GetActorPrestige()
+	return clamp(math.random(min + add, max + add), 0, lvl_cap + add)
+end
+
+function GetDifferenceEXPMultiplier(killer_lvl, victim_lvl)
+	local diff = round_diff((victim_lvl - killer_lvl) / DIFF_LEVEL_STAGE)
+	if diff ~= 0 then
+        local res = 1 + diff * DIFF_EXP_MULT_PER_STAGE
+		return res < 0.05 and 0.05 or res
+    else
+        return 1
+	end
+end
+
+function GetDifferenceDMGMultiplier(draftsman_lvl, victim_lvl)
+	local diff = round_diff((draftsman_lvl - victim_lvl) / DIFF_LEVEL_STAGE)
+	if diff ~= 0 then
+		return clamp(1 + diff * DIFF_DMG_MULT_PER_STAGE, 0.05, 3)
+    else
+        return 1
+	end
+end
+
+local statistics_to_exp = {
+    artefacts_found		= {"XP/ART_XP"},
+	field_dressings		= {"XP/MUTANT_LOOT_XP", {1,4}}
+}
+function get_exp_by_statistic(name)
+    if not statistics_to_exp[name] then
+        return
+    end
+
+    local t = statistics_to_exp[name]
+    local exp = experience_options.Get(t[1])
+    if t[2] then
+        exp = exp * math.random(t[2][1], t[2][2])
+    end
+    return exp
+end
+
+
+----------------------------------------------------
+-- Target HUD
+----------------------------------------------------
+local monster_string_names = {
+	bloodsucker		= "encyclopedia_mutants_bloodsucker",
+	boar			= "encyclopedia_mutants_boar",
+	burer			= "encyclopedia_mutants_burer",
+	chimera			= "encyclopedia_mutants_chimera",
+	controller		= "encyclopedia_mutants_controller",
+	dog				= "encyclopedia_mutants_blind_dog",
+	flesh			= "encyclopedia_mutants_flesh",
+	gigant			= "encyclopedia_mutants_pseudogiant",
+	poltergeist		= "encyclopedia_mutants_poltergeist",
+    pyrogeist       = "encyclopedia_mutants_pyrogeist",
+    pseudogeist     = "encyclopedia_mutants_pseudogeist",
+	psy_dog			= "encyclopedia_mutants_psydog",
+	pseudodog		= "encyclopedia_mutants_pseudodog",
+	snork			= "encyclopedia_mutants_snork",
+	tushkano		= "encyclopedia_mutants_tushkano",
+	cat				= "encyclopedia_mutants_cat",
+	fracture		= "encyclopedia_mutants_fracture",
+	zombie			= "encyclopedia_mutants_zombie",
+	karlik			= "encyclopedia_mutants_karlik",
+	psysucker		= "encyclopedia_mutants_psysucker",
+	lurker			= "encyclopedia_mutants_lurker"
+}
+local target_bar_preconditions = {
+	[1] = function(id)      -- Always show
+        return NPCs[id] and true or false
+	end,
+	[2] = function(id)      -- Show only in combat
+        return NPCs[id] and xr_combat_ignore.fighting_with_actor_npcs[id] and true or false
+	end
+}
+local target_name_methods = {
+    [1] = function(npc)
+        return ""
+    end,
+    [2] = function(npc)
+        local cls = npc:clsid()
+        if IsStalker(nil, cls) then
+            return npc:character_name()
+        elseif IsMonster(nil, cls) then
+            return game.translate_string(monster_string_names[experience_utils.GetMutantName(npc)] or "Unknown Mutant")
+        end
+        return "Unknown Target"
+    end,
+    [3] = function(npc)
+        return strformat(game.translate_string("ui_st_experience_nls_target_bar_level"), NPCs[npc:id()].level)
+    end,
+    [4] = function(npc)
+        local cls = npc:clsid()
+        local lvl = NPCs[npc:id()].level
+        if IsStalker(nil, cls) then
+            return "(" .. lvl .. ") " .. npc:character_name()
+        elseif IsMonster(nil, cls) then
+            return "(" .. lvl .. ") " .. game.translate_string(monster_string_names[experience_utils.GetMutantName(npc)] or "Unknown Mutant")
+        end
+        return "Unknown Target"
+    end
+}
+
+HUD = nil
+function activate_target_hud()
+    if HUD ~= nil then
+        return
+    end
+
+    HUD = NLSTargetHUD()
+end
+
+function deactivate_target_hud()
+    if HUD == nil then
+        return
+    end
+
+    HUD:Destroy()
+    HUD = nil
+end
+
+----------------------------------------------------
+-- Class "NLSTargetHUD"
+----------------------------------------------------
+class "NLSTargetHUD" (CUIScriptWnd)
+
+function NLSTargetHUD:__init() super()
+    self.target = nil
+    self.fade_hud_timer = nil
+    self.lerp_clr = {{255,238,24,24, 0.05}, {255,242,178,26, 0.5}, {255,11,208,16, 1}}
+    self.clr = {
+		grey    = GetARGB(255,140,140,140),
+		green   = GetARGB(255,11,208,16),
+        def     = GetARGB(255,210,210,210)
+    }
+
+    self:InitControls()
+    self:RegisterCallbacks()
+    get_hud():AddDialogToRender(self)
+    self:Show(false)
+end
+
+function NLSTargetHUD:InitControls()
+    local xml                                       = CScriptXmlInit()
+    xml:ParseFile                                   ("ui_experience_framework.xml")
+
+    xml:InitWindow                                  ("nls_target_bar", 0, self)
+
+    self.target_name_b                              = xml:InitStatic("nls_target_bar:name_b", self)
+    self.target_name                                = xml:InitTextWnd("nls_target_bar:name", self)
+    self.target_name:SetEllipsis                    (true)
+
+    self.bar_background                             = xml:InitStatic("nls_target_bar:bar", self)
+    self.target_bar                                 = xml:InitProgressBar("nls_target_bar:bar:progress_bar", self.bar_background)
+    self.health_cap                                 = xml:InitTextWnd("nls_target_bar:hp_cap", self.bar_background)
+
+    local target_bar_pos                            = self.target_bar:GetWndPos()
+    self.health_cap:SetWndPos                       (vector2():set( target_bar_pos.x , target_bar_pos.y ))
+    self.health_cap:SetWndSize                      (vector2():set( self.target_bar:GetWidth() , self.target_bar:GetHeight() ))
+
+    local pos                                       = self:GetWndPos()
+    local pos_x                                     = experience_utils.ReadConfig("nls_target_hud", "pos_x", 2)
+    local pos_y                                     = experience_utils.ReadConfig("nls_target_hud", "pos_y", 2)
+
+    if not (experience_utils.ReadConfig("nls_target_hud", "pos_x_def", 2) and experience_utils.ReadConfig("nls_target_hud", "pos_y_def", 2)) then
+        experience_utils.WriteConfig("nls_target_hud", "pos_x_def", pos.x)
+        experience_utils.WriteConfig("nls_target_hud", "pos_y_def", pos.y)
+    end
+
+    if not (pos_x and pos_y) then
+        experience_utils.WriteConfig("nls_target_hud", "pos_x", pos.x)
+        experience_utils.WriteConfig("nls_target_hud", "pos_y", pos.y)
+        pos_x = pos.x
+        pos_y = pos.y
+    end
+
+    self:UpdatePosition(pos_x, pos_y)
+end
+
+function NLSTargetHUD:RegisterCallbacks()
+    RegisterScriptCallback("actor_on_net_destroy", self)
+    RegisterScriptCallback("actor_on_before_death", self)
+    RegisterScriptCallback("actor_on_update", self)
+end
+
+function NLSTargetHUD:UnregisterCallbacks()
+    UnregisterScriptCallback("actor_on_net_destroy", self)
+    UnregisterScriptCallback("actor_on_before_death", self)
+    UnregisterScriptCallback("actor_on_update", self)
+end
+
+function NLSTargetHUD:UpdatePosition(x, y)
+    self:SetWndPos(vector2():set(x, y))
+end
+
+function NLSTargetHUD:actor_on_update()
+    -- Stop Tracking And Hide Bar If Any UI Is Showed
+    if not self:CanShowTarget() then
+        if self.target then
+            self:ShowTargetBar(false)
+        end
+        return
+    end
+
+    local obj = level.get_target_obj()
+    local tg = time_global()
+
+    -- Precondition For Displaying Target And Update HUD Fade Timer
+    if (obj and target_bar_preconditions[HUD_DISPLAY_MODE](obj:id()) and obj:alive()) then
+        self.fade_hud_timer = tg + HUD_FADE_TIME
+        if not self.target or self.target:id() ~= obj:id() then
+            self.target = obj
+            self:ShowTargetBar(true)
+            return
+        end
+    end
+
+    -- Update Target Info
+    if self.target then
+        if not self.target:alive() or tg >= self.fade_hud_timer then
+            self:ShowTargetBar(false)
+        else
+            self:UpdateTargetBar()
+        end
+        return
+    end
+
+    -- Hide Bar If It Is Displayed For Some Reason
+    if self:IsShown() then
+        self:ShowTargetBar(false)
+        return
+    end
+end
+
+function NLSTargetHUD:ShowTargetBar(state)
+    if state == true then
+        local name = target_name_methods[TARGET_HUD_NAME_MODE](self.target) or ""
+
+        if name ~= "" then
+            self.target_name_b:Show(true)
+            self.target_name:Show(true)
+
+            self.target_name:SetText(name)
+            local target_color
+            if DAMAGE_SYSTEM_STATE then
+                local diff_lvl = GetDifferenceDMGMultiplier(experience_utils.GetActorLevel(), NPCs[self.target:id()].level)
+                if diff_lvl < 1 then
+                    target_color = utils_xml.lerp_color(diff_lvl, self.lerp_clr[1], self.lerp_clr[2], self.lerp_clr[3])
+                elseif diff_lvl > 1 then
+                    target_color = self.clr.grey
+                else
+                    target_color = self.clr.green
+                end
+            else
+                target_color = self.clr.def
+            end
+            self.target_name:SetTextColor(target_color)
+        else
+            self.target_name_b:Show(false)
+            self.target_name:Show(false)
+        end
+
+        self:Show(true)
+        self:UpdateTargetBar()
+    else
+        self.target = nil
+        self.fade_hud_timer = nil
+        self:Show(false)
+    end
+end
+
+function NLSTargetHUD:UpdateTargetBar()
+    local health = self.target.health
+    self.target_bar:SetProgressPos(health)
+    if SHOW_FAKE_HEALTH then
+        local curr_hp, max_hp = GetFakeCurrMaxNPCHealth(self.target)
+        self.health_cap:SetText((curr_hp or "0") .. "\\" .. (max_hp or "1"))
+    else
+        self.health_cap:SetText(round(health * 100) .. "%")
+    end
+end
+
+function NLSTargetHUD:CanShowTarget()
+    return (
+        not Check_UI()
+        and not axr_main.binoc_is_zoomed
+        and not axr_main.scoped_weapon_is_zoomed
+    )
+end
+
+function NLSTargetHUD:Destroy()
+    get_hud():RemoveDialogToRender(self)
+    self:UnregisterCallbacks()
+end
+
+function NLSTargetHUD:actor_on_net_destroy()
+    self:Destroy()
+end
+
+function NLSTargetHUD:actor_on_before_death()
+    self:ShowTargetBar(false)
+end
+
+
+
+----------------------------------------------------
+-- Class "NLSTargetHUDEditor"
+----------------------------------------------------
+GUI = nil
+function edit_target_hud()
+    hide_hud_inventory()
+
+	if GUI == nil then
+		GUI = NLSTargetHUDEditor()
+	end
+
+	if (GUI and not GUI:IsShown()) then
+		GUI:ShowDialog(true)
+		Register_UI("NLSTargetHUDEditor", "experience_npcs")
+	end
+end
+
+class "NLSTargetHUDEditor" (CUIScriptWnd)
+function NLSTargetHUDEditor:__init() super()
+    self.can_change_position = false
+    self.cursor_pos = nil
+
+    self:InitControls()
+end
+
+function NLSTargetHUDEditor:InitControls()
+    self:SetWndRect                                 (Frect():set(0, 0, 1024, 768))
+
+    local xml                                       = CScriptXmlInit()
+    xml:ParseFile                                   ("ui_experience_framework.xml")
+
+    self.target_wnd                                 = xml:InitFrame("nls_target_bar:editor_frame", self)
+    xml:InitWindow                                  ("nls_target_bar", 0, self.target_wnd)
+
+    local pos_x                                     = experience_utils.ReadConfig("nls_target_hud", "pos_x", 2)
+    local pos_y                                     = experience_utils.ReadConfig("nls_target_hud", "pos_y", 2)
+    local pos_x_def                                 = experience_utils.ReadConfig("nls_target_hud", "pos_x_def", 2)
+    local pos_y_def                                 = experience_utils.ReadConfig("nls_target_hud", "pos_y_def", 2)
+
+    if (pos_x and pos_y) then
+        self.target_wnd:SetWndPos                   (vector2():set(pos_x, pos_y))
+    elseif (pos_x_def and pos_y_def) then
+        self.target_wnd:SetWndPos                   (vector2():set(pos_x_def, pos_y_def))
+    end
+
+    local w = self.target_wnd:GetWidth()
+    local h = self.target_wnd:GetHeight()
+
+    local cap_text                                  = xml:InitTextWnd("nls_target_bar:editor_frame_cap", self.target_wnd)
+    cap_text:SetWndSize                             (vector2():set( w , h ))
+    cap_text:SetText                                ("Target HUD")
+
+    self.pos_txt                                    = xml:InitTextWnd("nls_target_bar:editor_pos_text", self.target_wnd)
+    self.pos_txt:SetWndSize                         (vector2():set( w , self.pos_txt:GetHeight() ))
+    self.pos_txt:SetText                            ("")
+    self.pos_txt:Show                               (false)
+end
+
+function NLSTargetHUDEditor:Update()
+    CUIScriptWnd.Update(self)
+
+    self:ChangePosition()
+end
+
+function NLSTargetHUDEditor:ChangePosition()
+    if not self.can_change_position then
+        return
+    end
+
+	local cpos = self:GetCursorPos()
+	if self.cursor_pos.x ~= cpos.x or self.cursor_pos.y ~= cpos.y then
+		local pos = self.target_wnd:GetWndPos()
+		pos.x = pos.x - (self.cursor_pos.x - cpos.x)
+		pos.y = pos.y - (self.cursor_pos.y - cpos.y)
+        self.target_wnd:SetWndPos(pos)
+		self.cursor_pos = cpos
+        self.pos_txt:SetText("x: " .. pos.x .. ", y: " .. pos.y)
+	end
+end
+
+function NLSTargetHUDEditor:GetCursorPos()
+	local cpos = GetCursorPosition()
+	cpos.x = math.floor(cpos.x)
+	cpos.y = math.floor(cpos.y)
+	return cpos
+end
+
+function NLSTargetHUDEditor:StartChange()
+    if not self.target_wnd:IsCursorOverWindow() then
+        return
+    end
+
+    self.cursor_pos = self:GetCursorPos()
+    SetCursorPosition(self.cursor_pos)
+    local pos = self.target_wnd:GetWndPos()
+    self.pos_txt:Show(true)
+    self.pos_txt:SetText("x: " .. pos.x .. ", y: " .. pos.y)
+    self.can_change_position = true
+end
+
+function NLSTargetHUDEditor:StopChange()
+    self.can_change_position = false
+    self.pos_txt:Show(false)
+    self.cursor_pos = nil
+end
+
+function NLSTargetHUDEditor:OnCancel()
+    self:StopChange()
+    self:Close()
+    actor_menu.set_msg(2, "Canceled!")
+end
+
+function NLSTargetHUDEditor:OnSave()
+    self:StopChange()
+    local pos = self.target_wnd:GetWndPos()
+    experience_utils.WriteConfig("nls_target_hud", "pos_x", pos.x)
+    experience_utils.WriteConfig("nls_target_hud", "pos_y", pos.y)
+    if HUD ~= nil then
+        HUD:UpdatePosition(pos.x, pos.y)
+    end
+    self:Close()
+    actor_menu.set_msg(2, "Saved!")
+end
+
+function NLSTargetHUDEditor:Close()
+	self:HideDialog()
+	self:Show(false)
+    Unregister_UI("NLSTargetHUDEditor")
+    GUI = nil
+end
+
+function NLSTargetHUDEditor:OnKeyboard(dik, keyboard_action)
+	local res = CUIScriptWnd.OnKeyboard(self, dik, keyboard_action)
+    if res == false then
+        if keyboard_action == ui_events.WINDOW_KEY_PRESSED then
+            if dik == DIK_keys.MOUSE_1 then
+                self:StartChange()
+            elseif dik == DIK_keys.DIK_ESCAPE then
+                self:OnCancel()
+            elseif dik == DIK_keys.DIK_RETURN then
+                self:OnSave()
+            end
+        elseif keyboard_action == ui_events.WINDOW_KEY_RELEASED then
+            if dik == DIK_keys.MOUSE_1 then
+                self:StopChange()
+            end
+        end
+    end
+    return res
+end
