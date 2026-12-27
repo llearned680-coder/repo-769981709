@@ -1,0 +1,200 @@
+--[[----------------------------------------------------------------------------
+    VAsgen's Cozy Spots: переходник к ArtifactsInspection_Redone
+
+    Мод осмотра ищет секцию предмета в одном-единственном файле:
+
+        ini = ini_file("mod_system_af_inspect_anim.ltx")
+        if not ini:section_exist("tch_"..af_anim_item) then ... return end
+
+    Наши секции лежат в своём mod_system_af_inspect_vasgen.ltx. В общий конфиг
+    игры он попадает (движок подключает mod_system_*.ltx по маске), а вот в этот
+    отдельный ini -- нет. Поэтому по «Осмотреть» цветок молча ничего не делал.
+
+    Дописывать секции в чужой файл нельзя: пропадёт при обновлении того мода.
+    Вместо этого подменяем сам источник на общий system_ini(). В нём есть и их
+    секции, и наши, так что для ванильных артефактов ничего не меняется, а наш
+    цветок становится виден.
+
+    Префикс zzz_ -- чтобы загрузиться последним, после самого af_inspect.
+--]]----------------------------------------------------------------------------
+
+-- Странный цветок в руке. У мода осмотра своих частиц нет, только свет
+-- script_light цвета trail_light_color в 0.3 м перед камерой. Ореол у цветка
+-- свой, встроен в модель, а свет для него разбеляем и приглушаем: без
+-- selflightl бутон освещается именно им, и чистый синий красил весь цветок.
+local HUD_ITEM = "af_weird_flower_hud"
+local WHITE    = 0.6        -- насколько свет сдвинут к белому
+local LIGHT_K  = 0.55       -- и во сколько раз слабее
+
+-- Аура бутона в руке: голубые пылинки кружат всё время, а волна искажения
+-- бьёт на каждом подёргивании бутона. Частицы живут в МИРЕ: рука с предметом
+-- рисуется поверх мира, поэтому аура всегда позади бутона, а при повороте
+-- головы каждая частица остаётся там, где родилась. Отсюда короткая жизнь у
+-- ручных вариантов и маленькая волна -- большая рвала края экрана.
+--
+-- Синхронизация. Аддон проигрывает у бутона движение idle (20.03 с,
+-- подёргивания на TWITCH_S) и запускает его заново при каждой смене анимации
+-- руки. Поэтому отсчёт ведём от события actor_on_hud_animation_play:
+--   anm_show          -- бутон ещё достают, ауры нет;
+--   anm_idle, прочие  -- движение бутона пошло с нуля, аура включается;
+--   anm_hide          -- новые частицы больше не рождаются, родившиеся догорают.
+-- Положение камеры досчитываем на кадр вперёд: actor_on_update приходит до её
+-- сдвига.
+local TCH_ITEM  = "tch_" .. HUD_ITEM
+local MOTES_HUD = "vasgen\\strange_flower_motes_hud"
+local PULSE_HUD = "vasgen\\strange_flower_pulse_hud"
+local TWITCH_S  = { 4.97, 10.97, 15.63 }   -- подёргивания в движении бутона, с
+local LOOP_S    = 20.03                    -- длина движения (601 кадр)
+local R_DIST    = 0.35     -- от камеры вперёд, м
+local R_RIGHT   = 0.01     -- вбок
+local R_UP      = -0.06    -- вверх (минус -- вниз); бутон в руке ниже центра экрана, на 8-11 градусов
+
+local motes, prev_pos, prev_dir = nil, nil, nil
+local beats = {}
+local motion_t0, next_beat = nil, nil
+
+-- Каждая волна -- свой объект частиц; ссылку держим, пока он играет, иначе
+-- сборщик мусора погасит волну на середине.
+local function beat_fire(name, pos)
+    local ok, o = pcall(function()
+        local p = particles_object(name)
+        p:play_at_pos(pos)
+        return p
+    end)
+    if ok and o then beats[#beats + 1] = o end
+    for i = #beats, 1, -1 do
+        local alive = false
+        pcall(function() alive = beats[i]:playing() end)
+        if not alive then table.remove(beats, i) end
+    end
+end
+
+-- Ближайшее подёргивание после now при движении, начатом в t0 (всё в мс).
+local function next_twitch(t0, now)
+    local loop = LOOP_S * 1000
+    local k = math.floor((now - t0) / loop)
+    for c = k, k + 1 do
+        for _, s in ipairs(TWITCH_S) do
+            local at = t0 + c * loop + s * 1000
+            if at > now then return at end
+        end
+    end
+    return now + loop
+end
+
+local function aura_pos()
+    local d = device()
+    local pos = vector():set(d.cam_pos)
+    local dir = vector():set(d.cam_dir)
+    local pp, pd = prev_pos, prev_dir
+    prev_pos, prev_dir = vector():set(pos), vector():set(dir)
+    if pp then pos:add(vector():set(pos):sub(pp)) end
+    if pd then dir:add(vector():set(dir):sub(pd)):normalize() end
+    pos:add(dir:mul(R_DIST))
+    pos:add(vector():set(d.cam_right):mul(R_RIGHT))
+    pos:add(vector():set(d.cam_top):mul(R_UP))
+    return pos
+end
+
+-- soft = true: пылинки перестают рождаться, живущие догорают сами.
+local function aura_stop(soft)
+    motion_t0, next_beat = nil, nil
+    prev_pos, prev_dir = nil, nil
+    if not motes then return end
+    local m = motes
+    motes = nil
+    local done = false
+    if soft then
+        done = pcall(function() m:stop_deffered() end)
+    end
+    if not done then
+        pcall(function() if m:playing() then m:stop() end end)
+    end
+end
+
+local function aura_start()
+    if motes then return end
+    pcall(function()
+        motes = particles_object(MOTES_HUD)
+        motes:play_at_pos(aura_pos())
+    end)
+end
+
+-- Звук удара (sounds\vasgen\strange_flower_pulse.ogg, _dev\poppy_artifact\make_hum.py)
+-- -- ровно в момент волны. У звука атака сразу, без тишины впереди, поэтому
+-- ничего не сдвигаем. Играет у самого игрока (2D): бутон в руке.
+local PULSE_SND = "vasgen\\strange_flower_pulse"
+local PULSE_VOL = 1.0
+local pulse_snd = nil
+
+local function pulse_sound()
+    pcall(function()
+        pulse_snd = pulse_snd or sound_object(PULSE_SND)
+        pulse_snd:play(db.actor, 0, sound_object.s2d)
+        pulse_snd.volume = PULSE_VOL
+    end)
+end
+
+local function aura_update()
+    if not (motes or motion_t0) then return end
+    if af_inspect.af_anim_item ~= HUD_ITEM then
+        aura_stop(false)
+        return
+    end
+    local p = aura_pos()
+    if motes then
+        pcall(function() motes:move_to(p, vector():set(0, 0, 0)) end)
+    end
+    if motion_t0 then
+        local tg = time_global()
+        next_beat = next_beat or next_twitch(motion_t0, tg)
+        if tg >= next_beat then
+            beat_fire(PULSE_HUD, p)
+            pulse_sound()
+            next_beat = next_twitch(motion_t0, tg)
+        end
+    end
+end
+
+local function on_hud_anim(anm_table, item)
+    if not item then return end
+    local ok, sec = pcall(function() return item:section() end)
+    if not ok or sec ~= TCH_ITEM then return end
+    local n = anm_table and anm_table.anm_name or ""
+    if n == "anm_hide" then
+        aura_stop(true)
+    elseif n == "anm_show" then
+        motion_t0, next_beat = nil, nil
+    else
+        motion_t0, next_beat = time_global(), nil
+        aura_start()
+    end
+end
+
+function on_game_start()
+    -- мода нет -- и делать нечего
+    if not af_inspect then
+        return
+    end
+
+    -- system_ini() -- тот же объект ini_file, только со всеми секциями игры
+    af_inspect.ini = system_ini()
+
+    -- light_on и light_off мод зовёт как свои глобальные функции, поэтому
+    -- подмена в таблице модуля подхватывается при следующем же вызове.
+    local orig_on, orig_off = af_inspect.light_on, af_inspect.light_off
+    af_inspect.light_on = function(r, g, b, ...)
+        if af_inspect.af_anim_item == HUD_ITEM then
+            r = (r + (1 - r) * WHITE) * LIGHT_K
+            g = (g + (1 - g) * WHITE) * LIGHT_K
+            b = (b + (1 - b) * WHITE) * LIGHT_K
+        end
+        return orig_on(r, g, b, ...)
+    end
+    af_inspect.light_off = function(...)
+        aura_stop(true)
+        return orig_off(...)
+    end
+    RegisterScriptCallback("actor_on_update", aura_update)
+    RegisterScriptCallback("actor_on_hud_animation_play", on_hud_anim)
+end

@@ -1,0 +1,119 @@
+tasks_info = {}
+
+-- [FIX] every wrapper is installed only once, even if on_game_load fires many times
+local wrapped = setmetatable({}, { __mode = "k" })
+
+local function wrap_once(owner, name, builder)
+    if not owner then return end
+    local current = owner[name]
+    if type(current) ~= "function" or wrapped[current] then return end
+    local wrapper = builder(current)
+    wrapped[wrapper] = true
+    owner[name] = wrapper
+end
+
+local function get_pda_processed_speaker()
+    if ui_pda_taskboard_tab then
+        if ui_pda_taskboard_tab.currently_processed_npc then
+            return ui_pda_taskboard_tab.currently_processed_npc
+        end
+        local id = ui_pda_taskboard_tab.currently_processed_npc_id
+        if id then
+            return level.object_by_id(id) or (db.storage[id] and db.storage[id].object)
+        end
+    end
+    return nil
+end
+
+function create_overrides()
+    -- Protection from utils_data.script:344 bad argument #3 to 'string_gsub'
+    wrap_once(utils_data, "parse_string_keys", function(orig)
+        return function(str, tbl, ...)
+            if type(str) ~= "string" then
+                return ""
+            end
+            if type(tbl) ~= "table" then
+                return str
+            end
+
+            local safe_tbl = {}
+            for k, v in pairs(tbl) do
+                local v_type = type(v)
+                if v_type == "string" or v_type == "function" or v_type == "table" then
+                    safe_tbl[k] = v
+                elseif v ~= nil then
+                    safe_tbl[k] = tostring(v)
+                end
+            end
+
+            return orig(str, safe_tbl, ...)
+        end
+    end)
+
+    if db.actor then
+        wrap_once(db.actor, "give_talk_message2", function(orig)
+            return function(...)
+                if ActorMenu.get_pda_menu():IsShown() then
+                    local _, task_title, task_details, task_icon = ...
+                    table.insert(tasks_info, {
+                        task_title = task_title,
+                        task_details = task_details,
+                        task_icon = task_icon
+                    })
+                else
+                    return orig(...)
+                end
+            end
+        end)
+
+        wrap_once(db.actor, "is_talking", function(orig)
+            return function(...)
+                if get_pda_processed_speaker() then
+                    return true
+                end
+                return orig(...)
+            end
+        end)
+    end
+
+    wrap_once(mob_trade, "GetTalkingNpc", function(orig)
+        return function(...)
+            local npc = get_pda_processed_speaker()
+            if npc then
+                return npc
+            end
+            return orig(...)
+        end
+    end)
+
+    wrap_once(_G, "get_speaker", function(orig)
+        return function(...)
+            local npc = get_pda_processed_speaker()
+            if npc then
+                return npc
+            end
+            return orig(...)
+        end
+    end)
+
+    wrap_once(pda, "set_active_subdialog", function(orig)
+        return function(section, ...)
+            if section == "eptTaskboard" then
+                return ui_pda_taskboard_tab.get_ui()
+            end
+            return orig(section, ...)
+        end
+    end)
+end
+
+function clear_tasks_info()
+    tasks_info = {}
+end
+
+function push_task_info(task_info)
+    table.insert(tasks_info, task_info)
+end
+
+function on_game_start()
+    RegisterScriptCallback("on_game_load", create_overrides)
+end
