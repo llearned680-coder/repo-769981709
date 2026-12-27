@@ -1,0 +1,138 @@
+-- ======================================================================
+-- MY STORY: ЛИЧНЫЙ КПК ИОСИФА ПИЛИПЧУКА (секция ms_pilipchuk_pda)   [PATCH v7]
+-- ======================================================================
+-- Лежит на его трупе. ПКМ -> «Читать»: КПК берётся в руки как настоящий
+-- ТРЁХМЕРНЫЙ КПК (консольная команда g_3d_pda), а на его экране открывается
+-- вкладка с содержимым (ms_pilipchuk_pda_ui): сообщения, заметки, контакты.
+-- Если 3D-КПК выключен - открывается обычное окно КПК (слот 14), как у
+-- чужих КПК из ui_pda_npc_tab.
+--
+-- Как это работает (повторяет схему ui_pda_npc_tab / pda_hacking_fix):
+--   1) db.actor:make_item_active(obj)  - модель КПК поднимается в руки;
+--   2) ActorMenu.get_pda_menu():SetActiveSubdialog("eptNPC") - движок
+--      просит у pda.set_active_subdialog окно вкладки;
+--   3) наша обёртка (outermost, ставится при первом апдейте) видит, что в
+--      руках КПК Пилипчука, и возвращает ms_pilipchuk_pda_ui.get_ui().
+--   4) когда КПК опущен/закрыт - он сам возвращается в рюкзак.
+-- Сам предмет продать нельзя (can_trade = false).
+-- ======================================================================
+
+local PDA_SEC       = "ms_pilipchuk_pda"
+local INFO_FINISHED = "ms_pilipchuk_pda_finished"
+
+local wrapped   = false
+local watching  = false
+local watch_t0  = 0
+
+local function is_mine(obj)
+    return obj ~= nil and obj:section() == PDA_SEC
+end
+
+local function my_pda_in_hands()
+    if not db.actor then return nil end
+    local o = db.actor:active_item()
+    if is_mine(o) then return o end
+    o = db.actor:item_in_slot(14)
+    if is_mine(o) then return o end
+    return nil
+end
+
+-- ---------------------------------------------------------------- пункт меню
+function get_read_text(obj)
+    local p = obj and obj:parent()
+    if not (p and db.actor and p:id() == db.actor:id()) then return nil end
+    return game.translate_string("st_ms_pilipchuk_pda_read_btn")
+end
+
+-- ---------------------------------------------------------------- подмена вкладки "eptNPC"
+function ensure_wrapped()
+    if wrapped then return end
+    if not (pda and pda.set_active_subdialog) then return end
+    wrapped = true
+    local prev = pda.set_active_subdialog
+    pda.set_active_subdialog = function(section)
+        if section == "eptNPC" and my_pda_in_hands() then
+            local ok, wnd = pcall(ms_pilipchuk_pda_ui.get_ui)
+            if ok and wnd then
+                return wnd
+            end
+            printf("!ms_pilipchuk_pda: UI error: %s", tostring(wnd))
+            ActorMenu.get_pda_menu():SetActiveSubdialog("eptTasks")
+            return
+        end
+        return prev(section)
+    end
+end
+
+-- ---------------------------------------------------------------- возврат КПК в рюкзак
+local function watch_update()
+    if not db.actor then return end
+    if time_global() < watch_t0 + 1800 then return end     -- даём КПК подняться
+
+    local pda_menu = ActorMenu.get_pda_menu()
+    local in_3d  = get_console_cmd(1, "g_3d_pda")
+    local check = (in_3d and db.actor:active_slot() == 14) or pda_menu:IsShown()
+    if not check then
+        local item = db.actor:item_in_slot(14)
+        if is_mine(item) then
+            db.actor:move_to_ruck(item)
+        end
+        UnregisterScriptCallback("actor_on_update", watch_update)
+        watching = false
+        if has_alife_info("ms_pilipchuk_pda_read") and not has_alife_info(INFO_FINISHED) then
+            db.actor:give_info_portion(INFO_FINISHED)
+        end
+    end
+end
+
+local function start_watch()
+    watch_t0 = time_global()
+    if not watching then
+        watching = true
+        RegisterScriptCallback("actor_on_update", watch_update)
+    end
+end
+
+-- ---------------------------------------------------------------- ПКМ -> Читать
+function on_read_click(obj)
+    if not (obj and db.actor) then return end
+    local p = obj:parent()
+    if not (p and p:id() == db.actor:id()) then return end
+
+    hide_hud_inventory()
+    ensure_wrapped()
+
+    if get_console_cmd(1, "g_3d_pda") then
+        -- ТРЁХМЕРНЫЙ КПК: берём в руки и ждём, пока он станет активным
+        db.actor:make_item_active(obj)
+        local t0 = time_global()
+        CreateTimeEvent("ms_pilipchuk_pda", "open_3d", 0.25, function(start)
+            local ready = my_pda_in_hands() ~= nil
+            if ready or time_global() > start + 3000 then
+                ActorMenu.get_pda_menu():SetActiveSubdialog("eptNPC")
+                start_watch()
+                return true
+            end
+            return false
+        end, t0)
+    else
+        -- обычный КПК: кладём в слот 14 и открываем меню
+        db.actor:move_to_slot(obj, 14)
+        CreateTimeEvent("ms_pilipchuk_pda", "open_2d", 0, function()
+            ActorMenu.get_pda_menu():ShowDialog(true)
+            ActorMenu.get_pda_menu():SetActiveSubdialog("eptNPC")
+            start_watch()
+            return true
+        end)
+    end
+end
+
+function actor_on_first_update()
+    -- после загрузки сохранения watcher мог остаться зарегистрированным/потерянным
+    watching = false
+    ensure_wrapped()
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+end

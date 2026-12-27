@@ -1,0 +1,360 @@
+-- [PATCH sun_light_everywhere:console_names]
+-- Simple weather editor: installed presets and three familiar controls.
+local C=edt_world_common.api
+local W={};api=W
+local saved=nil
+local before=nil
+local applied_level=nil
+local retry=0
+function W.presets()
+    local out={};local fs=getFS();local path="environment\\weathers\\"
+    if not fs:exist("$game_config$",path) then return out end
+    local list=fs:file_list_open("$game_config$",path,FS.FS_ListFiles+FS.FS_RootOnly)
+    if not list then return out end
+    for i=0,list:Size()-1 do
+        local name=list:GetAt(i):match("^(w_[%w_%-]+)%.ltx$")
+        if name and not name:find("indoor",1,true) then
+            local kind=name:find("storm",1,true) and "storm" or name:find("rain",1,true) and "rain"
+                or name:find("fog",1,true) and "fog" or name:find("clear",1,true) and "clear"
+                or name:find("cloud",1,true) and "cloudy" or "other"
+            out[#out+1]={name=name,kind=kind,label=C.tr("edt_weather_"..kind,kind).." / "..name}
+        end
+    end
+    list:Free();table.sort(out,function(a,b) return a.label<b.label end);return out
+end
+function W.values()
+    return {preset=level.get_weather(),rain=weather.get_value_numric("rain_density")*100,
+        fog=weather.get_value_numric("fog_density")*100,wind=weather.get_value_numric("wind_velocity")}
+end
+function W.apply(values,hold)
+    local rain,fog,wind=tonumber(values.rain),tonumber(values.fog),tonumber(values.wind)
+    if not C.finite(rain) or rain<0 or rain>100 or not C.finite(fog) or fog<0 or fog>100
+        or not C.finite(wind) or wind<0 or wind>50 then return false,"weather_range" end
+    local exists=false;for _,row in ipairs(W.presets()) do if row.name==values.preset then exists=true;break end end
+    if not exists then return false,"weather_preset_missing" end
+    if level.is_wfx_playing and level.is_wfx_playing() then return false,"weather_effect_active" end
+    local previous=W.values();previous.paused=weather.is_paused()
+    if not before then before=previous;before.level=level.name() end
+    local ok,err=pcall(function()
+        level.set_weather(values.preset,true)
+        weather.set_value_numric("rain_density",rain/100)
+        weather.set_value_numric("fog_density",fog/100)
+        weather.set_value_numric("wind_velocity",wind)
+        weather.pause(hold==true or before.paused==true)
+    end)
+    if not ok then
+        pcall(function() level.set_weather(previous.preset,true);weather.set_value_numric("rain_density",previous.rain/100);weather.set_value_numric("fog_density",previous.fog/100);weather.set_value_numric("wind_velocity",previous.wind);weather.pause(previous.paused) end)
+        return false,err
+    end
+    saved=hold and {preset=values.preset,rain=rain,fog=fog,wind=wind,level=level.name()} or false
+    applied_level=level.name()
+    save_var(db.actor,"edt_world_weather",saved)
+    return true
+end
+function W.reset()
+    saved=false;save_var(db.actor,"edt_world_weather",nil)
+    if before and before.level==level.name() then
+        level.set_weather(before.preset,true)
+        weather.set_value_numric("rain_density",before.rain/100)
+        weather.set_value_numric("fog_density",before.fog/100)
+        weather.set_value_numric("wind_velocity",before.wind)
+        weather.pause(before.paused);before=nil
+    else weather.pause(false);before=nil end
+    local manager=level_weathers and level_weathers.get_weather_manager and level_weathers.get_weather_manager()
+    if manager and manager.forced_weather_change then manager:forced_weather_change() end
+    applied_level=nil;return true
+end
+function W.set_hour(hour)
+    hour=tonumber(hour)
+    if not C.finite(hour) or hour<0 or hour>23 or hour~=math.floor(hour) then return false,"hour_range" end
+    local now=level.get_time_hours()*60+level.get_time_minutes()
+    local diff=(hour*60-now)%1440
+    level.change_game_time(0,math.floor(diff/60),diff%60)
+    return true
+end
+local function release_level_lock()
+    if applied_level then weather.pause(before and before.paused or false) end
+    before=nil;applied_level=nil
+end
+function on_game_start()
+    saved=nil;before=nil;applied_level=nil;retry=0
+    RegisterScriptCallback("on_before_level_changing",release_level_lock)
+    RegisterScriptCallback("on_before_load_input",release_level_lock)
+    RegisterScriptCallback("actor_on_update",function()
+        if time_global()<retry then return end;retry=time_global()+1000
+        if not db.actor then return end
+        if saved==nil then saved=load_var(db.actor,"edt_world_weather",false) end
+        if saved and saved.level==level.name() and applied_level~=level.name() then
+            local ok=W.apply(saved,true);if not ok then retry=time_global()+3000 end
+        elseif saved and saved.level~=level.name() and applied_level then
+            weather.pause(before and before.paused or false);before=nil;applied_level=nil
+        end
+        if W.restore_parameters then W.restore_parameters() end
+    end)
+end
+
+-- Existing lighting editor: editable numeric fields and explicit rollback.
+local lighting_before={}
+local lighting={
+    {name='r2_sun_lumscale',min=0,max=3,step=0.1},
+    {name='r2_sun_lumscale_amb',min=0,max=3,step=0.1},
+    {name='r2_sun_lumscale_hemi',min=0,max=3,step=0.05},
+    {name='r2_tonemap_amount',min=0,max=1,step=0.1},
+    {name='r2_tonemap_lowlum',min=0,max=1,step=0.05},
+    {name='r2_tonemap_middlegray',min=0,max=2,step=0.05},
+    {name='r2_gloss_min',min=0.1,max=1,step=0.1},
+    {name='r2_gloss_factor',min=0.1,max=10,step=0.1},
+    {name='r2_ls_bloom_kernel_b',min=0.01,max=2,step=0.1},
+    {name='r2_ls_bloom_kernel_g',min=1.0,max=7,step=0.1},
+    {name='r2_ls_bloom_kernel_scale',min=0.05,max=2,step=0.1},
+    {name='r2_sun_shafts_min',cmd='r2_sunshafts_min',min=0.0,max=0.5,step=0.025},
+    {name='r2_sun_shafts_value',cmd='r2_sunshafts_value',min=0.5,max=2,step=0.025},
+    {name='r__optimize_dynamic_geom',min=0,max=4,step=1},
+    {name='r__optimize_static_geom',min=0,max=4,step=1},
+    {name='r__optimize_shadow_geom',min=0,max=1,step=1},
+    {name='rs_vis_distance',min=0.4,max=1.5,step=0.1},
+    {name='r2_tnmp_onoff',min=0.0,max=1.,step=1.0},
+    {name='r2_tnmp_a',min=0.0,max=20.,step=0.001},
+    {name='r2_tnmp_b',min=0.0,max=20.,step=0.001},
+    {name='r2_tnmp_c',min=0.0,max=20.,step=0.001},
+    {name='r2_tnmp_d',min=0.0,max=20.,step=0.001},
+    {name='r2_tnmp_e',min=0.0,max=20.,step=0.001},
+    {name='r2_tnmp_f',min=0.0,max=20.,step=0.001},
+    {name='r2_tnmp_w',min=0.0,max=20.,step=0.001},
+    {name='r2_tnmp_gamma',min=0.0,max=20.,step=0.001},
+    {name='r2_tnmp_exposure',min=0.0,max=20.,step=0.001},
+    {name='r3_dynamic_wet_surfaces_near',min=30.0,max=100.0,step=0.1},
+    {name='r3_dynamic_wet_surfaces_far',min=10.0,max=70.0,step=0.1},
+    {name='r3_dynamic_wet_surfaces_sm_res',min=64.0,max=2048.0,step=32},
+}
+local function light_cmd(name)
+    for _,r in ipairs(lighting) do if r.name==name then return r.cmd or r.name end end
+    return name
+end
+function W.lighting_rows() return lighting end
+function W.lighting_value(row) return get_console():get_float(row.cmd or row.name) end
+function W.lighting_apply(row,value)
+    local known=false;for _,candidate in ipairs(lighting) do if candidate==row then known=true;break end end
+    value=tonumber(value)
+    if not known or not C.finite(value) or value<row.min or value>row.max or row.step>=1 and value~=math.floor(value) then return false,'lighting_range' end
+    local original=W.lighting_value(row)
+    if lighting_before[row.name]==nil then lighting_before[row.name]=original end
+    local ok,err=pcall(function()
+        get_console():execute((row.cmd or row.name)..' '..string.format('%.6f',value))
+        if math.abs(W.lighting_value(row)-value)>0.0001 then error('lighting_write_failed') end
+    end)
+    if not ok then get_console():execute((row.cmd or row.name)..' '..tostring(original));return false,err end
+    return true
+end
+function W.lighting_reset()
+    for name,value in pairs(lighting_before) do get_console():execute(light_cmd(name)..' '..tostring(value)) end
+    lighting_before={};return true
+end
+
+-- Full stock weather schema in the redesigned form.
+local parameter_rows={
+{key='ambient',typ=0,ini="environment\\ambients.ltx"},
+{key='ambient_color',typ=2,min=0,max=1},
+{key='clouds_color',typ=3,min=0,max=1},
+{key='clouds_texture',typ=0},
+{key='far_plane',typ=1,min=200,max=1500},
+{key='fog_color',typ=2,min=0,max=1},
+{key='fog_density',typ=1,min=0,max=1},
+{key='fog_distance',typ=1,min=0,max=1500},
+{key='hemisphere_color',typ=3,min=0,max=1},
+{key='rain_density',typ=1,min=0,max=1},
+{key='rain_color',typ=2,min=0,max=1},
+{key='sky_color',typ=2,min=0,max=1},
+{key='sky_rotation',typ=1,min=0,max=360},
+{key='sky_texture',typ=4},
+{key='sun',typ=0,ini="environment\\suns.ltx"},
+{key='sun_color',typ=2,min=0,max=5},
+{key='sun_shafts_intensity',typ=1,min=0,max=1},
+{key='thunderbolt_collection',typ=0,ini="environment\\thunderbolt_collections.ltx"},
+{key='thunderbolt_duration',typ=1,min=0,max=1},
+{key='thunderbolt_period',typ=1,min=0,max=1000},
+{key='water_intensity',typ=1,min=0,max=1},
+{key='wind_velocity',typ=1,min=0,max=1000},
+{key='tree_amplitude_intensity',typ=1,min=0,max=1},
+{key='wind_direction',typ=1,min=0,max=360},
+}
+local config_cache={}
+local parameter_saved=nil
+local parameter_applied=false
+function W.parameter_rows() return parameter_rows end
+local function config_value(key)
+    local name=level.get_weather();local path="environment\\weathers\\"..name..".ltx"
+    if not getFS():exist("$game_config$",path) then return "" end
+    local ini=config_cache[name]
+    if not ini then ini=ini_file(path);config_cache[name]=ini end
+    local now=level.get_time_hours()*3600+level.get_time_minutes()*60
+    local selected,best=nil,-1
+    -- Native API exports section_for_each, not section_name(index).
+    if not ini.section_for_each then return "" end
+    ini:section_for_each(function(sec)
+        local h,m,second=sec:match("^(%d+):(%d+):(%d+)$")
+        if h then
+            local t=tonumber(h)*3600+tonumber(m)*60+tonumber(second)
+            if t<=now and t>best then selected=sec;best=t end
+        end
+        return false
+    end)
+    return selected and ini:r_string_ex(selected,key) or ""
+end
+function W.parameter_value(row)
+    if row.typ==1 then
+        local value=weather.get_value_numric(row.key)
+        if row.key=="wind_direction" or row.key=="sky_rotation" then value=math.deg(value) end
+        return {value}
+    elseif row.typ==2 or row.typ==3 then
+        local v=weather.get_value_vector(row.key);local result={v.x,v.y,v.z}
+        if row.typ==3 then
+            local parts={};for part in config_value(row.key):gmatch("[^,]+") do parts[#parts+1]=tonumber(part) end
+            local remembered=parameter_saved and parameter_saved.level==level.name() and parameter_saved.values[row.key]
+            result[4]=remembered and remembered[4] or parts[4] or 1
+        end
+        return result
+    else
+        local value=weather.get_value_string(row.key)
+        local remembered=parameter_saved and parameter_saved.level==level.name() and parameter_saved.values[row.key]
+        return {value~="" and value or remembered and remembered[1] or config_value(row.key)}
+    end
+end
+function W.parameter_validate(row,values)
+    if row.typ==0 or row.typ==4 then
+        local value=tostring(values[1] or "")
+        if value:find("[\r\n;]") or #value>240 then return nil,"weather_resource_invalid" end
+        if row.ini then
+            if row.key=="ambient" and value=="" then return nil,"weather_resource_invalid" end
+            if not getFS():exist("$game_config$",row.ini) then return nil,"weather_resource_invalid" end
+            local ini=config_cache[row.ini];if not ini then ini=ini_file(row.ini);config_cache[row.ini]=ini end
+            if value~="" and not ini:section_exist(value) then return nil,"weather_resource_invalid" end
+        else
+            if value=="" or not getFS():exist("$game_textures$",value..".dds") or row.key=="sky_texture" and not getFS():exist("$game_textures$",value.."#small.dds") then return nil,"weather_resource_invalid" end
+        end
+        return {value}
+    end
+    local parsed={};local count=row.typ==1 and 1 or row.typ==2 and 3 or 4
+    for i=1,count do local n=tonumber(values[i]);if not C.finite(n) or n<row.min or n>row.max then return nil,"weather_range" end;parsed[i]=n end
+    return parsed
+end
+local function write_parameter(row,values)
+    if row.typ==1 then
+        local value=values[1];if row.key=="sky_rotation" then value=math.rad(value) end
+        weather.set_value_numric(row.key,value)
+    elseif row.typ==2 or row.typ==3 then weather.set_value_vector(row.key,values[1],values[2],values[3],values[4] or 0)
+    else weather.set_value_string(row.key,values[1]) end
+end
+function W.parameter_apply(row,values)
+    local valid=false;for _,r in ipairs(parameter_rows) do if r==row then valid=true end end
+    if not valid then return false,"weather_range" end
+    if level.is_wfx_playing and level.is_wfx_playing() then return false,"weather_effect_active" end
+    local parsed,err=W.parameter_validate(row,values);if not parsed then return false,err end
+    local previous=W.parameter_value(row)
+    if not before then before=W.values();before.paused=weather.is_paused();before.level=level.name() end
+    local ok,reason=pcall(function() write_parameter(row,parsed);weather.pause(true) end)
+    if not ok then pcall(write_parameter,row,previous);return false,tostring(reason) end
+    parameter_saved=parameter_saved or {level=level.name(),preset=level.get_weather(),values={}}
+    parameter_saved.values[row.key]=parsed;parameter_applied=true;applied_level=level.name()
+    save_var(db.actor,"edt_world_weather_parameters",parameter_saved)
+    return true
+end
+function W.save_profile(kind)
+    local profile={}
+    if kind=="lighting" then for _,row in ipairs(lighting) do profile[row.name]=W.lighting_value(row) end
+    else profile.preset=level.get_weather();profile.values={};for _,row in ipairs(parameter_rows) do profile.values[row.key]=W.parameter_value(row) end end
+    save_var(db.actor,"edt_world_"..kind.."_profile",profile);return true
+end
+function W.load_profile(kind)
+    local profile=load_var(db.actor,"edt_world_"..kind.."_profile",nil)
+    if type(profile)~="table" then return false,"profile_missing" end
+    local previous={};local previous_pause=weather.is_paused();local old_preset=level.get_weather()
+    local old_parameters=parameter_saved
+    if kind=="lighting" then
+        for _,row in ipairs(lighting) do local n=profile[row.name];if not C.finite(n) or n<row.min or n>row.max then return false,"lighting_range" end;previous[row.name]=W.lighting_value(row) end
+    else
+        if level.is_wfx_playing and level.is_wfx_playing() then return false,"weather_effect_active" end
+        if type(profile.values)~="table" then return false,"weather_range" end
+        local preset_known=false;for _,row in ipairs(W.presets()) do if row.name==profile.preset then preset_known=true end end
+        if not preset_known then return false,"weather_preset_missing" end
+        for _,row in ipairs(parameter_rows) do local value=profile.values[row.key];if not value or not W.parameter_validate(row,value) then return false,"weather_range" end;previous[row.key]=W.parameter_value(row) end
+    end
+    local ok,err=pcall(function()
+        if kind=="lighting" then
+            for _,row in ipairs(lighting) do local applied,reason=W.lighting_apply(row,profile[row.name]);if not applied then error(reason) end end
+        else
+            if not before then before=W.values();before.paused=previous_pause;before.level=level.name() end
+            level.set_weather(profile.preset,true);parameter_saved={level=level.name(),preset=profile.preset,values={}}
+            for _,row in ipairs(parameter_rows) do local applied,reason=W.parameter_apply(row,profile.values[row.key]);if not applied then error(reason) end end
+        end
+    end)
+    if not ok then
+        pcall(function()
+            if kind=="lighting" then for name,value in pairs(previous) do get_console():execute(light_cmd(name).." "..tostring(value)) end
+            else level.set_weather(old_preset,true);for _,row in ipairs(parameter_rows) do write_parameter(row,previous[row.key]) end
+                parameter_saved=old_parameters;save_var(db.actor,"edt_world_weather_parameters",old_parameters);weather.pause(previous_pause)
+            end
+        end)
+        return false,tostring(err)
+    end
+    return true
+end
+local start_weather=on_game_start
+function on_game_start()
+    start_weather();parameter_saved=nil;parameter_applied=false
+    RegisterScriptCallback("on_before_level_changing",function() release_level_lock();parameter_applied=false end)
+    RegisterScriptCallback("on_before_load_input",function() release_level_lock();parameter_saved=nil;parameter_applied=false end)
+    RegisterScriptCallback("actor_on_first_update",function()
+        parameter_saved=load_var(db.actor,"edt_world_weather_parameters",nil)
+    end)
+end
+function W.restore_parameters()
+    if not parameter_saved or parameter_saved.level~=level.name() or parameter_applied then return end
+    if level.is_wfx_playing and level.is_wfx_playing() then return end
+    if type(parameter_saved.values)~="table" then parameter_saved=nil;return end
+    if level.get_weather()~=parameter_saved.preset then
+        local known=false;for _,row in ipairs(W.presets()) do if row.name==parameter_saved.preset then known=true end end
+        if not known then return end
+        if not before then before=W.values();before.paused=weather.is_paused();before.level=level.name() end
+        level.set_weather(parameter_saved.preset,true)
+    end
+    local complete=true
+    for _,row in ipairs(parameter_rows) do if parameter_saved.values[row.key] then
+        local ok=W.parameter_apply(row,parameter_saved.values[row.key]);if not ok then complete=false end
+    end end
+    parameter_applied=complete
+
+end
+local reset_weather=W.reset
+function W.reset()
+    parameter_saved=nil;parameter_applied=false;save_var(db.actor,"edt_world_weather_parameters",nil)
+    return reset_weather()
+end
+
+function W.set_time(hour,minute)
+    hour=tonumber(hour);minute=tonumber(minute)
+    if not C.finite(hour) or hour<0 or hour>23 or hour~=math.floor(hour) or not C.finite(minute) or minute<0 or minute>59 or minute~=math.floor(minute) then return false,"hour_range" end
+    local now=level.get_time_hours()*60+level.get_time_minutes();local diff=(hour*60+minute-now)%1440
+    level.change_game_time(0,math.floor(diff/60),diff%60);return true
+end
+
+function W.parameter_options(row)
+    if row.typ~=0 and row.typ~=4 then return {} end
+    local out={}
+    if row.ini then
+        if not getFS():exist("$game_config$",row.ini) then return out end
+        local ini=config_cache[row.ini];if not ini then ini=ini_file(row.ini);config_cache[row.ini]=ini end
+        if row.key~="ambient" then out[#out+1]="" end
+        ini:section_for_each(function(section) out[#out+1]=section;return false end)
+    else
+        local current=W.parameter_value(row)[1];local folder=current:match("^(.*[\\/])")
+        if folder and getFS():exist("$game_textures$",folder) then
+            local list=getFS():file_list_open("$game_textures$",folder,FS.FS_ListFiles+FS.FS_RootOnly)
+            if list then for i=0,list:Size()-1 do
+                local name=list:GetAt(i):match("^(.-)%.dds$")
+                if name and not name:find("#small",1,true) then out[#out+1]=folder..name end
+            end;list:Free() end
+        end
+    end
+    table.sort(out);return out
+end
