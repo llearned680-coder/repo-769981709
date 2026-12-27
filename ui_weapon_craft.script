@@ -1,0 +1,1430 @@
+--[[
+----------------------------------------------------------
+-- Author: Orleonn
+-- Last Edit: 25/05/2022
+-- Weapon Crafter Mod
+-- UI partially taken from "ui_workshop.script" by Tronex
+----------------------------------------------------------
+--]]
+
+local FORCE_USE_WEAPON_KIT		= false			-- If "true", then the weapon kit can be used without having to read all three Gunsmith's Guide
+local WEAPON_KIT_SPAWN_CHANCE	= 15			-- Chance to spawn weapon kit in caches
+local RECIPE_SPAWN_CHANCE		= 5				-- Chance to spawn recipes on corpses
+local MULTITOOL_REDUCE_CONDITION_FACTOR = {		-- Reduce multitool condition during crafting weapon or researching that
+		-- Condition reduction during crafting, depending on the type of repair kit
+		["Craft"] = {
+			["rifle_7"]	= 40,
+			["rifle_5"] = 31,
+			["shotgun"]	= 23,
+			["pistol"]	= 14
+		},
+		-- Condition reduction during researching
+		["Research"] = 4
+}
+
+-- These are the variables needed for the mod and the weapon workshop to work. Don't touch it!
+local ALL_RECIPE_KNOWN = false
+local CAN_CRAFT_WEAPONS = {}
+local REQ_REPAIRKITS = {
+	["rifle_5"]	= "toolkit_r5",
+	["rifle_7"]	= "toolkit_r7",
+	["shotgun"]	= "toolkit_s",
+	["pistol"]	= "toolkit_p"
+}
+local KNOWN_CRAFTING_WEAPON_RECIPES = {
+	["weapon_craft_recipe_1"] = false,
+	["weapon_craft_recipe_2"] = false,
+	["weapon_craft_recipe_3"] = false
+}
+
+local random = math.random
+local ceil = math.ceil
+local gc = game.translate_string
+local play_sound = utils_obj.play_sound
+local ini_parts = itms_manager.ini_parts
+local set_icon = utils_xml.set_icon
+local get_color_con = utils_xml.get_color_con
+
+
+--------------------------------------------------------------------------------------------------------------------------------------------
+-- UI Item Property ------------------------------------------------------------------------------------------------------------------------
+--------------------------------------------------------------------------------------------------------------------------------------------
+function menu_use(obj)
+	local p = obj:parent()
+	if not (p and p:id() == AC_ID) then return end
+	
+	return gc("st_item_use")
+end
+
+function func_use_weapon_craft()
+	if (FORCE_USE_WEAPON_KIT) then
+		get_weapon_workshop_ui()
+		return
+	end
+
+	-- Check known recipes
+	if (not ALL_RECIPE_KNOWN) then
+		local count = 0
+		for itm,state in pairs(KNOWN_CRAFTING_WEAPON_RECIPES) do
+			if (state) then
+				count = count + 1
+			end
+		end
+		if (count < 3) then
+			actor_menu.set_msg(1, gc("st_weapon_craft_dont_know_how_to_use"),6)
+			hide_hud_inventory()
+			return
+		else
+			ALL_RECIPE_KNOWN = true
+		end
+	end
+	
+	get_weapon_workshop_ui()
+end
+
+function menu_recipe_use(obj)
+	local p = obj:parent()
+	if not (p and p:id() == AC_ID) then return end
+	
+	return gc("st_item_read")
+end
+
+function func_use_weapon_craft_recipe(obj)
+	hide_hud_inventory()
+	
+	local sec = obj:section()
+	if (KNOWN_CRAFTING_WEAPON_RECIPES[sec]) then
+		local count = 0
+		for itm,state in pairs(KNOWN_CRAFTING_WEAPON_RECIPES) do
+			if (not state) then
+				count = count + 1
+			end
+		end
+		if (count > 0) then
+			actor_menu.set_msg(1, strformat(gc("st_weapon_craft_recipe_known"), count),6)
+		else
+			actor_menu.set_msg(1, gc("st_weapon_craft_recipe_known_all"),6)
+		end
+	else
+		KNOWN_CRAFTING_WEAPON_RECIPES[sec] = true
+		play_sound("device\\pda\\pda_note")
+		local count = 0
+		for itm,state in pairs(KNOWN_CRAFTING_WEAPON_RECIPES) do
+			if (state) then
+				count = count + 1
+			end
+		end
+		actor_menu.set_msg(1, strformat(gc("st_weapon_craft_recipe_unknown"), count),6)
+		if (count == 3) then
+			CreateTimeEvent("weapon_craft_all_recipes_known", "weapon_craft_all_recipes_known", 4, function()
+				news_manager.send_tip(db.actor, gc("st_weapon_craft_recipe_you_can_craft"), nil, "swiss_knife", 12000)
+				return true
+			end)
+		end
+	end
+end
+
+--------------------------------------------------------------------------------------------------------------------------------------------
+-- Callbacks -------------------------------------------------------------------------------------------------------------------------------
+--------------------------------------------------------------------------------------------------------------------------------------------
+local function save_state(m_data)
+	if (not m_data.orl_weapon_craft_mode) then
+		m_data.orl_weapon_craft_mode = {}
+	end
+	
+	m_data.orl_weapon_craft_mode.weapons = CAN_CRAFT_WEAPONS
+	m_data.orl_weapon_craft_mode.recipes = KNOWN_CRAFTING_WEAPON_RECIPES
+end
+
+local function reset_state()
+	ALL_RECIPE_KNOWN = false
+	CAN_CRAFT_WEAPONS = {}
+	KNOWN_CRAFTING_WEAPON_RECIPES = {
+		["weapon_craft_recipe_1"] = false,
+		["weapon_craft_recipe_2"] = false,
+		["weapon_craft_recipe_3"] = false
+	}
+end
+
+local function load_state(m_data)
+	reset_state()
+	local saved = m_data.orl_weapon_craft_mode
+	if (saved) then
+		CAN_CRAFT_WEAPONS = saved.weapons or CAN_CRAFT_WEAPONS
+		if (saved.recipes) then
+			for sec, known in pairs(saved.recipes) do
+				KNOWN_CRAFTING_WEAPON_RECIPES[sec] = known
+			end
+		end
+	end
+end
+
+function on_game_start()
+	reset_state()
+	RegisterScriptCallback("save_state",save_state)
+	RegisterScriptCallback("load_state",load_state)
+end
+
+-- Makaka patches bIbIbI
+local GetEcoFactor = game_difficulties.get_eco_factor
+function game_difficulties.get_eco_factor(str)
+    if (str == "percentage_parts") then
+		return true
+    else
+		return GetEcoFactor(str)
+	end
+end
+
+local TrySpawnTreasure = treasure_manager.try_spawn_treasure
+function treasure_manager.try_spawn_treasure(box)
+	local id = box:id()
+
+	if not (treasure_manager.caches[id]) then
+		return
+	end
+
+	if not (type(treasure_manager.caches[id]) == "string") then
+		return
+	end
+	TrySpawnTreasure(box)
+	
+	if random(100) < WEAPON_KIT_SPAWN_CHANCE and ini_sys:section_exist("itm_weaponkit") then
+		alife_create_item("itm_weaponkit", box)
+	end
+end
+
+local CreateReleaseItem = death_manager.create_release_item
+function death_manager.create_release_item(npc)
+	CreateReleaseItem(npc)
+	
+	if random(100) < RECIPE_SPAWN_CHANCE then
+		local recipe_sec = "weapon_craft_recipe_" .. random(1,3)
+		if ini_sys:section_exist(recipe_sec) then
+			alife_create_item(recipe_sec, npc)
+		end
+	end
+end
+
+-----------------------------------------------------------------------------------------------------------------
+-- Functions for UI ---------------------------------------------------------------------------------------------
+-----------------------------------------------------------------------------------------------------------------
+local clr_list = {
+	["g"]    = utils_xml.get_color("d_green"),
+	["y"]    = utils_xml.get_color("yellow"),
+	["o"]    = utils_xml.get_color("d_orange"),
+	["r"]    = utils_xml.get_color("d_red"),
+	["b"]    = utils_xml.get_color("d_cyan"),
+	["b1"]   = utils_xml.get_color("pda_blue"),
+	["b2"]   = utils_xml.get_color("d_blue"),
+	["p"]    = utils_xml.get_color("d_purple"),
+	["dark"] = utils_xml.get_color("ui_gray_2"),
+}
+
+local function SetTip(tip, warning, solution, sec, string, pass, XMLtxt)
+	local str = ""
+	local name = sec and ui_item.get_sec_name(sec) or ""
+	
+	if string then
+		name = string
+	end
+	
+	if tip and pass then
+		local str_tip = gc("ui_st_weapon_craft_info_" .. tip)
+		str = str .. clr_list["b"] .. strformat(str_tip, name)
+	else
+		if warning then
+			local str_warning = gc("ui_st_weapon_craft_info_" .. warning)
+			str = str .. clr_list["o"] .. strformat(str_warning, name)
+		end
+		if solution then
+			local str_solution = gc("ui_st_weapon_craft_info_" .. solution)
+			str = str .. clr_list["g"] .. " \\n" .. strformat(str_solution, name)
+		end
+	end
+	XMLtxt:SetText(str)
+end
+
+local function get_best_object_from_inventory(section)
+	local items_objects,items_conditions,last_cond,size_t,object = {},{},0,0,nil
+	db.actor:iterate_inventory(function(owner, obj)
+		local sec = obj:section()
+		if (sec == section) then
+			size_t = size_t + 1
+			items_conditions[size_t] = obj:condition()
+			items_objects[size_t] = obj
+		end
+	end)
+	
+	for i=1, #items_conditions do
+		if (items_conditions[i] > last_cond) then
+			last_cond = items_conditions[i]
+			object = items_objects[i]
+		end
+	end
+	return object
+end
+
+local function use_weapon(bool)
+	if (bool == true) then
+		db.actor:restore_weapon()
+	elseif (bool == false) then
+		db.actor:hide_weapon()
+	end
+end
+
+-- Imported from 'utils_xml.script'
+local function set_upgr_icon(sec, XML_box, XML_temp)
+	local upgr_chk = {
+		["weapon"] = { {x = 1724 , y = 802 , w = 167 , h = 159} }
+	}
+	
+	local ico_width = utils_xml.is_widescreen() and 0.8 or 1
+
+	local upgr_x = ini_sys:r_float_ex(sec,"upgr_icon_x")
+	local upgr_y = ini_sys:r_float_ex(sec,"upgr_icon_y")
+	local upgr_w = ini_sys:r_float_ex(sec,"upgr_icon_width")
+	local upgr_h = ini_sys:r_float_ex(sec,"upgr_icon_height")
+	if not (upgr_x and upgr_y and upgr_w and upgr_h) then
+		set_icon(sec, nil, XML_temp, XML_box)
+		return
+	end
+	
+	-- Get upgrade dds
+	local upgr_path = ini_sys:r_string_ex(sec,"upgr_icon_path")
+	upgr_path = upgr_path or "ui\\ui_actor_weapons"
+
+	-- Decide if it should use normal icon instead
+	local use_ico = false
+	local t = {}
+	for i=1,#upgr_chk["weapon"] do
+		t = upgr_chk["weapon"][i]
+		if (t.x == upgr_x) and (t.y == upgr_y) and (t.w == upgr_w) and (t.h == upgr_h) then
+			use_ico = true
+			break
+		end
+	end
+	if use_ico then
+		set_icon(sec, nil, XML_temp, XML_box)
+		return
+	end
+	
+	
+	local ico = {}
+	ico.x1 = upgr_x
+	ico.y1 = upgr_y
+	ico.x2 = upgr_x + upgr_w
+	ico.y2 = upgr_y + upgr_h
+	ico.w = upgr_w
+	ico.h = upgr_h
+	
+	
+	XML_box:InitTexture(upgr_path)
+	XML_box:SetTextureRect(Frect():set(ico.x1, ico.y1, ico.x2, ico.y2))
+	XML_box:SetStretchTexture(true)
+	XML_box:Show(true)
+	
+	local pos = XML_temp:GetWndPos()
+	local _w = XML_temp:GetWidth()
+	local _h = XML_temp:GetHeight()
+	
+	local ratio = ico.w/ico.h
+	local ico_size = 0.7
+	local h, w
+	ico.w = ico.w * ico_size * ico_width
+	ico.h = ico.h * ico_size
+	
+	for i=1,2 do
+		local w_t, h_t = 0, 0
+		local resize = false
+		if (ico.w > _w) then -- if icon width is bigger than frame width
+			w_t = ico.w - _w
+			resize = true	
+		end 
+		if (ico.h > _h) then -- if icon height is bigger than frame height
+			h_t = ico.h - _h 
+			resize = true	
+		end 
+		
+		if resize then -- resize is required
+			if (w_t >= h_t) then -- if icon width is the big number (or square), use it as a base for resizing
+				w = _w
+				h = w / ratio
+			elseif (w_t < h_t) then -- if icon width is the big number, use it as a base for resizing
+				h = _h
+				w = h * ratio
+			end
+		else -- no resize
+			w = ico.w
+			h = ico.h
+		end
+	end
+	
+	local offset_x = (_w - w)/2
+	local offset_y = (_h - h)/2
+	XML_box:SetWndSize(vector2():set(w , h))
+	XML_box:SetWndPos(vector2():set(pos.x + offset_x , pos.y + offset_y))
+end
+
+
+GUI = nil
+function get_weapon_workshop_ui()
+	if (not GUI) then
+		GUI = UIWeaponWorkshop()
+	end
+	
+	if (GUI) and (not GUI:IsShown()) then
+		GUI:Reset()
+		GUI:ShowDialog(true)
+		Register_UI("UIWeaponWorkshop","ui_weapon_craft")
+		
+		hide_hud_inventory()
+		use_weapon(false)
+		
+		return GUI
+	end
+end
+
+-------------------------------------------------------------------
+class "add_list_type_weapon" (CUIListBoxItem)
+
+function add_list_type_weapon:__init(idx, name) super(idx, name)
+	
+	self.idx					= idx
+	self.name					= name
+
+	self.text					= self:GetTextItem()
+	self.text:SetWndRect		(Frect():set(0,0,300,22))
+	self:SetTextColor			(GetARGB(255, 130, 128, 120))
+	self.text:SetFont			(GetFontLetterica18Russian())
+	self.text:SetWndSize		(vector2():set(400,22))
+	self.text:SetEllipsis		(true)
+	self.text:SetText			(gc(self.name))
+end
+
+function add_list_type_weapon:__finalize()
+end
+-------------------------------------------------------------------
+
+--########################################################################################################################################################
+--#																UI Weapon Workshop																		 #
+--########################################################################################################################################################
+--------------------------------------------------------------------------------
+-- Class "UIWeaponWorkshop"
+--------------------------------------------------------------------------------
+class "UIWeaponWorkshop" (CUIScriptWnd)
+
+function UIWeaponWorkshop:__init() super()
+	self.multitool_obj = nil
+	self.multitool_condition = nil
+	self.multitool_degrate = MULTITOOL_REDUCE_CONDITION_FACTOR
+	self.clr = {
+		[1]		= GetARGB(255,204,0,51),	-- red
+		[2]		= GetARGB(215,0,255,0),		-- green
+	}
+
+	self:InitControls()
+	self:InitCallBacks()
+end
+
+function UIWeaponWorkshop:__finalize()
+end
+
+function UIWeaponWorkshop:InitControls()
+	self:SetWndRect(Frect():set(0,0,1024,768))
+	
+	local xml
+	
+	self.xml = CScriptXmlInit()
+	xml = self.xml
+	xml:ParseFile("ui_weapon_craft.xml")
+	
+	self.dialog	= xml:InitStatic("workshop:frame", self)
+	
+	self.cap_tab				= xml:InitTextWnd("workshop:cap_tab" , self.dialog)
+	self.info_ico				= xml:InitStatic("workshop:pic_info" , self.dialog)
+	
+	-- Multitool
+	self.multitool_b			= xml:InitStatic("workshop:multitool_b" , self.dialog)
+	self.multitool_con_b		= xml:InitStatic("workshop:multitool_con_b" , self.dialog)
+	self.multitool_text_con		= xml:InitTextWnd("workshop:text_item_mt_con" , self.dialog)
+	self.multitool_ico			= xml:InitStatic("workshop:pic_item_mtool" , self.dialog)
+	self.multitool_ico_temp		= xml:InitStatic("workshop:pic_item_mtool" , self.dialog)
+	
+	-- Buttons
+	self.btn_tab_craft = self.xml:Init3tButton("workshop:btn_wpn_craft_tab", self.dialog)
+	self:Register(self.btn_tab_craft, "button_tab_craft")
+	
+	self.btn_tab_research = self.xml:Init3tButton("workshop:btn_wpn_research_tab", self.dialog)
+	self:Register(self.btn_tab_research, "button_tab_research")
+	
+	self.dlg_craft				= UIWeaponCraft(xml, self, 0, 0)
+	self.dlg_craft:Show			(false)
+	self.dialog:AttachChild		(self.dlg_craft)
+	xml:InitWindow				("tab_size", 0, self.dlg_craft)
+	
+	self.dlg_research			= UIWeaponResearch(xml, self, 0, 0)
+	self.dlg_research:Show		(false)
+	self.dialog:AttachChild		(self.dlg_research)
+	xml:InitWindow				("tab_size", 0, self.dlg_research)
+	
+	-- Items Tooltip
+	self.item_info = utils_ui.UIInfoItem(self, 500)
+end
+
+function UIWeaponWorkshop:InitCallBacks()
+	self:AddCallback("button_tab_craft",		ui_events.BUTTON_CLICKED,         self.OnButton_UICraft,			self)
+	self:AddCallback("button_tab_research",		ui_events.BUTTON_CLICKED,         self.OnButton_UIResearch,			self)
+end
+
+function UIWeaponWorkshop:OnButton_UICraft()
+	self.cap_tab:SetText(gc("ui_st_weapon_craft_tab"))
+	self.dlg_research:Show(false)
+	self.dlg_craft:Reset()
+	self.dlg_craft:ResetListMenu()
+	self.dlg_craft:Show(true)
+	play_sound("interface\\items\\inv_items_wpnbig_" .. random(1,2))
+end
+
+function UIWeaponWorkshop:OnButton_UIResearch()
+	self.cap_tab:SetText(gc("ui_st_weapon_research_tab"))
+	self.dlg_craft:Show(false)
+	self.dlg_research:Reset()
+	self.dlg_research:ScanWeapons()
+	self.dlg_research:Show(true)
+	play_sound("interface\\items\\inv_items_wpnbig_" .. random(1,2))
+end
+
+function UIWeaponWorkshop:Reset()
+	self:LoadMultitool()
+	self:OnButton_UICraft()
+end
+
+function UIWeaponWorkshop:Close()
+	self.dlg_craft:Show(false)
+	self.dlg_research:Show(false)
+	self:HideDialog()
+	self:Show(false)
+	Unregister_UI("UIWeaponWorkshop")
+	use_weapon(true)
+	
+	play_sound("interface\\items\\inv_items_wpnbig_" .. random(1,2))
+end
+
+function UIWeaponWorkshop:LoadMultitool()
+	self.multitool_condition = nil
+	self.multitool_obj = get_best_object_from_inventory("leatherman_tool")
+	local obj = self.multitool_obj
+	
+	if (obj) then
+		local sec = obj:section()
+		local cond = ceil(obj:condition() * 100)
+		self.multitool_condition = cond
+		self.multitool_text_con:SetText(cond .. "%")
+		self.multitool_text_con:SetTextColor(get_color_con(cond, true))
+		set_icon(sec, false, self.multitool_ico_temp, self.multitool_ico)
+	else
+		self.multitool_ico:Show(false)
+		self.multitool_text_con:SetText("")
+	end
+end
+
+
+--########################################################################################################################################################
+--#																UI Weapon Craft																			 #
+--########################################################################################################################################################
+--------------------------------------------------------------------------------
+-- Class "UIWeaponCraft"
+--------------------------------------------------------------------------------
+class "UIWeaponCraft" (CUIScriptWnd)
+
+function UIWeaponCraft:__init(xml, owner, x, y) super(xml, owner, x, y)
+	self.owner = owner
+	self.xml = xml
+	
+	self.highlight_button = nil
+	self.selected_button = nil
+	self.time_focus_parts = 0
+	
+	self.multitool_obj				= nil
+	self.multitool_degrate			= self.owner.multitool_degrate.Craft
+	self.multitool_degrate_tmp		= 0
+	self.multitool_condition		= nil
+	self.clr						= self.owner.clr
+	self.type_list	= {
+		[1] = { ["pistol"]	= "ui_st_weapon_craft_list_pistols" },
+		[2] = { ["shotgun"]	= "ui_st_weapon_craft_list_shotguns" },
+		[3] = { ["rifle_5"]	= "ui_st_weapon_craft_list_rifles5" },
+		[4] = { ["rifle_7"]	= "ui_st_weapon_craft_list_rifles7" }
+	}
+	
+	self.components = nil
+	self.end_condition = 0
+	self.total_uses = 0
+	self.r_kit_rdy = false
+	self.comp_rdy = {}		-- ready to craft components
+	for i=1,6 do
+		self.comp_rdy[i] = {}
+		self.comp_rdy[i].id = false
+		self.comp_rdy[i].sec = false
+		self.comp_rdy[i].con = false
+	end
+	
+	self:InitControls(x, y)
+	self:InitCallBacks()
+end
+
+function UIWeaponCraft:__finalize()
+end
+
+function UIWeaponCraft:InitControls(x, y)
+	self:SetWndPos(vector2():set(x,y))
+	
+	local xml = self.xml
+	
+	-- Text Info
+	self.info_text				= xml:InitTextWnd("workshop:text_info" , self)
+	self.info_warning_text		= xml:InitTextWnd("workshop:info_warning_text" , self)
+	self.text_list_type_name	= xml:InitTextWnd("workshop:craft:text_list_type_name" , self)
+	self.text_list_type_name:SetText(gc("ui_st_weapon_craft_list_type_name"))
+	self.text_select_type_name	= xml:InitTextWnd("workshop:craft:text_select_type_weapons_name" , self)
+	self.text_select_type_name:SetText(gc("ui_st_weapon_craft_select_type_weapons"))
+	
+	-- Backgrounds
+	self.pic_list_type_b		= xml:InitStatic("workshop:craft:pic_list_type_b" , self)
+	self.cc_weapons_b			= xml:InitStatic("workshop:craft:cc_weapons_b" , self)
+	self.cc_weapons_con_b		= xml:InitStatic("workshop:craft:cc_weapons_con_b" , self)
+	self.cc_weapons_con_text	= xml:InitTextWnd("workshop:craft:cc_weapons_con_text" , self)
+	self.repairkit_b			= xml:InitStatic("workshop:craft:repairkit_b" , self)
+	self.select_weapon_b		= xml:InitStatic("workshop:craft:select_weapon_b" , self)
+	
+	-- Components
+	self.itm_b = {}
+	self.itm_name = {}
+	self.itm_con = {}
+	self.itm_ico = {}
+	self.itm_ico_temp = {}
+	self.itm_btn = {}
+	for i=1,6 do
+		self.itm_b[i]			= xml:InitStatic("workshop:craft:pic_item_" .. tostring(i) .. "_b" , self)
+		self.itm_btn[i]      	= xml:Init3tButton("workshop:craft:inv_btn_part_" .. tostring(i) , self)
+		self.itm_name[i]		= xml:InitTextWnd("workshop:craft:text_item_" .. tostring(i) .. "_name" , self)
+		self.itm_con[i]			= xml:InitTextWnd("workshop:craft:text_item_" .. tostring(i) .. "_con" , self)
+		self.itm_ico[i]			= xml:InitStatic("workshop:craft:pic_item_" .. tostring(i) , self)
+		self.itm_ico_temp[i]	= xml:InitStatic("workshop:craft:pic_item_" .. tostring(i) , self)
+		
+		self:Register(self.itm_btn[i],"button_click_part")
+	end
+	
+	-- Selected Weapon
+	self.itm_ico_wpn			= xml:InitStatic("workshop:craft:pic_item_wpn" , self)
+	self.itm_ico_wpn_temp		= xml:InitStatic("workshop:craft:pic_item_wpn" , self)
+	self.text_wpn_name			= xml:InitTextWnd("workshop:craft:text_wpn_name", self)
+	
+	-- Required Repairkit
+	self.itm_ico_rq      		= xml:InitStatic("workshop:craft:pic_item_rq" , self)
+	self.itm_ico_temp_rq 		= xml:InitStatic("workshop:craft:pic_item_rq" , self)
+	self.itm_num_rq      		= xml:InitTextWnd("workshop:craft:text_item_rq_num" , self)
+	self.itm_name_rq     		= xml:InitTextWnd("workshop:craft:text_item_rq_name" , self)
+	
+	-- Buttons
+	self.btn_craft = self.xml:Init3tButton("workshop:craft:btn_craft", self)
+	self:Register(self.btn_craft, "button_craft")
+	self.btn_back = xml:Init3tButton("workshop:craft:btn_back", self)
+	self:Register(self.btn_back, "button_cancel")
+	
+	-- List
+	self.list_menu = xml:InitListBox("workshop:craft:list_menu",self)
+	self.list_menu:ShowSelectedItem(true)
+	self.list_menu:Show(true)
+	self:Register(self.list_menu, "list_menu")
+	
+	-- Weapon Cell Container
+	self.CC = {
+		["craft_parts"]		= utils_ui.UICellContainer("craft_parts", self, nil, "workshop:craft:cont_list", self),
+		["craft_weapon"]	= utils_ui.UICellContainer("craft_weapon", self, nil, "workshop:craft:cont_list", self),
+	}
+	
+	self.CC["craft_parts"].showcase = false
+	self.CC["craft_parts"].disable_bar = true
+	self.CC["craft_weapon"].showcase = true
+	for name, cc in pairs(self.CC) do
+		cc.can_select = true
+		cc.disable_drag = true
+		cc.disable_stack = true
+		cc:SetGridSpecs(35, 2)
+	end
+end
+
+function UIWeaponCraft:InitCallBacks()
+	self:AddCallback("button_craft",		ui_events.BUTTON_CLICKED,         self.OnButton_Craft,			self)
+	self:AddCallback("button_cancel",		ui_events.BUTTON_CLICKED,         self.Close,					self)
+	
+	self:AddCallback("button_click_part",	ui_events.BUTTON_CLICKED,         self.ListSpareParts,			self)
+	self:AddCallback("list_menu", 			ui_events.LIST_ITEM_CLICKED, 	  self.LoadWeapons, 			self)
+end
+
+function UIWeaponCraft:ResetListMenu()
+	self.list_menu:RemoveAll()
+	self.CC["craft_weapon"]:Reset()
+	
+	for i=1,#self.type_list do
+		for type,name in pairs(self.type_list[i]) do
+			local _itm = add_list_type_weapon(i, name)
+			self.list_menu:AddExistingItem(_itm)
+		end
+	end
+	SetTip("choice_list", nil, nil, nil, nil, true, self.info_text)
+end
+
+function UIWeaponCraft:Reset()
+	self.multitool_obj = self.owner.multitool_obj
+	self.multitool_degrate_tmp = 0
+	self.multitool_condition = self.owner.multitool_condition
+	self.repairkit_b:Show(true)
+	self.select_weapon_b:Show(true)
+	self.cc_weapons_con_b:Show(false)
+	self.cc_weapons_con_text:SetText("")
+	self.btn_craft:Show(false)
+	self.highlight_button = nil
+	self.selected_button = nil
+	self.components = nil
+	self.total_uses = 0
+	self.r_kit_rdy = false
+	for i=1,6 do
+		self.comp_rdy[i].id = false
+		self.comp_rdy[i].sec = false
+		self.comp_rdy[i].con = false
+		
+		self.itm_b[i]:Show(false)
+		self.itm_btn[i]:Show(false)
+		self.itm_name[i]:SetText("")
+		self.itm_con[i]:SetText("")
+		self.itm_ico[i]:Show(false)
+	end
+	self.itm_ico_wpn:Show(false)
+	self.text_wpn_name:SetText("")
+	self.itm_ico_rq:Show(false)
+	self.itm_num_rq:SetText("")
+	self.itm_name_rq:SetText("")
+	self.info_text:SetText("")
+	self.info_warning_text:SetText("")
+	
+	self.CC["craft_parts"]:Reset()
+	self.CC["craft_parts"]:Show(false)
+	self.CC["craft_weapon"]:Show(true)
+	self.text_select_type_name:SetText(gc("ui_st_weapon_craft_select_type_weapons"))
+end
+
+function UIWeaponCraft:Close()
+	self.owner:Close()
+end
+
+function UIWeaponCraft:LoadWeapons()
+	self:Reset()
+	
+	play_sound("interface\\inv_page")
+	local menu = self.list_menu:GetSelectedItem()
+	if (not menu) then return end
+	
+	local inv,size_t = {},0
+	for sec,val in pairs(CAN_CRAFT_WEAPONS) do
+		if ini_sys:section_exist(sec) then
+			local repair_type = ini_sys:r_string_ex(sec, "repair_type")
+			if self.type_list[menu.idx][repair_type] then
+				size_t = size_t + 1
+				inv[size_t] = sec
+			end
+		end
+	end
+	
+	if size_t > 0 then
+		SetTip("choice_weapon", nil, nil, nil, nil, true, self.info_text)
+	else
+		SetTip(nil, "no_weapons", nil, nil, nil, nil, self.info_text)
+	end
+	
+	self.CC["craft_weapon"]:Reinit(inv)
+end
+
+function UIWeaponCraft:Update()
+	CUIScriptWnd.Update(self)
+
+	local info_box = self.owner.item_info
+	
+	local focus_part = false
+	for i=1,6 do
+		if self.itm_btn[i] and self.itm_btn[i]:IsCursorOverWindow() then
+			self.highlight_button = i
+			focus_part = true
+		end
+		if self.itm_ico[i] and self.itm_ico[i]:IsCursorOverWindow() then
+			local item = self.comp_rdy[i].sec
+			if item then
+				info_box:Update(nil,item)
+				focus_part = true
+			end
+		end
+		if focus_part then
+			return
+		end
+	end
+	
+	if self.itm_ico_rq and self.itm_ico_rq:IsCursorOverWindow() then
+		if self.r_kit_rdy then
+			info_box:Update(nil,self.r_kit_rdy)
+			return
+		end
+	elseif self.itm_ico_wpn and self.itm_ico_wpn:IsCursorOverWindow() then
+		local ci = self.CC["craft_weapon"]:GetCell_Selected(false)
+		if (ci) then
+			info_box:Update(nil,ci.section)
+			return
+		end
+	end
+	
+	-- Item cells
+	local found_cell = false
+	for name, cc in pairs(self.CC) do
+		found_cell = cc:Update(info_box) or found_cell
+	end
+	if found_cell then
+		return
+	end
+	
+	info_box:Update()
+end
+
+function UIWeaponCraft:GetWeaponComponents(sec)
+	local focus_tbl,size_t = {},0
+	local parts_str = ini_parts:r_string_ex("con_parts_list",sec)
+	local parts = parts_str and (parts_str ~= "") and str_explode(parts_str,",")
+	if parts then
+		for i=1,#parts do
+			size_t = size_t + 1
+			focus_tbl[size_t] = parts[i]
+		end
+		if (size_t > 6) then
+			return "overamount"
+		end
+		
+		return focus_tbl
+	end
+	
+	return false
+end
+
+function UIWeaponCraft:On_CC_Mouse1(cont, idx)
+	local ci = self.CC[cont].cell[idx]
+	if (not ci) then
+		return
+	end
+	
+	if cont == "craft_parts" then
+		self:LoadPartInCell()
+	elseif cont == "craft_weapon" then
+		self:LoadSelectedWeapon()
+	end
+end
+
+function UIWeaponCraft:LoadSelectedWeapon()
+	local ci = self.CC["craft_weapon"]:GetCell_Selected(false)
+	if (not ci) then
+		return
+	end
+	
+	self:Reset()
+	
+	self.components = self:GetWeaponComponents(ci.section)
+	if (not self.components) then
+		self.repairkit_b:Show(false)
+		self.select_weapon_b:Show(false)
+		self.info_warning_text:SetText(strformat(gc("ui_st_weapon_craft_item_not_have_components"), ui_item.get_sec_name(ci.section)))
+		return
+	elseif (self.components == "overamount") then
+		SetTip(nil, "overamount", nil, ci.section, nil, nil, self.info_text)
+		return
+	end
+	
+	play_sound("interface\\items\\inv_items_wpn_" .. random(1,2))
+	
+	for i=1,6 do
+		local sh = false
+		if self.components[i] then
+			sh = true
+			self:UpdateEmptyParts(i, self.components[i])
+		end
+		self.itm_b[i]:Show(sh)
+		self.itm_btn[i]:Show(sh)
+		self.itm_name[i]:Show(sh)
+		self.itm_con[i]:Show(sh)
+		self.itm_ico[i]:Show(sh)
+	end
+	
+	self:UpdateSelectedWeapon()
+end
+
+function UIWeaponCraft:UpdateEmptyParts(n, section)
+	local name = ui_item.get_sec_name(section)
+	self.itm_name[n]:SetText(name)
+	set_icon(section, true, self.itm_ico_temp[n], self.itm_ico[n])
+end
+
+function UIWeaponCraft:UpdateSelectedWeapon()	
+	local ci = self.CC["craft_weapon"]:GetCell_Selected(false)
+	if (not ci) then
+		return
+	end
+	
+	set_upgr_icon(ci.section, self.itm_ico_wpn, self.itm_ico_wpn_temp)
+	
+	local repair_type = ini_sys:r_string_ex(ci.section, "repair_type")
+	if (not repair_type) or (repair_type == "") then
+		self:Reset()
+		self.repairkit_b:Show(false)
+		self.select_weapon_b:Show(false)
+		self.info_warning_text:SetText(gc("ui_st_weapon_craft_item_not_have_repair_type"))
+		return
+	end
+	
+	local wpn_name = ui_item.get_sec_name(ci.section)
+	self.text_wpn_name:SetText(wpn_name)
+	
+	for type,toolkit in pairs(REQ_REPAIRKITS) do
+		if (type == repair_type) then
+			local t_uses = 0
+			db.actor:iterate_inventory(function(owner, obj)
+				local sec = obj:section()
+				if (sec == toolkit) then
+					local uses = obj:get_remaining_uses()
+					t_uses = t_uses + uses
+				end
+			end)
+			
+			self.multitool_degrate_tmp = self.multitool_degrate[type]
+			
+			local hidden = true
+			if t_uses >= #self.components then
+				hidden = false
+				self.itm_num_rq:SetTextColor(self.clr[2])
+				self.r_kit_rdy = toolkit
+				self.total_uses = #self.components
+			else
+				self.itm_num_rq:SetTextColor(self.clr[1])
+			end
+			set_icon(toolkit, hidden, self.itm_ico_temp_rq, self.itm_ico_rq)
+			
+			local name = ui_item.get_sec_name(toolkit)
+			self.itm_name_rq:SetText(name)
+			self.itm_num_rq:SetText(t_uses .. "/" .. #self.components)
+		end
+	end
+	
+	self.cc_weapons_con_b:Show(true)
+	self.cc_weapons_con_text:SetText("0%")
+	self.cc_weapons_con_text:SetTextColor(self.clr[1])
+	self.btn_craft:Show(true)
+	self.btn_craft:Enable(false)
+	SetTip(nil, "choice_parts", "choice_parts_solution", ci.section, nil, nil, self.info_text)
+end
+
+function UIWeaponCraft:ListSpareParts()
+	if (not self.highlight_button) then
+		return
+	end
+	
+	self.selected_button = self.highlight_button
+	local n = self.selected_button
+	local sec_part = self.components[n]
+	
+	local cp = self.CC["craft_parts"]
+	local cw = self.CC["craft_weapon"]
+	local inv, inf, size_t = {},{}, 0
+	db.actor:iterate_inventory(function(owner,obj)
+		local sec = obj:section()
+		local id = obj:id()
+		if (sec == sec_part) then
+			if (self.comp_rdy[n].id == id) then
+				return
+			end
+			
+			local cond = ceil(obj:condition() * 100)
+			if (cond >= 10) then
+				size_t = size_t + 1
+				inv[size_t] = obj
+				inf[size_t] = cond
+			end
+		end
+	end)
+	
+	cp:Reinit(inv, inf)
+	
+	if size_t > 0 then
+		cp:Show(true)
+		self.text_select_type_name:SetText(gc("ui_st_weapon_craft_select_type_parts"))
+		cw:Show(false)
+		self.time_focus_parts = time_global() + 500
+	end
+	
+	local fnt = GetFontSmall()
+	for idx,ci in pairs(self.CC["craft_parts"].cell) do
+		if ci:IsShown() then
+			local con100 = ci.flags.info
+			local con = ci.flags.info / 100
+			local g = clamp(512 * con, 0, 255)
+			local r = clamp(512 * (1- con), 0, 255)
+			ci:Add_CustomText(con100.."%", nil, nil, GetARGB(255,r,g,50), fnt)
+		end
+	end
+end
+
+function UIWeaponCraft:LoadPartInCell()
+	local obj = self.CC["craft_parts"]:GetCell_Selected(true)
+	if (not obj) then
+		return
+	end
+	
+	itms_manager.play_item_sound(obj)
+	
+	local n = self.selected_button
+	local sec = obj:section()
+	local cond = ceil(obj:condition() * 100)
+	
+	self.itm_con[n]:SetText(cond .. "%")
+	self.itm_con[n]:SetTextColor(get_color_con(cond, true))
+	self.comp_rdy[n].id = obj:id()
+	self.comp_rdy[n].sec = sec
+	self.comp_rdy[n].con = cond
+	set_icon(sec, false, self.itm_ico_temp[n], self.itm_ico[n])
+	
+	
+	self.highlight_button = nil
+	self.selected_button = nil
+	self.CC["craft_parts"]:Reset()
+	self.CC["craft_parts"]:Show(false)
+	self.CC["craft_weapon"]:Show(true)
+	self.text_select_type_name:SetText(gc("ui_st_weapon_craft_select_type_weapons"))
+	
+	self:CheckPossibleCraft()
+end
+
+function UIWeaponCraft:CheckPossibleCraft()
+	local comp_count = 0
+	
+	-- Update Selected Weapon Condition
+	self.end_condition = 0
+	for i=1, #self.comp_rdy do
+		if self.comp_rdy[i].con then
+			comp_count = comp_count + 1
+			self.end_condition = self.end_condition + self.comp_rdy[i].con
+		end
+	end
+	self.end_condition = ceil(self.end_condition / #self.components)
+	
+	self.cc_weapons_con_text:SetText(self.end_condition .. "%")
+	self.cc_weapons_con_text:SetTextColor(get_color_con(self.end_condition, true))
+	
+	-- Check multitool
+	if (not self.multitool_condition) then
+		SetTip(nil, "not_have_multitool", "not_have_multitool_solution", nil, nil, nil, self.info_text)
+		return
+	elseif (self.multitool_condition < self.multitool_degrate_tmp) then
+		SetTip(nil, "multitool_is_bad", "multitool_is_bad_solution", nil, self.multitool_degrate_tmp, nil, self.info_text)
+		return
+	end
+	
+	-- Check repairkit and weapon parts
+	if (self.r_kit_rdy) then
+		if (comp_count == #self.components) then
+			self.btn_craft:Enable(true)
+			SetTip("can_craft", nil, nil, nil, nil, true, self.info_text)
+		else
+			comp_count = #self.components - comp_count
+			SetTip(nil, "not_enough_parts", "not_enough_parts_solution", nil, comp_count, nil, self.info_text)
+		end
+	else
+		SetTip(nil, "not_enough_repairkit", nil, nil, nil, nil, self.info_text)
+	end
+end
+
+function UIWeaponCraft:OnButton_Craft()
+	local animations = actor_effects.is_animations_on()
+
+	-- Discharge repairkit
+	db.actor:iterate_inventory(function(owner, obj)
+		local sec = obj:section()
+		if (sec == self.r_kit_rdy) then
+			local uses = obj:get_remaining_uses()
+			if self.total_uses > 0 and uses and uses > 0 then
+				local take = math.min(self.total_uses, uses)
+				for _ = 1, take do
+					utils_item.discharge(obj)
+				end
+				self.total_uses = self.total_uses - take
+			end
+		end
+	end)
+	
+	-- Release components (only used slots; an empty slot stores boolean false, never pass it to the engine)
+	for i=1, #self.components do
+		local part_id = self.comp_rdy[i].id
+		if part_id then
+			local sobj = level.object_by_id(part_id)
+			if sobj then
+				alife_release(sobj)
+			end
+		end
+	end
+	
+	-- Reduce multitool condition
+	local tool = self.multitool_obj
+	if (tool) then
+		local cond = tool:condition()
+		local degrate = self.multitool_degrate_tmp / 100
+		cond = cond - degrate
+		if (cond <= 0.01) then
+			alife_release(tool)
+		else
+			tool:set_condition(cond)
+		end
+		self.multitool_obj = nil
+	end
+	
+	-- Create weapon
+	local ci = self.CC["craft_weapon"]:GetCell_Selected(false)
+	local se_obj = alife_create_item(ci.section, db.actor)
+	
+	-- Increase Statistic
+	game_statistics.increment_statistic("items_crafted")
+	
+	-- Unload magazine and set condition
+	if (se_obj) then
+		local wait_tries = 0
+		CreateTimeEvent(se_obj.id, se_obj.id, 0, function()
+			local obj = se_obj and level.object_by_id(se_obj.id)
+			if (not obj) then
+				-- client object is not online yet: keep polling instead of dropping the event
+				wait_tries = wait_tries + 1
+				return wait_tries > 600
+			end
+			if (obj) then
+				local id = obj:id()
+				local sec = obj:section()
+				local result_part_tbl = {}
+				result_part_tbl[sec] = self.end_condition
+				for i=1, #self.components do
+					result_part_tbl[self.comp_rdy[i].sec] = self.comp_rdy[i].con
+				end
+				obj:unload_magazine()
+				obj:set_condition(self.end_condition / 100)
+				item_parts.set_parts_con(id, result_part_tbl)
+				
+				self:Reset()
+				
+				if (not animations) then
+					self.owner:LoadMultitool()
+					self:ResetListMenu()
+				else
+					self:Close()
+				end
+				-- Play Effect
+				actor_effects.play_item_fx("craft_dummy")
+			end
+			return true
+		end)
+	end
+end
+
+function UIWeaponCraft:CheckPartsWindow()
+	local cc = self.CC["craft_parts"]
+	if cc:IsShown() then
+		if not cc:IsCursorOverWindow() and self.time_focus_parts < time_global() then
+			return true
+		end
+	end
+	return false
+end
+
+function UIWeaponCraft:OnKeyboard(dik, keyboard_action)
+	local res = CUIScriptWnd.OnKeyboard(self,dik,keyboard_action)
+	if (res == false) then
+		for name, cc in pairs(self.CC) do
+			cc:OnKeyboard(dik, keyboard_action)
+		end
+		
+		if keyboard_action == ui_events.WINDOW_KEY_PRESSED then
+			if dik == DIK_keys.DIK_ESCAPE then
+				self:Close()
+			end
+		elseif keyboard_action == ui_events.WINDOW_KEY_RELEASED then
+			if dik == DIK_keys.MOUSE_1 or dik == DIK_keys.MOUSE_2 then
+				if self:CheckPartsWindow() then
+					self.CC["craft_parts"]:Reset()
+					self.CC["craft_parts"]:Show(false)
+					self.CC["craft_weapon"]:Show(true)
+					self.text_select_type_name:SetText(gc("ui_st_weapon_craft_select_type_weapons"))
+				end
+			end
+		end
+	end
+	return res
+end
+
+
+--########################################################################################################################################################
+--#																UI Weapon Research																		 #
+--########################################################################################################################################################
+--------------------------------------------------------------------------------
+-- Class "UIWeaponResearch"
+--------------------------------------------------------------------------------
+class "UIWeaponResearch" (CUIScriptWnd)
+
+function UIWeaponResearch:__init(xml, owner, x, y) super(xml, owner, x, y)
+	self.owner = owner
+	self.xml = xml
+	
+	self.multitool_obj				= nil
+	self.multitool_condition		= nil
+	self.multitool_degrate			= self.owner.multitool_degrate.Research
+	self.clr						= self.owner.clr
+	self.chance_to_research			= 0
+	self.research_obj				= nil
+	
+	self:InitControls(x, y)
+	self:InitCallBacks()
+end
+
+function UIWeaponResearch:__finalize()
+end
+
+function UIWeaponResearch:InitControls(x, y)
+	self:SetWndPos(vector2():set(x,y))
+	
+	local xml = self.xml
+	
+	-- Weapons Cell Container Background
+	self.cc_weapons_b			= xml:InitStatic("workshop:research:cc_weapons_b" , self)
+	
+	-- Text Info
+	self.info_text				= xml:InitTextWnd("workshop:text_info" , self)
+	self.info_warning_text		= xml:InitTextWnd("workshop:info_warning_text" , self)
+	self.text_chance			= xml:InitTextWnd("workshop:research:text_chance" , self)
+	
+	-- Background
+	self.select_weapon_b		= xml:InitStatic("workshop:research:select_weapon_b" , self)
+	
+	-- Selected Weapon
+	self.itm_ico_wpn			= xml:InitStatic("workshop:research:pic_item_wpn" , self)
+	self.itm_ico_wpn_temp		= xml:InitStatic("workshop:research:pic_item_wpn" , self)
+	self.text_wpn_name			= xml:InitTextWnd("workshop:research:text_wpn_name", self)
+	
+	-- Buttons
+	self.btn_research = self.xml:Init3tButton("workshop:research:btn_research", self)
+	self:Register(self.btn_research, "button_research")
+	self.btn_back = xml:Init3tButton("workshop:research:btn_back", self)
+	self:Register(self.btn_back, "button_cancel")
+	
+	-- Weapon Cell Container
+	self.CC = utils_ui.UICellContainer("research_weapon", self, nil, "workshop:research:cont_list", self)
+	self.CC.can_select = true
+	self.CC.showcase = false
+	self.CC.disable_drag = true
+	self.CC.disable_stack = true
+	self.CC:SetGridSpecs(35, 2)
+end
+
+function UIWeaponResearch:InitCallBacks()
+	self:AddCallback("button_research",		ui_events.BUTTON_CLICKED,         self.OnButton_Research,		self)
+	self:AddCallback("button_cancel",		ui_events.BUTTON_CLICKED,         self.Close,					self)
+end
+
+function UIWeaponResearch:Reset()
+	self.multitool_obj = self.owner.multitool_obj
+	self.multitool_condition = self.owner.multitool_condition
+	self.research_obj = nil
+	self.btn_research:Show(false)
+	self.select_weapon_b:Show(true)
+	self.itm_ico_wpn:Show(false)
+	self.text_wpn_name:SetText("")
+	self.info_text:SetText("")
+	self.info_warning_text:SetText("")
+	self.text_chance:SetText("")
+end
+
+function UIWeaponResearch:Close()
+	self.owner:Close()
+end
+
+function UIWeaponResearch:ScanWeapons()
+	local inv,size_t = {},0
+	
+	db.actor:iterate_inventory(function(owner, obj)
+		local sec = obj:section()
+		if (CAN_CRAFT_WEAPONS[sec]) then
+			return
+		end
+		
+		local repair_type = ini_sys:r_string_ex(sec, "repair_type")
+		local parts_str = ini_parts:r_string_ex("con_parts_list",sec)
+		local parts = parts_str and (parts_str ~= "") and str_explode(parts_str,",")
+		if (not parts)
+		or (not repair_type)
+		or (not REQ_REPAIRKITS[repair_type])
+		then return end
+		
+		size_t = size_t + 1
+		inv[size_t] = obj
+	end)
+	
+	if size_t > 0 then
+		SetTip("choice_weapon", nil, nil, nil, nil, true, self.info_text)
+	else
+		SetTip(nil, "actor_not_have_weapons", nil, nil, nil, nil, self.info_text)
+	end
+	
+	self.CC:Reinit(inv)
+end
+
+function UIWeaponResearch:Update()
+	CUIScriptWnd.Update(self)
+
+	local info_box = self.owner.item_info
+	
+	if self.itm_ico_wpn and self.itm_ico_wpn:IsCursorOverWindow() then
+		local obj = self.CC:GetCell_Selected(true)
+		if (obj) then
+			info_box:Update(nil,obj:section())
+			return
+		end
+	end
+	
+	-- Item cells
+	local found_cell = false
+	found_cell = self.CC:Update(info_box) or found_cell
+	if found_cell then
+		return
+	end
+	
+	info_box:Update()
+end
+
+function UIWeaponResearch:On_CC_Mouse1(cont, idx)
+	if cont ~= "research_weapon" then
+		return
+	end
+	
+	local obj = self.CC:GetCell_Selected(true)
+	if (not obj) then
+		return
+	end
+	
+	self:Reset()
+	
+	play_sound("interface\\items\\inv_items_wpn_" .. random(1,2))
+	
+	self:UpdateWeapon(obj)
+end
+
+function UIWeaponResearch:UpdateWeapon(obj)
+	self.btn_research:Show(true)
+	self.btn_research:Enable(false)
+	local sec = obj:section()
+	self.chance_to_research = ceil(obj:condition() * 100)
+	self.research_obj = obj
+	
+	set_upgr_icon(sec, self.itm_ico_wpn, self.itm_ico_wpn_temp)
+	local wpn_name = ui_item.get_sec_name(sec)
+	self.text_wpn_name:SetText(wpn_name)
+	self.text_chance:SetText(strformat(gc("ui_st_weapon_craft_chance_to_research"), self.chance_to_research))
+	self.text_chance:SetTextColor(get_color_con(self.chance_to_research, true))
+	
+	-- Check multitool
+	if (not self.multitool_condition) then
+		SetTip(nil, "not_have_multitool", "not_have_multitool_solution_research", nil, nil, nil, self.info_text)
+		return
+	elseif (self.multitool_condition < self.multitool_degrate) then
+		SetTip(nil, "multitool_is_bad", "multitool_is_bad_solution", nil, self.multitool_degrate, nil, self.info_text)
+		return
+	elseif (self.chance_to_research < 50) then
+		SetTip(nil, "low_research_chance", "low_research_chance_solution", nil, nil, nil, self.info_text)
+	else
+		SetTip("can_research", nil, nil, sec, nil, true, self.info_text)
+	end
+	
+	self.btn_research:Enable(true)
+end
+
+function UIWeaponResearch:OnButton_Research()
+	local str = ""
+	local scrap_count = random(1,4)
+	local animations = actor_effects.is_animations_on()
+	local delay = animations and 10 or 0
+	local obj = self.research_obj
+	local tool = self.multitool_obj
+	local sec = obj:section()
+	local id = obj:id()
+	local wpn_name = ui_item.get_sec_name(sec)
+	
+	obj:force_unload_magazine(true)
+	
+	if (random(100) < self.chance_to_research) then
+		CAN_CRAFT_WEAPONS[sec] = true
+		str = "success"
+	else
+		str = "fail"
+	end
+	
+	alife_release(obj)
+	self.research_obj = nil
+	
+	if (tool) then
+		local cond = tool:condition()
+		local degrate = self.multitool_degrate / 100
+		cond = cond - degrate
+		if (cond <= 0.01) then
+			alife_release(tool)
+		else
+			tool:set_condition(cond)
+		end
+		self.multitool_obj = nil
+	end
+	
+	CreateTimeEvent("research_weapon_msg", id, delay, function()
+		for i=1, scrap_count do
+			alife_create_item("prt_i_scrap", db.actor)
+		end
+		news_manager.send_tip(db.actor, strformat(gc("st_weapon_craft_research_" .. str), wpn_name), nil, "swiss_knife", 8000)
+		return true
+	end)
+	
+	self:Reset()
+	
+	if (not animations) then
+		CreateTimeEvent("research_weapon_no_anim", id, 0, function()
+			self.owner:LoadMultitool()
+			self:ScanWeapons()
+			return true
+		end)
+	else
+		self:Close()
+	end
+	
+	-- Increase Statistic
+	game_statistics.increment_statistic("items_disassembled")
+	
+	-- Play Effect
+	actor_effects.play_item_fx("craft_dummy")
+end
+
+function UIWeaponResearch:OnKeyboard(dik, keyboard_action)
+	local res = CUIScriptWnd.OnKeyboard(self,dik,keyboard_action)
+	if (res == false) then
+		self.CC:OnKeyboard(dik, keyboard_action)
+		
+		if keyboard_action == ui_events.WINDOW_KEY_PRESSED then
+			if dik == DIK_keys.DIK_ESCAPE then
+				self:Close()
+			end
+		end
+	end
+	return res
+end
