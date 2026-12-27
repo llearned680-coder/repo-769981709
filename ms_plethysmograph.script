@@ -1,0 +1,397 @@
+-- ======================================================================
+-- СЮЖЕТНЫЙ МОД: УСТРОЙСТВО «ПЛЕТИЗМОГРАФ ПЛ-18»  (секция ms_plethysmograph)   [PATCH v4]
+-- ======================================================================
+-- Квестовый предмет из тайника Новикова на Кордоне.
+--   * лежит в тайнике рядом с чертежом и наставлением (кладёт ms_cordon_stash);
+--   * quest_item = true, can_trade = false  -> нельзя продать;
+--     если предмет всё-таки оказался на земле, он возвращается в инвентарь;
+--   * ПКМ -> «Снять показания»: трёхтактное «измерение» со СВОИМИ звуками.
+--   * ПКМ -> «Последние показания»: повторно показать последний замер.
+--   * ПКМ -> «Приглушить датчик»: отключает пассивный писк.
+--
+-- ЧТО ИСПРАВЛЕНО В v4:
+--   1. Показания пульса больше не исчезают за 4 секунды. Раньше строка
+--      «Пульс / давление» жила 4 с в инвентарном сообщении (и была невидима,
+--      если инвентарь закрыт). Теперь она:
+--        - выводится новостью на 20 секунд (видна и без инвентаря);
+--        - дублируется сообщением в инвентаре на 10 секунд;
+--        - запоминается и доступна через ПКМ -> «Последние показания»;
+--        - «заключение» выводится только через 12 секунд после начала
+--          (было 5.5), то есть читать показания есть время.
+--   2. Собственные звуки (gamedata\sounds\ms\pleth\*.ogg): мягкие, странные,
+--      неназойливые. Если файла нет - автоматически используется ванильный
+--      писк, ошибок не будет.
+--   3. Никаких окон Lua-UI, никаких постоянных ссылок на объекты движка.
+-- ======================================================================
+
+local SECTION          = "ms_plethysmograph"
+local VAR_USES         = "ms_pleth_uses"
+local VAR_LAST         = "ms_pleth_last"       -- "P:SYS:DIA:T:N" последнего замера
+local INFO_QUIET       = "ms_pleth_quiet"
+local NO_PARENT        = 65535
+
+local COOLDOWN_MS      = 30000   -- пауза между ручными измерениями (весь цикл ~13 с)
+local SCAN_RADIUS      = 12      -- радиус «замера»
+local PASSIVE_RADIUS   = 4       -- радиус пассивного писка
+local PASSIVE_CHECK_MS = 5000    -- как часто проверять пассивный режим
+local PASSIVE_GAP_MS   = 240000  -- минимум между пассивными писками (4 мин)
+local PASSIVE_CHANCE   = 30      -- шанс, %
+
+-- тайминги цикла измерения (секунды от нажатия)
+local T_CALIBRATE      = 0.7     -- звук калибровки
+local T_READING        = 3.8     -- «Пульс / давление / порог»
+local T_VERDICT        = 12.0    -- «заключение» (после показаний есть время прочитать)
+local READING_NEWS_MS  = 20000   -- сколько висит новость с показаниями
+local READING_MSG_SEC  = 10      -- сколько висит сообщение в окне инвентаря
+local VERDICT_NEWS_MS  = 13000
+
+local NEAR_LINES   = 5
+local ALONE_LINES  = 4
+local ENEMY_LINES  = 2
+local QUIP_LINES   = 5
+local PASSIVE_LINES = 3
+
+-- звуки
+local SND_DIR      = "ms\\pleth\\"
+local SND_FALLBACK = "detectors\\da-2_beep1"
+
+local busy_until        = 0
+local next_passive      = 0
+local last_passive      = 0
+local seq               = 0
+local snd_refs          = {}
+local snd_exists        = {}
+
+-- ---------------- вспомогательные -------------------------------------
+local function tr(id)
+    return game.translate_string(id)
+end
+
+local function fill(text, vars)
+    return (string.gsub(text, "{(%w+)}", function(k)
+        local v = vars and vars[k]
+        if v == nil then return "{" .. k .. "}" end
+        return tostring(v)
+    end))
+end
+
+local function rnd(a, b)
+    return math.random(a, b)
+end
+
+local function any_info(list)
+    for _, id in ipairs(list) do
+        if has_alife_info(id) then return true end
+    end
+    return false
+end
+
+-- Стадия сюжета 0..7 (по информационным порциям мода my_story)
+local function get_stage()
+    if any_info({ "ms_mod_complete_final" }) then return 7 end
+    if any_info({ "ms_sarcofag_arrival", "ms_pripyat_noman_spawned", "ms_red_forest_scene_complete",
+                  "ms_red_forest_scene_active", "ms_red_forest_noman_spawned" }) then return 6 end
+    if any_info({ "st_ms_freedom_infil_start", "st_ms_freedom_base_infil_done", "st_ms_freedom_docs_found" }) then return 5 end
+    if any_info({ "mar_ms_moran_met", "my_story_moran_bar_done" }) then return 4 end
+    if any_info({ "my_story_blueprint_viewed", "my_story_photo_viewed" }) then return 3 end
+    if any_info({ "my_story_radio_tuned", "my_story_kholod_quest_done" }) then return 2 end
+    if has_alife_info("my_story_kholod_quest_started") then return 1 end
+    return 0
+end
+
+local function set_msg(text, sec)
+    pcall(function() actor_menu.set_msg(1, text, sec or 4) end)
+end
+
+local function news(text, caption, icon, show)
+    if _G.ms_block_pda_news then return false end
+    local ok = pcall(function()
+        db.actor:give_game_news(caption or tr("st_ms_pleth_caption"), text, icon or "ui_iconsTotal_grouping", 0, show or 7000, 0)
+    end)
+    if not ok then set_msg(text, 6) end
+    return true
+end
+
+-- ---------------- звуки ------------------------------------------------
+-- Есть ли наш файл в gamedata\sounds (кэшируем ответ)
+local function sound_ok(name)
+    local v = snd_exists[name]
+    if v ~= nil then return v end
+    local ok, res = pcall(function() return getFS():exist("$game_sounds$", SND_DIR .. name .. ".ogg") end)
+    v = (ok and res ~= nil and res ~= false) and true or false
+    snd_exists[name] = v
+    return v
+end
+
+-- Проиграть звук прибора. Ссылка на sound_object хранится, пока звук звучит,
+-- иначе сборщик мусора обрывает воспроизведение на полуслове.
+local function play(name, vol)
+    pcall(function()
+        if not db.actor then return end
+        local path = sound_ok(name) and (SND_DIR .. name) or SND_FALLBACK
+        local s = sound_object(path)
+        s.volume = vol or 0.9
+        s:play_at_pos(db.actor, db.actor:position(), 0, sound_object.s2d)
+        snd_refs[name] = s
+    end)
+end
+
+local function blush()
+    pcall(function() level.add_pp_effector("snd_shock.ppe", 2077, false) end)
+end
+
+-- Ищет живых сталкеров рядом. Возвращает таблицу:
+-- { friend_id, friend_name, friend_dist, enemy_id, enemy_name }
+local function scan_nearby(radius)
+    local res = {}
+    local ok = pcall(function()
+        local apos = db.actor:position()
+        local aid = db.actor:id()
+        level.iterate_nearest(apos, radius, function(o)
+            if o and o:id() ~= aid and IsStalker(o) and o:alive() then
+                local d = o:position():distance_to(apos)
+                local hostile = (o:relation(db.actor) == game_object.enemy)
+                if hostile then
+                    if not res.enemy_id or d < (res.enemy_dist or 9999) then
+                        res.enemy_id, res.enemy_name, res.enemy_dist = o:id(), o:character_name(), d
+                    end
+                else
+                    if not res.friend_id or d < (res.friend_dist or 9999) then
+                        res.friend_id, res.friend_name, res.friend_dist = o:id(), o:character_name(), d
+                    end
+                end
+            end
+        end)
+    end)
+    if not ok then return {} end
+    return res
+end
+
+-- Реплика сталкера по его id (через PDA-новость с его портретом)
+local function npc_quip(npc_id, text_id)
+    if not npc_id then return end
+    local o = level.object_by_id(npc_id)
+    if not (o and o:alive()) then return end
+    local name = o:character_name()
+    local icon = nil
+    pcall(function() icon = o:character_icon() end)
+    news(tr(text_id), name, icon, 6000)
+end
+
+-- ---------------- показания: хранение и вывод ---------------------------
+local function pack_reading(v)
+    return string.format("%d:%d:%d:%d:%d", v.P, v.SYS, v.DIA, v.T, v.N)
+end
+
+local function unpack_reading(s)
+    if type(s) ~= "string" then return nil end
+    local p, sys, dia, t, n = string.match(s, "^(%d+):(%d+):(%d+):(%d+):(%d+)$")
+    if not p then return nil end
+    return { P = tonumber(p), SYS = tonumber(sys), DIA = tonumber(dia), T = tonumber(t), N = tonumber(n), NAME = "" }
+end
+
+-- Показать строку «Пульс / давление / порог». Висит долго: новость 20 с + инвентарь 10 с.
+local function show_reading(vars)
+    local text = fill(tr("st_ms_pleth_reading"), vars)
+    set_msg(text, READING_MSG_SEC)
+    news(text, tr("st_ms_pleth_reading_caption"), nil, READING_NEWS_MS)
+end
+
+-- ---------------- кнопки инвентаря ------------------------------------
+function get_use_text(obj)
+    return tr("st_ms_pleth_use_btn")
+end
+
+function get_last_text(obj)
+    return tr("st_ms_pleth_last_btn")
+end
+
+function get_quiet_text(obj)
+    if has_alife_info(INFO_QUIET) then
+        return tr("st_ms_pleth_unquiet_btn")
+    end
+    return tr("st_ms_pleth_quiet_btn")
+end
+
+function on_quiet_click(obj)
+    if not db.actor then return end
+    if has_alife_info(INFO_QUIET) then
+        db.actor:disable_info_portion(INFO_QUIET)
+        set_msg(tr("st_ms_pleth_unquiet_msg"), 4)
+    else
+        db.actor:give_info_portion(INFO_QUIET)
+        set_msg(tr("st_ms_pleth_quiet_msg"), 4)
+    end
+end
+
+-- ПКМ -> «Последние показания»: повторно показать последний замер
+function on_last_click(obj)
+    if not db.actor then return end
+    local vars = unpack_reading(load_var(db.actor, VAR_LAST))
+    if not vars then
+        set_msg(tr("st_ms_pleth_last_none"), 5)
+        return
+    end
+    play("reading", 0.7)
+    show_reading(vars)
+end
+
+-- ---------------- основное действие: «снять показания» -----------------
+function on_use_click(obj)
+    if not db.actor then return end
+
+    local tg = time_global()
+    if tg < busy_until then
+        set_msg(tr("st_ms_pleth_cooldown"), 3)
+        return
+    end
+    if _G.ms_block_pda_news then
+        set_msg(tr("st_ms_pleth_silent"), 3)
+        return
+    end
+    busy_until = tg + COOLDOWN_MS
+
+    local uses = (tonumber(load_var(db.actor, VAR_USES)) or 0) + 1
+    save_var(db.actor, VAR_USES, uses)
+
+    local near   = scan_nearby(SCAN_RADIUS)
+    local stage  = get_stage()
+    local pulse  = rnd(62, 78)
+    local boost  = 0
+    if near.friend_id then boost = rnd(18, 34) elseif near.enemy_id then boost = rnd(25, 45) end
+    pulse = pulse + boost
+    local vars = {
+        P    = pulse,
+        SYS  = rnd(108, 124) + math.floor(boost / 2),
+        DIA  = rnd(68, 82) + math.floor(boost / 3),
+        T    = near.friend_id and rnd(70, 99) or rnd(8, 61),
+        N    = boost > 0 and boost or rnd(3, 9),
+        NAME = near.friend_name or near.enemy_name or "",
+    }
+    -- запоминаем замер: его можно будет перечитать через ПКМ
+    save_var(db.actor, VAR_LAST, pack_reading(vars))
+
+    seq = seq + 1
+    local ev = "ms_pleth_" .. seq
+
+    -- такт 1: зажим, калибровка
+    play("clip_on", 0.8)
+    set_msg(tr("st_ms_pleth_calibrating"), 4)
+
+    CreateTimeEvent(ev, "calibrate", T_CALIBRATE, function()
+        pcall(play, "calibrate", 0.75)
+        return true
+    end)
+
+    -- такт 2: «показания» (висят долго)
+    CreateTimeEvent(ev, "reading", T_READING, function()
+        local ok, err = pcall(function()
+            if not db.actor then return end
+            play("reading", 0.8)
+            show_reading(vars)
+        end)
+        if not ok then printf("[MS_PLETH] reading failed: %s", tostring(err)) end
+        return true
+    end)
+
+    -- такт 3: «заключение» - то самое, из-за чего хочется провалиться сквозь землю
+    CreateTimeEvent(ev, "verdict", T_VERDICT, function()
+        local ok, err = pcall(function()
+            if not db.actor then return end
+            local line
+            if near.friend_id then
+                line = tr("st_ms_pleth_near_" .. rnd(1, NEAR_LINES))
+                blush()
+            elseif near.enemy_id then
+                line = tr("st_ms_pleth_enemy_" .. rnd(1, ENEMY_LINES))
+            else
+                line = tr("st_ms_pleth_alone_" .. rnd(1, ALONE_LINES))
+            end
+
+            local tail
+            if uses == 1 then
+                tail = tr("st_ms_pleth_use_1")
+            elseif uses == 5 then
+                tail = tr("st_ms_pleth_use_5")
+            elseif uses == 13 then
+                tail = tr("st_ms_pleth_use_13")
+            else
+                tail = tr("st_ms_pleth_stage_" .. stage)
+            end
+
+            play("verdict", 0.8)
+            news(fill(line, vars) .. "\n\n" .. tail, tr("st_ms_pleth_caption"), nil, VERDICT_NEWS_MS)
+
+            -- реакция сталкера поблизости (слышал писк)
+            if near.friend_id then
+                local nid = near.friend_id
+                CreateTimeEvent(ev, "quip", 3.0, function()
+                    pcall(npc_quip, nid, "st_ms_pleth_quip_" .. rnd(1, QUIP_LINES))
+                    return true
+                end)
+            end
+        end)
+        if not ok then printf("[MS_PLETH] verdict failed: %s", tostring(err)) end
+        return true
+    end)
+end
+
+-- ---------------- пассивный режим -------------------------------------
+function actor_on_update()
+    if not db.actor then return end
+    local tg = time_global()
+    if tg < next_passive then return end
+    next_passive = tg + PASSIVE_CHECK_MS
+
+    if tg < busy_until or tg < last_passive + PASSIVE_GAP_MS then return end
+    if has_alife_info(INFO_QUIET) or _G.ms_block_pda_news then return end
+    if not db.actor:alive() then return end
+    if not db.actor:object(SECTION) then return end
+    if rnd(1, 100) > PASSIVE_CHANCE then return end
+
+    local near = scan_nearby(PASSIVE_RADIUS)
+    if not near.friend_id then return end
+
+    last_passive = tg
+    play("passive", 0.7)
+    blush()
+    news(fill(tr("st_ms_pleth_passive_" .. rnd(1, PASSIVE_LINES)), { NAME = near.friend_name }), tr("st_ms_pleth_caption"), nil, 7000)
+    local nid = near.friend_id
+    CreateTimeEvent("ms_pleth_passive", "quip" .. tg, 2.5, function()
+        pcall(npc_quip, nid, "st_ms_pleth_quip_" .. rnd(1, QUIP_LINES))
+        return true
+    end)
+end
+
+-- ---------------- «нельзя выбросить» ----------------------------------
+function actor_on_item_drop(obj)
+    if not obj then return end
+    local ok, sec = pcall(function() return obj:section() end)
+    if not ok or sec ~= SECTION then return end
+    local oid = obj:id()
+
+    CreateTimeEvent("ms_pleth_regive", "regive_" .. oid, 0.5, function()
+        pcall(function()
+            local se = alife_object(oid)
+            -- если предмет убрали в ящик/тайник - это не выброс, ничего не делаем
+            if se and se.parent_id == NO_PARENT then
+                if alife_release then alife_release(se) else alife():release(se, true) end
+                alife_create_item(SECTION, db.actor)
+                set_msg(tr("st_ms_pleth_cant_drop"), 5)
+            end
+        end)
+        return true
+    end)
+end
+
+local function reset_state()
+    snd_refs = {}
+    busy_until = 0
+    next_passive = 0
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("actor_on_item_drop", actor_on_item_drop)
+    RegisterScriptCallback("actor_on_net_destroy", reset_state)
+end

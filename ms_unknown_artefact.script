@@ -1,0 +1,204 @@
+-- ======================================================================
+-- MY STORY: «ЛАКУНА» - НЕОПОЗНАННЫЙ АРТЕФАКТ (секция ms_af_unknown)   [PATCH v5]
+-- ======================================================================
+-- Лежит на трупе Иосифа Пилипчука (см. my_story_dark_forest.ds_on_npc_death).
+--
+--   * Настоящие свойства - плохие - считает этот скрипт, пока артефакт
+--     лежит НА ПОЯСЕ:
+--       - медленно копится радиация;
+--       - понемногу «съедает» психику;
+--       - изредка - «озноб» (короткий эффект и сообщение).
+--   * Продать нельзя (can_trade = false), торговцы его не принимают.
+--
+--   * [PATCH v6] Когда игрок забирает «Лакуну» с трупа Пилипчука, окно трупа
+--     закрывается само, а артефакт показывается «в руках» (анимация осмотра
+--     ArtifactsInspection) - с тяжёлым пульсирующим светом, дрожью камеры и
+--     пси-эффектом: он выглядит опасным и грандиозным. Один раз за игру;
+--     потом осмотреть можно вручную: ПКМ по артефакту -> «Осмотреть».
+--
+-- Если захочется сменить «характер» артефакта - правятся только числа ниже.
+-- ======================================================================
+
+local SECTION        = "ms_af_unknown"
+local INFO_FIRST     = "ms_af_unknown_felt"
+
+local TICK_MS        = 1000
+local RAD_PER_TICK   = 0.00022      -- +1.3% радиации в минуту
+local PSY_PER_TICK   = -0.00005     -- -0.3% психики в минуту
+local SHIVER_MIN_MS  = 150000
+local SHIVER_MAX_MS  = 330000
+
+local INFO_SHOWN     = "ms_af_unknown_presented"
+
+-- [PATCH v6] показ артефакта
+local PRESENT_DELAY_MS = 700      -- пауза после закрытия окна трупа
+local PRESENT_HOLD_MS  = 7500     -- сколько артефакт держат в руках (потом убирается сам; любая клавиша - раньше)
+local PULSE_PERIOD_MS  = 1250     -- период «сердцебиения» артефакта
+local HUD_ITEM_SEC     = "tch_ms_af_unknown_hud"
+
+local next_tick      = 0
+local next_shiver    = 0
+local pres           = nil       -- состояние показа: { t_start, t_end, next_pulse, beat }
+local pres_pending   = false
+
+local function tr(id)
+    return game.translate_string(id)
+end
+
+local function news(text)
+    pcall(function()
+        db.actor:give_game_news(tr("st_ms_af_unknown_caption"), text, "ui_iconsTotal_grouping", 0, 6000, 0)
+    end)
+end
+
+local function find_on_belt()
+    local af = db.actor:object(SECTION)
+    if not af then return nil end
+    local ok, res = pcall(function() return db.actor:is_on_belt(af) end)
+    if ok and res then return af end
+    return nil
+end
+
+-- ----------------------------------------------------------------------
+-- [PATCH v6] показ артефакта при взятии с трупа
+-- ----------------------------------------------------------------------
+local function ensure_inspect_ini()
+    if not af_inspect then return false end
+    local ok = pcall(function()
+        if not af_inspect.ini:section_exist(HUD_ITEM_SEC) then
+            -- секции анимации лежат в system.ltx (mod_items_ms_pilipchuk.ltx)
+            af_inspect.ini = system_ini()
+        end
+    end)
+    if not ok then return false end
+    local has = false
+    pcall(function() has = af_inspect.ini:section_exist(HUD_ITEM_SEC) end)
+    return has
+end
+
+local function close_loot_windows()
+    -- окно обыска трупа (ZL Corpse Loot)
+    pcall(function()
+        if zl_corpse_loot_ui and zl_corpse_loot_ui.is_open and zl_corpse_loot_ui.is_open() then
+            zl_corpse_loot_ui.close()
+        end
+    end)
+    -- обычное окно инвентаря / лута
+    pcall(function()
+        local hud = get_hud()
+        if hud then hud:HideActorMenu() end
+    end)
+end
+
+local function start_presentation()
+    pres_pending = false
+    if not db.actor then return end
+    local af = db.actor:object(SECTION)
+    if not af then return end
+
+    -- окно трупа мог открыть игрок заново
+    close_loot_windows()
+
+    if not ensure_inspect_ini() then return end
+    local ok = pcall(function() af_inspect.inspect(af) end)
+    if not ok then return end
+
+    local tg = time_global()
+    pres = { t_start = tg, t_end = tg + PRESENT_HOLD_MS, next_pulse = tg + 600, beat = 0, released = false }
+
+    -- вступление: удар, дрожь, пси-эффект
+    pcall(function() level.add_pp_effector("snd_shock.ppe", 2081, false) end)
+    pcall(function() level.add_cam_effector("camera_effects\\earthquake.anm", 2082, false, "") end)
+    pcall(function()
+        local snd = sound_object("affects\\tinnitus3a")
+        snd:play_at_pos(db.actor, db.actor:position(), 0, sound_object.s2d)
+        snd.volume = 0.6
+    end)
+end
+
+-- вызывается в actor_on_item_take
+function actor_on_item_take(item)
+    if not item or item:section() ~= SECTION then return end
+    if has_alife_info(INFO_SHOWN) or pres_pending or pres then return end
+    db.actor:give_info_portion(INFO_SHOWN)
+    pres_pending = true
+
+    -- сразу закрываем окно трупа; остальные предметы очередь ZL докинет и без окна
+    close_loot_windows()
+
+    local tg_id = "ms_af_unknown_present"
+    CreateTimeEvent(tg_id, tg_id, PRESENT_DELAY_MS / 1000, function()
+        start_presentation()
+        return true
+    end)
+end
+
+-- пульсация света и «сердцебиение» пока артефакт в руках
+local function presentation_update(tg)
+    if not pres then return end
+
+    local item = nil
+    pcall(function() item = db.actor:item_in_slot(14) end)
+    local holding = item ~= nil and item:section() == HUD_ITEM_SEC
+
+    if not holding then
+        -- анимация ещё не началась (первые секунды) - ждём; если давно нет - сбрасываем
+        if tg > pres.t_start + 4000 then pres = nil end
+        return
+    end
+
+    -- свет в руках: тёмное дыхание, на ударе - вспышка
+    local ph = ((tg - pres.t_start) % PULSE_PERIOD_MS) / PULSE_PERIOD_MS
+    local k = math.max(0, math.sin(ph * math.pi))
+    pcall(function() af_inspect.light_bright = 28 + 70 * k * k end)
+
+    if tg >= pres.next_pulse then
+        pres.beat = pres.beat + 1
+        pres.next_pulse = tg + PULSE_PERIOD_MS
+        pcall(function() level.add_pp_effector("deimos1.ppe", 2083, false) end)
+        if pres.beat % 2 == 1 then
+            pcall(function() level.add_cam_effector("camera_effects\\earthquake.anm", 2084, false, "") end)
+        end
+    end
+
+    if not pres.released and tg >= pres.t_end then
+        pres.released = true
+        pcall(function() af_inspect.release_af() end)
+    end
+end
+
+function actor_on_update()
+    if not db.actor then return end
+    local tg = time_global()
+    if pres then pcall(presentation_update, tg) end
+    if tg < next_tick then return end
+    next_tick = tg + TICK_MS
+
+    if not find_on_belt() then return end
+
+    -- первый раз: короткое сообщение, без объяснений
+    if not has_alife_info(INFO_FIRST) then
+        db.actor:give_info_portion(INFO_FIRST)
+        next_shiver = tg + math.random(SHIVER_MIN_MS, SHIVER_MAX_MS)
+        news(tr("st_ms_af_unknown_first"))
+    end
+
+    -- тихие плохие свойства
+    local rad = db.actor.radiation
+    if rad < 0.98 then
+        db.actor.radiation = rad + RAD_PER_TICK
+    end
+    pcall(function() db.actor:change_psy_health(PSY_PER_TICK) end)
+
+    -- редкий «озноб»
+    if tg >= next_shiver then
+        next_shiver = tg + math.random(SHIVER_MIN_MS, SHIVER_MAX_MS)
+        pcall(function() level.add_pp_effector("snd_shock.ppe", 2079, false) end)
+        news(tr("st_ms_af_unknown_shiver_" .. tostring(math.random(1, 3))))
+    end
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("actor_on_item_take", actor_on_item_take)
+end

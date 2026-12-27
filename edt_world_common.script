@@ -1,0 +1,89 @@
+-- Shared RC9 world helpers. IDs are stored instead of game_object userdata.
+local C={};api=C
+function C.tr(id,fallback)
+    local text=game and game.translate_string and game.translate_string(id)
+    return text and text~=id and text~="" and text or fallback or id
+end
+function C.say(text)
+    printf("[EDT][WORLD] %s",tostring(text))
+    if actor_menu and actor_menu.set_msg then pcall(actor_menu.set_msg,1,tostring(text),6) end
+end
+function C.finite(n) return type(n)=="number" and n==n and n>-math.huge and n<math.huge end
+function C.story(id,obj)
+    local se=alife_object and alife_object(id)
+    local function native_story(o)
+        local sid=o and o.m_story_id
+        return type(sid)=="number" and sid>=0 and sid~=4294967295 and sid~=65535
+    end
+    if native_story(se) then return true end
+    local gid=se and se.group_id
+    if gid and gid~=65535 then
+        local squad=alife_object(gid)
+        if native_story(squad) then return true end
+        if get_object_story_id then local ok,s=pcall(get_object_story_id,gid);if ok and s and s~="" then return true end end
+    end
+    if get_object_story_id then local ok,s=pcall(get_object_story_id,id);if ok and s and s~="" then return true end end
+    if obj and IsStalker(obj) and edt_npc_extended and edt_npc_extended.is_story_npc then
+        local ok,yes=pcall(edt_npc_extended.is_story_npc,obj);if ok and yes then return true end
+    end
+    return false
+end
+function C.resolve(id) return id and level.object_by_id(id) end
+function C.target()
+    return level.get_target_obj and level.get_target_obj()
+end
+function C.npc_target()
+    local obj=C.target()
+    if not obj or not (IsStalker(obj) or IsMonster(obj)) then obj=edt_npc_extended and edt_npc_extended.get_selected_npc and edt_npc_extended.get_selected_npc() end
+    return obj and (IsStalker(obj) or IsMonster(obj)) and obj or nil
+end
+function C.server_here(se,lid)
+    local id=se and se.m_game_vertex_id
+    if type(id)~="number" or id<0 or id>=65535 then return false end
+    local vertex=game_graph():vertex(id)
+    return vertex and vertex:level_id()==lid or false
+end
+function C.roster(include_offline)
+    local out={}
+    for id,st in pairs(db.storage or {}) do
+        local obj=st and st.object
+        if obj and id~=db.actor:id() and (IsStalker(obj) or IsMonster(obj)) then out[#out+1]=id end
+    end
+    if include_offline then
+        local seen={};for _,id in ipairs(out) do seen[id]=true end
+        local lid=C.level_id()
+        alife():iterate_objects(function(se)
+            if se.id~=db.actor:id() and not seen[se.id] and (IsStalker(se) or IsMonster(se)) and C.server_here(se,lid) then out[#out+1]=se.id;seen[se.id]=true end
+            return false
+        end)
+    end
+    table.sort(out);return out
+end
+function C.name(obj)
+    local ok,name=false,nil
+    if IsStalker(obj) then ok,name=pcall(function() return obj:character_name() end) end
+    if ok and name and name~="" then return name end
+    local sec=obj:section();local ini=system_ini()
+    local key=ini:line_exist(sec,"inv_name") and ini:r_string(sec,"inv_name") or sec
+    return C.tr(key,sec)
+end
+function C.level_id()
+    return game_graph():vertex(db.actor:game_vertex_id()):level_id()
+end
+function C.row(list,id,text,functor,hide)
+    local content=ui_debug_launcher and ui_debug_launcher.content
+    if not content then return false end
+    local rows=content[list];if not rows then return false end
+    local found
+    for _,pane in pairs(content) do
+        if type(pane)=='table' then for i=#pane,1,-1 do
+            local row=pane[i]
+            if type(row)=='table' and row._edt_ext_id==id then
+                if found then table.remove(pane,i) else found=row end
+            end
+        end end
+    end
+    if found then found.name=text;found.functor={functor};found.hide_ui=hide or 0;return true end
+    rows[#rows+1]={name=text,functor={functor},hide_ui=hide or 0,_edt_ext_id=id}
+    return true
+end

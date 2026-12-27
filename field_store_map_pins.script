@@ -1,0 +1,121 @@
+-- sizes are in UI units (height of the plate); width = height * aspect correction
+PIN = { size = 18, size_sel = 24, size_hot = 21, stem = 5 }
+
+-- factions that have a game emblem texture (ui_mm_faction_<comm>); the others get a letter
+local EMBLEM = {
+	stalker = true, dolg = true, freedom = true, csky = true, ecolog = true, killer = true,
+	army = true, bandit = true, monolith = true, renegade = true, greh = true, isg = true,
+}
+
+function emblem_id(comm)
+	if comm == nil or comm == "trader" then return "ui_fs_badge_trader" end
+	if EMBLEM[comm] then return "ui_mm_faction_" .. tostring(comm) end
+	return nil
+end
+
+local function clamp(v, a, b)
+	if b < a then return a end
+	return math.max(a, math.min(b, v))
+end
+
+-- dark body of the plate with a faint tint of the faction colour
+local function body(c, k)
+	return { math.floor(10 + c[1] * k), math.floor(10 + c[2] * k), math.floor(11 + c[3] * k) }
+end
+
+-- colour moved towards white by k (0..1)
+local function lift(c, k)
+	return {
+		math.min(255, math.floor(c[1] + (255 - c[1]) * k)),
+		math.min(255, math.floor(c[2] + (255 - c[2]) * k)),
+		math.min(255, math.floor(c[3] + (255 - c[3]) * k)),
+	}
+end
+
+function draw(g, A, ux, uy, t, col, sel)
+	local sx, sy, ratio = g.sx(), g.sy(), g.ratio()
+	local px, py = 1 / sx, 1 / sy
+	local C = g.C
+	local hostile = t.hostile and true or false
+	local fc = hostile and C.dead or (col or C.accent)
+
+	-- geometry for a plate height: width, stem length, plate centre (clamped into the map area)
+	local function geo(hh)
+		local w = hh * ratio
+		local stm = PIN.stem + (sel and 2 or 0)
+		return w, stm,
+			clamp(ux, A.x + w / 2 + 3, A.x + A.w - w / 2 - 3),
+			clamp(uy - stm - hh / 2, A.y + hh / 2 + 3, A.y + A.h - hh / 2 - stm - 3)
+	end
+	local h = sel and PIN.size_sel or PIN.size
+	local pw, stem, cx, cy = geo(h)
+
+	-- hover: the plate grows a little when the cursor is close
+	local hot = false
+	local cur = g.UI.cursor
+	if cur and not sel and not hostile then
+		hot = ((cur.x - cx) ^ 2 * (sx / sy) ^ 2 + (cur.y - cy) ^ 2) < 150
+		if hot then
+			h = PIN.size_hot
+			pw, stem, cx, cy = geo(h)
+		end
+	end
+
+	local x0, top = cx - pw / 2, cy - h / 2
+	local tipy = cy + h / 2 + stem
+	local lit = sel or hot
+	local bc = hostile and C.dead or (lit and lift(fc, 0.35) or fc)
+	local a_main = hostile and 150 or 255
+
+	-- selection: pulsing halo around the plate and a ground ring at the tip
+	if sel then
+		g.UI.dirty_next = true
+		local pulse = 0.5 + 0.5 * math.sin(g.time() / 240)
+		g.oct(x0 - 5 * px, top - 5 * py, pw + 10 * px, h + 10 * py, fc, math.floor(22 + 50 * pulse), 4)
+		g.marker("ui_fs_ring", cx, tipy, 14 + 8 * pulse, fc, math.floor(230 - 120 * pulse))
+	end
+
+	-- ground point (exact map position)
+	g.rect(cx - 1.5 * px, tipy - 1.5 * py, 3 * px, 3 * py, bc, a_main)
+
+	-- plate: shadow, faction border, body, gloss line
+	g.oct(x0 + px, top + 2 * py, pw, h, C.dark, 150, 3)
+	g.oct(x0, top, pw, h, bc, a_main, 3)
+	g.oct(x0 + 2 * px, top + 2 * py, pw - 4 * px, h - 4 * py,
+		hostile and { 20, 20, 22 } or body(fc, sel and 0.22 or 0.12), 255, 2)
+	g.rect(x0 + 4 * px, top + 2 * py, pw - 8 * px, py, lift(fc, 0.5), hostile and 40 or 90)
+
+	-- stem: four narrowing steps down to the tip
+	local steps = 4
+	local sh = stem / steps
+	for i = 0, steps - 1 do
+		local w = math.max(1.5 * px, pw * 0.46 * (1 - i / steps))
+		g.rect(cx - w / 2, top + h - py + i * sh, w, sh + py, bc, a_main)
+	end
+
+	-- emblem of the faction (letter when the faction has no emblem texture)
+	local d = h - 7
+	local eid = emblem_id(t.comm)
+	if eid then
+		if hostile then
+			g.marker(eid, cx, cy, d, { 150, 150, 150 }, 140)
+		else
+			g.marker(eid, cx, cy, d, nil, 255)
+		end
+	else
+		local ini = g.up(tostring(t.comm or "?"):sub(1, 1))
+		g.txt("s_c", ini, x0, top, pw, h, hostile and C.dead or fc)
+	end
+
+	-- name tag of the selected trader
+	if sel then
+		local nm = g.fit("s_l", t.name or "?", 150)
+		local tw = g.text_w("s_l", nm) + 18
+		local tx = x0 + pw + 8 * px
+		if tx + tw > A.x + A.w - 4 then tx = x0 - tw - 8 * px end
+		g.oct(tx, cy - 9, tw, 18, C.dark, 235, 2)
+		g.rect(tx, cy - 9, 2 * px, 18, fc, 255)
+		g.txt("s_l", nm, tx + 9 * px, cy - 9, tw, 18, C.title)
+	end
+	return cx, cy
+end
