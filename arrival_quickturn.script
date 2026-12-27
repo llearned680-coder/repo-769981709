@@ -1,0 +1,484 @@
+--		    _____               .__              .__
+--		   /  _  \______________|__|__  _______  |  |
+--		  /  /_\  \_  __ \_  __ \  \  \/ /\__  \ |  |
+--	   /    |    \  | \/|  | \/  |\   /  / __ \|  |__
+--	   \____|__  /__|   |__|  |__| \_/  (____  /____/
+--			       \/                            \/
+
+--        Arrival System v2.0.0 [Ritual Build]
+
+-- Script Version: 1.0.0 "Kinetic Breeki Maneuver"
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- WHAT THIS DOES (for stalkers who can't read voodoo):
+-- ────────────────────────────────────────────────────────────────────────────
+-- You hear something behind you.
+-- You press the keys.
+-- Your neck forgets it's attached.
+-- 180° of "nope" in 0.3 seconds, faster than your last rage-quit.
+--
+-- Features:
+-- - Quick 180° turns (Left and Right)
+-- - Optional Matrix slow-motion effect (Keanu not included)
+-- - Optional DoF effect (for immersion)
+-- - Customizable keybinds (because not everyone is running on Shift (Yes, you Huh?)
+-- - Powered by .anm camera magic (the same dark arts that make you dizzy
+--   when a Burer throws a washing machine at your head)
+-- ────────────────────────────────────────────────────────────────────────────
+
+
+-- ────────────────────────────
+-- SETTINGS
+-- ────────────────────────────
+local defaults = {
+  ["quick_turn_enable"] = true,
+
+  -- Keybind settings
+  ["quick_turn_only_when_sprinting"] = true,
+  ["quick_turn_use_modifier_key"] = false,
+  ["quick_turn_modifier_key"] = DIK_keys.DIK_LSHIFT,
+  ["quick_turn_enable_left"] = true,
+  ["quick_turn_key_left"] = DIK_keys.DIK_Q,
+  ["quick_turn_enable_right"] = true,
+  ["quick_turn_key_right"] = DIK_keys.DIK_E,
+
+  -- Slow motion settings
+  ["quick_turn_slow_enable"] = true,
+  ["quick_turn_slow_strength"] = 0.3,
+  ["quick_turn_slow_duration"] = 0.3,
+  ["quick_turn_peak_delay"] = 0.30,
+  ["quick_turn_slow_smooth_in"] = 10,
+  ["quick_turn_slow_smooth_out"] = 20,
+
+  -- DOF settings
+  ["quick_turn_dof_enable"] = true,
+  ["quick_turn_dof_edge_blur"] = 0.6,
+  ["quick_turn_dof_onscreen_blur"] = 0.4,
+}
+
+-- ────────────────────────────
+-- STATE VARIABLES
+-- ────────────────────────────
+local quick_turn_enable = true
+
+local only_when_sprinting = true
+local use_modifier_key = true
+local modifier_key = DIK_keys.DIK_LSHIFT
+local enable_left = true
+local key_left = DIK_keys.DIK_Q
+local enable_right = true
+local key_right = DIK_keys.DIK_E
+
+local quick_turn_active = false
+local quick_turn_direction = 0
+local quick_turn_effector_id = 99216
+local current_effector_id = nil
+
+local slow_enable, slow_strength, slow_duration, slow_smooth_in, slow_smooth_out, peak_delay
+local slow_active = false
+local slow_elapsed = 0
+local slow_phase = "none" -- "fade_in", "hold", "fade_out", "waiting"
+local ema_smoothed_values = {}
+local slow_hud_restored = false
+
+local held_keys = {}
+
+local was_sprinting_before_quickturn = false
+local sprint_key_dik = nil
+local sprint_restore_last_check = 0
+
+local quick_turn_dof_enable = true
+local quick_turn_dof_edge_blur = 0.6
+local quick_turn_dof_onscreen_blur = 0.4
+local original_dof_stored = false
+local sss_dof_minlen = nil
+local sss_dof_maxlen = nil
+local sss_dof_blur = nil
+local sss_dof_edgeblur = nil
+
+-- ────────────────────────────
+-- HELPERS
+-- ────────────────────────────
+function lerp(a, b, f)
+  if a and b and f then return a + f * (b - a) else return a or b or 0 end
+end
+
+function ema(key, value, def, steps, delta)
+  local steps = steps or 23
+  local delta = delta or steps
+  local alpha = 2.0 / (steps + 1)
+
+  local prev = ema_smoothed_values[key]
+  if prev then
+    local factor = math.min(alpha * (delta / steps), 1)
+    ema_smoothed_values[key] = prev + factor * (value - prev)
+  else
+    ema_smoothed_values[key] = def or value
+  end
+
+  return ema_smoothed_values[key]
+end
+
+-- ────────────────────────────
+-- CONFIGURATION
+-- ────────────────────────────
+function get_config(key)
+  if ui_mcm then
+    return ui_mcm.get("arrival_quickturn/" .. key)
+  else
+    return defaults[key]
+  end
+end
+
+function on_option_change()
+  quick_turn_enable = get_config("quick_turn_enable")
+
+  only_when_sprinting = get_config("quick_turn_only_when_sprinting")
+  use_modifier_key = get_config("quick_turn_use_modifier_key")
+  modifier_key = tonumber(get_config("quick_turn_modifier_key")) or DIK_keys.DIK_LSHIFT
+  enable_left = get_config("quick_turn_enable_left")
+  key_left = tonumber(get_config("quick_turn_key_left")) or DIK_keys.DIK_Q
+  enable_right = get_config("quick_turn_enable_right")
+  key_right = tonumber(get_config("quick_turn_key_right")) or DIK_keys.DIK_E
+
+  slow_enable = get_config("quick_turn_slow_enable")
+  slow_strength = tonumber(get_config("quick_turn_slow_strength")) or 0.2
+  slow_duration = tonumber(get_config("quick_turn_slow_duration")) or 5.0
+  peak_delay = tonumber(get_config("quick_turn_peak_delay")) or 1.0
+  slow_smooth_in = tonumber(get_config("quick_turn_slow_smooth_in")) or 20
+  slow_smooth_out = tonumber(get_config("quick_turn_slow_smooth_out")) or 28
+
+  quick_turn_dof_enable = get_config("quick_turn_dof_enable")
+  quick_turn_dof_edge_blur = tonumber(get_config("quick_turn_dof_edge_blur")) or 0.6
+  quick_turn_dof_onscreen_blur = tonumber(get_config("quick_turn_dof_onscreen_blur")) or 0.4
+
+  printf(
+    "[Quick Turn] Config loaded: enable=%s, sprint_only=%s, use_mod=%s, mod_key=%d, left=%s(key=%d), right=%s(key=%d), dof=%s",
+    tostring(quick_turn_enable), tostring(only_when_sprinting), tostring(use_modifier_key), modifier_key,
+    tostring(enable_left), key_left, tostring(enable_right), key_right, tostring(quick_turn_dof_enable))
+end
+
+-- ────────────────────────────
+-- DOF FUNCTIONS
+-- ────────────────────────────
+
+local function get_sss_dof_settings()
+  if _G.ssfx_001_mcm and _G.ssfx_weapons_dof_settings then
+    local minlen = _G.ssfx_001_mcm.ssfx_get_setting("wpn_dof", "fadestart", _G.ssfx_weapons_dof_settings)
+    local fadelen = _G.ssfx_001_mcm.ssfx_get_setting("wpn_dof", "fadelen", _G.ssfx_weapons_dof_settings)
+    local blur = _G.ssfx_001_mcm.ssfx_get_setting("wpn_dof", "blur", _G.ssfx_weapons_dof_settings)
+    local edgeblur = _G.ssfx_001_mcm.ssfx_get_setting("wpn_dof", "edgeblur", _G.ssfx_weapons_dof_settings)
+
+    if minlen and fadelen and blur and edgeblur then
+      return minlen, minlen + fadelen, blur, edgeblur / 2
+    end
+  end
+  return nil, nil, nil, nil
+end
+
+local function apply_quick_turn_dof()
+  if not quick_turn_dof_enable then return end
+
+  if not original_dof_stored then
+    sss_dof_minlen, sss_dof_maxlen, sss_dof_blur, sss_dof_edgeblur = get_sss_dof_settings()
+    original_dof_stored = true
+  end
+
+  local minlen = 0.1
+  local maxlen = 0.35
+  local far_blur = 0.15
+  local blur_intensity = quick_turn_dof_onscreen_blur or 0.4
+  local edge_blur = quick_turn_dof_edge_blur or 0.6
+
+  exec_console_cmd(string.format("ssfx_wpn_dof_1 (%.2f, %.2f, %.2f, %.2f)", minlen, maxlen, far_blur, blur_intensity))
+  exec_console_cmd(string.format("ssfx_wpn_dof_2 %.2f", edge_blur))
+  exec_console_cmd("r2_dof_enable 1")
+
+  printf("[Quick Turn] Immersion DOF applied (peripheral blur: %.2f)", edge_blur)
+end
+
+local function restore_dof()
+  if not quick_turn_dof_enable then return end
+
+  if sss_dof_minlen and sss_dof_maxlen and sss_dof_blur and sss_dof_edgeblur then
+    exec_console_cmd(string.format("ssfx_wpn_dof_1 (%.2f, %.2f, 0, %.2f)", sss_dof_minlen, sss_dof_maxlen, sss_dof_blur))
+    exec_console_cmd(string.format("ssfx_wpn_dof_2 %.2f", sss_dof_edgeblur))
+    printf("[Quick Turn] DOF restored to ScreenSpace Shaders settings")
+  else
+    exec_console_cmd("ssfx_wpn_dof_1 (0,0,0,0)")
+    exec_console_cmd("ssfx_wpn_dof_2 0")
+    printf("[Quick Turn] DOF cleared to 0 - ScreenSpace Shaders settings not found")
+  end
+
+  original_dof_stored = false
+  sss_dof_minlen = nil
+  sss_dof_maxlen = nil
+  sss_dof_blur = nil
+  sss_dof_edgeblur = nil
+end
+
+-- ──────────────────────────────
+-- Quick Turn Logic
+-- ──────────────────────────────
+function trigger_quick_turn(direction)
+  if not quick_turn_enable or quick_turn_active then return end
+
+  was_sprinting_before_quickturn = IsMoveState('mcSprint')
+  sprint_restore_last_check = 0
+
+  -- FIX: Always detect the actual bound sprint key instead of guessing
+  if not sprint_key_dik then
+    if key_bindings and bind_to_dik then
+      sprint_key_dik = bind_to_dik(key_bindings.kSPRINT_TOGGLE)
+      printf("[Quick Turn] Detected sprint key binding: %d", sprint_key_dik)
+    else
+      -- Fallback only if binding system unavailable
+      sprint_key_dik = DIK_keys.DIK_LSHIFT
+      printf("[Quick Turn] Fallback to LSHIFT (binding system unavailable)")
+    end
+  end
+
+  printf("[Quick Turn] Sprint state before quick turn: %s (sprint key: %d)",
+    tostring(was_sprinting_before_quickturn), sprint_key_dik or 0)
+
+  quick_turn_active = true
+  quick_turn_direction = direction == "right" and 1 or -1
+
+  apply_quick_turn_dof()
+
+  if slow_enable then
+    slow_active = true
+    slow_elapsed = 0
+    slow_phase = "waiting"
+    ema_smoothed_values["quick_turn_time_factor"] = nil
+    printf("[Quick Turn] Slow motion queued (delay: %.2f seconds)", peak_delay)
+  end
+
+  local anim_file = quick_turn_direction > 0 and
+      "arrival\\quickturn\\right.anm" or
+      "arrival\\quickturn\\left.anm"
+
+  if level.check_cam_effector(quick_turn_effector_id) then
+    level.remove_cam_effector(quick_turn_effector_id)
+  end
+
+  level.add_cam_effector(anim_file, quick_turn_effector_id, false, "", 0, false, 1.0)
+  current_effector_id = quick_turn_effector_id
+
+  exec_console_cmd("hud_weapon off")
+  printf("[Quick Turn] Triggered: %s (anim: %s)", direction, anim_file)
+end
+
+-- ────────────────────────────
+-- UPDATE
+-- ────────────────────────────
+function update_quick_turn()
+  if quick_turn_active and was_sprinting_before_quickturn then
+    local current_time = time_global and time_global() or 0
+    if current_time - sprint_restore_last_check > 100 then
+      sprint_restore_last_check = current_time
+
+      local sprint_key_still_held = false
+      if sprint_key_dik then
+        sprint_key_still_held = held_keys[sprint_key_dik] == true
+      end
+
+      local currently_sprinting = IsMoveState('mcSprint')
+
+      if sprint_key_still_held and not currently_sprinting then
+        if key_bindings and bind_to_dik then
+          local sprint_action_dik = bind_to_dik(key_bindings.kSPRINT_TOGGLE)
+          if sprint_action_dik then
+            level.press_action(sprint_action_dik)
+            printf("[Quick Turn] Restoring sprint state during animation (periodic check)")
+          end
+        end
+      end
+    end
+  end
+
+  if current_effector_id and not level.check_cam_effector(current_effector_id) then
+    quick_turn_active = false
+    current_effector_id = nil
+
+    exec_console_cmd("hud_weapon on")
+    restore_dof()
+
+    if was_sprinting_before_quickturn and sprint_key_dik then
+      local sprint_key_still_held = held_keys[sprint_key_dik] == true
+      local currently_sprinting = IsMoveState('mcSprint')
+
+      if sprint_key_still_held and not currently_sprinting then
+        printf("[Quick Turn] Restoring sprint state after animation finished")
+        if key_bindings and bind_to_dik then
+          local sprint_action_dik = bind_to_dik(key_bindings.kSPRINT_TOGGLE)
+          if sprint_action_dik then
+            level.press_action(sprint_action_dik)
+            CreateTimeEvent("restore_sprint_final", "check_sprint_final", 0.1, function()
+              local still_held = held_keys[sprint_key_dik] == true
+              local now_sprinting = IsMoveState('mcSprint')
+              if still_held and not now_sprinting then
+                level.press_action(sprint_action_dik)
+                printf("[Quick Turn] Sprint state restoration retry attempted")
+              elseif now_sprinting then
+                printf("[Quick Turn] Sprint state successfully restored")
+              end
+              return true
+            end)
+          end
+        end
+      elseif currently_sprinting then
+        printf("[Quick Turn] Sprint state maintained successfully")
+      end
+    end
+
+    was_sprinting_before_quickturn = false
+  end
+
+  if not (slow_enable and slow_active) then return end
+
+  local dt_ms = device().time_delta
+  slow_elapsed = slow_elapsed + dt_ms
+
+  if slow_phase == "waiting" then
+    if slow_elapsed >= (peak_delay * 1000) then
+      slow_elapsed = 0
+      slow_phase = "fade_in"
+    else
+      return
+    end
+  end
+
+  local target_factor = 1.0
+  local smoothing = slow_smooth_out
+  local smoothed_factor = ema_smoothed_values["quick_turn_time_factor"] or 1.0
+
+  if slow_phase == "fade_in" then
+    target_factor = slow_strength
+    smoothing = slow_smooth_in
+    smoothed_factor = ema("quick_turn_time_factor", target_factor, 1.0, smoothing, dt_ms)
+    if math.abs(smoothed_factor - slow_strength) < 0.005 then
+      slow_phase = "hold"
+      slow_elapsed = 0
+    end
+  elseif slow_phase == "hold" then
+    target_factor = slow_strength
+    smoothing = slow_smooth_in
+    smoothed_factor = ema("quick_turn_time_factor", target_factor, slow_strength, smoothing, dt_ms)
+    if slow_elapsed >= (slow_duration * 1000) then
+      slow_phase = "fade_out"
+      slow_elapsed = 0
+      slow_hud_restored = false
+    end
+  elseif slow_phase == "fade_out" then
+    target_factor = 1.0
+    smoothing = slow_smooth_out
+    smoothed_factor = ema("quick_turn_time_factor", target_factor, slow_strength, smoothing, dt_ms)
+
+    local total_fade_ms = slow_smooth_out * 150
+    local restore_delay_ms = 400
+
+    if not slow_hud_restored and slow_elapsed >= restore_delay_ms then
+      slow_hud_restored = true
+      exec_console_cmd("hud_weapon on")
+      printf("[Quick Turn] HUD restored early after %.1fs", restore_delay_ms / 1000)
+    end
+
+    if math.abs(smoothed_factor - 1.0) < 0.02 or slow_elapsed > total_fade_ms then
+      smoothed_factor = 1.0
+      slow_active = false
+      slow_phase = "none"
+      ema_smoothed_values["quick_turn_time_factor"] = nil
+      exec_console_cmd("time_factor 1")
+
+      if not slow_hud_restored then
+        exec_console_cmd("hud_weapon on")
+        printf("[Quick Turn] HUD restored (failsafe)")
+      end
+
+      printf("[Quick Turn] Slow motion ended (restored to 1.0)")
+      return
+    end
+  end
+
+  exec_console_cmd(("time_factor %.3f"):format(smoothed_factor))
+end
+
+-- ────────────────────────────
+-- KEY PRESS HANDLING
+-- ────────────────────────────
+function on_key_press(key)
+  if not quick_turn_enable then return end
+
+  held_keys[key] = true
+
+  local is_sprinting = IsMoveState('mcSprint')
+  if only_when_sprinting and not is_sprinting then return end
+
+  local modifier_held = true
+  if use_modifier_key then
+    modifier_held = held_keys[modifier_key] == true
+  end
+
+  if enable_left and key == key_left and modifier_held then
+    trigger_quick_turn("left")
+  end
+
+  if enable_right and key == key_right and modifier_held then
+    trigger_quick_turn("right")
+  end
+end
+
+function on_key_release(key)
+  held_keys[key] = nil
+end
+
+-- ────────────────────────────
+-- MAIN UPDATE
+-- ────────────────────────────
+function actor_on_update()
+  update_quick_turn()
+end
+
+-- ────────────────────────────
+-- INITIALIZATION
+-- ────────────────────────────
+function cleanup_quick_turn()
+  if slow_active then
+    ema_smoothed_values["quick_turn_time_factor"] = nil
+    exec_console_cmd("time_factor 1")
+    slow_active = false
+  end
+
+  if quick_turn_active then
+    restore_dof()
+  end
+
+  quick_turn_active = false
+  quick_turn_direction = 0
+  held_keys = {}
+end
+
+function on_game_start()
+  RegisterScriptCallback("on_key_press", on_key_press)
+  RegisterScriptCallback("on_key_release", on_key_release)
+  RegisterScriptCallback("actor_on_update", actor_on_update)
+  RegisterScriptCallback("on_option_change", on_option_change)
+  RegisterScriptCallback("actor_on_first_update", function() on_option_change() end)
+
+  RegisterScriptCallback("actor_on_net_destroy", cleanup_quick_turn)
+  RegisterScriptCallback("on_before_level_changing", cleanup_quick_turn)
+  RegisterScriptCallback("on_game_save", cleanup_quick_turn)
+
+  printf("[Quick Turn] Initialized with DOF integration")
+end
+
+_G.arrival_quickturn = {
+  on_game_start = on_game_start,
+  trigger_quick_turn = trigger_quick_turn,
+  update_quick_turn = update_quick_turn,
+  on_key_press = on_key_press,
+  on_key_release = on_key_release,
+  on_option_change = on_option_change,
+  cleanup_quick_turn = cleanup_quick_turn,
+}

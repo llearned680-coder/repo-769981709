@@ -1,0 +1,250 @@
+edt_money_tools = edt_money_tools or {}
+local ext = edt_money_tools
+local registered = false
+local retry_at = 0
+local row = nil
+local dialog_ref = nil
+local MAX_SAFE_MONEY = 2000000000
+local MAX_TRANSFER_AMOUNT = 2000000000
+
+local function tr(id, fallback)
+    if game and game.translate_string then
+        local ok, v = pcall(game.translate_string, id)
+        if ok and v and v ~= "" and v ~= id then return v end
+    end
+    return fallback or id
+end
+
+local function actor_money()
+    if not (db and db.actor) then return nil end
+    local ok, value = pcall(function() return db.actor:money() end)
+    return ok and tonumber(value) or nil
+end
+
+local function parse_amount(text)
+    local raw = tostring(text or "")
+    -- Accept common visual group separators: "100 000", "100.000", "100,000".
+    raw = raw:gsub("[%s_]", "")
+    local digits=raw:gsub("^[%+%-]", "")
+    if digits:find("[.,]") then
+        local first,rest=digits:match("^(%d+)([.,].*)$")
+        if not first or #first>3 then return nil,"invalid" end
+        while rest~="" do
+            local group,tail=rest:match("^[.,](%d%d%d)(.*)$")
+            if not group then return nil,"invalid" end
+            rest=tail
+        end
+    end
+    raw=raw:gsub("[.,]", "")
+    if raw == "" or not raw:match("^[%+%-]?%d+$") then return nil, "invalid" end
+    local negative = raw:sub(1, 1) == "-"
+    local amount = tonumber(raw)
+    if not amount then return nil, "invalid" end
+    if negative and amount == 0 then return 0, "clear" end
+    if amount == 0 then return nil, "positive" end
+    if math.abs(amount) > MAX_TRANSFER_AMOUNT then return nil, "too_large" end
+    return amount, negative and "remove" or "add"
+end
+
+class "EDTMoneyInput" (CUIScriptWnd)
+
+function EDTMoneyInput:__init() super()
+    self:InitControls()
+    self:InitCallbacks()
+    self:Reset()
+end
+
+function EDTMoneyInput:__finalize()
+end
+
+function EDTMoneyInput:InitControls()
+    self:SetWndRect(Frect():set(0, 0, 1024, 768))
+    self:SetAutoDelete(true)
+
+    self.xml = CScriptXmlInit()
+    self.xml:ParseFile("ui_edt_money_input.xml")
+
+    self.dialog = self.xml:InitStatic("money", self)
+    self.xml:InitStatic("money:background", self.dialog)
+    self.xml:InitStatic("money:title", self.dialog)
+    self.xml:InitStatic("money:help", self.dialog)
+
+    self.balance = self.xml:InitTextWnd("money:balance", self.dialog)
+    self.input = self.xml:InitEditBox("money:input", self.dialog)
+    self.status = self.xml:InitTextWnd("money:status", self.dialog)
+
+    local btn = self.xml:Init3tButton("money:btn_give", self.dialog)
+    self:Register(btn, "btn_give")
+    btn = self.xml:Init3tButton("money:btn_zero", self.dialog)
+    self:Register(btn, "btn_zero")
+    btn = self.xml:Init3tButton("money:btn_close", self.dialog)
+    self:Register(btn, "btn_close")
+    self:Register(self.input, "money_input")
+end
+
+function EDTMoneyInput:InitCallbacks()
+    self:AddCallback("btn_give", ui_events.BUTTON_CLICKED, self.OnGive, self)
+    self:AddCallback("btn_zero", ui_events.BUTTON_CLICKED, self.OnZero, self)
+    self:AddCallback("btn_close", ui_events.BUTTON_CLICKED, self.Close, self)
+end
+
+function EDTMoneyInput:RefreshBalance()
+    local money = actor_money()
+    if self.balance then
+        self.balance:SetText(string.format(tr("edt_money_balance", "Current balance: %s RU"), tostring(money or "-")))
+    end
+end
+
+function EDTMoneyInput:SetStatus(text)
+    if self.status then self.status:SetText(tostring(text or "")) end
+end
+
+function EDTMoneyInput:Reset()
+    if self.input then self.input:SetText("") end
+    self:RefreshBalance()
+    self:SetStatus(tr("edt_money_status_ready", "Enter +amount, -amount or -0."))
+end
+
+function EDTMoneyInput:Apply(amount, operation)
+    if not (db and db.actor) then
+        self:SetStatus(tr("edt_money_actor_missing", "Actor is unavailable."))
+        return
+    end
+    local old = actor_money()
+    if not old then
+        self:SetStatus(tr("edt_money_actor_missing", "Actor is unavailable."))
+        return
+    end
+    if operation == "clear" then amount = -old end
+    if amount > 0 and (old >= MAX_SAFE_MONEY or amount > (MAX_SAFE_MONEY - old)) then
+        self:SetStatus(string.format(tr("edt_money_overflow", "This would exceed the safe money limit (%s RU)."), tostring(MAX_SAFE_MONEY)))
+        return
+    end
+    if amount < 0 and -amount > old then
+        self:SetStatus(tr("edt_money_insufficient", "The balance is smaller than the amount to remove."))
+        return
+    end
+
+    local ok, err = pcall(function() db.actor:give_money(amount) end)
+    if not ok then
+        printf("! [EDT][MONEY] transfer failed amount=%s old=%s error=%s", tostring(amount), tostring(old), tostring(err))
+        self:SetStatus(string.format(tr("edt_money_failed", "Could not change money: %s"), tostring(err)))
+        return
+    end
+
+    local new_value = actor_money()
+    if new_value ~= old + amount then
+        printf("! [EDT][MONEY] transfer mismatch amount=%s old=%s new=%s", tostring(amount), tostring(old), tostring(new_value))
+        self:RefreshBalance()
+        self:SetStatus(tr("edt_money_mismatch", "Money did not change as expected; check the balance."))
+        return
+    end
+    printf("[EDT][MONEY] transfer operation=%s amount=%s old=%s new=%s", operation, tostring(amount), tostring(old), tostring(new_value))
+    if edt_loot_extended and edt_loot_extended.record then
+        pcall(edt_loot_extended.record, "money", "custom_" .. operation, string.format("amount=%s old=%s new=%s", tostring(amount), tostring(old), tostring(new_value)))
+    end
+    self:RefreshBalance()
+    if self.input then self.input:SetText("") end
+    if operation == "clear" then
+        self:SetStatus(tr("edt_money_cleared", "Balance cleared."))
+    elseif amount < 0 then
+        self:SetStatus(string.format(tr("edt_money_removed", "Removed %s RU. Balance: %s RU."), tostring(-amount), tostring(new_value)))
+    else
+        self:SetStatus(string.format(tr("edt_money_added", "Added %s RU. Balance: %s RU."), tostring(amount), tostring(new_value)))
+    end
+end
+
+function EDTMoneyInput:OnGive()
+    local amount, operation = parse_amount(self.input and self.input:GetText() or "")
+    if amount == nil then
+        if operation == "positive" then
+            self:SetStatus(tr("edt_money_positive", "Amount must be greater than zero."))
+        elseif operation == "too_large" then
+            self:SetStatus(string.format(tr("edt_money_too_large", "Maximum amount per operation: %s RU."), tostring(MAX_TRANSFER_AMOUNT)))
+        else
+            self:SetStatus(tr("edt_money_invalid", "Enter a whole number, for example -250000."))
+        end
+        return
+    end
+    self:Apply(amount, operation)
+end
+
+function EDTMoneyInput:OnZero()
+    self:Apply(0, "clear")
+end
+
+function EDTMoneyInput:Update()
+    CUIScriptWnd.Update(self)
+end
+
+function EDTMoneyInput:OnKeyboard(dik, keyboard_action)
+    local res = CUIScriptWnd.OnKeyboard(self, dik, keyboard_action)
+    if res == false and keyboard_action == ui_events.WINDOW_KEY_PRESSED and DIK_keys then
+        if dik == DIK_keys.DIK_ESCAPE then self:Close(); return true end
+        if dik == DIK_keys.DIK_RETURN or dik == DIK_keys.DIK_NUMPADENTER then self:OnGive(); return true end
+    end
+    return res
+end
+
+function EDTMoneyInput:Close()
+    self:HideDialog()
+    self:Show(false)
+    dialog_ref = nil
+end
+
+local function open_dialog()
+    if not (db and db.actor) then return end
+    if dialog_ref and dialog_ref:IsShown() then
+        dialog_ref:Reset()
+        return
+    end
+    dialog_ref = EDTMoneyInput()
+    dialog_ref:ShowDialog(true)
+    printf("[EDT][MONEY] input dialog opened balance=%s", tostring(actor_money() or "-"))
+end
+
+function ext.open() open_dialog() end
+
+local function register_row()
+    if registered then return true end
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return false end
+    if not ui_debug_launcher.content.editor and ui_debug_launcher.prepare then pcall(ui_debug_launcher.prepare) end
+    if not ui_debug_launcher.content.editor then return false end
+
+    for _, e in ipairs(ui_debug_launcher.content.editor) do
+        if e and e._edt_ext_id == "money_custom" then
+            row = e
+            break
+        end
+    end
+    if not row then
+        row = {name = "", functor = {open_dialog}, hide_ui = 1, _edt_ext_id = "money_custom"}
+        table.insert(ui_debug_launcher.content.editor, row)
+    else
+        row.functor = {open_dialog}
+        row.func = nil
+        row.hide_ui = 1
+    end
+    row.name = tr("edt_money_open", "Change money amount...")
+
+    registered = true
+    if edt_debug_tools and edt_debug_tools.rebuild_unified_menu then pcall(edt_debug_tools.rebuild_unified_menu) end
+    printf("[EDT][MONEY] v1.7 signed money row injected")
+    return true
+end
+
+function on_game_start()
+    registered = false
+    retry_at = 0
+    RegisterScriptCallback("actor_on_update", function()
+        if registered then return end
+        local now = time_global and time_global() or 0
+        if now < retry_at then return end
+        retry_at = now + 1000
+        register_row()
+    end)
+    RegisterScriptCallback("on_localization_change", function()
+        if row then row.name = tr("edt_money_open", "Change money amount...") end
+    end)
+    printf("[EDT][MONEY] signed money input initialized max_transfer=%s max_total=%s", tostring(MAX_TRANSFER_AMOUNT), tostring(MAX_SAFE_MONEY))
+end

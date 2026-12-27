@@ -1,0 +1,277 @@
+-- RC9 focused panels; input is captured only while a panel is open.
+local C=edt_world_common.api
+local O=edt_world_ops.api
+local W=edt_weather_simple.api
+local wnd=nil
+local role_names={"normal","sniper","assault","support"}
+class "EDTWorldPanelWnd" (CUIScriptWnd)
+function EDTWorldPanelWnd:__init(kind,obj) super()
+    self.kind=kind;self.npc_id=obj and obj:id();self.start_level=level.name()
+    self:SetWndRect(Frect():set(0,0,1024,768));self:AllowMovement(false)
+    self.xml=CScriptXmlInit();self.xml:ParseFile("ui_edt_world_panel.xml")
+    local x=self.xml;self.dialog=x:InitStatic("panel",self);x:InitStatic("panel:frame",self.dialog)
+    self.title=x:InitTextWnd("panel:title",self.dialog)
+    self.info=x:InitTextWnd("panel:info",self.dialog)
+    self.info:SetWndSize(vector2():set(540,kind=="npc" and 40 or 68))
+    self.status=x:InitTextWnd("panel:status",self.dialog)
+    self.edits={};self.captions={}
+    for i=1,5 do
+        self.captions[i]=x:InitTextWnd("panel:caption"..i,self.dialog)
+        self.edits[i]=x:InitEditBox("panel:edit"..i,self.dialog)
+    end
+    self.take=x:InitCheck("panel:take_items",self.dialog);self.select_weapon=x:InitCheck("panel:select_weapon",self.dialog)
+    self.take:TextControl():SetText(C.tr("edt_world_take_items","Pick up items"));self.select_weapon:TextControl():SetText(C.tr("edt_world_select_weapon","Choose weapons"))
+    self.npc_choice=x:InitComboBox("panel:npc_choice",self.dialog)
+    self:Register(self.npc_choice,"world_npc_choice")
+    self:AddCallback("world_npc_choice",ui_events.LIST_ITEM_SELECT,self.OnNPCChoice,self)
+    self.choice=x:InitComboBox("panel:choice",self.dialog)
+    self:Register(self.choice,"world_choice")
+    self:AddCallback("world_choice",ui_events.LIST_ITEM_SELECT,self.OnChoice,self)
+    local buttons={{"apply",self.OnApply},{"extra",self.OnExtra},{"close",self.OnClose}}
+    for _,row in ipairs(buttons) do
+        local b=x:Init3tButton("panel:"..row[1],self.dialog);self:Register(b,"world_"..row[1]);self:AddCallback("world_"..row[1],ui_events.BUTTON_CLICKED,row[2],self);self[row[1].."_button"]=b
+    end
+    self.advanced=x:Init3tButton("panel:advanced",self.dialog)
+    self:Register(self.advanced,"world_advanced")
+    self:AddCallback("world_advanced",ui_events.BUTTON_CLICKED,self.OnAdvanced,self)
+    self.advanced:TextControl():SetText(C.tr("edt_world_all_weather","All weather parameters"))
+    for _,name in ipairs({"save_profile","load_profile"}) do
+        local button=x:Init3tButton("panel:"..name,self.dialog);self:Register(button,"world_"..name)
+        self:AddCallback("world_"..name,ui_events.BUTTON_CLICKED,name=="save_profile" and self.OnSaveProfile or self.OnLoadProfile,self)
+        self[name]=button
+    end
+    self:Refresh(obj)
+end
+function EDTWorldPanelWnd:Field(index,label,value)
+    self.captions[index]:SetText(label);self.edits[index]:SetText(tostring(value or ""));self.captions[index]:Show(true);self.edits[index]:Show(true)
+end
+function EDTWorldPanelWnd:Refresh(obj)
+    for i=1,5 do self.captions[i]:Show(false);self.edits[i]:Show(false) end
+    self.take:Show(false);self.select_weapon:Show(false);self.advanced:Show(true)
+    self.save_profile:TextControl():SetText(C.tr(self.kind=="npc" and "edt_npc_appearance" or "edt_profile_save","Save profile"))
+    self.load_profile:TextControl():SetText(C.tr(self.kind=="npc" and "edt_npc_voice" or "edt_profile_load","Load profile"))
+    self.refreshing=true
+    self.choice:ClearList();self.npc_choice:Show(self.kind=="npc")
+    self.choice:SetWndPos(vector2():set(20,self.kind=="weather" and self.advanced_mode and 94 or 124))
+    self.npc_choice:SetWndPos(vector2():set(20,self.kind=="weather" and self.advanced_mode and 124 or 94))
+    self.info:SetWndSize(vector2():set(540,(self.kind=="npc" or self.kind=="weather" and self.advanced_mode) and 40 or 68))
+    if self.kind=="npc" then
+        self.npc_id=obj:id();self.npc_identity=obj.name and obj:name() or nil
+        self.npc_ids={};self.npc_choice:ClearList();local selected=0;local found=false
+        for _,id in ipairs(C.roster(true)) do local candidate=O.subject(id)
+            if O.editable(candidate) then
+                self.npc_ids[#self.npc_ids+1]=id
+                self.npc_choice:AddItem(C.name(candidate).." / ID "..id,#self.npc_ids-1)
+                if id==obj:id() then selected=#self.npc_ids-1;found=true end
+            end
+        end
+        if not found then self.npc_ids[#self.npc_ids+1]=obj:id();self.npc_choice:AddItem(C.name(obj).." / ID "..obj:id(),#self.npc_ids-1);selected=#self.npc_ids-1 end
+        self.npc_choice:SetCurrentIdx(selected)
+        self.title:SetText(C.tr("edt_world_npc_editor","NPC parameters"))
+        self.info:SetText(C.name(obj).."  ID: "..obj:id().."\\n"..C.tr(O.offline(obj) and "edt_world_npc_offline_help" or "edt_world_npc_online_help","Choose an NPC from the list above the combat role."))
+        self:Field(1,C.tr("edt_world_health","Health (%)"),math.floor(obj.health*100+0.5))
+        if IsStalker(obj) then
+            local saved=O.saved_values(obj)
+            self.take:SetCheck(obj:take_items_enabled());self.select_weapon:SetCheck(obj:can_select_weapon());self.take:Show(true);self.select_weapon:Show(true)
+            if saved and saved.take_items~=nil then self.take:SetCheck(saved.take_items) end
+            if saved and saved.select_weapon~=nil then self.select_weapon:SetCheck(saved.select_weapon) end
+            self:Field(2,C.tr("edt_world_rank","Rank (0–50000)"),saved and saved.rank or obj:character_rank())
+            self:Field(3,C.tr("edt_world_reputation","Reputation"),saved and saved.reputation or obj:character_reputation())
+            self:Field(4,C.tr("edt_world_queue","Burst length multiplier (0.25–4)"),saved and saved.queue or (O.offline(obj) and 1 or load_var(obj,"edt_world_queue",1)))
+            self:Field(5,C.tr("edt_world_interval","Burst interval multiplier (0.25-4)"),saved and saved.interval or (O.offline(obj) and 1 or load_var(obj,"edt_world_interval",1)))
+            for i,name in ipairs(role_names) do self.choice:AddItem(C.tr("edt_role_"..name,name),i-1) end
+            local selected=0;for i,name in ipairs(role_names) do if name==O.role(obj) then selected=i-1 end end
+            self.choice:SetCurrentIdx(selected);self.choice:Show(true)
+        else self.choice:Show(false) end
+        self.advanced:TextControl():SetText(C.tr(self.advanced_mode and "edt_editor_basic" or "edt_editor_more","More parameters"))
+        if self.advanced_mode then
+            self.extra_rows=O.extra_rows(obj);self.choice:ClearList();self.choice:Show(true)
+            for i,row in ipairs(self.extra_rows) do self.choice:AddItem(C.tr("edt_npc_param_"..row.key,row.key),i-1) end
+            self.choice:SetCurrentIdx(0);self:ExtraField(obj)
+        end
+        self.extra_button:TextControl():SetText(C.tr("edt_world_heal","Heal"))
+    elseif self.kind=="lighting" then
+        self.title:SetText(C.tr("edt_world_lighting_editor","Lighting editor"))
+        self.lighting_rows=W.lighting_rows()
+        for i,row in ipairs(self.lighting_rows) do
+            self.choice:AddItem(C.tr("edt_light_"..row.name,row.name).." / "..row.name,i-1)
+        end
+        self.choice:SetCurrentIdx(0);self.choice:Show(true)
+        self:LightingField()
+        self.extra_button:TextControl():SetText(C.tr("edt_world_restore_lighting","Restore changes"))
+        self.advanced:TextControl():SetText(C.tr("edt_editor_preview","Preview / Tab"))
+    elseif self.advanced_mode then
+        self.title:SetText(C.tr("edt_world_weather_editor","Weather editor"))
+        self.parameter_rows=W.parameter_rows()
+        for i,row in ipairs(self.parameter_rows) do self.choice:AddItem(C.tr("edt_weather_param_"..row.key,row.key),i-1) end
+        self.choice:SetCurrentIdx(0);self.choice:Show(true);self:ParameterField()
+        self.advanced:TextControl():SetText(C.tr("edt_editor_basic","Basic controls"))
+        self.extra_button:TextControl():SetText(C.tr("edt_world_auto_weather","Automatic weather"))
+    else
+        self.advanced:TextControl():SetText(C.tr("edt_world_all_weather","All weather parameters"))
+        self.title:SetText(C.tr("edt_world_weather_editor","Weather: simple editor"))
+        self.info:SetText(C.tr("edt_world_weather_help","Choose a preset, set rain/fog/wind and Apply. Keep locks it on this level; Auto restores weather simulation."))
+        self.presets=W.presets();local values=W.values();local selected=0
+        for i,row in ipairs(self.presets) do self.choice:AddItem(row.label,i-1);if row.name==values.preset then selected=i-1 end end
+        if #self.presets>0 then self.choice:SetCurrentIdx(selected) end;self.choice:Show(true)
+        self:Field(1,C.tr("edt_world_rain","Rain (%)"),math.floor(values.rain+0.5))
+        self:Field(2,C.tr("edt_world_fog","Fog (%)"),math.floor(values.fog+0.5))
+        self:Field(3,C.tr("edt_world_wind","Wind (m/s, 0–50)"),string.format("%.1f",values.wind))
+        self:Field(4,C.tr("edt_world_hour","Hour (0–23, optional)"),"")
+        self:Field(5,C.tr("edt_world_minute","Minute (0-59, optional)"),"")
+        self.extra_button:TextControl():SetText(C.tr("edt_world_auto_weather","Automatic weather"))
+    end
+    self.apply_button:TextControl():SetText(C.tr("edt_world_apply","Apply"));self.close_button:TextControl():SetText(C.tr("edt_world_close","Close"))
+    self.status:SetText("");self.refreshing=false
+end
+function EDTWorldPanelWnd:LightingField()
+    local row=self.lighting_rows[self.choice:GetCurrentIdx()+1];if not row then return end
+    self:Field(1,C.tr("edt_world_value","Value"),string.format("%.6g",W.lighting_value(row)))
+    self.info:SetText(C.tr("edt_world_lighting_help","Choose a setting, enter a value and Apply. Restore undoes your changes.").."\\n"..row.name..": "..row.min.." - "..row.max.."; "..C.tr("edt_world_step","step").." "..row.step)
+end
+function EDTWorldPanelWnd:ExtraField(obj)
+    for i=1,5 do self.captions[i]:Show(false);self.edits[i]:Show(false) end
+    self.take:Show(false);self.select_weapon:Show(false)
+    local row=self.extra_rows[self.choice:GetCurrentIdx()+1];if not row then return end
+    self:Field(1,C.tr("edt_npc_param_"..row.key,row.key),O.extra_value(obj,row))
+    self.info:SetText(C.name(obj).." #"..obj:id().."\\n"..(row.string and C.tr("edt_npc_faction_help","NPC faction, not squad faction") or tostring(row.min).." - "..tostring(row.max)))
+end
+function EDTWorldPanelWnd:ParameterField()
+    for i=1,5 do self.captions[i]:Show(false);self.edits[i]:Show(false) end
+    local row=self.parameter_rows[self.choice:GetCurrentIdx()+1];if not row then return end
+    local values=W.parameter_value(row)
+    for i,value in ipairs(values) do self:Field(i,C.tr("edt_weather_param_"..row.key,row.key)..(#values>1 and (" / "..({"R","G","B","A"})[i]) or ""),value) end
+    local was_refreshing=self.refreshing;self.refreshing=true
+    self.resource_options=W.parameter_options(row);self.npc_choice:ClearList();self.npc_choice:Show(#self.resource_options>0)
+    for i,name in ipairs(self.resource_options) do self.npc_choice:AddItem(name~="" and name or C.tr("edt_editor_none","None"),i-1) end
+    self.refreshing=was_refreshing
+    self.info:SetText(C.tr("edt_weather_full_help","Choose a parameter, edit its components, then Apply. Texture paths omit .dds.").."\\n"..(row.min and (row.min.." - "..row.max) or row.key))
+end
+function EDTWorldPanelWnd:OnAdvanced()
+    if self.kind=="lighting" then
+        self.preview=not self.preview;self.dialog:Show(not self.preview);self:AllowCursor(not self.preview);return
+    end
+    local obj=self.kind=="npc" and O.subject(self.npc_id) or nil
+    if self.kind=="npc" and not O.editable(obj) then self:OnClose();return end
+    self.advanced_mode=not self.advanced_mode
+    self:Refresh(obj)
+end
+function EDTWorldPanelWnd:OnSaveProfile()
+    if self.kind=="npc" then self:OpenRelated(false);return end
+    W.save_profile(self.kind);self.status:SetText(C.tr("edt_profile_saved","Profile saved."))
+end
+function EDTWorldPanelWnd:OnLoadProfile()
+    if self.kind=="npc" then self:OpenRelated(true);return end
+    local ok,err=W.load_profile(self.kind)
+    if ok then self:Refresh() end
+    self.status:SetText(ok and C.tr("edt_profile_loaded","Profile loaded.") or C.tr("edt_world_err_"..tostring(err),tostring(err)))
+end
+function EDTWorldPanelWnd:OpenRelated(voice)
+    local obj=O.subject(self.npc_id)
+    if O.offline(obj) or not O.editable(obj) or not IsStalker(obj) then self.status:SetText(C.tr("edt_npc_online_required","A living online human is required."));return end
+    if not edt_npc_extended.select_for_editor(obj) then return end
+    self:OnClose()
+    if voice then edt_voice_manager.open() else edt_npc_visual_picker.open() end
+end
+function EDTWorldPanelWnd:OnNPCChoice()
+    if not self.refreshing and self.kind=="weather" and self.advanced_mode then
+        local value=self.resource_options[self.npc_choice:GetCurrentIdx()+1];if value~=nil then self.edits[1]:SetText(value) end;return
+    end
+    if self.refreshing or self.kind~="npc" then return end
+    local id=self.npc_ids[self.npc_choice:GetCurrentIdx()+1];local obj=O.subject(id)
+    if not O.editable(obj) then self.status:SetText(C.tr("edt_world_npc_unavailable","NPC unavailable."));return end
+    self:Refresh(obj)
+end
+function EDTWorldPanelWnd:OnChoice()
+    if self.refreshing then return end
+    if self.kind=="npc" and self.advanced_mode then self:ExtraField(O.subject(self.npc_id))
+    elseif self.kind=="weather" and self.advanced_mode then self:ParameterField()
+    elseif self.kind=="npc" then
+        local role=role_names[self.choice:GetCurrentIdx()+1]
+        self.edits[4]:SetText(tostring(O.default_queue(role)))
+        self.edits[5]:SetText(tostring(role=="sniper" and 2 or role=="assault" and 0.75 or 1))
+    elseif self.kind=="lighting" then self:LightingField()
+    elseif self.presets then
+        local row=self.presets[self.choice:GetCurrentIdx()+1]
+        local defaults={clear={0,5,2},cloudy={0,15,4},rain={60,25,8},storm={95,35,15},fog={0,65,1},other={0,15,3}}
+        local v=row and defaults[row.kind];if v then for i=1,3 do self.edits[i]:SetText(tostring(v[i])) end end
+    end
+end
+function EDTWorldPanelWnd:OnApply()
+    if self.start_level~=level.name() then self:OnClose();return end
+    local ok,err
+    if self.kind=="npc" then
+        local obj=O.subject(self.npc_id)
+        if not O.editable(obj) or self.npc_identity and obj:name()~=self.npc_identity then self.status:SetText(C.tr("edt_world_npc_unavailable","NPC unavailable."));return end
+        local values={health=self.edits[1]:GetText()}
+        if obj and IsStalker(obj) then
+            values.rank=self.edits[2]:GetText();values.reputation=self.edits[3]:GetText()
+            values.take_items=self.take:GetCheck();values.select_weapon=self.select_weapon:GetCheck()
+            values.queue=self.edits[4]:GetText();values.interval=self.edits[5]:GetText();values.role=role_names[self.choice:GetCurrentIdx()+1]
+        end
+        if self.advanced_mode then ok,err=O.apply_extra(obj,self.extra_rows[self.choice:GetCurrentIdx()+1],self.edits[1]:GetText())
+        else ok,err=O.apply(obj,values,false) end
+    elseif self.kind=="lighting" then
+        ok,err=W.lighting_apply(self.lighting_rows[self.choice:GetCurrentIdx()+1],self.edits[1]:GetText())
+    elseif self.advanced_mode then
+        local values={};for i=1,4 do values[i]=self.edits[i]:GetText() end
+        ok,err=W.parameter_apply(self.parameter_rows[self.choice:GetCurrentIdx()+1],values)
+    else
+        local preset=self.presets[self.choice:GetCurrentIdx()+1]
+        if not preset then return end
+        local hour=self.edits[4]:GetText();local n=tonumber(hour)
+        if hour~="" and (not C.finite(n) or n<0 or n>23 or n~=math.floor(n)) then self.status:SetText(C.tr("edt_world_err_hour_range","Hour must be 0-23."));return end
+        local minute=self.edits[5]:GetText();local mn=tonumber(minute)
+        if minute~="" and (not C.finite(mn) or mn<0 or mn>59 or mn~=math.floor(mn)) then self.status:SetText(C.tr("edt_world_err_hour_range","Invalid time."));return end
+        ok,err=W.apply({preset=preset.name,rain=self.edits[1]:GetText(),fog=self.edits[2]:GetText(),wind=self.edits[3]:GetText()},true)
+        if ok and minute~="" then ok,err=W.set_time(hour~="" and hour or level.get_time_hours(),mn)
+        elseif ok and hour~="" then ok,err=W.set_hour(hour) end
+    end
+    if ok and self.advanced_mode then
+        if self.kind=="weather" then self:ParameterField() elseif self.kind=="npc" then self:ExtraField(O.subject(self.npc_id)) end
+    elseif ok and self.kind=="lighting" then self:LightingField() end
+    self.status:SetText(ok and C.tr(self.kind=="npc" and O.offline(O.subject(self.npc_id)) and "edt_world_npc_queued" or "edt_world_applied","Applied.") or C.tr("edt_world_invalid","Cannot apply: ")..C.tr("edt_world_err_"..tostring(err),tostring(err)))
+end
+function EDTWorldPanelWnd:OnExtra()
+    if self.kind=="weather" then W.reset();self.status:SetText(C.tr("edt_world_auto_restored","Automatic weather restored."))
+    elseif self.kind=="lighting" then W.lighting_reset();self:LightingField();self.status:SetText(C.tr("edt_world_lighting_restored","Lighting restored."))
+    else local obj=O.subject(self.npc_id);if not O.editable(obj) or self.npc_identity and obj:name()~=self.npc_identity then return end
+        for _,row in ipairs(O.extra_rows(obj)) do if row.key=="health" then O.apply_extra(obj,row,1);break end end
+        self:Refresh(obj) end
+end
+function EDTWorldPanelWnd:OnClose()
+    self:HideDialog();self:Show(false);if Unregister_UI then Unregister_UI("EDTWorldPanel") end;wnd=nil;GUI=nil
+end
+function EDTWorldPanelWnd:Update()
+    CUIScriptWnd.Update(self)
+    if self.start_level~=level.name() or not db.actor or not db.actor:alive() or self.kind=="npc" and not O.editable(O.subject(self.npc_id)) then self:OnClose() end
+end
+function EDTWorldPanelWnd:OnKeyboard(dik,event)
+    if event==ui_events.WINDOW_KEY_PRESSED and dik==DIK_keys.DIK_TAB and self.kind~="npc" then self.preview=not self.preview;self.dialog:Show(not self.preview);self:AllowCursor(not self.preview);return true end
+    if event==ui_events.WINDOW_KEY_PRESSED and dik==DIK_keys.DIK_ESCAPE then self:OnClose();return true end
+    return CUIScriptWnd.OnKeyboard(self,dik,event)
+end
+function open_npc()
+    if edt_world_editors then return edt_world_editors.open("npc") end
+    local obj=C.npc_target()
+    if not O.editable(obj) then
+        for _,id in ipairs(C.roster(true)) do local candidate=O.subject(id);if O.editable(candidate) then obj=candidate;break end end
+    end
+    if not O.editable(obj) then C.say(C.tr("edt_world_npc_none","No editable living NPC on this level."));return false end
+    if wnd then wnd:OnClose() end
+    wnd=EDTWorldPanelWnd("npc",obj);GUI=wnd;wnd:ShowDialog(true)
+    if Register_UI then Register_UI("EDTWorldPanel","edt_world_panel","GUI") end
+    return true
+end
+function open_weather()
+    if ui_debug_weather and ui_debug_weather.start then ui_debug_weather.start();return true end
+    return false
+end
+function open_lighting()
+    if ui_debug_lighting and ui_debug_lighting.start then ui_debug_lighting.start();return true end
+    return false
+end
+function on_game_start()
+    RegisterScriptCallback("on_before_load_input",function() if wnd then wnd:OnClose() end end)
+    RegisterScriptCallback("on_before_level_changing",function() if wnd then wnd:OnClose() end end)
+end
