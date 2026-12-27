@@ -1,0 +1,3699 @@
+-- On The Fly Attachments 0.6.6 (Modded Exes 2026.02.22 or newer)
+
+VERSION = "0.6.6"
+local DEBUG = false
+
+-- Unit layers from build/on_the_fly_attachments/gen_anm.py: power = value / unit.
+-- Part 2 = both hands, so the left hand stays on the weapon.
+local RAISE = {
+	part = 2,
+	layers = {
+		{ anm = "otfa\\otfa_pos_x.anm", field = "x", unit = 0.1 },
+		{ anm = "otfa\\otfa_pos_y.anm", field = "y", unit = 0.1 },
+		{ anm = "otfa\\otfa_pos_z.anm", field = "z", unit = 0.1 },
+		{ anm = "otfa\\otfa_rot_pitch.anm", field = "pitch", unit = 10 },
+		{ anm = "otfa\\otfa_rot_yaw.anm", field = "yaw", unit = 10 },
+		{ anm = "otfa\\otfa_rot_roll.anm", field = "roll", unit = 10 },
+	},
+	fields = { "x", "y", "z", "pitch", "yaw", "roll" },
+	-- the left hand lets go and drops out of view (part 1 = left hand), metres at "drop" 1.0
+	left_part = 1,
+	left = {
+		{ anm = "otfa\\otfa_l_pos_x.anm", value = -0.08 },
+		{ anm = "otfa\\otfa_l_pos_y.anm", value = -0.22 },
+		{ anm = "otfa\\otfa_l_pos_z.anm", value = -0.12 },
+	},
+	left_ms = 250,
+}
+
+-- Raised pose per weapon class (metres, degrees), from the author's tuning in game
+local POSES = {
+	pistol = { x = 0.022, y = -0.035, z = -0.030, pitch = -6, yaw = -5, roll = -12 },
+	smg = { x = 0.049, y = -0.046, z = 0.020, pitch = -10, yaw = -6.4, roll = -15 },
+	rifle = { x = 0.029, y = -0.031, z = 0.020, pitch = -9, yaw = -3, roll = -14 },
+	shotgun = { x = 0.070, y = -0.070, z = 0.000, pitch = -15, yaw = -11, roll = -15 },
+	sniper = { x = 0.022, y = -0.038, z = 0.020, pitch = -8, yaw = -3.8, roll = -15 },
+	other = { x = 0.029, y = -0.031, z = 0.020, pitch = -9, yaw = -3, roll = -14 },
+}
+local CLASS_BY_KIND = { w_pistol = "pistol", w_smg = "smg", w_rifle = "rifle", w_shotgun = "shotgun", w_sniper = "sniper" }
+
+-- n = order and default key (1-5)
+local SLOTS = {
+	{ typ = "sil", n = 1, bone = "wpn_silencer", text = "ui_otfa_slot_sil", icon = "sil" },
+	{ typ = "scope", n = 2, bone = "wpn_scope", text = "ui_otfa_slot_scope", icon = "scope" },
+	{ typ = "ammo", n = 3, text = "ui_otfa_slot_ammo", icon = "mag" },
+	{ typ = "gl", n = 4, bone = "wpn_launcher", text = "ui_otfa_slot_gl", icon = "gl" },
+	{ typ = "laser", n = 5, text = "ui_otfa_slot_laser", icon = "laser" },
+}
+
+-- Sizes in screen pixels at 1080p, scaled with the screen height
+local L = {
+	ring = 30, line = 22, label_h = 24, label_min = 210, label_max = 440, list_max = 480,
+	slot_min = 70, row_h = 22, rows_max = 10, pad = 8, gap = 4, margin = 16, stack = 34,
+	icon = 20, badge = 15, item_w = 46,
+}
+
+-- Menu accent per faction (lighter than the faction colors, readable on the dark panels)
+local ACCENT = {
+	stalker = { 230, 185, 70 }, dolg = { 220, 85, 65 }, freedom = { 120, 200, 90 },
+	csky = { 110, 175, 230 }, ecolog = { 70, 200, 185 }, killer = { 95, 135, 220 },
+	army = { 180, 180, 115 }, bandit = { 225, 225, 215 }, monolith = { 210, 145, 175 },
+	renegade = { 110, 170, 85 }, greh = { 230, 135, 60 }, isg = { 215, 75, 95 },
+}
+
+local C = {
+	label_bg = { 170, 10, 12, 14 },
+	label_hover = { 200, 28, 30, 33 },
+	list_bg = { 240, 10, 12, 14 },
+	line = { 200, 225, 225, 225 },
+	line_shadow = { 110, 0, 0, 0 },
+	disc = { 150, 0, 0, 0 },
+	ring = { 255, 230, 230, 230 },
+	ring_empty = { 150, 230, 230, 230 },
+	icon_empty = { 200, 150, 150, 150 },
+	badge_bg = { 235, 10, 12, 14 },
+	tag = { 255, 165, 165, 165 },
+	divider = { 140, 150, 150, 150 },
+	item = { 255, 255, 255, 255 },
+	item_missing = { 110, 255, 255, 255 },
+	slot = { 255, 150, 150, 150 },
+	text = { 255, 228, 228, 228 },
+	text_hi = { 255, 255, 255, 255 },
+	missing = { 255, 125, 125, 125 },
+	refused = { 255, 225, 105, 90 },
+	scroll = { 90, 255, 255, 255 },
+	info = { 255, 255, 220, 150 },
+	cell = { 16, 255, 255, 255 },
+	bar_bg = { 40, 255, 255, 255 },
+	bar = { 255, 215, 210, 195 },
+	better = { 255, 140, 190, 110 },
+	worse = { 255, 225, 105, 90 },
+	-- set from the color scheme
+	accent = { 255, 230, 185, 70 },
+	hover = { 80, 230, 185, 70 },
+	select = { 140, 230, 185, 70 },
+}
+
+local STEP = { rot = 0.25, move = 0.0005, wheel_z = 0.01, wheel_roll = 2 }
+local KEY_GUARD = 200
+local AWAIT_MS = 4000
+local REFUSED_MS = 1000  -- no new weapon by then and the old one still in hand: refused
+local SETTLE_MS = 1500   -- a change may put the weapon away for a moment
+local NOTICE_MS = 2000
+local REBUILD_MS = 300
+local CYCLE_MS = 600      -- number key pressed again: the marked attachment is fitted after this pause
+local LIST_ANIM_MS = 120  -- list unfolds
+local RING_ANIM_MS = 160  -- markers appear one after the other on raise
+local RING_STAGGER_MS = 60
+local SIDE_SETTLE_MS = 500 -- the raise takes ~0.4 s; label sides are chosen after it
+local SIDES = {}
+local SNAP_HYST = 0.6      -- px a marker must move before it moves on screen
+local SIDE_KEEP = 40      -- px a marker must pass the middle before its label changes sides
+
+local CFG = { key = DIK_keys.DIK_J, modifier = 0, mode = 2, tap_ms = 300, show_missing = false, editor = false,
+	color = "own", dof = true, list_icons = "none", scale = 1, mag_key = false, key_of = {}, fav_keys = {},
+	view = "list", marker = "round", lines = "straight", mag_count = true, ui_fade = true, anim = false, anim_reopen = true, anim_reopen_fav = false, sprint_close = false,
+	panel = { weapon = true, mags = true, fav = true, side = "left", x = 40, y = 250 } }
+
+local S = {
+	visible = false,
+	opened_at = -1e9,
+	closed_at = -1e9,
+	wpn_id = nil,
+	wpn_slot = nil,
+	class = nil,
+	pose_key = nil,
+	pose_src = nil,
+	pose = nil,
+	slots = {},
+	open_slot = nil,
+	scroll = 0,
+	list_rect = nil,
+	list_at = -1e9,
+	sides = {},
+	snap = {},
+	cycle = nil,
+	hits = {},
+	await = nil,
+	pending = nil,
+	next_rebuild = 0,
+	settle_until = 0,
+	expect = nil,
+	notice = nil,
+	drag = nil,
+	last_cursor = nil,
+	blurred = false,
+	rank = {},   -- label order (by slot) of the last frame
+	pflip = {},  -- labels moved off their side (info panel, screen edge)
+	fresh = {},  -- home sides chosen in this raise, still following the markers
+}
+local GUI
+local D_reset_fonts = false
+-- helpers of 0.6.0 (keys, lines, fading, favorites glue)
+local X = {}
+-- changes with the game's put-away / draw (MCM): the weapon goes down, is changed, comes back
+local RUN = {}
+
+-- MCM pages (0.6.0): option id -> page; values live at "otfa/<page>/<id>"
+MCM_PAGE = {}
+for page, ids in pairs({
+	controls = { "key", "modifier", "mode", "mag_key", "sprint_close", "slot_sil", "slot_scope", "slot_ammo", "slot_gl", "slot_laser",
+		"fav_1", "fav_2", "fav_3" },
+	look = { "scale", "panel_scale", "color", "view", "marker", "lines", "list_icons", "show_missing", "mag_count", "keep_hud", "dof",
+		"ui_fade", "panel_weapon", "panel_mags", "panel_fav", "panel_side", "panel_x", "panel_y" },
+	behaviour = { "left_hand", "left_drop", "anim", "anim_reopen", "anim_reopen_fav", "snd_handling", "snd_ui", "snd_volume", "editor" },
+}) do
+	for _, id in ipairs(ids) do MCM_PAGE[id] = page end
+end
+
+-- Helpers --------------------------------------------------------------
+
+local logged = {}
+local function log_error(msg)
+	msg = tostring(msg)
+	if logged[msg] then return end
+	logged[msg] = true
+	printf("! otfa: %s", msg)
+end
+
+local function dbg(fmt, ...)
+	if DEBUG then printf("otfa: " .. fmt, ...) end
+end
+
+local function mcm(id, def)
+	if ui_mcm and ui_mcm.get then
+		local page = MCM_PAGE[id]
+		local v = ui_mcm.get("otfa/" .. (page and (page .. "/") or "") .. id)
+		if v ~= nil then return v end
+	end
+	return def
+end
+
+local function clamp(v, lo, hi, def)
+	v = tonumber(v) or def
+	return math.max(lo, math.min(hi, v))
+end
+
+local function set_accent()
+	local f = CFG.color
+	if f == "own" then
+		local ok, comm = pcall(get_actor_true_community)
+		f = ok and comm or "stalker"
+	end
+	local c = ACCENT[f] or ACCENT.stalker
+	C.accent = { 255, c[1], c[2], c[3] }
+	C.hover = { 80, c[1], c[2], c[3] }
+	C.select = { 140, c[1], c[2], c[3] }
+end
+
+function read_settings()
+	CFG.key = mcm("key", DIK_keys.DIK_J)
+	CFG.modifier = mcm("modifier", 0)
+	CFG.mode = mcm("mode", 2) == 0 and 0 or 2
+	-- a tap is shorter than MCM's long press (double tap window * press factor), so a hold
+	-- bound to the same key by other mods (MCM key_hold, Key Wrapper) never opens our menu
+	local dt, pf
+	if ui_mcm and ui_mcm.get then
+		local ok_d, d = pcall(ui_mcm.get, "mcm/mcm_kb/mcm_kb_main/dtaptime2")
+		local ok_p, f = pcall(ui_mcm.get, "mcm/mcm_kb/mcm_kb_main/presstime")
+		dt, pf = ok_d and tonumber(d), ok_p and tonumber(f)
+	end
+	CFG.tap_ms = (dt and pf) and math.max(120, dt * pf) or 300
+	CFG.show_missing = mcm("show_missing", false)
+	CFG.editor = mcm("editor", false)
+	CFG.color = mcm("color", "own")
+	CFG.dof = mcm("dof", true)
+	-- icons in the lists: none, item (inventory icon) or kind (our marker icons);
+	-- 0.2.x had a check box "item_icons", taken over when the new option was never set
+	local li = mcm("list_icons", nil)
+	if li == nil and axr_main.config:r_value("mcm", "otfa/item_icons", 1, false) then li = "item" end
+	CFG.list_icons = (li == "none" or li == "kind") and li or "item"
+	CFG.scale = math.max(0.5, math.min(2, tonumber(mcm("scale", 1)) or 1))
+	CFG.mag_key = mcm("mag_key", false) == true
+	CFG.keep_hud = mcm("keep_hud", false) == true
+	-- slot and favorite keys (MCM key binds, any key; unbound = none)
+	CFG.key_of = {}
+	for _, d in ipairs(SLOTS) do
+		local k = tonumber(mcm("slot_" .. d.typ, DIK_keys["DIK_" .. d.n]))
+		if k and k > 0 then CFG.key_of[d.typ] = k end
+	end
+	CFG.fav_keys = {}
+	for n = 1, 3 do
+		local k = tonumber(mcm("fav_" .. n, DIK_keys["DIK_" .. (n + 5)]))
+		if k and k > 0 then CFG.fav_keys[n] = k end
+	end
+	CFG.view = mcm("view", "list") == "grid" and "grid" or "list"
+	CFG.marker = mcm("marker", "round") == "square" and "square" or "round"
+	CFG.lines = mcm("lines", "straight") == "slanted" and "slanted" or "straight"
+	CFG.mag_count = mcm("mag_count", true) ~= false
+	CFG.ui_fade = mcm("ui_fade", true) ~= false
+	CFG.panel = {
+		weapon = mcm("panel_weapon", true) ~= false, mags = mcm("panel_mags", true) ~= false,
+		fav = mcm("panel_fav", true) ~= false, side = mcm("panel_side", "left") == "right" and "right" or "left",
+		x = clamp(mcm("panel_x", 40), 0, 1200, 40), y = clamp(mcm("panel_y", 250), 0, 900, 250),
+		scale = clamp(mcm("panel_scale", 1), 0.5, 2, 1),
+	}
+	CFG.anim = mcm("anim", false) == true
+	CFG.anim_reopen = mcm("anim_reopen", true) ~= false
+	CFG.anim_reopen_fav = mcm("anim_reopen_fav", false) == true
+	CFG.sprint_close = mcm("sprint_close", false) == true
+	CFG.left_hand = mcm("left_hand", true) ~= false
+	CFG.snd_handling = mcm("snd_handling", true) ~= false
+	CFG.snd_ui = mcm("snd_ui", true) ~= false
+	CFG.snd_volume = math.max(0, math.min(1, tonumber(mcm("snd_volume", 0.8)) or 0.8))
+	CFG.left_drop = math.max(0.3, math.min(2, tonumber(mcm("left_drop", 1)) or 1))
+	set_accent()
+end
+
+local function argb(c) return GetARGB(c[1], c[2], c[3], c[4]) end
+
+local function key_down(dik)
+	local v = key_state(dik)
+	return v == true or (type(v) == "number" and v ~= 0)
+end
+
+-- Modifier exactly as set: "none" means no Shift / Ctrl / Alt, so Shift+key etc. stay free
+local function mod_ok()
+	local held = {
+		key_down(DIK_keys.DIK_LSHIFT) or key_down(DIK_keys.DIK_RSHIFT),
+		key_down(DIK_keys.DIK_LCONTROL) or key_down(DIK_keys.DIK_RCONTROL),
+		key_down(DIK_keys.DIK_LMENU) or key_down(DIK_keys.DIK_RMENU),
+	}
+	if CFG.modifier == 0 then return not (held[1] or held[2] or held[3]) end
+	return held[CFG.modifier] and true or false
+end
+
+-- Short name of a key for the label ("1", "Q", "Num 1"): MCM's names, else our own for 0-9, A-Z, F1-F12
+X.KEYS = {}
+for i = 0, 9 do X.KEYS[#X.KEYS + 1] = tostring(i) end
+for c = string.byte("A"), string.byte("Z") do X.KEYS[#X.KEYS + 1] = string.char(c) end
+for i = 1, 12 do X.KEYS[#X.KEYS + 1] = "F" .. i end
+X.key_names = {}
+
+function X.key_name(dik)
+	if not dik then return end
+	local n = X.key_names[dik]
+	if n then return n end
+	if ui_mcm and ui_mcm.display_key then
+		local ok, v = pcall(ui_mcm.display_key, dik)
+		if ok and type(v) == "string" and v ~= "" and v ~= "<!!!>" then n = v end
+	end
+	if not n then
+		for _, k in ipairs(X.KEYS) do
+			if DIK_keys["DIK_" .. k] == dik then n = k end
+		end
+	end
+	n = n or ("#" .. tostring(dik))
+	X.key_names[dik] = n
+	return n
+end
+
+local function guarded()
+	return time_global() - math.max(S.opened_at, S.closed_at) < KEY_GUARD
+end
+
+local function csv(str)
+	local t = {}
+	for part in string.gmatch(str or "", "[^,]+") do
+		part = part:match("^%s*(.-)%s*$")
+		if part ~= "" and part ~= "none" and ini_sys:section_exist(part) then t[#t + 1] = part end
+	end
+	return t
+end
+
+local NAMES = {}
+local function sec_name(sec)
+	if NAMES[sec] then return NAMES[sec] end
+	local ok, name = pcall(ui_item.get_sec_name, sec)
+	if not (ok and name and name ~= "") then
+		name = game.translate_string(ini_sys:r_string_ex(sec, "inv_name_short") or ini_sys:r_string_ex(sec, "inv_name") or sec)
+	end
+	NAMES[sec] = name
+	return name
+end
+
+local function active_weapon()
+	local wpn = db.actor and db.actor:active_item()
+	if wpn and IsWeapon(wpn) and not IsItem("fake_ammo_wpn", wpn:section()) then
+		return wpn
+	end
+end
+
+-- Idle, or a bore animation (state 4), which we end: a bore is only idle fidgeting, but while it
+-- runs (some last many seconds) the weapon is not idle, so changes and opening were refused
+local BORE = 4
+local function idle_state(wpn)
+	local st = wpn:get_state()
+	if st == BORE then
+		wpn:switch_state(0)
+		return true
+	end
+	return st == 0
+end
+
+local function base_section(sec)
+	return ini_sys:r_string_ex(sec, "parent_section") or sec
+end
+
+local function weapon_class(sec)
+	local kind = ini_sys:r_string_ex(sec, "kind") or ini_sys:r_string_ex(base_section(sec), "kind")
+	return CLASS_BY_KIND[kind] or "other"
+end
+
+local function laser_mod()
+	return ver_laser_scripted_attachments
+end
+
+local function play_sound(name)
+	pcall(function() sound_object(name):play(db.actor, 0, sound_object.s2d) end)
+end
+
+-- attach / detach sound: once for changes made in the same moment (a favorite fits several)
+function X.change_sound(name)
+	local now = time_global()
+	if now < (X.snd_until or 0) then return end
+	X.snd_until = now + 350
+	play_sound(name)
+end
+
+-- Own sounds (MCM): a soft swish when the weapon goes up / down, a tick when pointing at an entry
+-- (no click sound: choosing something plays the game's own attach / reload sounds).
+-- 2D at the listener with play(); two objects per sound take turns, so quick ticks may overlap
+-- (0.4.8 used play_no_feedback at position 0,0,0, which put them at the world origin: unheard).
+local SND = { raise = "otfa\\otfa_raise", lower = "otfa\\otfa_lower", hover = "otfa\\otfa_hover" }
+local function play_own(kind)
+	local ui = kind == "hover"
+	if ui and not CFG.snd_ui or not ui and not CFG.snd_handling then return end
+	if not db.actor then return end
+	SND.pool = SND.pool or {}
+	local p = SND.pool[kind] or { n = 0 }
+	SND.pool[kind] = p
+	p.n = p.n % 2 + 1
+	local ok, err = pcall(function()
+		p[p.n] = p[p.n] or sound_object(SND[kind])
+		local so = p[p.n]
+		so:play(db.actor, 0, sound_object.s2d)
+		so.volume = CFG.snd_volume
+	end)
+	if not ok then log_error(err) end
+end
+
+-- The game's item sounds (an item going into the backpack) are held back for a moment after our
+-- own actions; the attach / detach sound and the magazine mods' own sounds still play
+-- (and the labels refresh often for a moment, so they follow the change live)
+-- ms = 0: only the quick refresh, the item sounds stay (Unload / Empty: their only feedback)
+local function quiet_items(ms)
+	S.quiet_until = time_global() + (ms or 3000)
+	S.fast_until = time_global() + 1500
+end
+
+local function hook_item_sounds()
+	local m = itms_manager
+	local orig = m and m.play_item_sound
+	if type(orig) ~= "function" or S.item_snd_wrapped == orig then return end
+	local function wrapped(...)
+		if S.quiet_until and time_global() < S.quiet_until then return end
+		return orig(...)
+	end
+	S.item_snd_wrapped = wrapped
+	m.play_item_sound = wrapped
+end
+
+-- Screen Space Shaders, weapons DOF module: blurs the background like while reloading
+local function set_blur(on)
+	if on == S.blurred then return end
+	local m = ssfx_weapons_dof
+	if not (m and m.ssfx_far_blur) then return end
+	if on and not CFG.dof then return end
+	local ok, err = pcall(m.ssfx_far_blur, on and 1 or 0, 0)
+	if ok then S.blurred = on else log_error(err) end
+end
+
+-- Pose (HUD layers) ----------------------------------------------------
+
+local function copy_pose(src)
+	local t = {}
+	for _, f in ipairs(RAISE.fields) do t[f] = tonumber(src and src[f]) or 0 end
+	return t
+end
+
+local function read_pose(key)
+	local str = axr_main.config:r_value("otfa", key, 0, "")
+	local v = {}
+	for n in string.gmatch(str or "", "[^,]+") do v[#v + 1] = tonumber(n) end
+	if #v ~= 6 then return end
+	local t = {}
+	for i, f in ipairs(RAISE.fields) do t[f] = v[i] end
+	return t
+end
+
+-- Own pose of this weapon (base section), else of its class, else the default
+local function load_pose(sec)
+	S.class = weapon_class(sec)
+	S.pose_key = "pose_w_" .. base_section(sec)
+	local p = read_pose(S.pose_key)
+	if p then
+		S.pose_src = "weapon"
+		return p
+	end
+	p = read_pose("pose_" .. S.class)
+	if p then
+		S.pose_src = "class"
+		return p
+	end
+	S.pose_src = "default"
+	return copy_pose(POSES[S.class] or POSES.other)
+end
+
+local function save_pose(key, p)
+	local parts = {}
+	for i, f in ipairs(RAISE.fields) do parts[i] = string.format("%.4f", p[f]) end
+	axr_main.config:w_value("otfa", key, table.concat(parts, ","))
+	axr_main.config:save()
+end
+
+local function apply_pose()
+	for _, l in ipairs(RAISE.layers) do
+		game.play_hud_anm(l.anm, RAISE.part, 1.0, (S.pose[l.field] or 0) / l.unit, true, true)
+	end
+end
+
+local function stop_pose()
+	for _, l in ipairs(RAISE.layers) do
+		pcall(game.stop_hud_anm, l.anm, false)
+	end
+	for _, l in ipairs(RAISE.left) do
+		pcall(game.stop_hud_anm, l.anm, false)
+	end
+	S.left_k = nil
+end
+
+-- Left hand: eased in over left_ms while open; on close the engine blends it back like the raise
+local function left_hand()
+	if not (CFG.left_hand and S.visible) then return end
+	local k = math.min(1, (time_global() - S.opened_at) / RAISE.left_ms)
+	k = k * k * (3 - 2 * k)
+	if S.left_k == k then return end
+	S.left_k = k
+	for _, l in ipairs(RAISE.left) do
+		game.play_hud_anm(l.anm, RAISE.left_part, 1.0, l.value * CFG.left_drop * k / 0.1, true, true)
+	end
+end
+
+-- Console values set while open, given back on close (blend_move_anims keeps the raised pose
+-- while walking)
+local CONSOLE = { { cmd = "blend_move_anims", on = true }, { cmd = "hud_crosshair", on = false } }
+
+local function set_console(active)
+	local cfg = axr_main.config
+	local blend_changed, dirty = false, false
+	for _, c in ipairs(CONSOLE) do
+		local saved_key, value_key = c.cmd .. "_saved", c.cmd .. "_value"
+		local current = get_console_cmd(1, c.cmd) == true
+		local want
+		if active then
+			if not cfg:r_value("otfa", saved_key, 1, false) then
+				cfg:w_value("otfa", saved_key, true)
+				cfg:w_value("otfa", value_key, current)
+				dirty = true
+			end
+			want = c.on
+		elseif cfg:r_value("otfa", saved_key, 1, false) then
+			want = cfg:r_value("otfa", value_key, 1, false)
+			cfg:w_value("otfa", saved_key, false)
+			dirty = true
+		end
+		if want ~= nil and want ~= current then
+			exec_console_cmd(c.cmd .. (want and " on" or " off"))
+			if c.cmd == "blend_move_anims" then blend_changed = true end
+		end
+	end
+	-- written only when something changed (crash-safe restore needs the flag on disk)
+	if dirty then cfg:save() end
+	-- the idle animation is picked again with the new setting
+	local wpn = blend_changed and active_weapon()
+	if wpn and wpn:get_state() == 0 then wpn:switch_state(0) end
+end
+
+-- While open the crosshair stays off: other mods switch it back on (e.g. on zoom out, which the
+-- engine sends when a dialog opens). Their "on" becomes the value given back on close.
+local function keep_crosshair_off()
+	if not get_console_cmd(1, "hud_crosshair") then return end
+	local cfg = axr_main.config
+	if cfg:r_value("otfa", "hud_crosshair_saved", 1, false) then
+		cfg:w_value("otfa", "hud_crosshair_value", true)
+		cfg:save()
+	end
+	exec_console_cmd("hud_crosshair off")
+end
+
+-- Another dialog open (inventory, PDA, trade)? main_input_receiver where the engine has it,
+-- else is_input_captured (Modded Exes); asked before our window is shown
+local function other_dialog()
+	local ok, rcv = pcall(function() return level.main_input_receiver() end)
+	if ok then return rcv ~= nil end
+	local ok2, cap = pcall(function() return level.is_input_captured() end)
+	return ok2 and cap == true
+end
+
+-- Slots ----------------------------------------------------------------
+
+local function laser_attached(wpn)
+	local v = se_load_var(wpn:id(), wpn:name(), "ver_laser")
+	return type(v) == "table" and v.section or false
+end
+
+-- BaS tactical kits sit in the sight list but rebuild the weapon for good: not offered.
+-- Their weapon variant is a base weapon of its own (parent_section = itself), and the
+-- description calls the change irreversible.
+local KIT_WORDS = { "irreversib", "\237\229\238\225\240\224\242\232\236" } -- Russian "neobratim" (cp1251)
+local function is_kit(wsec, sec)
+	if not sec then return false end
+	local v = base_section(wsec) .. "_" .. sec
+	if ini_sys:section_exist(v) and ini_sys:r_string_ex(v, "parent_section") == v then return true end
+	local d = ini_sys:r_string_ex(sec, "description")
+	d = d and game.translate_string(d):lower() or ""
+	for _, w in ipairs(KIT_WORDS) do if d:find(w, 1, true) then return true end end
+	return false
+end
+
+local function slot_options(wpn, typ)
+	local sec = wpn:section()
+	if typ == "scope" then
+		if ini_sys:r_bool_ex(sec, "modular_attachments", false) then
+			local group = ini_sys:r_string_ex(sec, "modular_scope_group")
+			return group and csv(ini_sys:r_string_ex(group, "scopes")) or {}
+		end
+		-- only sights the game really takes: a preset <base>_<sight> or scope_status 2
+		local base = base_section(sec)
+		local variants = ini_sys:r_string_ex(base, "parent_section") == base
+		local engine
+		if sec == base then engine = wpn:weapon_scope_status() == 2
+		else engine = ini_sys:r_float_ex(base, "scope_status") == 2 end
+		local list = {}
+		for _, sc in ipairs(csv(ini_sys:r_string_ex(base, "scopes"))) do
+			if engine or (variants and ini_sys:section_exist(base .. "_" .. sc)) then list[#list + 1] = sc end
+		end
+		if #list == 0 and engine then
+			list = csv(utils_item.get_wpn_param(wpn, sec, "scopes_sect"))
+		end
+		return list
+	elseif typ == "sil" then
+		if wpn:weapon_silencer_status() ~= 2 then return {} end
+		return csv(utils_item.get_wpn_param(wpn, sec, "silencer_name"))
+	elseif typ == "gl" then
+		if wpn:weapon_grenadelauncher_status() ~= 2 then return {} end
+		return csv(utils_item.get_wpn_param(wpn, sec, "grenade_launcher_name"))
+	elseif typ == "laser" then
+		local lm = laser_mod()
+		if not (lm and lm.get_lasers) then return {} end
+		local list = csv(table.concat(lm.get_lasers(sec) or {}, ","))
+		-- its debug mode lets every laser onto every weapon: offer the carried ones too
+		if ui_mcm and ui_mcm.get and ui_mcm.get("ver_laser_attachment/debug") == true then
+			local seen = {}
+			for _, l in ipairs(list) do seen[l] = true end
+			db.actor:iterate_inventory(function(_, obj)
+				local s = obj:section()
+				if not seen[s] and ini_sys:r_string_ex(s, "ver_laser") == "true" then
+					seen[s] = true
+					list[#list + 1] = s
+				end
+			end, db.actor)
+		end
+		return list
+	end
+	return {}
+end
+
+local function slot_current(wpn, typ)
+	local v
+	if typ == "scope" then v = utils_item.get_attached_scope(wpn)
+	elseif typ == "sil" then v = utils_item.get_attached_silencer(wpn)
+	elseif typ == "gl" then v = utils_item.get_attached_gl(wpn)
+	elseif typ == "laser" then v = laser_attached(wpn) end
+	return (type(v) == "string" and v ~= "") and v or false
+end
+
+local function bone_id(wpn, name)
+	local id = wpn:get_bone_id(name, true)
+	if id and id ~= 65535 then return id end
+end
+
+-- Scripted Lasers model: bone (sl_attach_bone or 0) * attachment_pos; live values of a fitted laser
+-- (its adjust keys) win over the config
+local function laser_mount(wpn)
+	local sec = wpn:section()
+	local lm = laser_mod()
+	local live = lm and type(lm.wpn_table) == "table" and lm.wpn_table[wpn:id()]
+	live = type(live) == "table" and type(live[2]) == "table" and live[2] or nil
+	local b = live and live.bone
+	if b == nil or b == 0 or b == "0" then b = ini_sys:r_string_ex(sec, "sl_attach_bone") end
+	local id = 0
+	if b and tonumber(b) then id = tonumber(b)
+	elseif b then id = bone_id(wpn, b) or 0 end
+	local function v(k, key)
+		local n = live and tonumber(live[k])
+		return n or ini_sys:r_float_ex(sec, key) or 0
+	end
+	return { bone = id, x = v("x", "attachment_pos_x"), y = v("y", "attachment_pos_y"), z = v("z", "attachment_pos_z") }
+end
+
+-- Sight models of the Modular Attachment System sit at this point of the weapon's HUD model
+-- (engine: attach_mount_hud_offset_pos of the HUD section, relative to the item)
+local function scope_mount(wpn)
+	if not ini_sys:r_bool_ex(wpn:section(), "modular_attachments", false) then return end
+	local hud = ini_sys:r_string_ex(wpn:section(), "hud")
+	if not hud then return end
+	local key = "attach_mount_hud_offset_pos"
+	local wide = device().aspect_ratio < 0.74
+	local v = (wide and ini_sys:r_string_ex(hud, key .. "_16x9")) or ini_sys:r_string_ex(hud, key)
+	if not v then return end
+	local x, y, z = v:match("^%s*([%-%d%.]+)%s*,%s*([%-%d%.]+)%s*,%s*([%-%d%.]+)")
+	if not z then return end
+	x, y, z = tonumber(x), tonumber(y), tonumber(z)
+	if x == 0 and y == 0 and z == 0 then return end
+	return { x = x, y = y, z = z }
+end
+
+-- Sights: kind and magnification (sight item or preset <base>_<sight>; scope_zoom_factor is a fov,
+-- so the magnification comes from magnification keys or the description) ------
+
+-- key words (cp1251 for the Russian ones: "ратн" as in Кратность, "велич" as in Увеличение)
+local MAG_WORDS = { "agnif", "zoom", "\240\224\242\237", "\226\229\235\232\247" }
+local REFLEX_WORDS = { "kobra", "eot", "e0t", "holo", "reflex", "red_dot", "reddot", "rmr", "aimpoint", "aimpro",
+	"aim_low", "compm", "ekp", "okp", "0kp", "1p87", "1p29", "deltapoint", "cmore", "c-more", "c_more", "kemper",
+	"docter", "d0cter", "mepro", "kashtan", "collim" }
+local THERMAL_WORDS = { "therm", "heat", "flir", "_tv_", "_tis" }
+
+local function has_word(str, words)
+	for _, w in ipairs(words) do if str:find(w, 1, true) then return true end end
+	return false
+end
+
+local function num_str(v)
+	local n = tonumber((v:gsub(",", ".")))
+	if not n then return end
+	if math.abs(n - math.floor(n + 0.5)) < 0.05 then return string.format("%d", math.floor(n + 0.5)), n end
+	return string.format("%.1f", n), n
+end
+
+-- "4x", "1.5x", "3-9x" from the item description; also the highest power as a number
+local function mag_from_text(sec)
+	local id = ini_sys:r_string_ex(sec, "description")
+	if not id then return end
+	local str = game.translate_string(id)
+	if not str or str == id then return end
+	str = str:gsub("\\n", "\n"):gsub("%%c%[[^%]]*%]", "")
+	for line in string.gmatch(str, "[^\n]+") do
+		if has_word(line:lower(), MAG_WORDS) then
+			line = line .. " "
+			-- x, X and the Cyrillic х/Х (cp1251); not 7.62x39
+			local a, b = line:match("(%d+[%.,]?%d*)%s*%-%s*(%d+[%.,]?%d*)%s*[xX\245\213][^%d%.]")
+			if a then
+				local sa = num_str(a)
+				local sb, nb = num_str(b)
+				if sa and sb then return sa .. "-" .. sb .. "x", nb end
+			end
+			a = line:match("(%d+[%.,]?%d*)%s*[xX\245\213][^%d%.]")
+			if a then
+				local sa, na = num_str(a)
+				if sa and na > 0 and na <= 60 then return sa .. "x", na end
+			end
+		end
+	end
+end
+
+local SIGHT = {}
+local function sight_info(sec, wpn_sec)
+	local key = sec .. "|" .. (wpn_sec or "")
+	if SIGHT[key] then return SIGHT[key] end
+	local base = wpn_sec and base_section(wpn_sec)
+	local var = base and ini_sys:section_exist(base .. "_" .. sec) and (base .. "_" .. sec) or nil
+	local function param(k)
+		local v = var and ini_sys:r_string_ex(var, k)
+		if not v or v == "" then v = ini_sys:r_string_ex(sec, k) end
+		if v and v ~= "" and v ~= "none" and v ~= "false" then return v end
+	end
+	local ok, mag, power = pcall(mag_from_text, sec)
+	if not ok then mag, power = nil, nil end
+	-- Pizza's sight packs / 3DSS patches: magnification and min_magnification on sight or variant
+	local hi, lo = tonumber(param("magnification") or ""), tonumber(param("min_magnification") or "")
+	if hi and hi > 0 then
+		local sh, sl = num_str(tostring(hi)), lo and lo > 0 and lo < hi and num_str(tostring(lo))
+		mag, power = (sl and (sl .. "-") or "") .. sh .. "x", hi
+	end
+	local nv = param("scope_nightvision")
+	local tex = param("scope_texture")
+	local zf = tonumber(param("scope_zoom_factor") or "")
+	-- Shader 3D Scopes: image type 1 = night vision, 2 / 3 = thermal; its lens values only on magnified sights
+	local image = tonumber(param("s3ds_image_type") or "")
+	local lens = param("s3ds_reticle_size") or param("s3ds_eye_relief")
+	local name = sec:lower()
+	local kind
+	-- 2 / 3 = black-white / colored thermal; reticle 6 / 8 = thermal screens (Reap-IR, T12)
+	local reticle = tonumber(param("s3ds_reticle_type") or "")
+	if image == 2 or image == 3 or reticle == 6 or reticle == 8
+		or has_word(name .. " " .. (nv or ""):lower(), THERMAL_WORDS) then kind = "thermal"
+	-- BaS marks its night scopes (PN-23, 1PN93) with nv_scope_status
+	elseif nv or image == 1 or param("nv_scope_status") == "1" then kind = "night"
+	elseif power then kind = power > 1.5 and "scope" or "reflex"
+	elseif tex or lens or param("scope_dynamic_zoom") == "on" or param("scope_dynamic_zoom") == "true" then kind = "scope"
+	elseif has_word(name, REFLEX_WORDS) then kind = "reflex"
+	elseif zf and zf > 0 and zf < 25 then kind = "scope"
+	else kind = "reflex" end
+	if not mag and kind == "reflex" then mag = "1x" end
+	local info = { kind = kind, mag = mag }
+	SIGHT[key] = info
+	return info
+end
+
+-- Ammo and magazines (slot 3) ------------------------------------------
+-- Vanilla: the weapon's ammo types. Magazine mods (Mags Redux / Reloaded, Animated Magazine Loading
+-- on top of them): mags, loaded, filled and emptied through the mod's own functions. One table, so
+-- the script stays below Lua's limit of local variables.
+local AMMO = { kinds = {}, bones = {}, rounds = {} }
+local AMMO_TAG = { fmj = "FMJ", ap = "AP", hp = "HP", buck = "Buck", slug = "Slug", tracer = "T", fire = "I",
+	sub = "SUB", enhanced = "+" }
+local AMMO_WORDS = {
+	{ "slug", { "slug", "zhekan" } },
+	{ "buck", { "buck", "_shot", "drob" } },
+	{ "hp", { "_hp", "jhp", "(hp)", "hollow", "hydro", "_exp" } },
+	{ "ap", { "_ap", "(ap)", "_bp", "pbp", "pab", "ss190", "m995", "m993", "m61", "dart" } },
+	{ "tracer", { "tracer", "(t)" } },
+	{ "fire", { "incend", "_inc", "(i)" } },
+	{ "sub", { "subson", "_sub", "(sub)" } },
+}
+
+function AMMO.mags_api()
+	return magazine_binder and magazines and type(magazines.on_item_drag_dropped) == "function"
+		and type(magazine_binder.is_supported_weapon) == "function" and type(magazine_binder.get_data) == "function"
+		and true or false
+end
+
+function AMMO.is_mag_weapon(wpn)
+	if not AMMO.mags_api() then return false end
+	local ok, yes = pcall(magazine_binder.is_supported_weapon, wpn)
+	return (ok and yes) and true or false
+end
+
+-- fmj / ap / hp / buck / slug / tracer / fire / sub / enhanced; AmmoCheck's classifier when present
+function AMMO.group(sec)
+	if priler_ammo_classifier and priler_ammo_classifier.classify then
+		local ok, g = pcall(priler_ammo_classifier.classify, sec)
+		if ok and g and g ~= "unknown" then return g end
+	end
+	local short = ini_sys:r_string_ex(sec, "inv_name_short")
+	local str = (sec .. " " .. (short and game.translate_string(short) or "") .. " "):lower()
+	for _, g in ipairs(AMMO_WORDS) do
+		if has_word(str, g[2]) then return g[1] end
+	end
+	return "fmj"
+end
+
+-- Designations after the caliber in the section name (ammo_5.45x39_ep, ammo_9x19_pbp,
+-- ammo_7.62x54_7h1, ...): tag as written on the box, symbol by what the round does
+AMMO.DESIG = {
+	fmj = { "FMJ", "fmj" }, ball = { "FMJ", "fmj" }, ap = { "AP", "ap" }, bp = { "BP", "ap" }, bt = { "BT", "ap" },
+	ep = { "EP", "hp" }, hp = { "HP", "hp" }, jhp = { "JHP", "hp" }, hydro = { "JHP", "hp" }, exp = { "EXP", "hp" },
+	sp = { "SP", "hp" }, ss190 = { "SS190", "ap" }, ss195 = { "SS195", "fmj" }, ss197 = { "SS197", "hp" },
+	p = { "P", "fmj" }, ps = { "PS", "fmj" }, pst = { "PST", "fmj" }, pmm = { "PMM", "fmj" }, pbm = { "PBM", "ap" },
+	pbp = { "PBP", "ap" }, ["7h1"] = { "7N1", "fmj" }, ["7n1"] = { "7N1", "fmj" }, ["7h14"] = { "7N14", "ap" },
+	["7n14"] = { "7N14", "ap" }, sp5 = { "SP5", "fmj" }, sp6 = { "SP6", "ap" }, sp10 = { "SP10", "ap" },
+	pab9 = { "PAB9", "ap" }, m80 = { "M80", "fmj" }, m61 = { "M61", "ap" }, m855 = { "M855", "fmj" },
+	m993 = { "M993", "ap" }, m995 = { "M995", "ap" }, buck = { "Buck", "buck" }, shot = { "Shot", "buck" },
+	drob = { "Shot", "buck" }, zhekan = { "Slug", "slug" }, slug = { "Slug", "slug" }, dart = { "Dart", "ap" },
+	flechette = { "Dart", "ap" }, tracer = { "T", "special" }, inc = { "I", "special" }, sub = { "SUB", "special" },
+	subsonic = { "SUB", "special" },
+}
+-- parts that are no designation: condition (_bad / _verybad), handloaded (_self), packs
+AMMO.NOT_DESIG = { bad = true, verybad = true, self = true, mag = true, box = true, pack = true }
+
+function AMMO.desig(sec)
+	local parts = {}
+	for t in sec:lower():gsub("^ammo_", ""):gmatch("[^_]+") do parts[#parts + 1] = t end
+	-- the first part is the caliber (5.45x39, 9x19, 12x70, 357, magnum)
+	for i = 2, #parts do
+		local d = AMMO.DESIG[parts[i]]
+		if d then return d[1], d[2] end
+	end
+	-- unknown, but looks like one (2-5 letters and digits): shown as written
+	for i = 2, #parts do
+		local t = parts[i]
+		if not AMMO.NOT_DESIG[t] and t:find("%a") and #t <= 5 then return t:upper() end
+	end
+end
+
+-- The game's own short name decides the tag ("5.45x39 EP" -> "EP", "12x70 shot" -> "Shot",
+-- ".45 HS" -> "HS"): the caliber and words like "mm" / "ammo" are left out. The section name is
+-- only the fallback (ammo_5.56x45_ss190 is "5.56x45 EP" in the game).
+AMMO.NOT_TAG = { mm = true, ammo = true, rounds = true, round = true, rd = true }
+AMMO.TAG_ICON = { ap = "ap", ["7n14"] = "ap", ["sp-6"] = "ap", sp6 = "ap", pbp = "ap", bp = "ap", rg028 = "ap",
+	dart = "ap", ep = "hp", hp = "hp", jhp = "hp", hs = "hp", exp = "hp", shot = "buck", buck = "buck",
+	buckshot = "buck", slug = "slug", bull = "slug", zhekan = "slug" }
+
+function AMMO.name_tag(sec)
+	local id = ini_sys:r_string_ex(sec, "inv_name_short")
+	if not id then return end
+	local name = game.translate_string(id)
+	if not name or (name == id and id:find("_")) then return end
+	local out = {}
+	for w in name:gmatch("%S+") do
+		local l = w:lower():gsub("mm$", "")
+		-- 5.45x39, .45, 12x70, 338, 7.62x54 (also with the Cyrillic x)
+		local caliber = l:find("^%.?%d[%d%.,x\245]*$")
+		if not caliber and not AMMO.NOT_TAG[l] and l ~= "" then out[#out + 1] = w end
+	end
+	if not out[1] then return end
+	-- first letter always capital ("shot" -> "Shot"; Cyrillic in cp1251 too)
+	return (table.concat(out, " "):gsub("^.", function(c)
+		local b = c:byte()
+		if b >= 224 then return string.char(b - 32) end
+		return c:upper()
+	end))
+end
+
+-- icon kind and short tag of an ammo section
+function AMMO.kind(sec)
+	local k = AMMO.kinds[sec]
+	if not k then
+		local tag = AMMO.name_tag(sec)
+		local dtag, icon = AMMO.desig(sec)
+		if tag then icon = AMMO.TAG_ICON[tag:lower()] or (AMMO.DESIG[tag:lower()] or {})[2] or "fmj" end
+		local g = AMMO.group(sec)
+		-- AmmoCheck's class wins for the symbol; the words in the name when nothing else knows
+		if not icon or priler_ammo_classifier then
+			icon = (g == "fmj" or g == "ap" or g == "hp" or g == "buck" or g == "slug") and g or (icon or "special")
+		end
+		k = { icon = icon, tag = tag or dtag or AMMO_TAG[g] or "FMJ" }
+		AMMO.kinds[sec] = k
+	end
+	return k.icon, k.tag
+end
+
+-- HUD bone of the magazine (by name; parts like the release button left out) and of the
+-- trigger hand, which holds the grip right behind the magazine well
+AMMO.MAG_BONES = { { "mag" }, { "clip", "obojma", "korob", "lenta", "belt", "box" }, { "shell", "patron", "bullet", "ammo" } }
+AMMO.MAG_SKIP = { "magn", "release", "catch", "button", "latch", "lever", "stop" }
+AMMO.HAND_BONES = { "bip01_r_finger1", "bip01_r_finger11", "bip01_r_hand" }
+
+function AMMO.bone(wpn)
+	local sec = wpn:section()
+	local b = AMMO.bones[sec]
+	if b == nil then
+		local names = {}
+		for id = 0, 255 do
+			local name = wpn:bone_name(id, true)
+			if not name then break end
+			names[id] = name:lower()
+		end
+		b = { mag = false, hand = false }
+		for _, group in ipairs(AMMO.MAG_BONES) do
+			for id = 0, #names do
+				local l = names[id]
+				if l and has_word(l, group) and not has_word(l, AMMO.MAG_SKIP) then
+					b.mag = id
+					break
+				end
+			end
+			if b.mag then break end
+		end
+		for _, name in ipairs(AMMO.HAND_BONES) do
+			local id = wpn:get_bone_id(name, true)
+			if id and id ~= 65535 then
+				b.hand = id
+				break
+			end
+		end
+		AMMO.bones[sec] = b
+	end
+	return b.mag or nil, b.hand or nil
+end
+
+-- magazine bone pulled a third towards the hand: the well, not the mag's tip or top
+function AMMO.anchor(wpn, s)
+	local m = s.bone and wpn:bone_position(s.bone, true)
+	local h = s.hand and wpn:bone_position(s.hand, true)
+	if m and h then
+		return vector():set(m.x + (h.x - m.x) * 0.35, m.y + (h.y - m.y) * 0.35, m.z + (h.z - m.z) * 0.35)
+	end
+	return m or h
+end
+
+-- "30 round 5.56x45 STANAG Magazine" -> "30 rd 5.56x45 STANAG": it is clear that it is a magazine
+AMMO.MAG_WORDS = { "[Mm]agazines?", "[Mm]ags?", "[\204\236]\224\227\224\231\232\237\251?" } -- Russian "magazin(y)" in cp1251
+function AMMO.short(name)
+	local s = " " .. name .. " "
+	for _, w in ipairs(AMMO.MAG_WORDS) do s = s:gsub("([%s%-%(])" .. w .. "([%s%)%.,])", "%1%2") end
+	s = s:gsub("(%d)[%s%-]+[Rr]ounds?([%s,])", "%1 rd%2")
+	s = s:gsub("([%s%(])[Rr]ounds?([%s%),])", "%1%2")
+	s = s:gsub("([%s%(])[\207\239]\224\242\240\238\237[\224\251\238\226]*([%s%),])", "%1%2")
+	s = s:gsub("%(%s*%)", ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+	return #s >= 2 and s or name
+end
+
+-- "FMJ | 27/30": the round on top of the magazine, then its fill
+function AMMO.mag_tag(data, sec)
+	local fill, n = AMMO.fill_text(data, sec)
+	if n > 0 then
+		local _, tag = AMMO.kind(data.loaded[n])
+		return tag .. " | " .. fill
+	end
+	return fill
+end
+
+function AMMO.fill_text(data, sec)
+	local n = data and type(data.loaded) == "table" and #data.loaded or 0
+	local cap = ini_sys:r_float_ex(sec or (data and data.section) or "", "max_mag_size") or 0
+	return string.format("%d/%d", n, cap), n, cap
+end
+
+-- Magazine symbol: size by capacity (s up to 15, m up to 40, l above), outline when empty,
+-- else filled with the round on top (the next to fire)
+function AMMO.mag_icon(data, sec)
+	local _, n, cap = AMMO.fill_text(data, sec)
+	local size = cap <= 15 and "s" or cap <= 40 and "m" or "l"
+	local kind = n > 0 and (AMMO.kind(data.loaded[n])) or "empty"
+	return "mag_" .. size .. "_" .. kind
+end
+
+function AMMO.count_rounds()
+	local t = {}
+	db.actor:iterate_inventory(function(_, obj)
+		local ok, n = pcall(obj.ammo_get_count, obj)
+		if ok and type(n) == "number" then t[obj:section()] = (t[obj:section()] or 0) + n end
+	end, db.actor)
+	AMMO.rounds = t
+end
+
+-- ammo that fits a magazine and is carried
+function AMMO.fitting(e)
+	local list = {}
+	local ok, cal = pcall(magazine_binder.get_magazine_caliber, e.isec)
+	if not (ok and type(cal) == "table") then return list end
+	for _, sec in ipairs(cal) do
+		local n = AMMO.rounds[sec] or 0
+		if n > 0 then
+			local icon = AMMO.kind(sec)
+			list[#list + 1] = { sec = sec, name = AMMO.short(sec_name(sec)), count = n, kind = icon }
+		end
+	end
+	return list
+end
+
+-- Mag mods: only mags in the loadout can be used, the backpack is storage
+function AMMO.build_mags(wpn, slot)
+	slot.mags = true
+	slot.text = "ui_otfa_slot_mag"
+	local inside = magazine_binder.get_data(wpn:id())
+	if type(inside) == "table" and inside.section and inside.section ~= "no_mag" and ini_sys:section_exist(inside.section) then
+		slot.current, slot.cur_sec = "w", inside.section
+		slot.cur_name = AMMO.short(sec_name(inside.section))
+		slot.ltag = AMMO.mag_tag(inside)
+		slot.icon = AMMO.mag_icon(inside)
+		slot.options[1] = { sec = "w", isec = inside.section, name = slot.cur_name, have = true, tag = slot.ltag,
+			kind = slot.icon }
+		-- nothing to fire (empty mag, chamber empty too): shown like a free mount
+		local okn, n = pcall(wpn.get_ammo_in_magazine, wpn)
+		if (type(inside.loaded) ~= "table" or #inside.loaded == 0) and not (okn and type(n) == "number" and n > 0) then
+			slot.empty = true
+		end
+	else
+		slot.current, slot.cur_name = false, game.translate_string("ui_otfa_no_mag")
+		-- a round can stay in the chamber: its own entry, it can be unloaded
+		local ok, n = pcall(wpn.get_ammo_in_magazine, wpn)
+		if S.unloaded_id == wpn:id() then n = 0 end
+		if ok and type(n) == "number" and n > 0 then
+			local okc, csec = pcall(function() return magazines.get_sec_chambered(wpn) end)
+			csec = okc and type(csec) == "string" and csec or nil
+			local kind, ktag = "fmj", nil
+			if csec then kind, ktag = AMMO.kind(csec) end
+			local e = { sec = "c", chamber = true, isec = csec, have = true,
+				tag = (ktag and (ktag .. " | ") or "") .. "+" .. n,
+				name = csec and AMMO.short(sec_name(csec)) or game.translate_string("ui_otfa_chamber"),
+				kind = "chamber_" .. kind }
+			slot.options[1] = e
+			slot.current, slot.cur_sec, slot.cur_name, slot.ltag, slot.icon = "c", csec, e.name, e.tag, e.kind
+		end
+	end
+	local carried = {}
+	pcall(magazine_binder.get_carried_mags, carried)
+	local ids = {}
+	for id in pairs(carried) do ids[#ids + 1] = id end
+	table.sort(ids)
+	for _, id in ipairs(ids) do
+		local obj = level.object_by_id(id)
+		local ok, fits = pcall(magazine_binder.is_compatible, wpn, obj)
+		if obj and ok and fits then
+			local sec = obj:section()
+			local data = magazine_binder.get_data(id)
+			local _, n, cap = AMMO.fill_text(data, sec)
+			local tag = AMMO.mag_tag(data, sec)
+			slot.options[#slot.options + 1] = { sec = "m" .. id, id = id, isec = sec, name = AMMO.short(sec_name(sec)), have = true,
+				mag = true, tag = tag, n = n, cap = cap, kind = AMMO.mag_icon(data, sec) }
+		end
+	end
+	return slot
+end
+
+function AMMO.build_vanilla(wpn, slot)
+	local cw = wpn:cast_Weapon()
+	if not (cw and cw.AmmoTypeForEach) then return end
+	local list = {}
+	cw:AmmoTypeForEach(function(i, sec) list[#list + 1] = { i = i, sec = sec } end)
+	if #list == 0 then return end
+	local cur_i = cw:GetAmmoType()
+	slot.current, slot.cur_name = false, game.translate_string("ui_otfa_none")
+	-- rounds in the weapon / magazine size for the label; an empty weapon has nothing loaded
+	-- (its type stays selected in the engine, but the label and ring show it as empty)
+	local in_wpn = select(2, pcall(wpn.get_ammo_in_magazine, wpn))
+	in_wpn = type(in_wpn) == "number" and in_wpn or 0
+	if S.unloaded_id == wpn:id() then in_wpn = 0 end
+	local ok_c, cap = pcall(function() return cw:GetAmmoMagSize() end)
+	cap = ok_c and tonumber(cap) or ini_sys:r_float_ex(wpn:section(), "ammo_mag_size") or 0
+	local cur, others, missing = {}, {}, {}
+	for _, a in ipairs(list) do
+		local n = AMMO.rounds[a.sec] or 0
+		local icon, tag = AMMO.kind(a.sec)
+		local e = { sec = a.sec, index = a.i, name = AMMO.short(sec_name(a.sec)), have = n > 0, kind = icon,
+			tag = n > 0 and (tag .. " | " .. n) or tag }
+		if a.i == cur_i then
+			slot.cur_name, slot.cur_sec, slot.icon = e.name, a.sec, icon
+			slot.ltag = string.format("%s | %d/%d", tag, in_wpn, cap)
+			if in_wpn > 0 then
+				e.have = true
+				slot.current = a.sec
+			end
+			cur[1] = e
+		elseif e.have then others[#others + 1] = e
+		else missing[#missing + 1] = e end
+	end
+	for _, t in ipairs({ cur, others, missing }) do
+		for _, e in ipairs(t) do slot.options[#slot.options + 1] = e end
+	end
+	return slot
+end
+
+-- Slot 3, or nil when the weapon takes no ammo (or is in grenade launcher mode)
+function AMMO.build(wpn, def)
+	if wpn:weapon_in_grenade_mode() then return end
+	AMMO.count_rounds()
+	local slot = { def = def, n = def.n, no_none = true, options = {}, icon = def.icon }
+	if AMMO.is_mag_weapon(wpn) then return AMMO.build_mags(wpn, slot) end
+	return AMMO.build_vanilla(wpn, slot)
+end
+
+-- Every action closes the menu first: back to the fight, it does not open again
+function AMMO.run(fn, ms)
+	quiet_items(ms)
+	if AMMO.close then AMMO.close() end
+	local ok, err = pcall(fn)
+	if not ok then log_error(err) end
+end
+
+function AMMO.switch(wpn, e)
+	AMMO.run(function()
+		wpn:unload_magazine(true)
+		wpn:set_ammo_type(e.index)
+		db.actor:reload_weapon()
+	end)
+end
+
+function AMMO.load(wpn, e)
+	local mag = level.object_by_id(e.id)
+	if not mag then return end
+	AMMO.run(function() magazines.on_item_drag_dropped(mag, wpn, EDDListType.iActorBag, EDDListType.iActorSlot) end)
+end
+
+function AMMO.fill(e, ammo_sec)
+	local mag, ammo = level.object_by_id(e.id), db.actor:object(ammo_sec)
+	if not (mag and ammo) then return end
+	AMMO.run(function() magazines.on_item_drag_dropped(ammo, mag, EDDListType.iActorBag, EDDListType.iActorBag) end)
+end
+
+-- Empty keeps the menu open (the list shows the fill going down); Animated Magazine Loading
+-- animates it with the weapon put away, then the menu closes like for the other actions
+function AMMO.empty(e)
+	local mag = level.object_by_id(e.id)
+	if not (mag and magazines.func_unload_ammo) then return end
+	-- the rounds going back into the backpack are heard (feedback, like Unload)
+	if CFG.anim then
+		return RUN.start({ { fn = function() magazines.func_unload_ammo(mag) end } }, "ammo", 0)
+	end
+	S.fly = nil
+	quiet_items(0)
+	local ok, err = pcall(magazines.func_unload_ammo, mag)
+	if not ok then log_error(err) end
+	S.next_rebuild = 0
+end
+
+-- Unload: the mag out of the weapon (magazine mods) or the rounds back into boxes (vanilla);
+-- instant, so the menu stays open and shows the result
+function AMMO.unload(wpn, s, e)
+	if CFG.anim then
+		return RUN.start({ { fn = function(w) AMMO.do_unload(w, s, e) end } }, "ammo", 0)
+	end
+	S.fly = nil
+	quiet_items(0)
+	AMMO.do_unload(wpn, s, e)
+	S.next_rebuild = 0
+end
+
+function AMMO.do_unload(wpn, s, e)
+	local ok, err
+	if not s.mags or (e and e.chamber) then S.unloaded_id = wpn:id() end
+	if s.mags and not (e and e.chamber) then
+		if type(magazines.eject_magazine) ~= "function" then return end
+		ok, err = pcall(magazines.eject_magazine, wpn)
+	else
+		ok, err = pcall(wpn.unload_magazine, wpn, true)
+	end
+	if not ok then log_error(err) end
+end
+
+-- click on a row: vanilla switches, a magazine opens its context menu
+function AMMO.choose(s, o)
+	if o.sec == s.current or o.chamber then
+		S.fly = { key = o.sec, unload = true }
+		return
+	end
+	if s.mags then
+		if o.mag then S.fly = { key = o.sec, fit = AMMO.fitting(o) } end
+		return
+	end
+	local wpn = active_weapon()
+	if o.index and wpn and wpn:id() == S.wpn_id and idle_state(wpn) then AMMO.switch(wpn, o) end
+end
+
+-- number key cycling ends here: vanilla switches, a marked magazine is loaded
+function AMMO.commit(s, key)
+	local wpn = active_weapon()
+	if not (wpn and wpn:id() == S.wpn_id and idle_state(wpn)) then return end
+	for _, o in ipairs(s.options) do
+		if o.sec == key then
+			if o.mag then AMMO.load(wpn, o) elseif o.index then AMMO.switch(wpn, o) end
+			return
+		end
+	end
+end
+
+-- Carried attachments first, then the rest (shown grayed if the MCM option is on)
+local function sort_entries(entries, cur)
+	local out = {}
+	for _, e in ipairs(entries) do if e.sec == cur then out[#out + 1] = e end end
+	for _, e in ipairs(entries) do if e.sec ~= cur and e.have then out[#out + 1] = e end end
+	for _, e in ipairs(entries) do if e.sec ~= cur and not e.have then out[#out + 1] = e end end
+	return out
+end
+
+-- Muzzle, sight, launcher, laser: nil when nothing fits
+local function attach_slot(wpn, def, counts)
+	local ok, opts = pcall(slot_options, wpn, def.typ)
+	if not ok then
+		log_error(opts)
+		opts = {}
+	end
+	local cur = false
+	local ok2, c = pcall(slot_current, wpn, def.typ)
+	if ok2 then cur = c else log_error(c) end
+	if cur then
+		local found = false
+		for _, s in ipairs(opts) do if s == cur then found = true end end
+		if not found then table.insert(opts, 1, cur) end
+	end
+	if def.typ == "scope" and cur and not ini_sys:r_bool_ex(wpn:section(), "modular_attachments", false) then
+		-- integrated: part of the weapon itself (its own base, not attachable), like "(integrated)" in
+		-- the inventory; nothing can be changed, so no label
+		-- (a sight variant has scope_status 1 too, but detaching clones it back to its base: keep it)
+		local wsec = wpn:section()
+		local base = base_section(wsec)
+		local variant = base ~= wsec and ini_sys:section_exist(base)
+		if not variant and (ini_sys:r_float_ex(wsec, "scope_status") == 1 or wpn:weapon_scope_status() ~= 2) then return end
+	end
+	if def.typ == "scope" then
+		local keep = {}
+		local wsec = wpn:section()
+		for _, o in ipairs(opts) do if o == cur or not is_kit(wsec, o) then keep[#keep + 1] = o end end
+		opts = keep
+		-- a kit on the weapon: shown, but nothing to choose (it can't be taken off)
+		if cur and is_kit(wsec, cur) then opts = { cur } end
+	end
+	if #opts > 0 then
+		local entries = {}
+		for _, s in ipairs(opts) do
+			local n = counts[s] or (db.actor:object(s) and 1 or 0)
+			local e = { sec = s, name = sec_name(s), have = s == cur or n > 0, count = n }
+			local tags = {}
+			if def.typ == "scope" then
+				e.sight = sight_info(s, wpn:section())
+				if e.sight.mag then tags[#tags + 1] = e.sight.mag end
+			end
+			-- "4x | 2": magnification, then how many are carried (only when more than one)
+			e.tag = table.concat(tags, "  ")
+			if n > 1 then e.tag = (e.tag ~= "" and (e.tag .. " ") or "") .. "| " .. n end
+			entries[#entries + 1] = e
+		end
+		local slot = { def = def, n = def.n, options = sort_entries(entries, cur), current = cur,
+			no_none = cur and def.typ == "scope" and is_kit(wpn:section(), cur) or nil,
+			cur_name = cur and sec_name(cur) or game.translate_string("ui_otfa_none") }
+		-- icon in the marker: kind of the fitted sight, else the slot's own
+		slot.icon = def.icon
+		if def.typ == "scope" and cur then slot.icon = sight_info(cur, wpn:section()).kind end
+		if def.bone then slot.bone = bone_id(wpn, def.bone) end
+		if def.typ == "scope" then slot.mount = scope_mount(wpn) end
+		if def.typ == "laser" then
+			local ok3, m = pcall(laser_mount, wpn)
+			if ok3 then slot.laser = m else log_error(m) end
+		end
+		return slot
+	end
+end
+
+local function build_slots(wpn)
+	local list = {}
+	local counts = {}
+	db.actor:iterate_inventory(function(_, obj)
+		local s = obj:section()
+		counts[s] = (counts[s] or 0) + 1
+	end, db.actor)
+	for _, def in ipairs(SLOTS) do
+		local ok, slot
+		if S.only_ammo and def.typ ~= "ammo" then
+			ok = true
+		elseif def.typ == "ammo" then
+			ok, slot = pcall(AMMO.build, wpn, def)
+			if ok and slot then slot.bone, slot.hand = AMMO.bone(wpn) end
+		else
+			ok, slot = pcall(attach_slot, wpn, def, counts)
+		end
+		if not ok then log_error(slot) elseif slot then
+			slot.key = CFG.key_of and CFG.key_of[def.typ]
+			list[#list + 1] = slot
+		end
+	end
+	-- the marker source of the last frame stays with the slot (see usable)
+	for _, sl in ipairs(list) do
+		for _, old in ipairs(S.slots) do
+			if old.def == sl.def then sl.src = old.src end
+		end
+	end
+	S.slots = list
+	if S.open_slot and not list[S.open_slot] then S.open_slot = nil end
+	S.next_rebuild = time_global() + REBUILD_MS
+	if CFG.panel.fav and otfa_fav and not S.only_ammo then
+		local ok, err = pcall(otfa_fav.observe, wpn, list)
+		if not ok then log_error(err) end
+	end
+end
+
+-- Changing attachments ------------------------------------------------
+
+local item_take_cb
+
+-- Scope variants replace the weapon object: wait for the new one, put it back into its slot
+local function await_weapon(typ, expect_sec, pending)
+	local now = time_global()
+	S.await = { typ = typ, sec = expect_sec, slot = S.wpn_slot, old_id = S.wpn_id, started = now, until_t = now + AWAIT_MS }
+	S.pending = pending
+	S.open_slot, S.cycle = nil, nil
+	RegisterScriptCallback("actor_on_item_take", item_take_cb)
+end
+
+item_take_cb = function(obj)
+	local a = S.await
+	if not (a and obj and obj:section() == a.sec) then return end
+	a.id = obj:id()
+	UnregisterScriptCallback("actor_on_item_take", item_take_cb)
+	if a.slot then db.actor:move_to_slot(obj, a.slot) end
+	a.activate_at = time_global() + 100
+end
+
+local function is_variant_change(wpn, typ, attach_sec)
+	if typ ~= "scope" then return false end
+	local sec = wpn:section()
+	if attach_sec then
+		if ini_sys:r_bool_ex(sec, "modular_attachments", false) then return false end
+		return ini_sys:section_exist(sec .. "_" .. attach_sec) and base_section(sec) == sec, sec .. "_" .. attach_sec
+	end
+	-- detaching from a scope variant clones back to its parent, also on modular weapons
+	-- (Modular Attachment System's detach_addon -> item_weapon.detach_scope)
+	local base = base_section(sec)
+	return base ~= sec, base
+end
+
+local function laser_set(wpn, sec)
+	local lm = laser_mod()
+	if not lm then return end
+	local cur = laser_attached(wpn)
+	if cur and not sec then
+		alife_create_item(cur, db.actor)
+		se_save_var(wpn:id(), wpn:name(), "ver_laser", nil)
+		if lm.wpn_table then lm.wpn_table[wpn:id()] = nil end
+		wpn:remove_attachment("ver_laser")
+		X.change_sound("interface\\inv_detach_addon")
+	elseif sec then
+		local obj = db.actor:object(sec)
+		if obj then lm.ActorMenu_on_item_drag_drop(obj, wpn) end
+	end
+	if lm.hide_show_bones then pcall(lm.hide_show_bones, {}, wpn) end
+end
+
+-- Items created by a detach show up a moment later: look again soon
+local function rebuild_soon(wpn)
+	build_slots(wpn)
+	S.next_rebuild = time_global() + 150
+end
+
+-- sec = attachment section, false = remove
+-- Preset A -> preset B with one clone (the game's way clones to the bare weapon in between)
+local function direct_sight_swap(wpn, slot, sec)
+	if not (alife_clone_weapon and alife_object and alife_release and alife_create_item) then return end
+	local cur = wpn:section()
+	if ini_sys:r_bool_ex(cur, "modular_attachments", false) then return end
+	local base = base_section(cur)
+	if base == cur or ini_sys:r_string_ex(base, "parent_section") ~= base then return end
+	local target = base .. "_" .. sec
+	if not ini_sys:section_exist(target) or not ini_sys:section_exist(slot.current) then return end
+	local item = db.actor:object(sec)
+	local se = alife_object(wpn:id())
+	if not (item and se) then return end
+	local new = alife_clone_weapon(se, target)
+	if not new then return end
+	alife_create_item(slot.current, db.actor)
+	alife_release(item)
+	return target
+end
+
+-- One change (sec = attachment, false = remove), with the game's attach / detach sound. Returns the
+-- section of the replacement weapon to wait for when a sight variant clones the weapon, and what
+-- to fit on that one afterwards.
+local function do_change(wpn, typ, cur, sec)
+	if typ == "laser" then
+		laser_set(wpn, sec)
+		return
+	end
+	if cur and sec and typ == "scope" then
+		local ok, target = pcall(direct_sight_swap, wpn, { current = cur }, sec)
+		if ok and target then
+			X.change_sound("interface\\inv_attach_addon")
+			return target
+		elseif not ok then
+			log_error(target)
+		end
+	end
+	if cur then
+		local clone, expect = is_variant_change(wpn, typ, nil)
+		utils_item.detach_addon(wpn, nil, typ)
+		-- a swap on the same weapon: only the attach sound
+		if not sec or clone then X.change_sound("interface\\inv_detach_addon") end
+		if clone then return expect, sec and { typ = typ, sec = sec } or nil end
+	end
+	if sec then
+		local obj = db.actor:object(sec)
+		if not obj then return end
+		local clone, expect = is_variant_change(wpn, typ, sec)
+		-- like the inventory (and Quick Action Wheel): skip can_attach_*, which for most sights
+		-- only accepts scopes_sect; our list already holds what fits
+		utils_item.attach_addon(wpn, obj, typ, true)
+		X.change_sound("interface\\inv_attach_addon")
+		if clone then return expect end
+	end
+end
+
+local function apply_choice(slot, sec)
+	local wpn = active_weapon()
+	if not wpn or wpn:id() ~= S.wpn_id or not idle_state(wpn) then return end
+	if slot.current == sec then return end
+	local typ = slot.def.typ
+	dbg("%s: %s -> %s", typ, tostring(slot.current), tostring(sec))
+	if CFG.anim then return RUN.start({ { typ = typ, sec = sec } }, typ) end
+	quiet_items()
+	S.settle_until = time_global() + SETTLE_MS
+	local missing = sec and not db.actor:object(sec)
+	local expect, pending = do_change(wpn, typ, slot.current, sec)
+	if expect then
+		await_weapon(typ, expect, pending)
+		return
+	end
+	if typ == "laser" or missing then
+		rebuild_soon(wpn)
+		return
+	end
+	-- some weapons list attachments they don't take (often BaS): checked a moment later
+	S.expect = { typ = typ, sec = sec or false, at = time_global() + 400 }
+	rebuild_soon(wpn)
+end
+
+-- Put away, change, draw again - like the weapon key (slot 0 = hands empty, then the weapon's
+-- slot; 0.6.0's hide_weapon / restore_weapon left the hands empty in game). The menu comes back
+-- afterwards (MCM; own option after a favorite). steps: { typ, sec } attachments, { fn } other
+-- actions; reopen: the slot type whose list opens again ("fav": the favorites). Only for changes
+-- made in our menu.
+RUN.PAUSE_MS = 700
+
+function RUN.start(steps, reopen, quiet_ms)
+	if RUN.job then return end
+	local wpn = active_weapon()
+	if not wpn then return end
+	local now = time_global()
+	RUN.job = { steps = steps, i = 1, wpn_id = wpn:id(), slot = db.actor:active_slot(), reopen = reopen,
+		base = base_section(wpn:section()), phase = "hide", t = now }
+	quiet_items(quiet_ms)
+	X.close()
+	db.actor:activate_slot(0)
+	RegisterScriptCallback("actor_on_update", RUN.update)
+	RegisterScriptCallback("actor_on_item_take", RUN.take)
+end
+
+-- The weapon (or what replaced it): a change can swap the weapon object without telling us, and
+-- the new one may land in another slot (0.6.4 in game)
+function RUN.weapon(j)
+	local w = level.object_by_id(j.wpn_id)
+	if w then return w end
+	for _, sl in ipairs({ j.slot, 2, 3, 1 }) do
+		local it = sl and db.actor:item_in_slot(sl)
+		if it and IsWeapon(it) and base_section(it:section()) == j.base then
+			j.wpn_id, j.slot = it:id(), sl
+			return it
+		end
+	end
+end
+
+-- What the hands hold during a run; nil = empty hands, also when a mod shows empty hands as an
+-- item outside the weapon slots 1-6 (Wearable Devices: wd_emptyhands in slot 15)
+function RUN.held()
+	local it = db.actor:active_item()
+	local sl = db.actor:active_slot()
+	if not (it and sl and sl >= 1 and sl <= 6) then return end
+	return it
+end
+
+-- a sight variant arrives as a new weapon: into the slot of the old one
+function RUN.take(obj)
+	local w = RUN.job and RUN.job.wait
+	if not (w and obj and not w.id and obj:section() == w.sec) then return end
+	w.id = obj:id()
+	if RUN.job.slot then pcall(db.actor.move_to_slot, db.actor, obj, RUN.job.slot) end
+end
+
+function RUN.step(wpn, st)
+	if st.fn then return st.fn(wpn) end
+	local cur = slot_current(wpn, st.typ)
+	if (cur or false) == (st.sec or false) then return end
+	if st.sec and not db.actor:object(st.sec) then return end
+	return do_change(wpn, st.typ, cur, st.sec)
+end
+
+-- draw the weapon's slot (the weapon key's own action); the key itself as a last try
+function RUN.draw(j, tries)
+	if tries < 3 then return pcall(db.actor.activate_slot, db.actor, j.slot) end
+	local bind = key_bindings and key_bindings["kWPN_" .. tostring(j.slot)]
+	local dik = bind and bind_to_dik and bind_to_dik(bind)
+	if dik and level.press_action then
+		pcall(level.press_action, dik)
+		pcall(level.release_action, dik)
+	end
+end
+
+function RUN.update()
+	local j = RUN.job
+	if not j then return end
+	local now = time_global()
+	if not (db.actor and db.actor:alive()) then return RUN.finish(false) end
+	if j.phase == "hide" then
+		if not RUN.held() or now > j.t + 3000 then j.phase, j.t = "work", now end
+	elseif j.phase == "work" then
+		if j.wait then
+			if not j.wait.id and now < j.wait.until_t then return end
+			if j.wait.id then
+				X.moved(j.wpn_id, j.wait.id)
+				j.wpn_id = j.wait.id
+			end
+			if j.wait.pending then table.insert(j.steps, j.i, j.wait.pending) end
+			j.wait = nil
+			return
+		end
+		local st = j.steps[j.i]
+		if not st then
+			j.phase, j.t = "pause", now
+			return
+		end
+		j.i = j.i + 1
+		local wpn = RUN.weapon(j)
+		if not wpn then return end
+		local ok, expect, pending = pcall(RUN.step, wpn, st)
+		if not ok then log_error(expect)
+		elseif expect then j.wait = { sec = expect, pending = pending, until_t = now + AWAIT_MS } end
+	elseif j.phase == "pause" then
+		if now >= j.t + RUN.PAUSE_MS then
+			RUN.weapon(j)
+			j.tries = 1
+			RUN.draw(j, 1)
+			j.phase, j.t = "show", now
+		end
+	elseif j.phase == "show" then
+		local w = RUN.held()
+		-- the weapon's slot is drawn: that counts, whatever object is in it now (a change can
+		-- replace the weapon object without telling us - 0.6.4 ended here in game)
+		if w and (w:id() == j.wpn_id or db.actor:active_slot() == j.slot
+			or (IsWeapon(w) and base_section(w:section()) == j.base)) then
+			j.wpn_id = w:id()
+			-- drawn and idle for a moment (the state can read idle right before the draw starts);
+			-- a weapon that never reads idle doesn't keep the run alive
+			j.drawn_at = j.drawn_at or now
+			if w:get_state() ~= 0 then
+				j.idle_at = nil
+			elseif not j.idle_at then
+				j.idle_at = now
+			end
+			if (j.idle_at and now >= j.idle_at + 150) or now >= j.drawn_at + 2500 then
+				local fav = j.reopen == "fav"
+				local again = (fav and CFG.anim_reopen_fav) or (not fav and CFG.anim_reopen)
+				RUN.finish()
+				if again then X.start_reopen(j.reopen) end
+			end
+		elseif w then
+			-- another weapon key was pressed meanwhile: that one stays
+			RUN.finish(false)
+		elseif now > j.t + 500 * j.tries and j.tries < 4 then
+			j.tries = j.tries + 1
+			RUN.draw(j, j.tries)
+		elseif now > j.t + 4000 then
+			log_error(string.format("weapon not drawn again (slot %s)", tostring(j.slot)))
+			RUN.finish(false)
+		end
+	end
+end
+
+-- why the menu can't open right now (for the log); nil = it can
+function X.open_blocker()
+	local wpn = active_weapon()
+	if not wpn then return "no weapon in the hands" end
+	if not idle_state(wpn) then return "weapon state " .. tostring(wpn:get_state()) end
+	if level.get_active_cam and level.get_active_cam() ~= 0 then return "third person" end
+	local cw = wpn:cast_Weapon()
+	if cw and cw:IsZoomed() then return "aiming" end
+	if other_dialog() then return "another window open" end
+end
+
+function RUN.finish()
+	local j = RUN.job
+	RUN.job = nil
+	pcall(UnregisterScriptCallback, "actor_on_update", RUN.update)
+	pcall(UnregisterScriptCallback, "actor_on_item_take", RUN.take)
+	-- never leave the hands empty
+	if j and j.slot and j.slot > 0 and not RUN.held() then
+		pcall(function() if db.actor:item_in_slot(j.slot) then db.actor:activate_slot(j.slot) end end)
+	end
+end
+
+-- The label says "doesn't fit" for a moment
+local function refused(typ)
+	S.notice = { typ = typ, until_t = time_global() + NOTICE_MS }
+end
+
+local function check_expect(wpn)
+	local e = S.expect
+	if not (e and time_global() >= e.at) then return end
+	S.expect = nil
+	build_slots(wpn)
+	for _, s in ipairs(S.slots) do
+		if s.def.typ == e.typ and s.current ~= e.sec then refused(e.typ) end
+	end
+end
+
+-- Drawing (screen pixels; UI units = px * 1024 / width, px * 768 / height) --
+
+class "UIOtfa" (CUIScriptWnd)
+
+local POOL = {
+	{ "p_bg", 48 }, { "p_icon", 24 }, { "p_text", 24 }, { "p_tag", 24 }, { "p_small", 16 },
+	{ "rline", 24 }, { "white_lo", 64 }, { "disc", 6 }, { "sq_disc", 6 }, { "ring", 6 }, { "ring_empty", 6 },
+	{ "sq", 6 }, { "sq_empty", 6 }, { "icon", 6 }, { "badge", 6 }, { "slot", 6 }, { "name", 6 }, { "ltag", 6 },
+	{ "white_hi", 120 }, { "item", 48 }, { "row_icon", 48 }, { "row", 30 }, { "tag", 56 }, { "info", 1 },
+}
+local TEXT_KIND = { badge = true, slot = true, name = true, ltag = true, row = true, tag = true, info = true,
+	p_text = true, p_tag = true, p_small = true }
+-- the info panel has its own size (MCM)
+X.PANEL_KIND = { p_bg = true, p_icon = true, p_text = true, p_tag = true, p_small = true }
+-- xml template of each pool
+X.TPL = { white_lo = "white", white_hi = "white", rline = "white", p_bg = "white", row_icon = "icon", p_icon = "icon",
+	ltag = "tag", p_text = "row", p_tag = "tag", p_small = "slot" }
+
+function UIOtfa:__init() super()
+	D_reset_fonts = true
+	self:SetWndRect(Frect():set(0, 0, 1024, 768))
+	self.xml = CScriptXmlInit()
+	self.xml:ParseFile("ui_otfa.xml")
+	self.pool = {}
+	for _, entry in ipairs(POOL) do
+		local kind, n = entry[1], entry[2]
+		local tpl = X.TPL[kind] or kind
+		local p = { n = 0 }
+		for i = 1, n do
+			local e = TEXT_KIND[kind] and self.xml:InitTextWnd(tpl, self) or self.xml:InitStatic(tpl, self)
+			e:Show(false)
+			e._kind = kind
+			-- slanted lines: rotated statics (as in Dynamic Crosshair Restored); without rotation, elbows
+			if kind == "rline" and not pcall(e.EnableHeading, e, true) then X.no_heading = true end
+			-- font from the xml, given back when the HUD scale goes back to normal
+			if TEXT_KIND[kind] and e.GetFont then
+				local ok, f = pcall(e.GetFont, e)
+				if ok then e._font0 = f end
+			end
+			p[i] = e
+		end
+		self.pool[kind] = p
+	end
+	-- hidden text window to measure text widths
+	self.meas = self.xml:InitTextWnd("row", self)
+	self.meas_small = self.xml:InitTextWnd("slot", self)
+	self.meas_p = self.xml:InitTextWnd("row", self)
+	self.meas_ps = self.xml:InitTextWnd("slot", self)
+	for _, e in ipairs({ self.meas, self.meas_small, self.meas_p, self.meas_ps }) do
+		e:Show(false)
+		if e.GetFont then
+			local ok, f = pcall(e.GetFont, e)
+			if ok then e._font0 = f end
+		end
+	end
+end
+
+local D = { sx = 1, sy = 1, u = 1, W = 0, alpha = 1 }
+local WIDTH = {}
+
+-- Bigger HUD scale: bigger fonts (fonts do not scale by themselves)
+local FONT_KIND = { name = "main", row = "main", slot = "small", tag = "small", ltag = "small", badge = "main",
+	p_text = "main", p_tag = "small", p_small = "small" }
+-- first font of the list the game has; nil = the xml font
+local FONTS = {
+	{ main = { "GetFontLetterica25", "GetFontLetterica18Russian" }, small = { "GetFontLetterica18Russian", "GetFontLetterica16Russian" } },
+	{ main = { "GetFontLetterica18Russian" }, small = { "GetFontLetterica16Russian" } },
+}
+local function font_for(kind_size, scale)
+	scale = scale or CFG.scale
+	local tier = (scale >= 1.45 and FONTS[1]) or (scale >= 1.15 and FONTS[2]) or nil
+	if not tier then return end
+	for _, name in ipairs(tier[kind_size] or {}) do
+		local fn = _G[name]
+		if fn then
+			local ok, f = pcall(fn)
+			if ok and f then return f end
+		end
+	end
+end
+
+local function set_fonts()
+	if D_reset_fonts then
+		D_reset_fonts, D.font_scale = false, nil
+	end
+	local key = CFG.scale .. "|" .. CFG.panel.scale
+	if D.font_scale == key then return end
+	D.font_scale = key
+	WIDTH = {}
+	for kind, size in pairs(FONT_KIND) do
+		local f = font_for(size, X.PANEL_KIND[kind] and CFG.panel.scale)
+		local p = GUI.pool[kind]
+		for i = 1, #p do
+			if f then p[i]:SetFont(f) elseif p[i]._font0 then p[i]:SetFont(p[i]._font0) end
+		end
+	end
+	for _, m in ipairs({ { GUI.meas, "main" }, { GUI.meas_small, "small" },
+		{ GUI.meas_p, "main", true }, { GUI.meas_ps, "small", true } }) do
+		local e = m[1]
+		local f = font_for(m[2], m[3] and CFG.panel.scale)
+		if f then e:SetFont(f) elseif e._font0 then e:SetFont(e._font0) end
+	end
+end
+
+-- Width of a text in screen pixels, measured with the font it is drawn with (small = slot names,
+-- tags; panel = the info panel's fonts), cached
+local function text_w(str, small, panel)
+	local key = (panel and "p" or "") .. (small and "s|" or "m|") .. str
+	local w = WIDTH[key]
+	if not w then
+		local e = (panel and (small and GUI.meas_ps or GUI.meas_p)) or (small and GUI.meas_small) or GUI.meas
+		e:SetWndSize(vector2():set(1024, 20))
+		e:SetText(str)
+		e:AdjustWidthToText()
+		w = e:GetWidth()
+		WIDTH[key] = w
+	end
+	return w / D.sx
+end
+
+-- Cut a text with "..." so it fits max_w pixels
+local function fit(str, max_w, small, panel)
+	if text_w(str, small, panel) <= max_w then return str end
+	local s = str
+	while #s > 1 do
+		s = s:sub(1, #s - 1)
+		if text_w(s .. "...", small, panel) <= max_w then return s .. "..." end
+	end
+	return s
+end
+
+-- Shorter forms of an attachment name, tried in order before cutting it:
+-- the item's short name, without words the slot already says, without technical data
+local GENERIC = { " night sight", " reflex sight", " red dot sight", " holographic sight", " collimator sight",
+	" riflescope", " sight", " scope", " optic" }
+local VARIANTS = {}
+local function trim(str)
+	return (str:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", ""):gsub("[%s,;:%-]+$", ""))
+end
+local function strip_generic(str)
+	local low = str:lower()
+	for _, w in ipairs(GENERIC) do
+		local i = low:find(w, 1, true)
+		if i and i > 2 then
+			str = str:sub(1, i - 1) .. str:sub(i + #w)
+			low = str:lower()
+		end
+	end
+	return str
+end
+
+-- technical data: 3-24x42, 4x32, 1.5-6x, FFP / SFP, (...)
+local function strip_tech(str)
+	return (str:gsub("%b()", ""):gsub("%d+[%.,]?%d*%s*%-%s*%d+[%.,]?%d*%s*[xX]%s*%d*", "")
+		:gsub("%d+[%.,]?%d*[xX]%d+", ""):gsub("%f[%w][FS]FP%f[%W]", ""))
+end
+
+-- longest first, so the first one that fits keeps as much as possible
+local function name_variants(sec, name, typ)
+	local key = (sec or "") .. "|" .. name
+	if VARIANTS[key] then return VARIANTS[key] end
+	local list, seen = {}, {}
+	local function add(v)
+		v = v and trim(v)
+		if v and #v >= 2 and not seen[v] then
+			seen[v] = true
+			list[#list + 1] = v
+		end
+	end
+	local forms = { name }
+	local short = sec and ini_sys:r_string_ex(sec, "inv_name_short")
+	if short then
+		short = game.translate_string(short)
+		if short ~= "" and #short < #name then forms[#forms + 1] = short end
+	end
+	-- ammo and magazines: without "rounds" / "Magazine" in every form
+	if typ == "ammo" then
+		for i, f in ipairs(forms) do forms[i] = AMMO.short(f) end
+	end
+	for _, f in ipairs(forms) do
+		add(f)
+		local g = typ == "scope" and strip_generic(f) or f
+		add(g)
+		add(strip_tech(g))
+	end
+	table.sort(list, function(x, y)
+		if x == name then return y ~= name end
+		if y == name then return false end
+		return #x > #y
+	end)
+	VARIANTS[key] = list
+	return list
+end
+
+-- The first form that fits, else the shortest cut with "..."
+local function fit_name(sec, name, typ, max_w)
+	local list = name_variants(sec, name, typ)
+	for _, v in ipairs(list) do
+		if text_w(v) <= max_w then return v end
+	end
+	return fit(list[#list], max_w)
+end
+
+-- Same color with its alpha scaled (fading in); cached so unchanged colors are not set again
+local FADE = setmetatable({}, { __mode = "k" })
+local function fade(c, a)
+	if a >= 1 then return c end
+	local q = math.max(0, math.floor(a * 16 + 0.5))
+	local t = FADE[c]
+	if not t then
+		t = {}
+		FADE[c] = t
+	end
+	local f = t[q]
+	if not f then
+		f = { math.floor(c[1] * q / 16), c[2], c[3], c[4] }
+		t[q] = f
+	end
+	return f
+end
+
+local function take(kind)
+	local p = GUI.pool[kind]
+	if p.n >= #p then return end
+	p.n = p.n + 1
+	local e = p[p.n]
+	if not e._vis then
+		e:Show(true)
+		e._vis = true
+	end
+	return e
+end
+
+-- size rounded on its own: an element moving by sub-pixels keeps its size (rings did "breathe")
+local function place(e, x, y, w, h)
+	local x1, y1 = math.floor(x + 0.5), math.floor(y + 0.5)
+	local w1, h1 = math.floor(w + 0.5), math.floor(h + 0.5)
+	if e._x ~= x1 or e._y ~= y1 then
+		e:SetWndPos(vector2():set(x1 * D.sx, y1 * D.sy))
+		e._x, e._y = x1, y1
+	end
+	if e._w ~= w1 or e._h ~= h1 then
+		e:SetWndSize(vector2():set(w1 * D.sx, h1 * D.sy))
+		e._w, e._h = w1, h1
+	end
+end
+
+local function rect(kind, x, y, w, h, color)
+	local e = take(kind)
+	if not e then return end
+	place(e, x, y, w, h)
+	if D.alpha < 1 then color = fade(color, D.alpha) end
+	if e._c ~= color then
+		e:SetTextureColor(argb(color))
+		e._c = color
+	end
+	return e
+end
+
+local function text(kind, str, x, y, w, h, color)
+	local e = take(kind)
+	if not e then return end
+	place(e, x, y, w, h)
+	if D.alpha < 1 then color = fade(color, D.alpha) end
+	if e._t ~= str then
+		e:SetText(str)
+		e._t = str
+	end
+	if e._c ~= color then
+		e:SetTextColor(argb(color))
+		e._c = color
+	end
+	return e
+end
+
+-- Static with a texture that changes (marker icons, item icons)
+local function image(kind, tex, x, y, w, h, color, tex_rect)
+	local e = rect(kind, x, y, w, h, color)
+	if not e then return end
+	if e._tex ~= tex then
+		e:InitTexture(tex)
+		e:SetStretchTexture(true)
+		e:SetTextureColor(argb(e._c))
+		e._tex, e._rect = tex, nil
+	end
+	if tex_rect and e._rect ~= tex_rect then
+		e:SetTextureRect(Frect():set(tex_rect.x, tex_rect.y, tex_rect.x + tex_rect.w, tex_rect.y + tex_rect.h))
+		e._rect = tex_rect
+	end
+	return e
+end
+
+local function ease(t)
+	t = math.max(0, math.min(1, t))
+	return 1 - (1 - t) * (1 - t)
+end
+
+-- Inventory icon of an item: grid cell of 50 px in ui_icon_equipment (or its own icons_texture)
+local ICON = {}
+local function item_icon(sec)
+	local v = ICON[sec]
+	if v == nil then
+		local gx, gy = ini_sys:r_float_ex(sec, "inv_grid_x"), ini_sys:r_float_ex(sec, "inv_grid_y")
+		if gx and gy then
+			local gw = ini_sys:r_float_ex(sec, "inv_grid_width") or 1
+			local gh = ini_sys:r_float_ex(sec, "inv_grid_height") or 1
+			v = { tex = ini_sys:r_string_ex(sec, "icons_texture") or "ui\\ui_icon_equipment",
+				x = gx * 50, y = gy * 50, w = gw * 50, h = gh * 50 }
+		else
+			v = false
+		end
+		ICON[sec] = v
+	end
+	return v
+end
+
+-- A rotated line from (x1, y1) to (x2, y2), th pixels thick. The engine turns a rectangle about its
+-- middle in a square space (sy units per pixel both ways): size in square units, middle in UI units.
+function X.rline(x1, y1, x2, y2, th, color)
+	local e = take("rline")
+	if not e then return end
+	if D.alpha < 1 then color = fade(color, D.alpha) end
+	local dx, dy = x2 - x1, y2 - y1
+	local len = math.sqrt(dx * dx + dy * dy)
+	local lu, tu = len * D.sy, th * D.sy
+	local px, py = (x1 + x2) / 2 * D.sx - lu / 2, (y1 + y2) / 2 * D.sy - tu / 2
+	local ang = math.atan2(-dy, dx)
+	if e._x ~= px or e._y ~= py or e._w ~= lu or e._h ~= tu then
+		e:SetWndPos(vector2():set(px, py))
+		e:SetWndSize(vector2():set(lu, tu))
+		e._x, e._y, e._w, e._h = px, py, lu, tu
+	end
+	if e._a ~= ang then
+		e:SetHeading(ang)
+		e._a = ang
+	end
+	if e._c ~= color then
+		e:SetTextureColor(argb(color))
+		e._c = color
+	end
+end
+
+-- marker (x, y, radius r, square or round) -> label edge (lx, cy); ly / lh: the label's box
+function X.connect(x, y, r, lx, cy, ly, lh, side, color, a)
+	local u = D.u
+	local shadow = fade(C.line_shadow, a)
+	local level = y >= ly + 5 * u and y <= ly + lh - 5 * u
+	if CFG.lines == "slanted" and not X.no_heading and math.abs(cy - y) >= 2 * u then
+		local dx, dy = lx - x, cy - y
+		local len = math.sqrt(dx * dx + dy * dy)
+		if len < r + 2 then return end
+		-- from the edge of the marker (circle or square) straight to the label
+		local t = CFG.marker == "square" and r / math.max(math.abs(dx), math.abs(dy)) or r / len
+		local sx, sy = x + dx * t, y + dy * t
+		X.rline(sx + u, sy + u, lx + u, cy + u, 2 * u, shadow)
+		X.rline(sx, sy, lx, cy, 2 * u, color)
+		return
+	end
+	local x_ring = side == "right" and (x + r) or (x - r)
+	-- straight while the marker is level with the label's middle part, else an elbow
+	if level then
+		rect("white_lo", math.min(x_ring, lx), y, math.abs(lx - x_ring), u, shadow)
+		rect("white_lo", math.min(x_ring, lx), y - u, math.abs(lx - x_ring), 2 * u, color)
+	else
+		local x_elbow = side == "right" and (lx - 8 * u) or (lx + 8 * u)
+		local segs = {
+			{ math.min(x_ring, x_elbow), y - u, math.abs(x_elbow - x_ring) + u, 2 * u },
+			{ x_elbow - u, math.min(y, cy) - u, 2 * u, math.abs(cy - y) + 2 * u },
+			{ math.min(x_elbow, lx), cy - u, math.abs(lx - x_elbow), 2 * u },
+		}
+		for _, sg in ipairs(segs) do rect("white_lo", sg[1] + u, sg[2] + u, sg[3], sg[4], shadow) end
+		for _, sg in ipairs(segs) do rect("white_lo", sg[1], sg[2], sg[3], sg[4], color) end
+	end
+end
+
+local function hit(x, y, w, h, fn, silent)
+	S.hits[#S.hits + 1] = { x = x, y = y, w = w, h = h, fn = fn, silent = silent }
+end
+
+-- a tick when the pointer reaches a new label, row or menu item
+local function ui_hover(id)
+	S.hover_seen = true
+	if S.hover_id ~= id then
+		S.hover_id = id
+		play_own("hover")
+	end
+end
+
+local function inside(c, x, y, w, h)
+	return c.x >= x and c.x <= x + w and c.y >= y and c.y <= y + h
+end
+
+-- Scroll bar of a list / grid (x = its right edge, y / h = the track, rows shown / total): lit when
+-- pointed at; a click jumps there, the thumb can be dragged. Drawn after the rows, so its hit wins.
+function X.scrollbar(x, y, h, shown, total, cursor)
+	local u = D.u
+	local max = total - shown
+	if max <= 0 then return end
+	local th = math.max(h * shown / total, 16 * u)
+	local hw = 14 * u
+	local function scroll_at(cy)
+		local k = (cy - S.scroll_grab - y) / math.max(1, h - th)
+		S.scroll = math.max(0, math.min(max, math.floor(k * max + 0.5)))
+	end
+	if S.drag == "scroll" and S.scroll_grab then scroll_at(cursor.y) end
+	local ty = y + (h - th) * S.scroll / max
+	local hot = S.drag == "scroll" or inside(cursor, x - hw, y, hw, h)
+	if hot then rect("white_hi", x - 8 * u, y, 6 * u, h, C.bar_bg) end
+	rect("white_hi", x - (hot and 8 or 6) * u, ty, (hot and 6 or 3) * u, th, hot and C.accent or C.scroll)
+	hit(x - hw, y, hw, h, function()
+		local cy = GetCursorPosition().y / D.sy
+		local on_thumb = cy >= ty and cy <= ty + th
+		S.scroll_grab = on_thumb and (cy - ty) or th / 2
+		S.drag = "scroll"
+		if not on_thumb then scroll_at(cy) end
+	end, true)
+end
+
+-- Own projection (camera space * k11/k22 measured from world2ui). Lua's data can be a frame
+-- older than the picture: detected and the markers carried one frame ahead.
+local CAM = { prev = nil, cur = nil, k11 = nil, k22 = nil, n = 0, score = 0, stale = false, frame = 0 }
+local PRED = {}
+
+-- copies: the engine's vectors may be references that change with the camera
+local function vec3(v) return { x = v.x, y = v.y, z = v.z } end
+
+local function read_camera()
+	local dev = device()
+	CAM.prev = CAM.cur
+	CAM.cur = { p = vec3(dev.cam_pos), d = vec3(dev.cam_dir), t = vec3(dev.cam_top), r = vec3(dev.cam_right) }
+	CAM.frame = CAM.frame + 1
+end
+
+local function same_vec(a, b)
+	return math.abs(a.x - b.x) < 1e-5 and math.abs(a.y - b.y) < 1e-5 and math.abs(a.z - b.z) < 1e-5
+end
+
+local function camera_still()
+	local a, b = CAM.cur, CAM.prev
+	return a and b and same_vec(a.p, b.p) and same_vec(a.d, b.d) and same_vec(a.t, b.t)
+end
+
+-- point in camera space (x right, y up, z forward)
+local function cam_local(pos, c)
+	c = c or CAM.cur
+	local dx, dy, dz = pos.x - c.p.x, pos.y - c.p.y, pos.z - c.p.z
+	return dx * c.r.x + dy * c.r.y + dz * c.r.z, dx * c.t.x + dy * c.t.y + dz * c.t.z, dx * c.d.x + dy * c.d.y + dz * c.d.z
+end
+
+-- projection from the HUD fov (weapon's hud_fov or the console value, as the engine does)
+local function default_projection(wpn)
+	local f = ini_sys:r_float_ex(wpn:section(), "hud_fov")
+	if not f or f <= 0 then f = tonumber(get_console_cmd(2, "hud_fov")) end
+	local k22 = 1 / math.tan(math.rad((f or 0.45) * 83) / 2)
+	return device().aspect_ratio * k22, k22
+end
+
+-- UI units of a point seen from camera c
+local function project_ui(pos, c)
+	local lx, ly, lz = cam_local(pos, c)
+	if lz < 0.01 then return end
+	return (1 + CAM.k11 * lx / lz) * 512, (1 - CAM.k22 * ly / lz) * 384
+end
+
+-- k11, k22 from world2ui's result p for a point seen from camera c
+local function solve(pos, p, c)
+	local lx, ly, lz = cam_local(pos, c)
+	if lz < 0.05 or math.abs(lx / lz) < 0.02 or math.abs(ly / lz) < 0.02 then return end
+	return (p.x / 512 - 1) * lz / lx, (1 - p.y / 384) * lz / ly
+end
+
+local function take_k(k11, k22, w)
+	if not (k11 > 0.3 and k11 < 20 and k22 > 0.3 and k22 < 20) then return end
+	w = CAM.n < 3 and 1 or w
+	CAM.k11 = CAM.k11 + (k11 - CAM.k11) * w
+	CAM.k22 = CAM.k22 + (k22 - CAM.k22) * w
+	CAM.n = CAM.n + 1
+end
+
+-- world2ui's matrix belongs either to the camera read now (data a frame old) or to the
+-- one before (data current). Only the right one gives k11 / k22 = aspect ratio.
+local function calibrate(pos)
+	local p = game.world2ui(pos, true)
+	if not (p and p.x > -9000 and CAM.prev) then return end
+	local aspect = device().aspect_ratio
+	if camera_still() then
+		local k11, k22 = solve(pos, p, CAM.cur)
+		if k11 and math.abs(k11 / k22 - aspect) < 0.01 then take_k(k11, k22, 0.5) end
+		return
+	end
+	local c11, c22 = solve(pos, p, CAM.cur)
+	local p11, p22 = solve(pos, p, CAM.prev)
+	if not (c11 and p11) then return end
+	local ec, ep = math.abs(c11 / c22 - aspect), math.abs(p11 / p22 - aspect)
+	if math.abs(ec - ep) < 0.01 then return end
+	local late = ec < ep
+	CAM.score = math.max(-4, math.min(4, CAM.score + (late and 1 or -1)))
+	CAM.stale = CAM.score > 1
+	local k11, k22 = c11, c22
+	if not late then k11, k22 = p11, p22 end
+	if math.min(ec, ep) < 0.01 then take_k(k11, k22, 0.2) end
+end
+
+-- carry a marker one frame ahead when the data is a frame old (big jumps are not guessed)
+local function predict(key, x, y)
+	local h = PRED[key]
+	PRED[key] = { x = x, y = y, frame = CAM.frame }
+	if CAM.stale and h and h.frame == CAM.frame - 1 then
+		local dx, dy = x - h.x, y - h.y
+		local lim = 60 * D.u
+		if math.abs(dx) < lim and math.abs(dy) < lim then return x + dx, y + dy end
+	end
+	return x, y
+end
+
+local function project(pos)
+	if not (pos and CAM.cur) then return end
+	local x, y = project_ui(pos)
+	if not x then return end
+	return x / D.sx, y / D.sy
+end
+
+-- a mount point further than this from the weapon root is not trusted (badly placed lasers)
+local MAX_MOUNT_DIST = 0.8
+-- HUD models often keep unused bones at their origin = at the eye: such points are not trusted
+-- (HUD space is small: a long scope's eyepiece is only a few cm in front of the camera)
+local MIN_DEPTH = 0.02
+
+local function dist(a, b)
+	local dx, dy, dz = a.x - b.x, a.y - b.y, a.z - b.z
+	return math.sqrt(dx * dx + dy * dy + dz * dz)
+end
+
+-- point in the HUD model: matrix of a bone * offset
+local function bone_offset(wpn, bone, o)
+	local m = wpn:bone_transform(bone, true)
+	local out = vector()
+	m:transform_tiny(out, vector():set(o.x, o.y, o.z))
+	return out
+end
+
+-- Screen pixels of a point in front of the camera and not far off screen; last frame's source
+-- gets a wider margin so a marker does not switch sources at the edge
+local function usable(pos, sticky)
+	if not (pos and CAM.cur) then return end
+	local _, _, lz = cam_local(pos)
+	if lz < (sticky and MIN_DEPTH / 2 or MIN_DEPTH) then return end
+	local x, y = project(pos)
+	if not x then return end
+	-- a real mount a little off screen is still better than the weapon middle (it is clamped);
+	-- points far off are bones of other parts of the model
+	local mx, my = D.W * (sticky and 0.4 or 0.25), D.H * (sticky and 0.4 or 0.25)
+	if x < -mx or x > D.W + mx or y < -my or y > D.H + my then return end
+	return x, y
+end
+
+-- Muzzle (1) or grenade launcher (2) fire point of the HUD section: fire_bone * fire_point.
+-- Every weapon has one, also without addon bones.
+local function fire_point(wpn, which)
+	local bone, off
+	if which == 2 then
+		bone, off = wpn:hud_fire_bone2_id(), wpn:hud_fire_point2()
+	else
+		bone, off = wpn:hud_fire_bone_id(), wpn:hud_fire_point()
+	end
+	if not bone or bone == 65535 or not off then return end
+	if which == 2 and off.x == 0 and off.y == 0 and off.z == 0 then return end
+	return bone_offset(wpn, bone, off)
+end
+
+-- Middle of the weapon's HUD bones that lie in front of the camera, once per frame
+local function weapon_center(wpn)
+	if D.center_frame == CAM.frame then return D.center end
+	D.center_frame, D.center = CAM.frame, nil
+	local sx, sy, sz, n = 0, 0, 0, 0
+	for id = 0, 127 do
+		local name = wpn:bone_name(id, true)
+		if not name then break end
+		-- weapon bones only: the arms (bip01_*) move on their own, e.g. the left hand letting go
+		if name:sub(1, 5):lower() ~= "bip01" then
+			local p = wpn:bone_position(id, true)
+			local _, _, lz = cam_local(p)
+			if lz >= MIN_DEPTH then
+				sx, sy, sz, n = sx + p.x, sy + p.y, sz + p.z, n + 1
+			end
+		end
+	end
+	if n > 0 then D.center = vector():set(sx / n, sy / n, sz / n) end
+	return D.center
+end
+
+-- Mount points found on a weapon, kept per base weapon and slot in bone 0's space: sight presets
+-- (BaS: <weapon>_<sight> with an own HUD model) may lack the mount bone, the base model has it.
+local MEMO = {}
+local MEMO_DIRTY = {}
+
+local function memo_key(wpn, typ)
+	return "anchor_" .. base_section(wpn:section()) .. "_" .. typ
+end
+
+local function memo_get(wpn, typ)
+	local key = memo_key(wpn, typ)
+	local v = MEMO[key]
+	if v == nil then
+		v = false
+		local str = axr_main.config:r_value("otfa", key, 0, "")
+		local x, y, z = tostring(str or ""):match("^([%-%d%.e]+),([%-%d%.e]+),([%-%d%.e]+)$")
+		if z then v = { x = tonumber(x), y = tonumber(y), z = tonumber(z) } end
+		MEMO[key] = v
+	end
+	return v or nil
+end
+
+-- world point -> bone 0 space (bone matrices of HUD models are rotations + shift)
+local function memo_put(wpn, typ, pos)
+	local m = wpn:bone_transform(0, true)
+	local dx, dy, dz = pos.x - m.c.x, pos.y - m.c.y, pos.z - m.c.z
+	local v = {
+		x = dx * m.i.x + dy * m.i.y + dz * m.i.z,
+		y = dx * m.j.x + dy * m.j.y + dz * m.j.z,
+		z = dx * m.k.x + dy * m.k.y + dz * m.k.z,
+	}
+	local key = memo_key(wpn, typ)
+	local old = MEMO[key]
+	if old and math.abs(old.x - v.x) + math.abs(old.y - v.y) + math.abs(old.z - v.z) < 0.002 then return end
+	MEMO[key] = v
+	MEMO_DIRTY[key] = true
+end
+
+local function memo_save()
+	local any = false
+	for key in pairs(MEMO_DIRTY) do
+		local v = MEMO[key]
+		if v then
+			axr_main.config:w_value("otfa", key, string.format("%.4f,%.4f,%.4f", v.x, v.y, v.z))
+			any = true
+		end
+	end
+	MEMO_DIRTY = {}
+	if any then axr_main.config:save() end
+end
+
+-- Where a marker may sit, best first
+local function anchor_candidates(wpn, s)
+	local list = {}
+	local function add(tag, fn)
+		local ok, pos = pcall(fn)
+		if ok and pos then list[#list + 1] = { pos = pos, tag = tag } end
+	end
+	local typ = s.def.typ
+	if s.laser then
+		-- followed every frame: the laser may be moved with Scripted Lasers' adjust keys while open
+		local ok, m = pcall(laser_mount, wpn)
+		if ok then s.laser = m end
+		add("laser", function() return bone_offset(wpn, s.laser.bone, s.laser) end)
+	end
+	if s.mount then add("mount", function() return bone_offset(wpn, 0, s.mount) end) end
+	if typ == "ammo" then
+		if s.bone then add("bone", function() return AMMO.anchor(wpn, s) end) end
+		if s.hand then add("hand", function() return wpn:bone_position(s.hand, true) end) end
+	elseif s.bone then add("bone", function() return wpn:bone_position(s.bone, true) end) end
+	if typ ~= "laser" then
+		local v = memo_get(wpn, typ)
+		if v then add("memo", function() return bone_offset(wpn, 0, v) end) end
+	end
+	if typ == "sil" then add("fire", function() return fire_point(wpn, 1) end)
+	elseif typ == "gl" then add("fire2", function() return fire_point(wpn, 2) end) end
+	return list
+end
+
+local function anchor_px(wpn, s, i)
+	local root = wpn:bone_position(0, true)
+	local x, y
+	local last = s.src
+	s.src = nil
+	for _, cand in ipairs(anchor_candidates(wpn, s)) do
+		local pos = cand.pos
+		local sticky = cand.tag == last
+		if dist(pos, root) <= MAX_MOUNT_DIST * (sticky and 1.25 or 1) then
+			-- the projection is measured on the first point in front of the camera
+			if not D.calibrated and select(3, cam_local(pos)) >= MIN_DEPTH then
+				calibrate(pos)
+				D.calibrated = true
+			end
+			x, y = usable(pos, sticky)
+			if x then
+				s.src = cand.tag
+				-- remember a real mount for this weapon's sight presets
+				if (cand.tag == "bone" or cand.tag == "mount") and s.def.typ ~= "laser" then
+					pcall(memo_put, wpn, s.def.typ, pos)
+				end
+				break
+			end
+		end
+	end
+	if not x then
+		-- no usable mount: middle of the weapon, else its root (spread apart in draw)
+		local ok, c = pcall(weapon_center, wpn)
+		if ok and c then x, y = usable(c, last == "center") end
+		s.src = x and "center" or "root"
+		if not x then x, y = project(root) end
+		if not x then return end
+	end
+	x, y = predict(s.def.typ, x, y)
+	-- always on screen, so the label can be reached
+	local m = (L.margin + L.ring) * D.u
+	return math.max(m, math.min(x, D.W - m)), math.max(m, math.min(y, D.H - m))
+end
+
+local function toggle_slot(i)
+	S.open_slot = (S.open_slot ~= i) and i or nil
+	S.fav_sel, S.fav_cycle = nil, nil
+	S.fly, S.list_up = nil, nil
+	S.scroll = 0
+	S.cycle = nil
+	S.list_at = time_global()
+end
+X.toggle_slot = toggle_slot
+
+local function list_rows(s)
+	local rows = s.no_none and {} or { { sec = false, name = game.translate_string("ui_otfa_none"), have = true, tag = "" } }
+	for _, o in ipairs(s.options) do
+		if o.have or CFG.show_missing then rows[#rows + 1] = o end
+	end
+	local shown = math.min(#rows, L.rows_max)
+	return rows, (L.row_h * shown + L.pad) * D.u, shown
+end
+
+-- slanted lines: labels this much further out / higher than with straight lines (1080p pixels)
+X.SLANT_X, X.SLANT_Y = 26, 30
+
+-- Markers top to bottom, but two that are about level keep last frame's order (markers of
+-- nearly the same height swapped their labels with every bit of sway)
+function X.order(items, lh)
+	local rank = S.rank
+	for _, it in ipairs(items) do
+		if not rank[it.s.def.typ] then
+			table.sort(items, function(a, b) return a.y < b.y end)
+			rank = nil
+			break
+		end
+	end
+	if rank then
+		table.sort(items, function(a, b) return rank[a.s.def.typ] < rank[b.s.def.typ] end)
+		local hyst = 0.75 * lh
+		for _ = 1, #items do
+			local swapped = false
+			for k = 1, #items - 1 do
+				if items[k].y > items[k + 1].y + hyst then
+					items[k], items[k + 1] = items[k + 1], items[k]
+					swapped = true
+				end
+			end
+			if not swapped then break end
+		end
+	end
+	S.rank = {}
+	for k, it in ipairs(items) do S.rank[it.s.def.typ] = k end
+end
+
+-- usable screen edge on a side: the margin, or beside the info panel
+function X.edge(side)
+	local pr, m = D.panel, L.margin * D.u
+	if side == "left" then return (pr and pr.side == "left") and (pr.x + pr.w + m) or m end
+	return (pr and pr.side == "right") and (pr.x - m) or (D.W - m)
+end
+
+-- height of an open list or grid (labels below it move down)
+function X.list_h(s, lw)
+	if CFG.view == "grid" and otfa_view then return select(2, otfa_view.grid_size(s, lw)) end
+	return select(2, list_rows(s))
+end
+
+local function row_index(rows, sec)
+	for r, o in ipairs(rows) do
+		if (o.sec or false) == (sec or false) then return r end
+	end
+end
+
+-- Number key: first press opens the slot's list, each further press marks the next carried
+-- attachment (then "No attachment", then around). It is fitted after a short pause.
+local function cycle_slot(i, dir)
+	local s = S.slots[i]
+	if not s then return end
+	play_own("hover")
+	if S.open_slot ~= i then
+		toggle_slot(i)
+		return
+	end
+	local rows = list_rows(s)
+	if #rows == 0 then return end
+	local r = row_index(rows, S.cycle and S.cycle.sec or s.current) or 0
+	for _ = 1, #rows do
+		if (dir or 1) < 0 then r = (r - 2) % #rows + 1 else r = r % #rows + 1 end
+		if rows[r].have then break end
+	end
+	S.cycle = { sec = rows[r].sec or false, at = time_global() + CYCLE_MS }
+	if CFG.view == "grid" and S.grid_cols then
+		local row, shown = math.ceil(r / S.grid_cols), S.grid_shown or 1
+		if row - 1 < S.scroll then S.scroll = row - 1
+		elseif row > S.scroll + shown then S.scroll = row - shown end
+		return
+	end
+	local shown = math.min(#rows, L.rows_max)
+	if r - 1 < S.scroll then S.scroll = r - 1
+	elseif r > S.scroll + shown then S.scroll = r - shown end
+end
+
+local function cycle_commit()
+	local c = S.cycle
+	S.cycle = nil
+	local s = c and S.open_slot and S.slots[S.open_slot]
+	if not s then return end
+	S.open_slot = nil
+	if (s.current or false) == c.sec then return end
+	if s.def.typ == "ammo" then AMMO.commit(s, c.sec) else apply_choice(s, c.sec) end
+end
+
+local function tag_w(o)
+	return (o.tag and o.tag ~= "") and (text_w(o.tag, true) + 10 * D.u) or 0
+end
+
+local function list_width(s, min_w)
+	local w = min_w
+	local icons = (CFG.list_icons == "item" and (L.item_w + 6) * D.u) or (CFG.list_icons == "kind" and (L.row_h + 4) * D.u) or 0
+	local rows = list_rows(s)
+	for _, o in ipairs(rows) do
+		w = math.max(w, text_w(o.name) + 30 * D.u + icons + tag_w(o))
+	end
+	return math.min(w, L.list_max * D.u)
+end
+
+local function draw_list(s, lx, ly, lw, cursor, top)
+	local u = D.u
+	local rh, pad = L.row_h * u, L.pad * u
+	local rows, h, shown = list_rows(s)
+	local max_scroll = #rows - shown
+	S.scroll = math.max(0, math.min(S.scroll, max_scroll))
+	-- unfolds from the label down, or up when there is no room below (never over its own label).
+	-- The side is kept while the weapon sways: it changes only when 40 % of the list would be off
+	-- screen and the other side has room; a little off screen is better than jumping.
+	local room_down = D.H - L.margin * u - (ly + h)
+	local room_up = top and (top - h - L.margin * u) or -1e9
+	if S.list_up == nil then
+		S.list_up = room_down < 0 and room_up >= 0
+	elseif not S.list_up and room_down < -0.4 * h and room_up >= 0 then
+		S.list_up = true
+	elseif S.list_up and room_up < -0.4 * h and room_down >= 0 then
+		S.list_up = false
+	end
+	local up = S.list_up and top and true or false
+	local y0 = up and (top - h) or ly
+	-- last resort, neither side has room: on screen, even over the label
+	if not up and room_down < -0.4 * h then y0 = D.H - L.margin * u - h end
+	local open = ease((time_global() - S.list_at) / LIST_ANIM_MS)
+	local hv = h * open
+	local vis0, vis1 = up and (y0 + h - hv - 1) or y0, up and (y0 + h) or (y0 + hv + 1)
+	S.list_rect = { x = lx, y = y0, w = lw, h = h, max = max_scroll }
+	rect("white_hi", lx, up and (y0 + h - hv) or y0, lw, hv, fade(C.list_bg, 0.4 + 0.6 * open))
+	hit(lx, y0, lw, h, function() end, true) -- clicks between rows do nothing; rows lie above
+	local right = lx + lw - (max_scroll > 0 and 14 or 8) * u
+	local icon_w = (CFG.list_icons == "item" and L.item_w * u) or (CFG.list_icons == "kind" and L.row_h * u) or 0
+	local text_x = lx + 12 * u + (icon_w > 0 and icon_w + 6 * u or 0)
+	S.rowpos = {}
+	for r = 1, shown do
+		local o = rows[r + S.scroll]
+		local ry = y0 + pad / 2 + (r - 1) * rh
+		if ry + rh > vis1 then break end
+		if ry >= vis0 then
+			local is_cur = (o.sec or false) == (s.current or false)
+			local marked = (S.cycle and S.cycle.sec == (o.sec or false)) or (S.fly and S.fly.key == o.sec)
+			S.rowpos[o.sec or false] = { x = lx, y = ry, w = lw, h = rh }
+			-- slot 3: the loaded entry opens its own menu (Unload)
+			local can = o.have and (not is_cur or (s.def.typ == "ammo" and o.sec))
+			local hover = can and inside(cursor, lx, ry, lw, rh)
+			if hover then
+				ui_hover("r" .. tostring(o.sec))
+				S.hover_opt = { typ = s.def.typ, sec = o.sec or false }
+			end
+			if marked then rect("white_hi", lx, ry, lw, rh, C.select)
+			elseif hover then rect("white_hi", lx, ry, lw, rh, C.hover) end
+			if is_cur then rect("white_hi", lx + 3 * u, ry + 3 * u, 3 * u, rh - 6 * u, C.accent) end
+			if CFG.list_icons == "kind" and o.sec then
+				-- kind of attachment: reflex / scope / night / thermal, suppressor, launcher, laser
+				local kind = o.kind or (o.sight and o.sight.kind) or s.def.icon
+				-- the symbols have their own margin: as high as the row
+				local ih = rh
+				image("row_icon", "ui_otfa_icon_" .. kind, lx + 12 * u + (icon_w - ih) / 2, ry, ih, ih,
+					o.have and ((hover or marked or is_cur) and C.text_hi or C.accent) or C.icon_empty)
+			elseif icon_w > 0 and o.sec then
+				local ic = item_icon(o.isec or o.sec)
+				if ic then
+					local bh = rh - 4 * u
+					local k = math.min(icon_w / ic.w, bh / ic.h)
+					local iw, ih = ic.w * k, ic.h * k
+					image("item", ic.tex, lx + 12 * u + (icon_w - iw) / 2, ry + (rh - ih) / 2, iw, ih,
+						o.have and C.item or C.item_missing, ic)
+				end
+			end
+			local tw = tag_w(o)
+			if tw > 0 then
+				text("tag", o.tag, right - tw, ry, tw, rh, (hover or marked) and C.text_hi or C.tag)
+			end
+			local name_max = right - tw - text_x
+			local color = (hover or is_cur or marked) and C.text_hi or (o.have and C.text or C.missing)
+			text("row", o.sec and fit_name(o.isec or o.sec, o.name, s.def.typ, name_max) or fit(o.name, name_max), text_x, ry, name_max, rh, color)
+			if can then
+				hit(lx, ry, lw, rh, function()
+					if s.def.typ == "ammo" then return AMMO.choose(s, o) end
+					S.open_slot = nil
+					apply_choice(s, o.sec)
+				end)
+			end
+		end
+	end
+	if max_scroll > 0 and open >= 1 then X.scrollbar(lx + lw, y0 + pad / 2, h - pad, shown, #rows, cursor) end
+end
+
+-- Context menu of a magazine row (Windows 11 style): Load / Fill > / Empty
+function AMMO.busy()
+	local f = magazines and magazines.action_in_progress
+	if type(f) ~= "function" then return false end
+	local ok, yes = pcall(f)
+	return ok and yes and true or false
+end
+
+-- one menu panel; items = { text, on, tag, kind, fn, hover, open }
+function AMMO.panel_size(items)
+	local u = D.u
+	local icon = 0
+	for _, it in ipairs(items) do if it.kind then icon = L.row_h * u + 4 * u end end
+	local w = 0
+	for _, it in ipairs(items) do
+		w = math.max(w, text_w(it.text) + (it.tag and text_w(it.tag, true) + 16 * u or 0))
+	end
+	return math.min(w + icon + 28 * u, L.list_max * u), #items * L.row_h * u + 6 * u, icon
+end
+
+function AMMO.panel(items, x, y, cursor)
+	local u = D.u
+	local rh, pad = L.row_h * u, 6 * u
+	local w, h, icon = AMMO.panel_size(items)
+	y = math.max(L.margin * u, math.min(y, D.H - L.margin * u - h))
+	rect("white_hi", x, y, w, h, C.list_bg)
+	hit(x, y, w, h, function() end, true)
+	for i, it in ipairs(items) do
+		local ry = y + pad / 2 + (i - 1) * rh
+		local hover = inside(cursor, x, ry, w, rh)
+		if hover and it.on then ui_hover("p" .. i .. it.text) end
+		if hover and it.on and it.hover then it.hover() end
+		if it.on and (hover or it.open) then rect("white_hi", x + 3 * u, ry, w - 6 * u, rh, C.hover) end
+		if it.kind then
+			local ih = rh
+			image("row_icon", "ui_otfa_icon_" .. it.kind, x + 10 * u, ry, ih, ih, it.on and C.accent or C.icon_empty)
+		end
+		local tw = it.tag and (text_w(it.tag, true) + 6 * u) or 0
+		if tw > 0 then text("tag", it.tag, x + w - 12 * u - tw, ry, tw, rh, it.on and C.tag or C.missing) end
+		local tx = x + 12 * u + icon
+		text("row", fit(it.text, x + w - 12 * u - tw - tx), tx, ry, x + w - 12 * u - tw - tx, rh,
+			it.on and (hover and C.text_hi or C.text) or C.missing)
+		if it.on and it.fn then hit(x, ry, w, rh, it.fn) end
+	end
+	return x, y, w, h
+end
+
+-- x for a panel of width w beside the span [l, r]: on the preferred side if it fits, else the other.
+-- keep: the side chosen before stays while at most 40 % of the panel is off screen (no jumping)
+function AMMO.beside(l, r, w, prefer, keep)
+	local u = D.u
+	if keep == "right" and r + 2 * u + 0.6 * w <= D.W then return r + 2 * u, "right" end
+	if keep == "left" and l - 2 * u - 0.6 * w >= 0 then return l - 2 * u - w, "left" end
+	local right_ok = r + 2 * u + w <= D.W - L.margin * u
+	local left_ok = l - 2 * u - w >= L.margin * u
+	if (prefer == "right" and right_ok) or (prefer ~= "right" and not left_ok and right_ok) then
+		return r + 2 * u, "right"
+	end
+	if left_ok then return l - 2 * u - w, "left" end
+	return r + 2 * u, "right"
+end
+
+-- one level back: the submenu first, then the context menu
+function AMMO.fly_back()
+	if S.fly and S.fly.sub then S.fly.sub = nil else S.fly = nil end
+end
+
+function AMMO.draw_fly(s, cursor)
+	local f = S.fly
+	local row = S.rowpos and S.rowpos[f.key]
+	local e
+	for _, o in ipairs(s.options) do if o.sec == f.key then e = o end end
+	if not (row and e) then
+		S.fly = nil
+		return
+	end
+	local wpn = active_weapon()
+	local free = not AMMO.busy() and wpn and wpn:id() == S.wpn_id
+	local u = D.u
+	if f.unload then
+		local ok, n = pcall(function() return wpn:get_ammo_in_magazine() end)
+		local on = free and (s.mags or (ok and n and n > 0)) and true or false
+		local items = { { text = game.translate_string("ui_otfa_unload"), on = on,
+			fn = function() if idle_state(wpn) then AMMO.unload(wpn, s, e) end end } }
+		local mw = AMMO.panel_size(items)
+		local ux
+		ux, f.side = AMMO.beside(row.x, row.x + row.w, mw, "right", f.side)
+		AMMO.panel(items, ux, row.y, cursor)
+		return
+	end
+	local items = {
+		{ text = game.translate_string("ui_otfa_mag_load"), on = free and true or false,
+			fn = function() if idle_state(wpn) then AMMO.load(wpn, e) end end,
+			hover = function() f.sub = nil end },
+		{ text = game.translate_string("ui_otfa_mag_fill"), tag = ">", open = f.sub,
+			on = (free and e.n < e.cap and #f.fit > 0) and true or false,
+			fn = function() f.sub = true end, hover = function() f.sub = true end },
+		{ text = game.translate_string("ui_otfa_mag_empty"), on = (free and e.n > 0) and true or false,
+			fn = function() AMMO.empty(e) end, hover = function() f.sub = nil end },
+	}
+	-- beside the list, never over it; the submenu beside both
+	local mw = AMMO.panel_size(items)
+	local mx, side = AMMO.beside(row.x, row.x + row.w, mw, "right", f.side)
+	f.side = side
+	local x, y, w = AMMO.panel(items, mx, row.y, cursor)
+	if f.sub and items[2].on then
+		local list = {}
+		for _, a in ipairs(f.fit) do
+			list[#list + 1] = { text = a.name, tag = tostring(a.count), kind = a.kind, on = true,
+				fn = function() AMMO.fill(e, a.sec) end }
+		end
+		local sw = AMMO.panel_size(list)
+		local l, r = math.min(row.x, x), math.max(row.x + row.w, x + w)
+		local sx
+		sx, f.sub_side = AMMO.beside(l, r, sw, side, f.sub_side)
+		AMMO.panel(list, sx, y + 3 * u + L.row_h * u, cursor)
+	end
+end
+
+local function draw_info()
+	if not CFG.editor then return end
+	local p = S.pose
+	-- where each marker sits (laser, mount, bone, fire, fire2, center, root): for bug reports
+	local src = {}
+	for _, sl in ipairs(S.slots) do src[#src + 1] = sl.def.n .. " " .. (sl.src or "-") end
+	local str = string.format("%s  [%s / %s]   x %.3f  y %.3f  z %.3f   pitch %.1f  yaw %.1f  roll %.1f   (proj %.3f %.3f / %d %s)   [%s]\n%s",
+		game.translate_string("ui_otfa_editor"), S.class or "?", game.translate_string("ui_otfa_pose_" .. (S.pose_src or "default")),
+		p.x, p.y, p.z, p.pitch, p.yaw, p.roll, CAM.k11 or 0, CAM.k22 or 0, CAM.n, CAM.stale and "late" or "sync",
+		table.concat(src, ", "), game.translate_string("ui_otfa_editor_help"))
+	text("info", str, L.margin * D.u, 90 * D.u, 1100 * D.u, 40 * D.u, C.info)
+end
+
+-- Magnification of the fitted sight, shown at the end of the label like in the list
+local function label_tag(s)
+	if s.ltag then
+		if CFG.mag_count then return s.ltag end
+		-- only the kind ("FMJ"), no "27/30" / "+1"
+		return s.ltag:match("^(.-) | ")
+	end
+	if s.def.typ ~= "scope" or not s.current then return end
+	for _, o in ipairs(s.options) do
+		if o.sec == s.current then return o.sight and o.sight.mag end
+	end
+end
+
+-- Label "1. Sight | Name": number and slot name measured, a thin divider, then the name
+local function label_head(s)
+	local u = D.u
+	local num = s.key and (X.key_name(s.key) .. ".") or ""
+	local num_w = s.key and (text_w(num) + 5 * u) or 0
+	local slot = game.translate_string(s.text or s.def.text)
+	local slot_w = text_w(slot, true)
+	-- pad, number, slot name, gap, divider, gap
+	return num, num_w, slot, slot_w, 8 * u + num_w + slot_w + 8 * u + u + 8 * u
+end
+
+local function label_width(s)
+	local u = D.u
+	local _, _, _, _, head = label_head(s)
+	local name_w = text_w(s.cur_name)
+	local nt = S.notice
+	if nt and nt.typ == s.def.typ and time_global() < nt.until_t then
+		name_w = math.max(name_w, text_w(game.translate_string("ui_otfa_refused")))
+	end
+	local tag = label_tag(s)
+	if tag then name_w = name_w + text_w(tag, true) + 12 * u end
+	local w = head + name_w + 10 * u
+	return math.max(L.label_min * u, math.min(w, L.label_max * u)), head
+end
+
+local draw_frame
+
+-- Elements stay shown from frame to frame; only those not taken again are hidden
+local function draw(wpn)
+	for _, p in pairs(GUI.pool) do p.n = 0 end
+	S.hover_seen = false
+	draw_frame(wpn)
+	if not S.hover_seen then S.hover_id = nil end
+	for _, p in pairs(GUI.pool) do
+		for i = p.n + 1, #p do
+			local e = p[i]
+			if e._vis then
+				e:Show(false)
+				e._vis = false
+			end
+		end
+	end
+end
+
+draw_frame = function(wpn)
+	S.hits = {}
+	S.list_rect = nil
+	S.hover_opt = nil
+	local dev = device()
+	if dev.width ~= D.W then WIDTH = {} end
+	D.W, D.H = dev.width, dev.height
+	D.sx, D.sy, D.u = 1024 / D.W, 768 / D.H, D.H / 1080 * CFG.scale
+	D.pu = D.H / 1080 * CFG.panel.scale
+	D.alpha = CFG.ui_fade and ease((time_global() - S.opened_at) / X.FADE_MS) or 1
+	set_fonts()
+	local c = GetCursorPosition()
+	local cursor = { x = c.x / D.sx, y = c.y / D.sy }
+	pcall(read_camera)
+	D.calibrated = false
+	if wpn and not CAM.k11 then CAM.k11, CAM.k22 = default_projection(wpn) end
+	draw_info()
+	if S.await or not wpn then return end
+
+	local u = D.u
+	local now = time_global()
+	local r = L.ring * u / 2
+	local lh = L.label_h * u
+	local items = {}
+	for i, s in ipairs(S.slots) do
+		local x, y = anchor_px(wpn, s, i)
+		if x then items[#items + 1] = { s = s, i = i, x = x, y = y } end
+	end
+	-- rings that would cover each other (no mount, clamped to the screen edge) go side by side
+	local min_d = L.ring * u + L.gap * u
+	for a = 2, #items do
+		local A = items[a]
+		local moved, tries = true, 0
+		while moved and tries < 8 do
+			moved, tries = false, tries + 1
+			for b = 1, a - 1 do
+				local B = items[b]
+				if math.abs(A.x - B.x) < min_d and math.abs(A.y - B.y) < min_d then
+					A.x = B.x - min_d
+					if A.x < L.margin * u + r then A.x = B.x + min_d end
+					moved = true
+				end
+			end
+		end
+	end
+	-- whole pixels with a little hysteresis: ring, icon and label move together, no flicker
+	-- at a pixel border while the weapon sways
+	-- (one shared step for all markers, so they also keep their distances to each other)
+	if #items > 0 then
+		local gx, gy = 0, 0
+		for _, it in ipairs(items) do gx, gy = gx + it.x / #items, gy + it.y / #items end
+		local g = S.snap.g
+		if not g or math.abs(gx - g.rx) > SNAP_HYST or math.abs(gy - g.ry) > SNAP_HYST then
+			g = { rx = gx, ry = gy, x = math.floor(gx + 0.5), y = math.floor(gy + 0.5) }
+			S.snap.g = g
+		end
+		-- shape relative to the group, kept while it changes less than a pixel
+		for _, it in ipairs(items) do
+			local key = it.s.def.typ
+			local dx, dy = it.x - gx, it.y - gy
+			local sn = S.snap[key]
+			if not sn or math.abs(dx - sn.rdx) > SNAP_HYST or math.abs(dy - sn.rdy) > SNAP_HYST then
+				sn = { rdx = dx, rdy = dy, dx = math.floor(dx + 0.5), dy = math.floor(dy + 0.5) }
+				S.snap[key] = sn
+			end
+			it.x, it.y = g.x + sn.dx, g.y + sn.dy
+		end
+	end
+	X.order(items, lh)
+
+	-- Labels in two columns outside all markers (left / right of the weapon), so no
+	-- label covers a ring; elbow lines lead from each ring to its label.
+	local mean = 0
+	for _, it in ipairs(items) do mean = mean + it.x / #items end
+	local col = { left = { min = 1e9, w = 0 }, right = { max = -1e9, w = 0 } }
+	-- Each label has a home side, chosen from the markers while the weapon comes up (first open of
+	-- a weapon) and then kept for this weapon; a single label (ammo wheel key) never chooses one
+	local keep = SIDE_KEEP * u
+	-- while the weapon is still being raised a new home side is not fixed yet
+	local settling = now - S.opened_at < SIDE_SETTLE_MS
+	-- slanted lines: the labels sit further out and a bit higher, so the lines really slant
+	local slant = CFG.lines == "slanted" and not X.no_heading
+	local reach = r + L.line * u + (slant and X.SLANT_X * u or 0)
+	-- the info panel's side: labels stay off it; a label that would reach under it takes the other
+	-- side (with some room to spare before it comes back, else it flips with the sway)
+	local pr = otfa_view and otfa_view.panel_rect()
+	D.panel = pr
+	local alone = #items < 2 or S.only_ammo
+	for _, it in ipairs(items) do
+		local typ = it.s.def.typ
+		local home = S.sides[typ]
+		if alone then
+			it.side = home or "right"
+		elseif home and not S.fresh[typ] then
+			it.side = home
+		else
+			if home == "left" then it.side = it.x < mean + keep and "left" or "right"
+			elseif home == "right" then it.side = it.x < mean - keep and "left" or "right"
+			else it.side = it.x < mean and "left" or "right" end
+			S.sides[typ] = it.side
+			S.fresh[typ] = settling or nil
+		end
+		it.w, it.slot_w = label_width(it.s)
+		-- only in need: off its side when it would reach under the info panel or half off the
+		-- screen; back home once there is room again (40 px to spare, else it flips with the sway)
+		local spare = S.pflip[typ] and 40 * u or 0
+		local need
+		if it.side == "left" then
+			local edge = (pr and pr.side == "left") and (pr.x + pr.w + L.margin * u) or (L.margin * u - it.w / 2)
+			need = it.x - reach - it.w < edge + spare
+		else
+			local edge = (pr and pr.side == "right") and (pr.x - L.margin * u) or (D.W - L.margin * u + it.w / 2)
+			need = it.x + reach + it.w > edge - spare
+		end
+		S.pflip[typ] = need or nil
+		if need then it.side = it.side == "left" and "right" or "left" end
+		local cl = col[it.side]
+		cl.w = math.max(cl.w, it.w)
+		if it.side == "left" then cl.min = math.min(cl.min, it.x) else cl.max = math.max(cl.max, it.x) end
+	end
+	col.left.x = math.max(col.left.min - reach - col.left.w, X.edge("left"))
+	col.right.x = math.min(col.right.max + reach, X.edge("right") - col.right.w)
+	-- whole pixels: labels keep a fixed distance to their (snapped) ring, nothing drifts apart
+	col.left.x = math.floor(col.left.x + 0.5)
+	col.right.x = math.floor(col.right.x + 0.5)
+	local half = math.floor(lh / 2 + 0.5)
+
+	local bottom = { left = -1e9, right = -1e9 }
+	local open_item
+	for _, it in ipairs(items) do
+		local side = it.side
+		local lw = col[side].w
+		local ly = math.max(it.y - half - (slant and math.floor(X.SLANT_Y * u + 0.5) or 0), math.floor(bottom[side] + L.gap * u + 0.5))
+		bottom[side] = ly + lh
+		local lx = col[side].x
+		local open = S.open_slot == it.i
+		-- an open list pushes the labels below it down
+		if open then bottom[side] = bottom[side] + X.list_h(it.s, lw) end
+		local hover = inside(cursor, lx, ly, lw, lh) or inside(cursor, it.x - r, it.y - r, 2 * r, 2 * r)
+		if hover then ui_hover("l" .. it.i) end
+		local hot = open or hover
+		-- markers appear one after the other when the weapon is raised
+		local a = ease((now - S.opened_at - (it.s.def.n - 1) * RING_STAGGER_MS) / RING_ANIM_MS)
+		local cy = ly + lh / 2
+		local x_label = side == "right" and lx or (lx + lw)
+		X.connect(it.x, it.y, r, x_label, cy, ly, lh, side, fade(hot and C.accent or C.line, a), a)
+		rect("white_lo", lx, ly, lw, lh, fade(hover and C.label_hover or C.label_bg, a))
+		if hot then rect("white_lo", lx, ly + lh - 2 * u, lw, 2 * u, C.accent) end
+		-- ring: solid with an attachment, dashed and dimmer on a free mount
+		-- ring and symbol share one whole-pixel centre and even sizes: the symbol sits exactly in
+		-- the middle (rounding each on its own put it up to a pixel off)
+		local mx, my = math.floor(it.x + 0.5), math.floor(it.y + 0.5)
+		local rr = math.floor(r * (0.6 + 0.4 * a) + 0.5)
+		local filled = (it.s.current and not it.s.empty) and true or false
+		local sq = CFG.marker == "square"
+		rect(sq and "sq_disc" or "disc", mx - rr, my - rr, 2 * rr, 2 * rr, fade(C.disc, a))
+		if filled then
+			rect(sq and "sq" or "ring", mx - rr, my - rr, 2 * rr, 2 * rr, fade(hot and C.accent or C.ring, a))
+		else
+			rect(sq and "sq_empty" or "ring_empty", mx - rr, my - rr, 2 * rr, 2 * rr, fade(hot and C.accent or C.ring_empty, a))
+		end
+		local ih = math.floor(L.icon * u * (0.6 + 0.4 * a) / 2 + 0.5)
+		image("icon", "ui_otfa_icon_" .. (it.s.icon or it.s.def.icon), mx - ih, my - ih, 2 * ih, 2 * ih,
+			fade(filled and C.accent or (hot and C.text or C.icon_empty), a))
+		-- "1. Sight | Name" (number = the slot key set in MCM, none without one)
+		local num, num_w, slot, slot_w = label_head(it.s)
+		local hx = lx + 8 * u
+		text("badge", num, hx, ly, num_w, lh, fade(hot and C.accent or C.text, a))
+		text("slot", slot, hx + num_w, ly, slot_w + 2 * u, lh, fade(C.slot, a))
+		local div_x = hx + num_w + slot_w + 8 * u
+		rect("white_lo", div_x, ly + lh * 0.25, u, lh * 0.5, fade(C.divider, a))
+		local name_x = div_x + u + 8 * u
+		local name_w = lx + lw - 6 * u - name_x
+		local tag = label_tag(it.s)
+		if tag and not (S.notice and S.notice.typ == it.s.def.typ and now < S.notice.until_t) then
+			local tw = text_w(tag, true) + 4 * u
+			text("ltag", tag, lx + lw - 8 * u - tw, ly, tw, lh, fade(hover and C.text_hi or C.tag, a))
+			name_w = name_w - tw - 8 * u
+		end
+		local nt = S.notice
+		if nt and nt.typ == it.s.def.typ and now < nt.until_t then
+			text("name", fit(game.translate_string("ui_otfa_refused"), name_w), name_x, ly, name_w, lh, C.refused)
+		else
+			local shown_name = (it.s.current or it.s.cur_sec) and fit_name(it.s.cur_sec or it.s.current, it.s.cur_name, it.s.def.typ, name_w)
+				or fit(it.s.cur_name, name_w)
+			text("name", shown_name, name_x, ly, name_w, lh,
+				fade(filled and (hover and C.text_hi or C.text) or C.missing, a))
+		end
+		local i = it.i
+		hit(it.x - r, it.y - r, 2 * r, 2 * r, function() toggle_slot(i) end)
+		hit(lx, ly, lw, lh, function() toggle_slot(i) end)
+		if open then open_item = { it = it, lx = lx, ly = ly + lh, top = ly, lw = lw, side = side } end
+	end
+	if open_item then
+		local s = open_item.it.s
+		if CFG.view == "grid" and otfa_view then
+			local gw = otfa_view.grid_size(s, open_item.lw)
+			local x = open_item.side == "left" and (open_item.lx + open_item.lw - gw) or open_item.lx
+			x = math.min(math.max(x, X.edge("left")), X.edge("right") - gw)
+			otfa_view.draw_grid(s, x, open_item.ly, gw, cursor, open_item.top)
+		else
+			local w = list_width(s, open_item.lw)
+			-- the left column's lists grow to the left, so they stay off the weapon
+			local x = open_item.side == "left" and (open_item.lx + open_item.lw - w) or open_item.lx
+			x = math.min(math.max(x, X.edge("left")), X.edge("right") - w)
+			draw_list(s, x, open_item.ly, w, cursor, open_item.top)
+		end
+		if S.fly and s.def.typ == "ammo" then AMMO.draw_fly(s, cursor) end
+	end
+	-- info panel (own layer under labels and lists)
+	if otfa_view then
+		local ok, err = pcall(otfa_view.draw_panel, wpn, cursor)
+		if not ok then log_error(err) end
+	end
+end
+
+-- Topmost (last drawn) first: the open list wins
+local function click(c)
+	S.cycle = nil
+	local px = { x = c.x / D.sx, y = c.y / D.sy }
+	for i = #S.hits, 1, -1 do
+		local h = S.hits[i]
+		if inside(px, h.x, h.y, h.w, h.h) then
+			h.fn()
+			return true
+		end
+	end
+	if S.fly then
+		AMMO.fly_back()
+		return true
+	end
+	if S.open_slot then
+		S.open_slot = nil
+		return true
+	end
+	return false
+end
+
+-- Open / close ---------------------------------------------------------
+
+local on_otfa_key
+local close
+
+function UIOtfa:OnKeyboard(dik, action)
+	-- fading out: the keys belong to the game again
+	if not S.visible then
+		X.fade_end()
+		return false
+	end
+	local res = CUIScriptWnd.OnKeyboard(self, dik, action)
+	local ok, handled = pcall(on_otfa_key, dik, action)
+	if not ok then
+		log_error(handled)
+		return res
+	end
+	return handled or res
+end
+
+local function editor_drag(cur)
+	local last = S.last_cursor
+	S.last_cursor = cur
+	if not ((S.drag == "rot" or S.drag == "move") and last) then return end
+	local dx, dy = cur.x - last.x, cur.y - last.y
+	if dx == 0 and dy == 0 then return end
+	local p = S.pose
+	if S.drag == "rot" then
+		p.yaw = p.yaw + dx * STEP.rot
+		p.pitch = p.pitch + dy * STEP.rot
+	else
+		p.x = p.x + dx * STEP.move
+		p.y = p.y - dy * STEP.move
+	end
+	apply_pose()
+end
+
+-- No new weapon came: the change was refused. Go on with the old one if it is still there.
+local function await_give_up(a)
+	local wpn = db.actor:active_item()
+	if not (wpn and wpn:id() == a.old_id and wpn:get_state() == 0) then return false end
+	S.await, S.pending = nil, nil
+	pcall(UnregisterScriptCallback, "actor_on_item_take", item_take_cb)
+	build_slots(wpn)
+	refused(a.typ)
+	return true
+end
+
+local function await_step()
+	local a = S.await
+	local now = time_global()
+	if not a.id and now > a.started + REFUSED_MS and await_give_up(a) then return end
+	if now > a.until_t then
+		if not await_give_up(a) then close() end
+		return
+	end
+	if a.activate_at and now >= a.activate_at then
+		a.activate_at = nil
+		local item = db.actor:active_item()
+		if not (item and item:id() == a.id) and a.slot then db.actor:activate_slot(a.slot) end
+	end
+	local wpn = db.actor:active_item()
+	-- the replacement is being drawn: straight to idle
+	if wpn and a.unshow and wpn:id() == a.unshow and wpn:get_state() == 1 then wpn:switch_state(0) end
+	if wpn and a.id and wpn:id() == a.id and idle_state(wpn) then
+		S.await = nil
+		if S.wpn_id ~= wpn:id() then X.moved(S.wpn_id, wpn:id()) end
+		S.wpn_id = wpn:id()
+		build_slots(wpn)
+		local p = S.pending
+		S.pending = nil
+		if p then
+			for _, s in ipairs(S.slots) do
+				if s.def.typ == p.typ then apply_choice(s, p.sec) end
+			end
+		end
+		if S.queue and not S.await then X.run_queue() end
+	end
+end
+
+X.FADE_MS = 180
+
+-- every shown element at k of its color
+function X.dim(k)
+	for _, p in pairs(GUI.pool) do
+		for i = 1, #p do
+			local e = p[i]
+			if e._vis and e._c then
+				local c = argb(fade(e._c, k))
+				if TEXT_KIND[e._kind or ""] then e:SetTextColor(c) else e:SetTextureColor(c) end
+			end
+		end
+	end
+end
+
+function X.fade_end()
+	if not S.fade_out then return end
+	S.fade_out = nil
+	if GUI then
+		-- colors were dimmed behind the cache's back: set again on the next open
+		for _, p in pairs(GUI.pool) do for i = 1, #p do p[i]._c = nil end end
+		pcall(function() if GUI:IsShown() then GUI:HideDialog() end end)
+	end
+end
+
+function UIOtfa:Update()
+	CUIScriptWnd.Update(self)
+	if S.fade_out then
+		local k = 1 - (time_global() - S.fade_out) / X.FADE_MS
+		if k <= 0 or S.visible then X.fade_end() else X.dim(k) end
+	end
+	if not S.visible then return end
+	local ok, err = pcall(function()
+		if not self:IsShown() then
+			close()
+			return
+		end
+		if S.await then
+			await_step()
+			if S.visible then draw(nil) end
+			return
+		end
+		if level.get_active_cam and level.get_active_cam() ~= 0 then
+			close()
+			return
+		end
+		local wpn = active_weapon()
+		local st = wpn and wpn:get_state()
+		if not wpn or wpn:id() ~= S.wpn_id or st == 2 or st == 3 then
+			-- right after a change the weapon may be put away and drawn again
+			if time_global() < S.settle_until then
+				draw(nil)
+			else
+				close()
+			end
+			return
+		end
+		check_expect(wpn)
+		keep_crosshair_off()
+		if S.fav_cycle and time_global() >= S.fav_cycle.at then
+			local n = S.fav_cycle.n
+			S.fav_cycle = nil
+			X.fav_switch(n)
+			if not S.visible then return end
+		end
+		if S.cycle and time_global() >= S.cycle.at then
+			cycle_commit()
+			-- a reload or switch closed the menu: nothing more this frame (the left hand stays back)
+			if not S.visible then return end
+		end
+		-- a bore that started anyway (e.g. right before opening) ends while the menu is open
+		if st == BORE then wpn:switch_state(0) end
+		-- the backpack may have changed (items from a detach arrive a moment later)
+		if time_global() >= S.next_rebuild or (S.fast_until and time_global() < S.fast_until and time_global() >= (S.fast_next or 0)) then
+			S.fast_next = time_global() + 100
+			build_slots(wpn)
+		end
+		if CFG.editor then
+			local c = GetCursorPosition()
+			editor_drag({ x = c.x, y = c.y })
+		end
+		left_hand()
+		draw(wpn)
+	end)
+	if not ok then
+		log_error(err)
+		pcall(close)
+	end
+end
+
+local function on_mouse_wheel(dir, flags)
+	if not S.visible then return end
+	-- hidden from outside (main menu, another window): close, the wheel belongs to the others
+	if not (GUI and GUI:IsShown()) then
+		pcall(close)
+		return
+	end
+	local step = dir == 1 and -1 or 1
+	-- the favorites when no list or menu is open (the pose editor keeps the wheel for itself)
+	if not CFG.editor and not S.open_slot and not S.fly and X.fav_on() then
+		if flags then flags.ret_value = false end
+		S.fav_sel = true
+		X.fav_step(step)
+		return
+	end
+	-- without the pose editor the wheel steps through the open list like its number key
+	if not CFG.editor and S.open_slot and S.slots[S.open_slot] and not S.fly then
+		if flags then flags.ret_value = false end
+		cycle_slot(S.open_slot, step)
+		return
+	end
+	local lr = S.list_rect
+	if lr and lr.max > 0 then
+		local c = GetCursorPosition()
+		if inside({ x = c.x / D.sx, y = c.y / D.sy }, lr.x, lr.y, lr.w, lr.h) then
+			if flags then flags.ret_value = false end
+			S.scroll = math.max(0, math.min(S.scroll + step, lr.max))
+			return
+		end
+	end
+	if not CFG.editor then return end
+	if flags then flags.ret_value = false end
+	local p = S.pose
+	if key_down(DIK_keys.DIK_LSHIFT) then
+		p.roll = p.roll - step * STEP.wheel_roll
+	else
+		p.z = p.z - step * STEP.wheel_z
+	end
+	apply_pose()
+end
+
+-- While open: bores and the draw of a preset replacement play the idle animation, sounds muted
+local function idle_for(obj, name, prefix_len)
+	local suffix = name:sub(prefix_len + 1)
+	local idle = "anm_idle" .. suffix
+	local hud = ini_sys:r_string_ex(obj:section(), "hud")
+	if suffix ~= "" and not (hud and ini_sys:r_string_ex(hud, idle)) then idle = "anm_idle" end
+	return idle
+end
+
+local function on_hud_anim(anm_table, obj)
+	if not (S.visible and obj and type(anm_table) == "table") then return end
+	local name = anm_table.anm_name
+	if type(name) ~= "string" then return end
+	local a = S.await
+	if a and name:sub(1, 8) == "anm_show" and obj:section() == a.sec then
+		anm_table.anm_name = idle_for(obj, name, 8)
+		a.unshow = obj:id()
+		return
+	end
+	if not (S.wpn_id and obj:id() == S.wpn_id) then return end
+	if name:sub(1, 8) ~= "anm_bore" then return end
+	local suffix = name:sub(9)
+	local idle = "anm_idle" .. suffix
+	local hud = ini_sys:r_string_ex(obj:section(), "hud")
+	if suffix ~= "" and not (hud and ini_sys:r_string_ex(hud, idle)) then idle = "anm_idle" end
+	anm_table.anm_name = idle
+end
+
+local function on_hud_sound(alias, parent, result)
+	if not (S.visible and parent and parent:id() == AC_ID and type(result) == "table") then return end
+	if alias == "sndBore" or (S.await and (alias == "sndShow" or alias == "sndHide")) then
+		result.volume_mult = 0
+	end
+end
+
+close = function()
+	if not S.visible then return end
+	S.visible = false
+	S.unloaded_id, S.hover_id = nil, nil
+	-- the weapon goes down: only when it is still in the hands
+	local w = active_weapon()
+	if w and w:id() == S.wpn_id then play_own("lower") end
+	pcall(UnregisterScriptCallback, "actor_on_hud_animation_play", on_hud_anim)
+	pcall(UnregisterScriptCallback, "on_before_play_hud_sound", on_hud_sound)
+	pcall(memo_save)
+	S.closed_at = time_global()
+	S.drag, S.open_slot, S.await, S.pending, S.cycle, S.fly, S.only_ammo = nil, nil, nil, nil, nil, nil, nil
+	S.queue, S.fav_sel, S.fav_cycle = nil, nil, nil
+	S.expect, S.notice, S.settle_until = nil, nil, 0
+	if S.sprint_blocked then
+		S.sprint_blocked = false
+		pcall(function() db.actor:allow_sprint(true) end)
+	end
+	pcall(UnregisterScriptCallback, "actor_on_item_take", item_take_cb)
+	pcall(stop_pose)
+	AMMO.droop_reset()
+	pcall(set_console, false)
+	pcall(set_blur, false)
+	if GUI and CFG.ui_fade and GUI:IsShown() then
+		S.fade_out = time_global()
+	elseif GUI then
+		pcall(function() if GUI:IsShown() then GUI:HideDialog() end end)
+	end
+	pcall(Unregister_UI, "UIOtfa")
+	pcall(UnregisterScriptCallback, "on_mouse_wheel", on_mouse_wheel)
+end
+
+AMMO.close = function() close() end
+X.close = function() close() end
+
+local function open()
+	local wpn = active_weapon()
+	if not wpn or not idle_state(wpn) or not db.actor:alive() then return end
+	if level.get_active_cam and level.get_active_cam() ~= 0 then return end -- no HUD in third person
+	local cw = wpn:cast_Weapon()
+	if cw and cw:IsZoomed() then return end
+	X.fade_end()
+	if other_dialog() then return end
+	if not GUI then GUI = UIOtfa() end
+	pcall(hide_hud_inventory)
+	pcall(hook_item_sounds)
+	S.visible = true
+	S.opened_at = time_global()
+	S.wpn_id = wpn:id()
+	S.wpn_slot = db.actor:active_slot()
+	S.pose = load_pose(wpn:section())
+	S.open_slot, S.cycle, S.fly = nil, nil, nil
+	S.scroll = 0
+	-- label sides are kept per weapon (base section) for the session: same layout every time
+	local sb = base_section(wpn:section())
+	S.sides_new = SIDES[sb] == nil
+	SIDES[sb] = SIDES[sb] or {}
+	S.sides = SIDES[sb]
+	S.rank, S.pflip, S.fresh = {}, {}, {}
+	S.snap = {}
+	CAM.prev, CAM.cur, CAM.k11, CAM.k22, CAM.n, CAM.score, CAM.stale = nil, nil, nil, nil, 0, 0, false
+	PRED = {}
+	set_accent()
+	build_slots(wpn)
+	set_console(true)
+	apply_pose()
+	play_own("raise")
+	-- no sprinting with the weapon raised (engine counter, shared with other mods)
+	if not S.sprint_blocked and pcall(function() db.actor:allow_sprint(false) end) then S.sprint_blocked = true end
+	set_blur(true)
+	GUI:AllowMovement(true)
+	GUI:ShowDialog(not CFG.keep_hud)
+	pcall(Register_UI, "UIOtfa", "otfa")
+	pcall(RegisterScriptCallback, "on_mouse_wheel", on_mouse_wheel)
+	pcall(RegisterScriptCallback, "actor_on_hud_animation_play", on_hud_anim)
+	pcall(RegisterScriptCallback, "on_before_play_hud_sound", on_hud_sound)
+end
+
+X.open = open
+
+-- Weapon actions never reach the weapon while the window is open
+local WEAPON_BINDS = {}
+for _, n in ipairs({ "kWPN_FIRE", "kWPN_ZOOM", "kWPN_RELOAD", "kWPN_FUNC", "kWPN_FIREMODE_NEXT",
+	"kWPN_FIREMODE_PREV", "kWPN_NEXT", "kWPN_1", "kWPN_2", "kWPN_3", "kWPN_4", "kWPN_5", "kWPN_6",
+	"kWPN_ZOOM_INC", "kWPN_ZOOM_DEC" }) do
+	local b = key_bindings and key_bindings[n]
+	if b then WEAPON_BINDS[b] = true end
+end
+
+-- keys that open other windows: our menu steps aside
+local UI_BINDS = {}
+for _, n in ipairs({ "kINVENTORY", "kACTIVE_JOBS", "kMAP", "kCONTACTS", "kSCORES", "kQUIT" }) do
+	local b = key_bindings and key_bindings[n]
+	if b then UI_BINDS[b] = true end
+end
+
+
+-- Pose editor: S saves for the weapon class, Shift+S for this weapon only, R back to the default
+local function editor_key(dik)
+	if dik == DIK_keys.DIK_S then
+		if key_down(DIK_keys.DIK_LSHIFT) then
+			save_pose(S.pose_key, S.pose)
+			S.pose_src = "weapon"
+		else
+			save_pose("pose_" .. S.class, S.pose)
+			if S.pose_src ~= "weapon" then S.pose_src = "class" end
+		end
+	else
+		S.pose = copy_pose(POSES[S.class] or POSES.other)
+		S.pose_src = "default"
+		apply_pose()
+	end
+end
+
+on_otfa_key = function(dik, action)
+	local press = action == ui_events.WINDOW_KEY_PRESSED
+	local release = action == ui_events.WINDOW_KEY_RELEASED
+	if dik == CFG.key then
+		if CFG.mode == 2 then
+			if press then S.tap_at = mod_ok() and time_global() or nil
+			elseif release and S.tap_at and time_global() - S.tap_at < CFG.tap_ms and not guarded() then close() end
+		elseif release then close() end
+		return true
+	end
+	if dik == DIK_keys.DIK_ESCAPE then
+		if press then
+			if S.fly then AMMO.fly_back() else close() end
+		end
+		return true
+	end
+	if dik == DIK_keys.MOUSE_1 or dik == DIK_keys.MOUSE_2 or dik == DIK_keys.MOUSE_3 then
+		if press and dik == DIK_keys.MOUSE_1 then
+			if not click(GetCursorPosition()) and CFG.editor then
+				S.drag, S.last_cursor = "rot", nil
+			end
+		elseif press and dik == DIK_keys.MOUSE_2 and S.fly then
+			AMMO.fly_back()
+		elseif press and dik == DIK_keys.MOUSE_2 and CFG.editor then
+			S.drag, S.last_cursor = "move", nil
+		elseif release then
+			S.drag = nil
+		end
+		return true
+	end
+	-- slot keys (also those of slots this weapon doesn't have: never the game's use of the key)
+	for typ, k in pairs(CFG.key_of) do
+		if k == dik then
+			if press and not S.await then
+				S.fly, S.fav_sel = nil, nil
+				for i, sl in ipairs(S.slots) do
+					if sl.def.typ == typ then cycle_slot(i) end
+				end
+			end
+			return true
+		end
+	end
+	for n, k in pairs(CFG.panel.fav and CFG.fav_keys or {}) do
+		if k == dik then
+			if press and not S.await and X.fav_key then X.fav_key(n) end
+			return true
+		end
+	end
+	if dik == DIK_keys.DIK_RETURN or dik == DIK_keys.DIK_NUMPADENTER then
+		if press and S.cycle then cycle_commit() end
+		return true
+	end
+	if CFG.editor and (dik == DIK_keys.DIK_S or dik == DIK_keys.DIK_R) then
+		if press then editor_key(dik) end
+		return true
+	end
+	local ok, bind = pcall(dik_to_bind, dik)
+	-- MCM: sprint closes the menu and the stalker runs (else sprinting is blocked while open)
+	if ok and CFG.sprint_close and key_bindings and bind == key_bindings.kSPRINT_TOGGLE then
+		if press then close() end
+		return false
+	end
+	if ok and WEAPON_BINDS[bind] then return true end
+	if ok and UI_BINDS[bind] and press then close() end
+	return false
+end
+
+local function on_key_press(dik)
+	if dik ~= CFG.key or not db.actor or (RUN.job and not X.synthetic) then return end
+	if not (mod_ok() or X.synthetic) then
+		S.tap_at = nil
+		return
+	end
+	-- our window was hidden from outside (e.g. the main menu) without passing through close()
+	if S.visible and GUI and not GUI:IsShown() then
+		pcall(close)
+		S.closed_at = -1e9
+	end
+	if S.visible then return end
+	-- tap: decided on release; hold: opens once held as long as MCM's long press (on_key_hold)
+	S.tap_at = time_global()
+end
+
+local function try_open()
+	if other_dialog() then return end
+	local ok, err = pcall(open)
+	if not ok then
+		log_error(err)
+		pcall(close)
+		S.visible = false
+	end
+end
+
+local function on_key_hold(dik)
+	if dik ~= CFG.key or CFG.mode ~= 0 or S.visible or not S.tap_at then return end
+	if time_global() - S.tap_at < CFG.tap_ms or guarded() then return end
+	S.tap_at = nil
+	if mod_ok() then try_open() end
+end
+
+local function on_key_release(dik)
+	if dik ~= CFG.key or (RUN.job and not X.synthetic) then return end
+	if CFG.mode == 0 and S.visible then close() end
+	local t = S.tap_at
+	S.tap_at = nil
+	-- a short tap opens; a hold belongs to other mods (and their dialog may be open by now)
+	if CFG.mode ~= 2 or not t or S.visible or time_global() - t >= CFG.tap_ms or guarded() then return end
+	try_open()
+end
+
+-- After a put-away run the menu comes back the way the player opens it: the menu key is pressed
+-- for him (tap mode; hold mode and a key that doesn't arrive: opened directly). Tried for 1.5 s,
+-- and watched 300 ms in case it closes again right away; the same list (or the favorites) open.
+local REOPEN
+
+local function reopen_update()
+	local r = REOPEN
+	local now = time_global()
+	if not r or not db.actor then
+		REOPEN = nil
+		return pcall(UnregisterScriptCallback, "actor_on_update", reopen_update)
+	end
+	if S.visible then
+		if not r.opened then
+			r.opened = now
+			if r.typ == "fav" then
+				S.fav_sel = true
+			else
+				for i, sl in ipairs(S.slots) do
+					if sl.def.typ == r.typ then X.toggle_slot(i) end
+				end
+			end
+		elseif now >= r.opened + 300 then
+			r.done = true
+		end
+	elseif now > r.t + 1500 then
+		printf("! otfa: menu not opened again: %s", tostring(X.open_blocker() or "closed right after opening"))
+		r.done = true
+	elseif now >= r.next_t then
+		r.opened = nil
+		r.next_t = now + 250
+		r.n = r.n + 1
+		if r.n == 1 and CFG.mode == 2 and level.press_action and level.release_action then
+			X.synthetic = true
+			pcall(level.press_action, CFG.key)
+			pcall(level.release_action, CFG.key)
+			X.synthetic = nil
+		else
+			try_open()
+		end
+	end
+	if r.done then
+		REOPEN = nil
+		pcall(UnregisterScriptCallback, "actor_on_update", reopen_update)
+	end
+end
+
+function X.start_reopen(typ)
+	local first = not REOPEN
+	REOPEN = { typ = typ, t = time_global(), next_t = time_global(), n = 0 }
+	if first then RegisterScriptCallback("actor_on_update", reopen_update) end
+end
+
+-- Settings of the old name "Weapon Field Mods" (wfm) taken over once; written typed (axr_options
+-- caches what is written, MCM reads it typed)
+local function typed(v)
+	if v == "true" then return true elseif v == "false" then return false end
+	return tonumber(v) or v
+end
+
+local function migrate()
+	local cfg = axr_main.config
+	if cfg:r_value("otfa", "migrated", 1, false) then return end
+	for k, v in pairs(cfg:collect_section("wfm")) do
+		if cfg:r_value("otfa", k, 0, nil) == nil then cfg:w_value("otfa", k, typed(v)) end
+	end
+	local mcm_values = cfg:collect_section("mcm")
+	for k, v in pairs(mcm_values) do
+		local id = k:match("^wfm/(.+)$")
+		if id and mcm_values["otfa/" .. id] == nil then cfg:w_value("mcm", "otfa/" .. id, typed(v)) end
+	end
+	cfg:w_value("otfa", "migrated", true)
+	cfg:save()
+end
+
+-- Favorites (otfa_fav.script; shown in the info panel)
+function X.fav_on()
+	return CFG.panel.fav and otfa_fav and S.visible and not S.await
+end
+
+function X.fav_switch(n)
+	local wpn = active_weapon()
+	if not (X.fav_on() and wpn and wpn:id() == S.wpn_id and idle_state(wpn)) then return end
+	local ok, steps = pcall(otfa_fav.switch, wpn, S.slots, n)
+	if not ok then return log_error(steps) end
+	if not steps then return end
+	if CFG.anim then return RUN.start(steps, "fav") end
+	S.queue = steps
+	X.run_queue()
+end
+
+-- key or click: that favorite at once, the list stays selected (wheel steps it)
+function X.fav_pick(n)
+	if not X.fav_on() then return end
+	S.open_slot, S.fly, S.cycle, S.fav_cycle = nil, nil, nil, nil
+	S.fav_sel = true
+	play_own("hover")
+	X.fav_switch(n)
+end
+X.fav_key = X.fav_pick
+
+-- wheel on the selected list: marks the next one, fitted after the pause (like a slot key)
+function X.fav_step(dir)
+	local wpn = active_weapon()
+	local e = wpn and otfa_fav.entry(wpn)
+	local cur = S.fav_cycle and S.fav_cycle.n or (e and e.act) or 1
+	S.fav_cycle = { n = (cur - 1 + dir) % 3 + 1, at = time_global() + CYCLE_MS }
+	play_own("hover")
+end
+
+-- the changes of a favorite one by one (a sight variant waits for its new weapon first)
+function X.run_queue()
+	while S.queue and not S.await and S.visible do
+		local st = table.remove(S.queue, 1)
+		if #S.queue == 0 then S.queue = nil end
+		if not st then break end
+		local wpn = active_weapon()
+		if not wpn then
+			S.queue = nil
+			break
+		end
+		build_slots(wpn)
+		for _, sl in ipairs(S.slots) do
+			if sl.def.typ == st.typ then apply_choice(sl, st.sec) end
+		end
+	end
+end
+
+-- favorites follow a weapon that was replaced by a sight variant
+function X.moved(old, new)
+	if old and new and old ~= new and otfa_fav and otfa_fav.moved then pcall(otfa_fav.moved, old, new) end
+end
+
+-- 0.6.0: one page became three ("otfa/<id>" -> "otfa/<page>/<id>"); the digit slot keys of 0.5.x
+-- became key binds
+function X.migrate_pages()
+	local cfg = axr_main.config
+	if cfg:r_value("otfa", "mcm_pages", 1, false) then return end
+	local values = cfg:collect_section("mcm")
+	for id, page in pairs(MCM_PAGE) do
+		local old, new = values["otfa/" .. id], "otfa/" .. page .. "/" .. id
+		if old ~= nil and values[new] == nil then cfg:w_value("mcm", new, typed(old)) end
+	end
+	for _, d in ipairs(SLOTS) do
+		local old, new = tonumber(values["otfa/key_" .. d.typ]), "otfa/controls/slot_" .. d.typ
+		if old and values[new] == nil then
+			local dik = old >= 0 and DIK_keys["DIK_" .. old] or -1
+			if dik then cfg:w_value("mcm", new, dik) end
+		end
+	end
+	cfg:w_value("otfa", "mcm_pages", true)
+	cfg:save()
+end
+
+-- Ammo wheel key (vanilla, magazine mods, Animated Magazine Loading) opens our menu at slot 3
+function AMMO.open_slot()
+	if S.visible then
+		close()
+		return true
+	end
+	-- from the ammo wheel key only slot 3: nothing else to distract in a fight
+	S.only_ammo = true
+	local ok, err = pcall(open)
+	if not ok then
+		log_error(err)
+		pcall(close)
+		S.visible = false
+	end
+	if not S.visible then
+		S.only_ammo = nil
+		return false
+	end
+	for i, sl in ipairs(S.slots) do
+		if sl.def.typ == "ammo" then
+			toggle_slot(i)
+			return true
+		end
+	end
+	close() -- nothing to feed: the original wheel opens
+	return false
+end
+
+function AMMO.wrap(mod, name)
+	local orig = mod and mod[name]
+	if type(orig) ~= "function" or AMMO.wrapped[name] == orig then return end
+	local function wrapped(...)
+		if CFG.mag_key and AMMO.open_slot() then return end
+		return orig(...)
+	end
+	AMMO.wrapped[name] = wrapped
+	mod[name] = wrapped
+end
+
+-- Dynamic Viewmodel (lual_viewmodel_droop) lowers the weapon after a while: while open it aims
+-- at "no droop" (its spring raises a lowered weapon smoothly); on close its timer starts again as
+-- after a shot, so the weapon does not sink right away
+function AMMO.hook_droop()
+	local m = lual_viewmodel_droop
+	local orig = m and m.target_droop
+	if type(orig) ~= "function" or AMMO.droop_wrapped == orig then return end
+	local function wrapped(target, ...)
+		if S.visible then target = 0 end
+		return orig(target, ...)
+	end
+	AMMO.droop_wrapped = wrapped
+	m.target_droop = wrapped
+end
+
+function AMMO.droop_reset()
+	local m = lual_viewmodel_droop
+	if m and type(m.actor_on_weapon_fired) == "function" then pcall(m.actor_on_weapon_fired) end
+end
+
+function AMMO.hook_wheel()
+	AMMO.wrapped = AMMO.wrapped or {}
+	AMMO.wrap(item_weapon, "start_ammo_wheel")
+	AMMO.wrap(magazines, "mags_redux_open_ammo_wheel")
+end
+
+local function actor_on_first_update()
+	pcall(migrate)
+	local ok, err = pcall(X.migrate_pages)
+	if not ok then log_error(err) end
+	read_settings()
+	AMMO.hook_wheel()
+	AMMO.hook_droop()
+	pcall(hook_item_sounds)
+	-- a crash while raised left our console value behind
+	pcall(set_console, false)
+end
+
+local function actor_on_net_destroy()
+	if RUN.job then pcall(RUN.finish, false) end
+	pcall(close)
+	pcall(X.fade_end)
+	GUI = nil
+end
+
+-- for otfa_view.script and otfa_fav.script (one script may hold only 200 locals)
+API = {
+	S = S, CFG = CFG, C = C, L = L, D = D, X = X, RUN = RUN, AMMO = AMMO, SLOTS = SLOTS,
+	rect = rect, text = text, image = image, fade = fade, ease = ease, text_w = text_w, fit = fit,
+	fit_name = fit_name, hit = hit, inside = inside, ui_hover = ui_hover, item_icon = item_icon,
+	sec_name = sec_name, base_section = base_section, list_rows = list_rows, apply_choice = apply_choice,
+	active_weapon = active_weapon, log_error = log_error,
+}
+
+function on_game_start()
+	RegisterScriptCallback("on_key_press", on_key_press)
+	RegisterScriptCallback("on_key_release", on_key_release)
+	RegisterScriptCallback("on_key_hold", on_key_hold)
+	-- the main menu hides all windows: close properly (console values, wheel callback)
+	RegisterScriptCallback("main_menu_on_init", function()
+		if S.visible then pcall(close) end
+		pcall(X.fade_end)
+	end)
+	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+	RegisterScriptCallback("actor_on_net_destroy", actor_on_net_destroy)
+	RegisterScriptCallback("on_option_change", read_settings)
+	RegisterScriptCallback("mcm_option_change", read_settings)
+end

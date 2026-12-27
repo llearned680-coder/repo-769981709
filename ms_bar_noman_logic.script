@@ -1,0 +1,524 @@
+-- = ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+-- СЮЖЕТНЫЙ МОД: РОСТОК (NOMAN VS STALKER) - V36 (QUEST & NEXT DAY FIX)
+-- = ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+local NOMAN_POS = vector():set(139.1215, -4.8244, 20.0484)
+local NOMAN_LVID, NOMAN_GVID = 37469, 1742
+local STALKER_POS = vector():set(138.7254, -4.8249, 21.2520)
+
+local NOMAN_TELE_POS = vector():set(170.0032, 0.0998, 56.1651)
+local ACTOR_TELE_POS = vector():set(168.0117, 0.0968, 56.0083)
+
+local BARRIER_RADIUS = 4.0 
+local DIST_PAUSE = 5.0 
+
+local scene_active = false
+local scene_finished = false
+local victim_leaving = false
+local noman_starting_move = false
+local teleport_done = false
+
+local is_paused = false
+local current_dialog_step = 0
+local dialog_timer = 0
+local current_snd_obj = nil
+local liman_leaving = false
+local ms_sub_ui = nil
+
+local INTRO_STORY = {
+    { text = "st_ms_noman_final_mon_2", d = 6.5 },
+    { text = "st_ms_noman_final_mon_3", d = 8.0 },
+    { text = "st_ms_noman_final_mon_4", d = 6.5 }
+}
+
+local DIALOG_STORY = {
+    { snd = "output-32", text = "st_ms_actor_ask_who",        d = 5,  who = "actor" }, 
+    { snd = "output-23", text = "st_ms_liman_reveal_1",      d = 3,  who = "liman" }, 
+    { snd = "output-24", text = "st_ms_liman_reveal_2",      d = 6,  who = "liman" }, 
+    { snd = "output-33", text = "st_ms_actor_how_know",      d = 1,  who = "actor" }, 
+    { snd = "output-25", text = "st_ms_liman_cs_channels",   d = 13, who = "liman" }, 
+    { snd = "output-34", text = "st_ms_actor_why_novikov",   d = 8,  who = "actor" }, 
+    { snd = "output-26", text = "st_ms_liman_truth",         d = 35, who = "liman" }, 
+    { snd = "output-35", text = "st_ms_actor_skeptical",     d = 9,  who = "actor" }, 
+    { snd = "output-27", text = "st_ms_liman_scientists",    d = 23, who = "liman" }, 
+    { snd = "output-36", text = "st_ms_actor_my_part",       d = 7,  who = "actor" }, 
+    { snd = "output-28", text = "st_ms_liman_connection",    d = 19, who = "liman" }, 
+    { snd = "output-37", text = "st_ms_actor_confession",    d = 22, who = "actor" }, 
+    { snd = "output-29", text = "st_ms_liman_mission_freedom", d = 39, who = "liman" }, 
+    { snd = "output-38", text = "st_ms_actor_reward_query",  d = 7,  who = "actor" }, 
+    { snd = "output-30", text = "st_ms_liman_reward_promise", d = 17, who = "liman" }, 
+    { snd = "output-31", text = "st_ms_liman_farewell",      d = 16, who = "liman" } 
+}
+
+local current_phase = 0 
+
+
+local BAR_INQUIRY_POS = vector():set(122.7, -3.9, 32.1)
+local BAR_INQUIRY_DIST = 1.5 -- Дистанция уменьшена до 3 метров
+local bar_inquiry_started = false
+
+local LONER_NAME_IDS = {
+    "st_ms_bar_loner_name_1",
+    "st_ms_bar_loner_name_2",
+    "st_ms_bar_loner_name_3",
+    "st_ms_bar_loner_name_4",
+    "st_ms_bar_loner_name_5",
+    "st_ms_bar_loner_name_6"
+}
+
+function check_bar_inquiry()
+    if bar_inquiry_started then return end
+    if has_alife_info("ms_bar_loner_inquiry_done") or load_var(db.actor, "ms_bar_loner_inquiry_done") then return end
+    
+    local talked_on_marsh = has_alife_info("mar_ms_moran_msg_3_heard") or has_alife_info("mar_ms_moran_met")
+    local has_pda_ds = has_alife_info("my_story_ds_ambush_triggered")
+    
+    -- Только если игрок встретил Номана на Болотах, но ещё не забрал КПК в Лощине
+    if talked_on_marsh and not has_pda_ds then
+        if db.actor:position():distance_to(BAR_INQUIRY_POS) <= BAR_INQUIRY_DIST then
+            bar_inquiry_started = true
+            db.actor:give_info_portion("ms_bar_loner_inquiry_done")
+            save_var(db.actor, "ms_bar_loner_inquiry_done", true)
+            
+            CreateTimeEvent("ms_bar_inquiry", "actor_msg", 1.2, function()
+                start_bar_inquiry_chain()
+                return true
+            end)
+        end
+    end
+end
+
+function start_bar_inquiry_chain()
+    if not db.actor then return end
+    
+    -- 1. Запрос от лица ГГ
+    local actor_name = db.actor:character_name()
+    local actor_icon = db.actor:character_icon()
+    local actor_text = game.translate_string("st_ms_bar_actor_inquiry_text")
+    
+    db.actor:give_game_news(actor_name, actor_text, actor_icon, 0, 7000)
+    xr_sound.set_sound_play(db.actor:id(), "pda_news")
+    
+    -- 2. Ответ сталкера через 3.0 секунды
+    CreateTimeEvent("ms_bar_inquiry", "loner_reply", 6.5, function()
+        local random_id = LONER_NAME_IDS[math.random(1, #LONER_NAME_IDS)]
+        local loner_name = game.translate_string(random_id)
+        local loner_icon = "ui_inGame2_neutral_" .. math.random(1, 3)
+        local loner_text = game.translate_string("st_ms_bar_loner_reply_text")
+        
+        db.actor:give_game_news(loner_name, loner_text, loner_icon, 0, 6000)
+        xr_sound.set_sound_play(db.actor:id(), "pda_tips")
+        return true
+    end)
+    
+    -- 3. Реплика Бармена через 6.5 секунды от старта
+    CreateTimeEvent("ms_bar_inquiry", "barman_reply", 12.5, function()
+        local barman_name = game.translate_string("st_ms_barman_name")
+        local barman_icon = "ui_inGame2_barman"
+        local barman_text = game.translate_string("st_ms_barman_reply_text")
+        
+        db.actor:give_game_news(barman_name, barman_text, barman_icon, 0, 10000)
+        xr_sound.set_sound_play(db.actor:id(), "pda_tips")
+        return true
+    end)
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+end
+
+function actor_on_update()
+    if not db.actor or not (level.name() == "l05_bar") then return end
+    
+    -- Проверка приближения к точке ангара без КПК из Лощины
+    check_bar_inquiry()
+    
+    -- Персонажи спавнятся только если игрок поговорил на Болотах И подобрал КПК в Темной Лощине
+    if not has_alife_info("st_ms_noman_spawned") then 
+        if has_alife_info("mar_ms_moran_msg_3_heard") and has_alife_info("my_story_ds_ambush_triggered") then
+            spawn_noman_scene() 
+        end
+        return 
+    end
+    
+    if scene_active and not teleport_done then apply_proximity_barrier() end
+    
+    force_sync_logic()
+    update_scene_controller() 
+
+    if not scene_active and not scene_finished and not has_alife_info("st_ms_noman_dialog_started") then
+        if db.actor:position():distance_to(vector():set(122.7, -3.9, 32.1)) < 3.5 then
+            start_noman_dialog()
+        end
+    end
+end
+
+function update_scene_controller()
+    if not teleport_done or current_phase == 0 or liman_leaving then return end
+    
+    local n_id = load_var(db.actor, "ms_n_id")
+    local n_obj = n_id and level.object_by_id(n_id)
+    if not n_obj then return end
+
+    local dist = db.actor:position():distance_to(n_obj:position())
+    local tg = time_global()
+
+    if dist > DIST_PAUSE then
+        if not is_paused then
+            is_paused = true
+            if current_snd_obj then current_snd_obj:stop() end
+            ms_subtitles("st_ms_marsh_scene_paused", 999999) 
+        end
+        return
+    else
+        if is_paused then
+            is_paused = false
+            if current_phase == 1 then play_intro_step(current_dialog_step)
+            else play_master_step(current_dialog_step) end
+        end
+    end
+
+    if tg > dialog_timer and not is_paused then
+        current_dialog_step = current_dialog_step + 1
+        
+        if current_phase == 1 then 
+            if current_dialog_step <= #INTRO_STORY then
+                play_intro_step(current_dialog_step)
+            else
+                current_phase = 0 
+                CreateTimeEvent("ms_wait_for_master", "start", 5.0, function()
+                    current_phase = 2
+                    current_dialog_step = 1
+                    play_master_step(1)
+                    return true
+                end)
+            end
+        elseif current_phase == 2 then 
+            if current_dialog_step <= #DIALOG_STORY then
+                play_master_step(current_dialog_step)
+            else
+                -- ФИНАЛ ДИАЛОГА: Сбрасываем фазу и отправляем Номана на выход
+                current_phase = 0
+                
+                -- Завершение квеста встречи
+                CreateTimeEvent("ms_moran_finish", "task_done", 3.0, function()
+                    db.actor:give_info_portion("my_story_moran_bar_done")
+                    
+                    CreateTimeEvent("ms_pda_quest_start", "activate", 12.0, function()
+                        task_manager.get_task_manager():give_task("ms_pda_monitor_quest")
+                        return true
+                    end)
+                    return true
+                end)
+
+
+                -- Запуск движения и последующего исчезновения
+                start_liman_departure()
+            end
+        end
+    end
+end
+
+function play_intro_step(index)
+    local step = INTRO_STORY[index]
+    if not step then return end
+    ms_subtitles(step.text, step.d)
+    dialog_timer = time_global() + (step.d * 1000)
+end
+
+function play_master_step(index)
+    local step = DIALOG_STORY[index]
+    if not step then return end
+    local n_id = load_var(db.actor, "ms_n_id")
+    local n_obj = n_id and level.object_by_id(n_id)
+    if current_snd_obj then current_snd_obj:stop() end
+    current_snd_obj = sound_object([[scripts\my_story\]] .. step.snd)
+    if current_snd_obj then
+        if step.who == "actor" then
+            current_snd_obj:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0)
+        else
+            if n_obj then 
+                -- Звук исходит непосредственно из головы Номана
+                local head_pos = n_obj:position():add(vector():set(0, 1.7, 0))
+                current_snd_obj:play_at_pos(n_obj, head_pos, 0, sound_object.s3d) 
+                current_snd_obj.min_distance = 3.0 
+                current_snd_obj.max_distance = 25.0
+            end
+        end
+    end
+    ms_subtitles(step.text, step.d)
+    dialog_timer = time_global() + (step.d * 1000) + 500
+end
+
+function start_liman_departure()
+    liman_leaving = true
+    local n_id = load_var(db.actor, "ms_n_id")
+    local n_obj = n_id and level.object_by_id(n_id)
+    
+    local exit_pos = vector():set(175.0, 0.1, 80.0)
+    local exit_lvid = level.vertex_id(exit_pos)
+    
+    if n_obj and n_obj:alive() then
+        -- Разрешаем движение и снимаем замок анимации
+        n_obj:movement_enabled(true)
+        n_obj:set_movement_type(move.walk)
+        n_obj:set_body_state(move.standing)
+        n_obj:set_mental_state(anim.free)
+        n_obj:set_sight(look.path_dir, nil, 0)
+        
+        -- Задаем целевую точку движения по сетке уровня
+        if exit_lvid and exit_lvid ~= -1 and exit_lvid ~= 4294967295 then
+            n_obj:set_path_type(game_object.level_path)
+            n_obj:set_dest_level_vertex_id(exit_lvid)
+        end
+        
+        state_mgr.set_state(n_obj, "walk", nil, nil, {look_position = exit_pos}, {fast_set = true})
+    end
+
+    CreateTimeEvent("ms_liman_leave", "vanish", 4.5, function()
+        local cur_n_obj = n_id and level.object_by_id(n_id)
+        local se_obj = n_id and alife_object(n_id)
+        
+        -- Белая вспышка на экране
+        level.add_pp_effector("blink.ppe", 2025, false)
+        
+        -- Фиксация сюжета для КПК
+        db.actor:give_info_portion("st_ms_liman_scene_done")
+        save_var(db.actor, "st_ms_liman_scene_day", ms_utils.game_day())
+        
+        -- Мгновенное и чистое удаление
+        if cur_n_obj then
+            cur_n_obj:set_npc_position(vector():set(0, -100, 0))
+        end
+        
+        if se_obj then
+            if safe_release_manager then
+                safe_release_manager.release(se_obj)
+            else
+                alife():release(se_obj, true)
+            end
+        end
+        
+        save_var(db.actor, "ms_n_id", nil)
+        return true
+    end)
+end
+
+function execute_cinematic_teleport()
+    local n_id = load_var(db.actor, "ms_n_id")
+    local n_obj = n_id and level.object_by_id(n_id)
+    if not n_obj then return end
+    
+    level.add_pp_effector("blink.ppe", 2024, false)
+    
+    -- Вычисляем корректный вертекс AI-сетки в ангаре
+    local tele_lvid = level.vertex_id(NOMAN_TELE_POS)
+    if tele_lvid and tele_lvid ~= 4294967295 and tele_lvid ~= -1 then
+        n_obj:set_npc_position(NOMAN_TELE_POS)
+        n_obj:set_dest_level_vertex_id(tele_lvid)
+    else
+        n_obj:set_npc_position(NOMAN_TELE_POS)
+    end
+    
+    db.actor:set_actor_position(ACTOR_TELE_POS)
+    
+    -- Полная изоляция от боевой и диалоговой логики движка
+    local st_n = db.storage[n_id]
+    if st_n then
+        st_n.meet = nil
+        st_n.combat_ignore = nil
+        st_n.danger = nil
+        st_n.overrides = nil
+        st_n.ms_ignore_interaction = true
+    end
+
+    -- Направление взгляда от Номана к игроку
+    local dir_to_actor = vector():sub(ACTOR_TELE_POS, NOMAN_TELE_POS):normalize()
+    n_obj:set_desired_direction(dir_to_actor)
+    n_obj:set_movement_type(move.stand)
+    n_obj:set_body_state(move.standing)
+    
+    -- Фиксация взгляда в статическую точку (на уровень глаз игрока), без динамического трекинга db.actor
+    local look_pt = vector():set(ACTOR_TELE_POS.x, ACTOR_TELE_POS.y + 1.6, ACTOR_TELE_POS.z)
+    n_obj:set_sight(look.point, look_pt, true)
+    
+    -- Анимация стойки: руки за спиной
+    state_mgr.set_state(n_obj, "ward", nil, nil, {look_position = look_pt}, {locked = true, fast_set = true})
+    
+    -- Разворот камеры игрока прямо в лицо Номану
+    CreateTimeEvent("ms_cam_rot", "face_noman", 0.05, function()
+        local dir = vector():sub(NOMAN_TELE_POS, ACTOR_TELE_POS):getH()
+        db.actor:set_actor_direction(-dir)
+        return true
+    end)
+    
+    teleport_done = true
+    current_phase = 1
+    current_dialog_step = 1
+    play_intro_step(1)
+end
+
+function force_sync_logic()
+    local n_id = load_var(db.actor, "ms_n_id")
+    local v_id = load_var(db.actor, "ms_v_id")
+    if not n_id then return end
+    
+    local n_obj = n_id and level.object_by_id(n_id)
+    local v_obj = v_id and level.object_by_id(v_id)
+    
+    -- Если уже в ангаре — не трогаем Номана, он зафиксирован в execute_cinematic_teleport
+    if teleport_done then
+        if n_obj and not liman_leaving then
+            local st_n = db.storage[n_id]
+            if st_n then 
+                st_n.meet = nil
+                st_n.ms_ignore_interaction = true 
+            end
+            n_obj:disable_talk()
+            n_obj:set_movement_type(move.stand)
+        end
+        return
+    end
+    
+    -- Логика до телепортации (сцена в Баре)
+    if n_obj and not liman_leaving then
+        local st_n = db.storage[n_id]
+        if st_n then 
+            st_n.ms_ignore_interaction = true 
+            st_n.meet = nil
+            st_n.combat_ignore = nil
+            st_n.danger = nil
+        end
+        n_obj:disable_talk()
+        
+        if not noman_starting_move then
+            n_obj:set_movement_type(move.stand)
+            if v_obj and not scene_finished then
+                if state_mgr.get_state(n_obj) ~= "ward" then
+                    state_mgr.set_state(n_obj, "ward", nil, nil, {look_object = v_obj}, {locked = true, fast_set = true})
+                end
+            end
+        else
+            n_obj:set_movement_type(move.walk)
+            state_mgr.set_state(n_obj, "walk", nil, nil, {look_position = vector():set(115, -4.5, 60)}, {locked = true})
+        end
+    end
+    
+    if v_obj and not load_var(db.actor, "ms_v_gone") then
+        if victim_leaving then
+            v_obj:set_movement_type(move.walk)
+            state_mgr.set_state(v_obj, "walk", nil, nil, {look_position = vector():set(115, -4.5, 60)}, {locked = true})
+        else
+            if state_mgr.get_state(v_obj) ~= "wait" then
+                state_mgr.set_state(v_obj, "wait", nil, nil, {look_object = n_obj}, {locked = true})
+            end
+        end
+    end
+end
+
+function apply_proximity_barrier()
+    local actor_pos = db.actor:position()
+    local dist = actor_pos:distance_to(NOMAN_POS)
+    if dist < BARRIER_RADIUS then
+        local dir = vector():sub(actor_pos, NOMAN_POS):normalize()
+        local fixed_pos = vector():add(NOMAN_POS, dir:mul(BARRIER_RADIUS))
+        db.actor:set_actor_position(fixed_pos)
+    end
+end
+
+function start_noman_dialog()
+    scene_active = true
+    db.actor:give_info_portion("st_ms_noman_dialog_started")
+    play_ms_step("ms_bar_noman_1", "st_ms_noman_phrase_1", 0, 7)
+    play_ms_step("ms_bar_stalker_1", "st_ms_stalker_phrase_1", 7.5, 5)
+    play_ms_step("ms_bar_noman_2", "st_ms_noman_phrase_2", 13.0, 3)
+    play_ms_step("ms_bar_stalker_2", "st_ms_stalker_phrase_2", 17.5, 3)
+    play_ms_step("ms_bar_noman_3", "st_ms_noman_phrase_3", 21.0, 4)
+    play_ms_step("ms_bar_stalker_3", "st_ms_stalker_phrase_3", 26.5, 5)
+    play_ms_step("ms_bar_noman_4", "st_ms_noman_phrase_4", 32.0, 3)
+    CreateTimeEvent("ms_noman_scene", "finish", 33.0, function()
+        scene_finished = true 
+        victim_leaving = true
+        CreateTimeEvent("ms_noman_pre_tele", "speech", 3.0, function()
+            noman_starting_move = true 
+            local snd = sound_object([[scripts\my_story\ms_bar_noman_final_full]])
+            if snd then snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+            ms_subtitles("st_ms_noman_final_mon_1", 6.5)
+            CreateTimeEvent("ms_noman_tele", "execute", 6.5, function()
+                execute_cinematic_teleport()
+                return true
+            end)
+            return true
+        end)
+        return true
+    end)
+end
+
+function spawn_noman_scene()
+    ms_utils.release_story("ms_noman")
+    local noman = alife_create("ms_noman", NOMAN_POS, NOMAN_LVID, NOMAN_GVID)
+    local victim = alife_create("sim_default_stalker_2", STALKER_POS, NOMAN_LVID, NOMAN_GVID)
+    if noman and victim then
+        db.actor:give_info_portion("st_ms_noman_spawned")
+        save_var(db.actor, "ms_n_id", noman.id)
+        save_var(db.actor, "ms_v_id", victim.id)
+    end
+end
+
+function play_ms_step(snd_name, text_id, delay, duration)
+    CreateTimeEvent("ms_n_ev", snd_name, delay, function()
+        if scene_finished then return true end
+        local speaker_id = string.find(snd_name, "noman") and load_var(db.actor, "ms_n_id") or load_var(db.actor, "ms_v_id")
+        local speaker = speaker_id and level.object_by_id(speaker_id)
+        local snd = sound_object([[scripts\my_story\]] .. snd_name)
+        if snd and speaker then 
+            snd:play_at_pos(speaker, speaker:position(), 0, sound_object.s3d)
+            snd.min_distance = 2.0
+            snd.max_distance = 22.0
+            
+            -- Анимация рта говорящего
+            if ms_face_anim then
+                ms_face_anim.play_talk(speaker, duration)
+            end
+        end
+        ms_subtitles(text_id, duration)
+        return true
+    end)
+end
+
+function ms_subtitles(text_id, duration)
+    local hud = get_hud()
+    if not (hud and text_id) then return end
+    if not ms_sub_ui then
+        ms_sub_ui = CUITextWnd()
+        ms_sub_ui:SetWndRect(Frect():set(0, 640, 1024, 60))
+        ms_sub_ui:SetFont(GetFontLetterica18Russian())
+        ms_sub_ui:SetTextAlignment(2)
+        ms_sub_ui:SetTextComplexMode(true)
+    end
+    ms_sub_ui:SetText(game.translate_string(text_id))
+    hud:AddDialogToRender(ms_sub_ui)
+    RemoveTimeEvent("ms_subs_timer", "clear")
+    CreateTimeEvent("ms_subs_timer", "clear", duration, function()
+        hud:RemoveDialogToRender(ms_sub_ui)
+        return true
+    end)
+end
+
+function debug_start_bar_scene()
+    if db.actor then
+        -- 1. Имитируем завершение сюжета на Болотах (проверка, которую мы обходим)
+        db.actor:give_info_portion("mar_ms_moran_msg_3_heard")
+        
+        -- 2. Если персонажи еще не созданы — создаем их немедленно
+        if not has_alife_info("st_ms_noman_spawned") then
+            spawn_noman_scene()
+        end
+        
+        -- 3. Телепортируем игрока в зону триггера диалога (у входа, где начинается сцена)
+        -- Координаты взяты из твоей проверки в actor_on_update
+        db.actor:set_actor_position(vector():set(122.7, -3.9, 32.1))
+        
+        printf("--- MS DEBUG: Bar Scene Forced. Noman and Stalker spawned, Actor moved to trigger zone. ---")
+    end
+end
