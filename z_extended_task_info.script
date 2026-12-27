@@ -1,0 +1,668 @@
+--[[
+	Extended Task Info by Coverdrave
+	Displays more info about a quest's enemy target(s) when picking quests.
+	
+	v1.0 (28/12/2022): 
+	- Release
+	
+	v1.1 (29/12/2022): 
+	- Fix for "attempt to call method 'community' (a nil value)" crashes
+	
+	v1.2 (05/03/2023):
+	- Support for tasks from Weird Tasks Framework
+	- Added support for "Deliver the Package" tasks (gives exact location of NPC)
+	- "Recover the tracking device for Sakharov" task:
+	  - Fixed the task accidentally being unable to take, sorry...
+	  - Translated mutant names to russian
+	- Name string now properly translated to russian
+	
+	v1.3 (18/01/2024):
+	- Proper support for iTheon's PDA Taskboard
+	- Slight tweaks to text formatting
+--]]
+
+-- [FIX] mutants (and broken server objects) have no community()/character_name()/reputation() -> fatal "attempt to call method 'community' (a nil value)"
+local function is_human_se_obj(se_obj)
+	return se_obj ~= nil and se_obj.community ~= nil and se_obj.character_name ~= nil and se_obj.reputation ~= nil and se_obj.rank ~= nil
+end
+
+-- [FIX] translate_string(nil) crashed when a task had no "title" line
+local function get_task_title(task_id)
+	local title = task_id and task_manager.task_ini:r_string_ex(task_id, "title")
+	if not title or title == "" then return "error" end
+	return game.translate_string(title)
+end
+
+function build_character_description(se_obj, include_location)
+	if not is_human_se_obj(se_obj) then return "" end
+	local faction_color = "%c[255,255,255,1]"
+	if (game_relations.is_factions_enemies(db.actor:character_community(),se_obj:community())) then
+		faction_color = "%c[255,255,1,1]"
+	elseif (game_relations.is_factions_friends(db.actor:character_community(),se_obj:community())) then
+		faction_color = "%c[255,1,255,1]"
+	end
+	
+	local reputation = se_obj:reputation()
+	
+	local repu_color = "%c[255,255,255,1]"
+	if (reputation <= -500) then
+		repu_color = "%c[255,255,1,1]"
+	elseif (reputation >= 500) then
+		repu_color = "%c[255,1,255,1]"
+	end
+	
+	local default_color = utils_xml.get_color("pda_white")
+	
+	local name_str = default_color .. game.translate_string("st_mm_new_game_name") .. " " .. se_obj:character_name()
+	local faction_str = default_color .. game.translate_string("ui_st_community") .. ": " .. faction_color .. game.translate_string(se_obj:community()) .. "%c[default]"
+	local rank_str = default_color .. game.translate_string("ui_st_rank") .. ": " .. "%c[255,215,215,215]" .. game.translate_string("st_rank_"..ranks.get_se_obj_rank_name(se_obj)) .. " %c[255,110,110,255]" .. se_obj:rank() .. "%c[default]"
+	local repu_str = default_color .. game.translate_string("ui_st_reputation") .. ": " .. repu_color .. game.translate_string(utils_obj.get_reputation_name(reputation)) .. "%c[default]"
+	
+	if include_location then
+		local location = dynamic_news_helper.GetPointDescription(se_obj)
+		local location_str = default_color .. game.translate_string("st_location") .. " " .. location
+		
+		return strformat([[%s \n %s \n %s \n %s \n %s]],name_str,faction_str,rank_str,repu_str,location_str)
+	end
+	
+	return strformat([[%s \n %s \n %s \n %s]],name_str,faction_str,rank_str,repu_str)
+end
+
+function get_info(id, is_squad)
+	if not id then return "", "" end
+	local obj = alife_object(id)
+	
+	if not obj then return "", "" end
+	
+	if not is_squad then
+		if not is_human_se_obj(obj) then return "", "" end
+		-- Adds a single space to align stuff properly if text is shown in the taskboard
+		return ((is_pda_taskboard_active() and " ") or "") .. build_character_description(obj, true), ""
+	end
+	
+	if not obj.squad_members then return "", "" end
+	
+	local news_caption = game.translate_string("st_extended_task_info_squad_info")
+	local news_text = ""
+	
+	for k in obj:squad_members() do
+		local se_obj = k.object or alife_object(k.id)
+		if is_human_se_obj(se_obj) then
+			news_text = news_text .. build_character_description(se_obj, false) .. "\\n \\n \\n "
+		end
+	end
+	
+	if news_text ~= "" then
+		-- Remove last newline symbols since they are not needed
+		news_text = string.sub(news_text, 1, string.len(news_text) - 9)
+		
+		-- Adds a single space to align stuff properly if text is shown in the taskboard
+		if is_pda_taskboard_active() then
+			news_text = " " .. news_text
+		end
+	end
+	
+	return news_text, news_caption	
+end
+
+function get_target_id(task_id)
+	local var = load_var(db.actor, task_id)
+	if var and var.target_id then
+		return var.target_id
+	end
+end
+
+monster_names = {
+	[clsid.bloodsucker] 			= "bloodsucker",
+	[clsid.bloodsucker_s] 			= "bloodsucker",
+	[clsid.boar] 					= "boar",
+	[clsid.boar_s] 					= "boar",
+	[clsid.burer] 					= "burer",
+	[clsid.burer_s] 				= "burer",
+	[clsid.cat] 					= "cat",
+	[clsid.cat_s] 					= "cat",
+	[clsid.chimera] 				= "chimera",
+	[clsid.chimera_s] 				= "chimera",
+	[clsid.controller] 				= "controller",
+	[clsid.controller_s] 			= "controller",
+	[clsid.dog_red] 				= "dog",
+	[clsid.dog_s] 					= "dog",
+	[clsid.dog_black] 				= "dog",
+	[clsid.flesh] 					= "flesh",
+	[clsid.flesh_s] 				= "flesh",
+	[clsid.fracture] 				= "fracture",
+	[clsid.fracture_s] 				= "fracture",
+	[clsid.gigant_s] 				= "pseudogiant",
+	[clsid.pseudo_gigant] 			= "pseudogiant",
+	[clsid.pseudodog_s] 			= "pseudodog",
+	[clsid.psy_dog_s] 				= "psy_dog",
+	[clsid.rat] 					= "rat",
+	[clsid.rat_s]					= "rat",
+	[clsid.snork] 					= "snork",
+	[clsid.snork_s] 				= "snork",
+	[clsid.tushkano] 				= "tushkano",
+	[clsid.tushkano_s] 				= "tushkano",
+	[clsid.zombie] 					= "zombie",
+	[clsid.zombie_s] 				= "zombie",
+}
+
+function get_monster_name(obj)
+	if not obj then return "???" end
+	local clsid_val = obj.clsid and obj:clsid()
+	if not clsid_val then return "???" end
+	local key = monster_names[clsid_val]
+	if key then
+		return game.translate_string("st_extended_task_info_" .. key)
+	end
+	return "???"
+end
+
+------ PDA TASKBOARD COMPATIBILITY ------
+
+cached_tasks_text = {} 
+
+function is_pda_taskboard_active()
+	if ui_pda_taskboard_tab and ActorMenu.get_pda_menu():IsShown() then return true end
+	return false
+end
+
+function concat_caption_with_text(caption, text)
+	if not text or text == "" then 
+		return "" 
+	end
+	caption = caption or ""
+	if caption ~= "" then
+		return "\\n \\n" .. caption .. "\\n" .. text
+	else
+		return "\\n \\n" .. text
+	end
+end
+
+function cache_task_text(task_id, news_caption, news_text)
+	cached_tasks_text[task_id] = concat_caption_with_text(news_caption, news_text)
+end
+
+if ui_pda_taskboard_tab and ui_pda_taskboard_tab.clear_cached_data then
+	local original_clear_cached_data = ui_pda_taskboard_tab.clear_cached_data
+	function ui_pda_taskboard_tab.clear_cached_data()
+		original_clear_cached_data()
+		cached_tasks_text = {}
+	end
+end
+-----------------------------------------
+
+rank_tbl = {
+	[0] = "rookies",
+	[1] = "trainees",
+	[2] = "experienced",
+	[3] = "professionals",
+	[4] = "legends",
+}
+
+function get_enemy_faction(entity_faction)
+	local default_color = utils_xml.get_color("pda_white")
+	local faction_color = "%c[255,255,255,1]"
+	
+	if (game_relations.is_factions_enemies(db.actor:character_community(),entity_faction)) then
+		faction_color = "%c[255,255,1,1]"
+	elseif (game_relations.is_factions_friends(db.actor:character_community(),entity_faction)) then
+		faction_color = "%c[255,1,255,1]"
+	end
+	
+	return default_color .. game.translate_string("ui_st_community") .. ": " .. faction_color .. game.translate_string(entity_faction) .. "%c[default]"
+end
+
+function get_squad_size(entity_section_name)
+	local ini = ini_file_ex("misc\\squad_descr\\squad_descr_igi_tasks_stalker.ltx")
+	local enemy_count = ini:r_list(entity_section_name, "npc_in_squad", "0, 0")
+	
+	-- [FIX] single value in npc_in_squad produced nil concat
+	local min_c = enemy_count and enemy_count[1] or "0"
+	local max_c = enemy_count and (enemy_count[2] or enemy_count[1]) or min_c
+	return game.translate_string("st_extended_task_info_size").." "..min_c.."-"..max_c
+end
+
+-- [FIX] returns rank KEY ("experienced"...) and never crashes (0 npcs -> NaN, non-digit suffix -> nil arithmetic, rank out of range -> nil concat)
+function get_squad_rank_key(entity_section_name)
+	local ini = ini_file_ex("misc\\squad_descr\\squad_descr_igi_tasks_stalker.ltx")
+	local npc_list = ini:r_list(entity_section_name, "npc_random", "") or {}
+	local npc = ini:r_string_ex(entity_section_name, "npc")
+	
+	local rank_sum = 0
+	local npc_count = 0
+	
+	if npc then
+		local r = tonumber(string.sub(npc, -1))
+		if r then
+			rank_sum = rank_sum + r
+			npc_count = npc_count + 1
+		end
+	end
+	
+	for k,v in pairs(npc_list) do
+		local r = tonumber(string.sub(v, -1))
+		if r then
+			rank_sum = rank_sum + r
+			npc_count = npc_count + 1
+		end
+	end
+	
+	if npc_count == 0 then return "experienced" end
+	
+	local npc_rank = round(rank_sum / npc_count)
+	if npc_rank < 0 then npc_rank = 0 elseif npc_rank > 4 then npc_rank = 4 end
+	
+	return rank_tbl[npc_rank] or "experienced"
+end
+
+function get_squad_rank(entity_section_name)
+	return game.translate_string("st_extended_task_info_rank").." "..game.translate_string("st_extended_task_info_"..get_squad_rank_key(entity_section_name))
+end
+
+function print_wtf_squads_not_created(CACHE)
+	if not (CACHE and CACHE.entities) then return end
+	for _,entity in pairs(CACHE.entities) do
+		if entity.entity_type == "squad" then
+			local faction_str = get_enemy_faction(entity.faction)
+			local size_str = get_squad_size(entity.section_name)
+			local rank_str = get_squad_rank(entity.section_name)
+			
+			local news_caption = game.translate_string("st_extended_task_info_squad_info")
+			local news_text = strformat([[%s \n %s \n %s]],faction_str,rank_str,size_str)
+			
+			if is_pda_taskboard_active() then
+				cache_task_text(CACHE.task_id, news_caption, " " .. news_text)
+				return
+			end
+			
+			db.actor:give_talk_message2(news_caption, news_text, "", "iconed_answer_item")
+			return
+		end
+	end
+end
+
+function print_wtf_squads_created(CACHE)
+	if not (CACHE and CACHE.entities) then return end
+	for _,entity in pairs(CACHE.entities) do
+		if entity.entity_type == "squad" and entity.id then
+			local news_text, news_caption = get_info(entity.id, true)
+			if news_text and news_text ~= "" then
+				if is_pda_taskboard_active() then
+					cache_task_text(CACHE.task_id, news_caption, news_text)
+					return
+				end
+				db.actor:give_talk_message2(news_caption, news_text, "", "iconed_answer_item")
+				return
+			end
+		end
+	end
+end
+
+function get_gt_weapon_info(CACHE)
+	if not (CACHE and CACHE.entities) then return end
+	for _,entity in pairs(CACHE.entities) do
+		if entity.entity_type == "item" and entity.id then
+			local wpn = alife_object(entity.id)
+			local obj = wpn and alife_object(wpn.parent_id)
+			local squad = obj and get_object_squad(obj)
+			
+			if squad then
+				local news_text, news_caption = get_info(squad.id, true)
+				if news_text and news_text ~= "" then
+					if is_pda_taskboard_active() then
+						cache_task_text(CACHE.task_id, news_caption, news_text)
+						return
+					end
+					db.actor:give_talk_message2(news_caption, news_text, "", "iconed_answer_item")
+					return
+				end
+			end
+		end
+	end
+end
+
+
+local function safe_alife_object(id)
+	local num = tonumber(id)
+	if num and num > 0 and num < 65534 then
+		return alife_object(num)
+	end
+	return nil
+end
+
+local function build_wtf_squad_text(faction, rank_name, size_str)
+	local faction_str = get_enemy_faction(faction or "stalker")
+	local rank_str = game.translate_string("st_extended_task_info_rank") .. " " .. game.translate_string("st_extended_task_info_" .. (rank_name or "experienced"))
+	local size_text = game.translate_string("st_extended_task_info_size") .. " " .. (size_str or "1-3")
+	local news_caption = game.translate_string("st_extended_task_info_squad_info")
+	local news_text = strformat([[%s \n %s \n %s]], faction_str, rank_str, size_text)
+	return news_text, news_caption
+end
+
+function parse_wtf_target_data(CACHE)
+	if not CACHE then return nil end
+
+	local all_entities = {}
+	if CACHE.entities and type(CACHE.entities) == "table" then
+		for _, e in pairs(CACHE.entities) do
+			if type(e) == "table" then table.insert(all_entities, e) end
+		end
+	end
+	if CACHE.frames and type(CACHE.frames) == "table" then
+		for _, frame in pairs(CACHE.frames) do
+			if frame.entities and type(frame.entities) == "table" then
+				for _, e in pairs(frame.entities) do
+					if type(e) == "table" then table.insert(all_entities, e) end
+				end
+			end
+		end
+	end
+
+	for _, entity in pairs(all_entities) do
+		local num_id = tonumber(entity.id)
+		if num_id and num_id > 0 and num_id < 65534 then
+			local se_obj = alife_object(num_id)
+			if se_obj and se_obj.squad_members then
+				return get_info(se_obj.id, true)
+			end
+		end
+	end
+
+	local squad_sec = nil
+	local faction = nil
+
+	for _, entity in pairs(all_entities) do
+		local e_type = tostring(entity.entity_type or "")
+		local sec = tostring(entity.section_name or entity.section or "")
+
+		if e_type == "squad" or string.find(sec, "squad") or entity.squad_id then
+			squad_sec = sec ~= "" and sec or entity.squad_id
+			faction = entity.faction or entity.community
+			break
+		end
+	end
+
+	if not squad_sec and CACHE.target and type(CACHE.target) == "table" then
+		local t = CACHE.target
+		if t.entity_type == "squad" or string.find(tostring(t.section_name or ""), "squad") then
+			squad_sec = t.section_name or t.section
+			faction = t.faction or t.community
+		end
+	end
+
+	if squad_sec and squad_sec ~= "" then
+		if ini_sys:section_exist(squad_sec) and not ini_sys:line_exist(squad_sec, "npc_in_squad") and not string.find(squad_sec, "squad") then
+			return nil
+		end
+
+		local squad_ini = ini_file_ex("misc\\squad_descr\\squad_descr_igi_tasks_stalker.ltx")
+		local count_bounds = {2, 4}
+
+		if squad_ini:section_exist(squad_sec) then
+			local count_str = squad_ini:r_list(squad_sec, "npc_in_squad", "2, 4")
+			count_bounds = {tonumber(count_str[1]) or 2, tonumber(count_str[2]) or 4}
+			faction = faction or squad_ini:r_string_ex(squad_sec, "faction")
+		elseif task_manager.task_ini:section_exist(squad_sec) then
+			local count_str = task_manager.task_ini:r_string_ex(squad_sec, "npc_in_squad")
+			if count_str then
+				local p = parse_names(count_str)
+				count_bounds = {tonumber(p[1]) or 2, tonumber(p[2]) or 4}
+			end
+			faction = faction or task_manager.task_ini:r_string_ex(squad_sec, "faction")
+		end
+
+		local size_str = tostring(count_bounds[1]) .. "-" .. tostring(count_bounds[2])
+		local rank_name = "experienced"
+		if squad_ini:section_exist(squad_sec) then
+			rank_name = get_squad_rank_key(squad_sec)
+		end
+
+		if not faction or faction == "" then
+			for _, comm in ipairs({"bandit", "monolith", "killer", "army", "dolg", "freedom", "csky", "ecolog", "stalker", "zombied", "renegade", "isg"}) do
+				if string.find(squad_sec, comm) then
+					faction = comm
+					break
+				end
+			end
+		end
+
+		faction = faction or "stalker"
+		return build_wtf_squad_text(faction, rank_name, size_str)
+	end
+
+	return nil
+end
+
+function get_wtf_info(CACHE)
+	if not CACHE then return end
+
+	local news_text, news_caption = parse_wtf_target_data(CACHE)
+	if news_text and news_text ~= "" then
+		if is_pda_taskboard_active() then
+			cache_task_text(CACHE.task_id, news_caption, news_text)
+			return
+		end
+		db.actor:give_talk_message2(news_caption or "", news_text, "", "iconed_answer_item")
+	end
+end
+
+if igi_description and igi_description.get_task_text_values then
+	local orig_get_task_text_values = igi_description.get_task_text_values
+	function igi_description.get_task_text_values(CACHE)
+		local title, text, icon = orig_get_task_text_values(CACHE)
+		if CACHE then
+			get_wtf_info(CACHE)
+		end
+		return title, text, icon
+	end
+end
+
+if ui_pda_taskboard_tab and ui_pda_taskboard_tab.update_task_entry then
+	local original_update_task_entry = ui_pda_taskboard_tab.update_task_entry
+	function ui_pda_taskboard_tab.update_task_entry(pda_tab, i, task_details)
+		original_update_task_entry(pda_tab, i, task_details)
+
+		local task_id = task_details and task_details.task_id
+		if not task_id then return end
+
+		if igi_generic_task then
+			local CACHE = (igi_generic_task.get_setup_cache and igi_generic_task.get_setup_cache(task_id))
+				or (igi_generic_task.get_cache and igi_generic_task.get_cache(task_id))
+
+			if CACHE then
+				local s_text, s_caption = parse_wtf_target_data(CACHE)
+				if s_text and s_text ~= "" then
+					cache_task_text(task_id, s_caption, s_text)
+				end
+			end
+		end
+
+		local cached_info = cached_tasks_text[task_id]
+		if cached_info and cached_info ~= "" then
+			local cur_text = pda_tab.rows[i].task_full_description_field:GetText() or ""
+			if not string.find(cur_text, cached_info, 1, true) then
+				pda_tab.rows[i].task_full_description_field:SetText(cur_text .. cached_info)
+			end
+		end
+	end
+end
+-----------------------------------------
+
+-- tasks_agent_rescue.script (Pull undercover agent out from the enemy squad)
+local tasks_agent_rescue_original = tasks_agent_rescue.postpone_for_next_frame
+function tasks_agent_rescue.postpone_for_next_frame(task_id, squad_id)
+	tasks_agent_rescue_original(task_id, squad_id)
+	
+	local news_text, news_caption = get_info(squad_id, true)
+	
+	if is_pda_taskboard_active() then
+		cache_task_text(task_id, news_caption, news_text)
+		return true
+	end
+	
+	db.actor:give_talk_message2(news_caption, news_text, "", "iconed_answer_item")
+	return true
+end
+
+-- tasks_assault.script (also used by tasks_faction_control.script and for "Search and Rescue")
+local tasks_assault_original = tasks_assault.postpone_for_next_frame
+function tasks_assault.postpone_for_next_frame(task_id, squad_id)
+	tasks_assault_original(task_id, squad_id)
+	
+	local squad = alife_object(squad_id)
+	if not squad then return true end
+	
+	if is_squad_monster[squad.player_id] then return true end
+	
+	local news_text, news_caption = get_info(squad_id, true)
+	
+	if is_pda_taskboard_active() then
+		cache_task_text(task_id, news_caption, news_text)
+		return true
+	end
+	
+	db.actor:give_talk_message2(news_caption, news_text, "", "iconed_answer_item")
+	return true
+end
+
+-- tasks_bounty.script 
+local setup_bounty_task_original = xr_effects.setup_bounty_task
+function xr_effects.setup_bounty_task(actor,npc,p)
+	setup_bounty_task_original(actor,npc,p)
+	
+	if not is_pda_taskboard_active() then
+		RemoveTimeEvent(0,"setup_bounty_task") 
+	end
+	
+	local task_id = p[1]
+	local target_id = get_target_id(task_id)
+	local target = target_id and alife_object(target_id)
+	
+	if not target then return true end
+	
+	local news_caption = get_task_title(p[1])
+	local news_icon = target:character_icon()
+	local news_text = get_info(target_id)
+	
+	if is_pda_taskboard_active() then
+		cache_task_text(task_id, "", news_text)
+		return
+	end
+
+	local timer_text = (tmrs_tasks and tmrs_tasks.task_timer_text and tmrs_tasks.task_timer_text(task_id, true)) or ""
+	
+	CreateTimeEvent(0,"setup_bounty_task",0,function()
+		db.actor:give_talk_message2(news_caption, news_text .. "\\n" .. timer_text, news_icon, "iconed_answer_item")
+		return true
+	end)
+	
+end
+
+-- tasks_recover_mutant_data.script (Recover the tracking device for Sakharov)
+local mutant
+local target_level
+local recover_mutant_data_precondition_original = xr_conditions.recover_mutant_data_precondition
+
+function xr_conditions.recover_mutant_data_precondition(a,b,c)
+	local tbl = recover_mutant_data_precondition_original(a,b,c)
+	if not tbl then return nil end
+	
+	mutant = alife_object(tbl.mutant_id)
+	target_level = tbl.target_level
+	return tbl
+end
+
+local recover_mutant_data_location_original = xr_effects.recover_mutant_data_location
+function xr_effects.recover_mutant_data_location(a,b,p)
+	if not (p and p[1]) then return end
+	local task_id = p[1]
+
+	local loc_name = target_level
+	if not loc_name and db.actor then
+		local var = load_var(db.actor, task_id)
+		loc_name = var and var.target_level
+	end
+	loc_name = loc_name or level.name() or "l08_yantar"
+
+	local monster_name_str = get_monster_name(mutant)
+	if monster_name_str == "???" and mutant == nil and db.actor then
+		local var = load_var(db.actor, task_id)
+		if var and var.mutant_id then
+			local se_mutant = alife_object(var.mutant_id)
+			if se_mutant then
+				monster_name_str = get_monster_name(se_mutant)
+			end
+		end
+	end
+
+	local news_caption = get_task_title(task_id)
+
+	local news_icon = task_manager.task_ini:r_string_ex(task_id, "icon") or "ui_inGame2_Poslednie_razrabotki"
+	local news_text = game.translate_string("st_location") .. " " .. game.translate_string(loc_name)
+	if monster_name_str and monster_name_str ~= "???" then
+		news_text = news_text .. "\\n" .. game.translate_string("st_extended_task_info_mutant") .. " " .. monster_name_str
+	end
+	
+	mutant = nil
+	target_level = nil
+	
+	if is_pda_taskboard_active() then
+		if recover_mutant_data_location_original then
+			recover_mutant_data_location_original(a,b,p)
+		end
+		cache_task_text(task_id, "", news_text)
+		return
+	end
+
+	CreateTimeEvent(0, "recover_mutant_data_location_" .. tostring(task_id), 0, function()
+		db.actor:give_talk_message2(news_caption, news_text, news_icon, "iconed_answer_item")
+		return true
+	end)
+end
+
+
+-- tasks_delivery.script (Deliver the Package, give actor exact location)
+local original_on_init_delivery_task = xr_effects.on_init_delivery_task
+function xr_effects.on_init_delivery_task(actor,npc,p)
+	original_on_init_delivery_task(actor,npc,p)
+	
+	if not is_pda_taskboard_active() then
+		RemoveTimeEvent(0,"on_init_delivery_task")
+	end
+	
+	local task_id = p[1]
+	local target_id = get_target_id(task_id)
+	local obj = target_id and alife_object(target_id)
+	if not obj then return true end
+	
+	local news_caption = get_task_title(p[1])
+	local news_text = get_info(target_id)
+	
+	if is_pda_taskboard_active() then
+		cache_task_text(task_id, "", news_text)
+		return
+	end
+	
+	CreateTimeEvent(1,"on_init_delivery_task",0,function()
+		db.actor:give_talk_message2(news_caption, news_text, obj:character_icon(), "iconed_answer_item")
+		return true
+	end)
+end
+-----------------------------------------
+
+------------ DEBUG FUNCTIONS ------------
+--[[
+local function test_info(CACHE)
+	local entities = CACHE.entities
+	for _,entity in pairs(entities) do
+		if entity.entity_type == "squad" and entity.id then
+			local news_text, news_caption = get_info(entity.id, true)
+			db.actor:give_talk_message2(news_caption, news_text, "", "iconed_answer_item")
+		end
+	end
+end
+
+local add_callback = igi_callbacks.add_callback
+add_callback("on_after_target_creation", test_info)
+--]]
+-----------------------------------------

@@ -1,0 +1,697 @@
+edt_gamma_visual_safe_refresh = edt_gamma_visual_safe_refresh or {}
+local M = edt_gamma_visual_safe_refresh
+
+local api = edt_npc_appearance
+if type(api) ~= "table" then
+    printf("! [EDT][GAMMA_VISUAL] edt_npc_appearance API missing; stable-live backend disabled")
+    return
+end
+
+-- GAMMA stable-live appearance backend (v6).
+--
+-- The previous branches tried to restart the same NPC through A-Life or persist the
+-- desired model in state.visual. Both approaches eventually run set_visual_name()
+-- inside a net_spawn/net_Export window, where GAMMA addons (notably MovementSFX)
+-- may do the same thing. That can assert in CAI_Stalker::net_Export (!NET.empty()).
+--
+-- v6 never restarts/replaces the NPC and never writes state.visual/STPK. The selected
+-- model is applied only to an already-live, stable CScriptGameObject from actor_on_update.
+-- Persistence is stored in alife_storage_manager se_object vars, which do not trigger
+-- xr_motivator visual overrides. On a future natural spawn we wait for the NPC to be
+-- fully initialized before applying the stored model.
+
+local KEY_TARGET   = "edt_gamma_visual_live_target_v5"
+local KEY_ORIGINAL = "edt_gamma_visual_live_original_v5"
+local KEY_IDENTITY = "edt_gamma_visual_live_identity_v5"
+local KEY_TIER     = "edt_gamma_visual_live_tier_v5"
+local KEY_VARIANT  = "edt_gamma_visual_live_variant_v5"
+
+-- Save migration is intentionally versioned and one-shot.  Previous GAMMA fix
+-- branches persisted cosmetic state in several different places (top-level ID
+-- registries, game-object pstor and se_object.state.visual).  Re-running that
+-- conversion on every load can itself keep stale data alive, so v6 marks the
+-- save after the first complete pass.
+local MIGRATION_VERSION = 6
+local MIGRATION_KEY = "edt_gamma_appearance_migration_version"
+local MIGRATION_STATS_KEY = "edt_gamma_appearance_migration_v6_stats"
+
+-- Legacy markers from RC/GAMMA crash-fix branches. Used only to migrate old saves.
+local LEGACY_ORIG_VISUAL   = "edt_v16_npc_original_visual"
+local LEGACY_ORIG_OVERRIDE = "edt_v16_npc_original_visual_override"
+local LEGACY_OWNER         = "edt_v16_npc_strict_cosmetic_v1"
+local LEGACY_SAFE_OWNER    = "edt_v16_gamma_safe_visual_owned_v1"
+local LEGACY_SAFE_IDENTITY = "edt_v16_gamma_safe_visual_identity_v1"
+local LEGACY_PENDING       = "edt_v16_gamma_safe_visual_pending_v1"
+local LEGACY_PENDING_RESET = "edt_v16_gamma_safe_visual_pending_reset_v1"
+local LEGACY_TIER          = "edt_v16_npc_visual_tier"
+local LEGACY_VARIANT       = "edt_v16_npc_visual_variant"
+local LEGACY_STATE_GUARD   = "edt_gamma_visual_footstep_guard_v1"
+
+local active = {}
+local spawned_at = {}
+local next_tick = 0
+
+local TICK_MS = 50
+local DIRECT_DELAY_MS = 120
+local SPAWN_SAFE_DELAY_MS = 1800
+local VERIFY_DELAY_MS = 350
+local JOB_TIMEOUT_MS = 8000
+local RETRY_DELAY_MS = 600
+local MAX_RETRIES = 0 -- stability first: never repeat a runtime visual swap in the same session
+
+local old_get_phase = api.get_transaction_phase
+local old_has_active = api.has_active_transaction
+
+local function now_ms()
+    return time_global and time_global() or 0
+end
+
+local function live(id)
+    if not (id and level and level.object_by_id) then return nil end
+    return level.object_by_id(id)
+end
+
+local function server(id)
+    return id and alife_object and alife_object(id) or nil
+end
+
+local function obj_id(obj)
+    if not obj then return nil end
+    local ok, id = pcall(function() return obj:id() end)
+    return ok and tonumber(id) or nil
+end
+
+local function get_visual(npc)
+    if not npc then return nil end
+    local ok, v = pcall(function() return npc:get_visual_name() end)
+    return ok and v and tostring(v) or nil
+end
+
+local function get_name(npc)
+    if api.get_npc_name then
+        local ok, v = pcall(api.get_npc_name, npc)
+        if ok and v then return tostring(v) end
+    end
+    local ok, v = pcall(function() return npc:character_name() end)
+    return ok and v and tostring(v) or "?"
+end
+
+local function get_community(npc)
+    if api.get_npc_community then
+        local ok, v = pcall(api.get_npc_community, npc)
+        if ok and v then return tostring(v) end
+    end
+    local ok, v = pcall(character_community, npc)
+    return ok and v and tostring(v) or "?"
+end
+
+local function identity_signature(npc, se)
+    local sec = "?"
+    if se and se.section_name then
+        local ok, v = pcall(function() return se:section_name() end)
+        if ok and v then sec = tostring(v) end
+    end
+    return string.format("%s|%s|%s", sec, get_community(npc), get_name(npc))
+end
+
+local function se_get(id, key, default)
+    if not (id and se_load_var) then return default end
+    local se = server(id)
+    if not se then return default end
+    local name = nil
+    pcall(function() name = se:name() end)
+    local ok, v = pcall(se_load_var, id, name, key)
+    if not ok or v == nil then return default end
+    return v
+end
+
+local function se_set(id, key, value)
+    if not (id and se_save_var) then return false end
+    local se = server(id)
+    if not se then return false end
+    local name = nil
+    pcall(function() name = se:name() end)
+    local ok = pcall(se_save_var, id, name, key, value)
+    return ok == true
+end
+
+local function runtime_state(se, create)
+    if not (se and alife_storage_manager and alife_storage_manager.get_se_obj_state) then return nil end
+    local ok, st = pcall(alife_storage_manager.get_se_obj_state, se, create == true)
+    return ok and type(st) == "table" and st or nil
+end
+
+local function is_alive(npc)
+    if not npc then return false end
+    local ok, yes = pcall(function() return npc:alive() end)
+    return ok and yes == true
+end
+
+local function runtime_busy(npc)
+    if not npc then return false end
+
+    local ok_talk, talking = pcall(function() return npc:is_talking() end)
+    if ok_talk and talking == true then return true, "talking" end
+
+    if state_mgr and state_mgr.is_npc_in_combat then
+        local ok_combat, combat = pcall(state_mgr.is_npc_in_combat, npc)
+        if ok_combat and combat == true then return true, "combat" end
+    end
+
+    return false
+end
+
+local function stable_identity(id, npc, se)
+    local stored = se_get(id, KEY_IDENTITY, nil)
+    if not stored or stored == "" then return true end
+    local current = identity_signature(npc, se)
+    if tostring(stored) == tostring(current) then return true end
+
+    -- Defensive ID-reuse cleanup. se_object is normally removed on unregister, but
+    -- never let a new stalker inherit a cosmetic marker from an old one.
+    se_set(id, KEY_TARGET, nil)
+    se_set(id, KEY_ORIGINAL, nil)
+    se_set(id, KEY_IDENTITY, nil)
+    se_set(id, KEY_TIER, nil)
+    se_set(id, KEY_VARIANT, nil)
+    printf("! [EDT][GAMMA_VISUAL] stale cosmetic identity cleared id=%s old=%s new=%s", tostring(id), tostring(stored), tostring(current))
+    return false
+end
+
+local function validate_catalog(npc, visual, tier, variant)
+    if not npc then return false, "target_offline" end
+    if not api.is_editable then return false, "api_missing" end
+    local ok, comm = api.is_editable(npc)
+    if not ok then return false, comm or "not_editable" end
+
+    tier = tonumber(tier)
+    variant = tonumber(variant) or 1
+    local entry = api.get_visual_entry and api.get_visual_entry(comm, tier, variant) or nil
+    if not entry or tostring(entry.visual or ""):lower() ~= tostring(visual or ""):lower() then
+        return false, "not_in_same_faction_catalog"
+    end
+    if api.visual_exists and not api.visual_exists(visual) then return false, "mesh_missing" end
+    return true, comm
+end
+
+local function clear_legacy_live_markers(npc, se)
+    if not (npc and se) then return end
+    local id = obj_id(npc)
+    if not id then return end
+
+    local owned = false
+    if load_var then
+        local ok1, v1 = pcall(load_var, npc, LEGACY_SAFE_OWNER, false)
+        local ok2, v2 = pcall(load_var, npc, LEGACY_OWNER, false)
+        owned = (ok1 and v1 == true) or (ok2 and v2 == true)
+    end
+    if not owned then return end
+
+    -- Old EDT builds stored the selected model in state.visual. Restore a captured
+    -- third-party override if one existed; otherwise clear only EDT's override.
+    local original_override = nil
+    if load_var then
+        local ok, v = pcall(load_var, npc, LEGACY_ORIG_OVERRIDE, nil)
+        if ok and v and v ~= "" then original_override = tostring(v) end
+    end
+    local st = runtime_state(se, false)
+    if st then
+        st.visual = original_override
+        st[LEGACY_STATE_GUARD] = nil
+    end
+
+    if save_var then
+        pcall(save_var, npc, LEGACY_SAFE_OWNER, nil)
+        pcall(save_var, npc, LEGACY_SAFE_IDENTITY, nil)
+        pcall(save_var, npc, LEGACY_PENDING, nil)
+        pcall(save_var, npc, LEGACY_PENDING_RESET, nil)
+        pcall(save_var, npc, LEGACY_OWNER, nil)
+    end
+    printf("[EDT][GAMMA_VISUAL] legacy live state.visual detached id=%s restored_external=%s", tostring(id), tostring(original_override or "nil"))
+end
+
+local function queue_apply(id, visual, is_reset, tier, variant, source)
+    id = tonumber(id)
+    if not id then return false, "bad_id" end
+    local npc = live(id)
+    local se = server(id)
+    if not (npc and se and se.online and is_alive(npc)) then return false, "target_offline" end
+    if active[id] then return false, "busy" end
+
+    local now = now_ms()
+    local safe_after = now + DIRECT_DELAY_MS
+    local spawned = spawned_at[id]
+    if spawned then safe_after = math.max(safe_after, spawned + SPAWN_SAFE_DELAY_MS) end
+
+    if game and game.prefetch_model then pcall(game.prefetch_model, visual) end
+    active[id] = {
+        id = id,
+        visual = tostring(visual),
+        is_reset = is_reset == true,
+        tier = tonumber(tier),
+        variant = tonumber(variant) or 1,
+        phase = "wait_stable",
+        started = now,
+        due = safe_after,
+        retries = 0,
+        source = source or "manual",
+        identity = identity_signature(npc, se),
+    }
+    printf("[EDT][GAMMA_VISUAL] live apply queued id=%s visual=%s reset=%s source=%s safe_in=%sms backend=stable_live",
+        tostring(id), tostring(visual), tostring(is_reset == true), tostring(source or "manual"), tostring(math.max(0, safe_after-now)))
+    return true
+end
+
+local function finish_success(job, npc)
+    local id = job.id
+    if job.is_reset then
+        se_set(id, KEY_TARGET, nil)
+        se_set(id, KEY_ORIGINAL, nil)
+        se_set(id, KEY_IDENTITY, nil)
+        se_set(id, KEY_TIER, nil)
+        se_set(id, KEY_VARIANT, nil)
+    end
+    printf("[EDT][GAMMA_VISUAL] live apply complete id=%s visual=%s reset=%s source=%s elapsed=%sms same_id=true restart=false stpk=false state_visual=false",
+        tostring(id), tostring(job.visual), tostring(job.is_reset), tostring(job.source), tostring(now_ms()-job.started))
+    active[id] = nil
+end
+
+local function finish_failure(job, reason, keep_persistent)
+    printf("! [EDT][GAMMA_VISUAL] live apply stopped id=%s phase=%s reason=%s keep_persistent=%s",
+        tostring(job.id), tostring(job.phase), tostring(reason), tostring(keep_persistent == true))
+    if not keep_persistent and not job.is_reset then
+        se_set(job.id, KEY_TARGET, nil)
+    end
+    active[job.id] = nil
+end
+
+local function process_job(job, now)
+    if not job or active[job.id] ~= job then return end
+    if now - job.started > JOB_TIMEOUT_MS then
+        finish_failure(job, "timeout", true)
+        return
+    end
+
+    local npc = live(job.id)
+    local se = server(job.id)
+    if not (npc and se and se.online and is_alive(npc)) then
+        -- A natural A-Life transition happened. Persistence remains on the server
+        -- object; npc_on_net_spawn will schedule a fresh safe application later.
+        active[job.id] = nil
+        return
+    end
+    if identity_signature(npc, se) ~= job.identity then
+        finish_failure(job, "identity_changed", false)
+        return
+    end
+
+    if job.phase == "wait_stable" then
+        local spawned = spawned_at[job.id]
+        if spawned and now < spawned + SPAWN_SAFE_DELAY_MS then
+            job.due = math.max(job.due, spawned + SPAWN_SAFE_DELAY_MS)
+        end
+        if now < job.due then return end
+
+        -- Never touch the visual while dialogue/combat state is active. This is
+        -- checked directly instead of parsing localized is_editable() text, so it is
+        -- identical on Russian/English GAMMA builds. A natural-spawn persistence job
+        -- simply waits until the NPC is calm.
+        local busy, busy_reason = runtime_busy(npc)
+        if busy then
+            job.due = now + 300
+            if job.last_busy_reason ~= busy_reason then
+                job.last_busy_reason = busy_reason
+                printf("[EDT][GAMMA_VISUAL] live apply deferred id=%s reason=%s source=%s", tostring(job.id), tostring(busy_reason), tostring(job.source))
+            end
+            return
+        end
+
+        if api.is_editable then
+            local ok_edit, why = api.is_editable(npc)
+            if not ok_edit then
+                finish_failure(job, "target_became_protected:" .. tostring(why or "not_editable"), true)
+                return
+            end
+        end
+
+        clear_legacy_live_markers(npc, se)
+
+        local current = get_visual(npc)
+        if current and tostring(current):lower() == tostring(job.visual):lower() then
+            finish_success(job, npc)
+            return
+        end
+
+        -- Critical design point: set_visual_name is invoked only here, from an ordinary
+        -- actor_on_update frame after a post-spawn safety delay. Never from net_spawn,
+        -- net_destroy, A-Life switching or packet callbacks.
+        local ok_set, err_set = pcall(function() npc:set_visual_name(job.visual) end)
+        if not ok_set then
+            finish_failure(job, "set_visual_name:" .. tostring(err_set), true)
+            return
+        end
+        job.phase = "verify"
+        job.verify_at = now + VERIFY_DELAY_MS
+        printf("[EDT][GAMMA_VISUAL] live set_visual_name id=%s visual=%s phase=stable_frame source=%s", tostring(job.id), tostring(job.visual), tostring(job.source))
+        return
+    end
+
+    if job.phase == "verify" then
+        if now < (job.verify_at or now) then return end
+        local actual = get_visual(npc)
+        if actual and tostring(actual):lower() == tostring(job.visual):lower() then
+            finish_success(job, npc)
+            return
+        end
+        if job.retries < MAX_RETRIES then
+            job.retries = job.retries + 1
+            job.phase = "wait_stable"
+            job.due = now + RETRY_DELAY_MS
+            printf("! [EDT][GAMMA_VISUAL] visual verify retry id=%s expected=%s actual=%s retry=%s", tostring(job.id), tostring(job.visual), tostring(actual or "nil"), tostring(job.retries))
+            return
+        end
+        finish_failure(job, "visual_mismatch:" .. tostring(actual or "nil"), true)
+    end
+end
+
+local function process_all()
+    if next(active) == nil then return end
+    local now = now_ms()
+    if now < next_tick then return end
+    next_tick = now + TICK_MS
+    for _, job in pairs(active) do
+        process_job(job, now)
+        break
+    end
+end
+
+local function preserve_original(npc, se)
+    local id = obj_id(npc)
+    if not id then return nil end
+    local orig = se_get(id, KEY_ORIGINAL, nil)
+    if not orig or orig == "" then
+        orig = get_visual(npc)
+        if orig and orig ~= "" then se_set(id, KEY_ORIGINAL, tostring(orig)) end
+    end
+    se_set(id, KEY_IDENTITY, identity_signature(npc, se))
+    return orig and tostring(orig) or nil
+end
+
+api.apply_exact_visual = function(id, visual, tier, variant)
+    id = tonumber(id)
+    local npc = id and live(id) or nil
+    local se = id and server(id) or nil
+    if not (npc and se and se.online) then return false, "target_offline" end
+    if active[id] then return false, "busy" end
+
+    local ok, why = validate_catalog(npc, visual, tier, variant)
+    if not ok then return false, why end
+    if tostring(get_visual(npc) or ""):lower() == tostring(visual or ""):lower() then return false, "already_selected" end
+
+    clear_legacy_live_markers(npc, se)
+    if not stable_identity(id, npc, se) then
+        -- State was stale and has now been cleared; establish the new identity.
+    end
+    preserve_original(npc, se)
+    se_set(id, KEY_TARGET, tostring(visual))
+    se_set(id, KEY_TIER, tonumber(tier))
+    se_set(id, KEY_VARIANT, tonumber(variant) or 1)
+
+    return queue_apply(id, tostring(visual), false, tier, variant, "manual")
+end
+
+api.reset_by_id = function(id)
+    id = tonumber(id)
+    local npc = id and live(id) or nil
+    local se = id and server(id) or nil
+    if not (npc and se and se.online) then return false, "target_offline" end
+    if active[id] then return false, "busy" end
+
+    local ok, why = api.is_editable and api.is_editable(npc) or false, "not_editable"
+    if not ok then return false, why end
+
+    clear_legacy_live_markers(npc, se)
+    local orig = se_get(id, KEY_ORIGINAL, nil)
+    if (not orig or orig == "") and load_var then
+        local ok_old, old = pcall(load_var, npc, LEGACY_ORIG_VISUAL, nil)
+        if ok_old and old and old ~= "" then orig = tostring(old) end
+    end
+    if not orig or orig == "" then return false, "no_original" end
+    if api.visual_exists and not api.visual_exists(orig) then return false, "mesh_missing" end
+
+    -- Keep target=original until the runtime reset verifies. On success all EDT v5
+    -- persistence is removed, so future natural spawns return to the server/profile model.
+    se_set(id, KEY_TARGET, tostring(orig))
+    se_set(id, KEY_IDENTITY, identity_signature(npc, se))
+    return queue_apply(id, tostring(orig), true, nil, 1, "reset")
+end
+
+api.get_transaction_phase = function(id)
+    local job = id and active[tonumber(id)] or nil
+    if job then return "gamma_live_" .. tostring(job.phase) end
+    if old_get_phase then return old_get_phase(id) end
+    return nil
+end
+
+api.has_active_transaction = function(id)
+    if id and active[tonumber(id)] then return true end
+    if old_has_active then return old_has_active(id) end
+    return false
+end
+
+local function queue_persistent_after_spawn(npc, se)
+    local id = obj_id(npc) or (se and tonumber(se.id))
+    if not id then return end
+    spawned_at[id] = now_ms()
+    active[id] = nil
+
+    se = se or server(id)
+    if not (se and npc and is_alive(npc)) then return end
+
+    -- Most NPCs have never been edited by EDT. Check the cosmetic target first and
+    -- leave immediately, instead of reading identity/catalog state on every spawn.
+    local desired = se_get(id, KEY_TARGET, nil)
+    if not desired or desired == "" then return end
+    if not stable_identity(id, npc, se) then return end
+    if api.visual_exists and not api.visual_exists(desired) then
+        printf("! [EDT][GAMMA_VISUAL] persisted visual missing id=%s visual=%s; marker cleared", tostring(id), tostring(desired))
+        se_set(id, KEY_TARGET, nil)
+        return
+    end
+
+    -- Only queue here. Never call set_visual_name from npc_on_net_spawn itself.
+    local tier = tonumber(se_get(id, KEY_TIER, nil))
+    local variant = tonumber(se_get(id, KEY_VARIANT, 1)) or 1
+    local now = now_ms()
+    active[id] = {
+        id = id,
+        visual = tostring(desired),
+        is_reset = false,
+        tier = tier,
+        variant = variant,
+        phase = "wait_stable",
+        started = now,
+        due = now + SPAWN_SAFE_DELAY_MS,
+        retries = 0,
+        source = "natural_spawn",
+        identity = identity_signature(npc, se),
+    }
+    printf("[EDT][GAMMA_VISUAL] persisted visual queued after natural spawn id=%s visual=%s delay=%sms", tostring(id), tostring(desired), tostring(SPAWN_SAFE_DELAY_MS))
+end
+
+local function on_net_destroy(npc)
+    local id = obj_id(npc)
+    if not id then return end
+    active[id] = nil
+    spawned_at[id] = nil
+end
+
+local function table_entry(t, id)
+    if type(t) ~= "table" then return nil end
+    return t[id] or t[tostring(id)]
+end
+
+local function legacy_pstor_owned(pstor, registry_entry, pending_entry)
+    if type(pstor) ~= "table" then return false end
+    if pstor[LEGACY_SAFE_OWNER] == true or pstor[LEGACY_OWNER] == true then return true end
+    -- Old 1.6 builds predate the explicit ownership bit.  Only accept their
+    -- ID-only registry when the same game-object pstor still carries EDT
+    -- appearance metadata.  This prevents a dead NPC's recycled ID from being
+    -- migrated onto a different stalker.
+    if registry_entry ~= nil or pending_entry ~= nil then
+        return pstor[LEGACY_ORIG_VISUAL] ~= nil
+            or pstor[LEGACY_ORIG_OVERRIDE] ~= nil
+            or pstor[LEGACY_TIER] ~= nil
+            or pstor[LEGACY_VARIANT] ~= nil
+    end
+    return false
+end
+
+local function clear_legacy_pstor(pstor)
+    if type(pstor) ~= "table" then return end
+    pstor[LEGACY_SAFE_OWNER] = nil
+    pstor[LEGACY_SAFE_IDENTITY] = nil
+    pstor[LEGACY_PENDING] = nil
+    pstor[LEGACY_PENDING_RESET] = nil
+    pstor[LEGACY_OWNER] = nil
+    -- These fields belonged to the old appearance backend.  Their values are
+    -- copied into stable-live storage before removal where appropriate.
+    pstor[LEGACY_ORIG_VISUAL] = nil
+    pstor[LEGACY_ORIG_OVERRIDE] = nil
+    pstor[LEGACY_TIER] = nil
+    pstor[LEGACY_VARIANT] = nil
+end
+
+local function migrate_legacy_state(md)
+    if type(md) ~= "table" then return end
+    local old_ver = tonumber(md[MIGRATION_KEY]) or 0
+    if old_ver >= MIGRATION_VERSION then return end
+
+    local game_objects = type(md.game_object) == "table" and md.game_object or {}
+    local se_objects = type(md.se_object) == "table" and md.se_object or {}
+    local server_objects = type(md.server_object) == "table" and md.server_object or {}
+    local old_applied = type(md.edt_v16_visual_applied) == "table" and md.edt_v16_visual_applied or {}
+    local old_pending = type(md.edt_v16_deferred_visual) == "table" and md.edt_v16_deferred_visual or {}
+
+    local ids = {}
+    local function add_ids(t)
+        if type(t) ~= "table" then return end
+        for raw_id in pairs(t) do
+            local id = tonumber(raw_id) or raw_id
+            ids[id] = true
+        end
+    end
+    add_ids(game_objects)
+    add_ids(se_objects)
+    add_ids(server_objects)
+    add_ids(old_applied)
+    add_ids(old_pending)
+
+    local stats = { scanned=0, migrated=0, detached=0, stale_registry=0, pstor_cleaned=0, preserved_v5=0 }
+
+    for id in pairs(ids) do
+        stats.scanned = stats.scanned + 1
+        local go = table_entry(game_objects, id)
+        local pstor = type(go) == "table" and go.pstor_all or nil
+        local se_state = table_entry(se_objects, id) or table_entry(server_objects, id)
+        local reg = table_entry(old_applied, id)
+        local pend = table_entry(old_pending, id)
+        local owned = legacy_pstor_owned(pstor, reg, pend)
+
+        if type(se_state) == "table" then
+            local already_v5 = se_state[KEY_TARGET] ~= nil
+                or se_state[KEY_ORIGINAL] ~= nil
+                or se_state[KEY_IDENTITY] ~= nil
+            if already_v5 then stats.preserved_v5 = stats.preserved_v5 + 1 end
+
+            if owned then
+                local legacy_visual = se_state.visual
+                local external = type(pstor) == "table" and pstor[LEGACY_ORIG_OVERRIDE] or nil
+                local original = type(pstor) == "table" and pstor[LEGACY_ORIG_VISUAL] or nil
+                local ident = type(pstor) == "table" and pstor[LEGACY_SAFE_IDENTITY] or nil
+                local tier = type(pstor) == "table" and pstor[LEGACY_TIER] or nil
+                local variant = type(pstor) == "table" and pstor[LEGACY_VARIANT] or nil
+
+                local reg_visual = type(reg) == "table" and reg.visual or nil
+                local reg_original = type(reg) == "table" and reg.original or nil
+                local reg_tier = type(reg) == "table" and reg.tier or nil
+                local reg_variant = type(reg) == "table" and reg.variant or nil
+
+                local pending_visual = type(pstor) == "table" and pstor[LEGACY_PENDING] or nil
+                local desired = se_state[KEY_TARGET]
+                if not desired or desired == "" then
+                    desired = (pending_visual and pending_visual ~= "" and pending_visual)
+                        or (legacy_visual and legacy_visual ~= "" and legacy_visual)
+                        or (reg_visual and reg_visual ~= "" and reg_visual)
+                end
+
+                if desired and desired ~= "" then
+                    se_state[KEY_TARGET] = tostring(desired)
+                    if se_state[KEY_ORIGINAL] == nil then
+                        local o = (original and original ~= "" and original) or (reg_original and reg_original ~= "" and reg_original)
+                        if o then se_state[KEY_ORIGINAL] = tostring(o) end
+                    end
+                    if se_state[KEY_IDENTITY] == nil and ident and ident ~= "" then se_state[KEY_IDENTITY] = tostring(ident) end
+                    if se_state[KEY_TIER] == nil then se_state[KEY_TIER] = tonumber(tier or reg_tier) end
+                    if se_state[KEY_VARIANT] == nil then se_state[KEY_VARIANT] = tonumber(variant or reg_variant) end
+                    stats.migrated = stats.migrated + 1
+                end
+
+                -- state.visual was owned by the old EDT branch only when the
+                -- ownership markers corroborate it. Restore a pre-existing
+                -- third-party override if captured, otherwise detach it.
+                if se_state.visual ~= nil then
+                    se_state.visual = (external and external ~= "") and external or nil
+                    stats.detached = stats.detached + 1
+                end
+                se_state[LEGACY_STATE_GUARD] = nil
+            end
+
+            -- Exact EDT legacy keys are safe to remove from server storage even
+            -- when the old game-object pstor was already lost.  Do not touch
+            -- arbitrary visual/state fields owned by other addons.
+            se_state[LEGACY_SAFE_OWNER] = nil
+            se_state[LEGACY_SAFE_IDENTITY] = nil
+            se_state[LEGACY_PENDING] = nil
+            se_state[LEGACY_PENDING_RESET] = nil
+            se_state[LEGACY_OWNER] = nil
+            se_state[LEGACY_STATE_GUARD] = nil
+        end
+
+        if type(pstor) == "table" then
+            local had = pstor[LEGACY_SAFE_OWNER] ~= nil or pstor[LEGACY_SAFE_IDENTITY] ~= nil
+                or pstor[LEGACY_PENDING] ~= nil or pstor[LEGACY_PENDING_RESET] ~= nil
+                or pstor[LEGACY_OWNER] ~= nil or pstor[LEGACY_ORIG_VISUAL] ~= nil
+                or pstor[LEGACY_ORIG_OVERRIDE] ~= nil or pstor[LEGACY_TIER] ~= nil
+                or pstor[LEGACY_VARIANT] ~= nil
+            if had then
+                clear_legacy_pstor(pstor)
+                stats.pstor_cleaned = stats.pstor_cleaned + 1
+            end
+        elseif reg ~= nil or pend ~= nil then
+            -- No matching game-object metadata: treat the old ID-only entry as
+            -- stale rather than risking migration onto a recycled server ID.
+            stats.stale_registry = stats.stale_registry + 1
+        end
+    end
+
+    -- Remove the two ID-only containers completely.  Stable-live persistence is
+    -- attached to the actual server object and identity-checked instead.
+    md.edt_v16_visual_applied = nil
+    md.edt_v16_deferred_visual = nil
+    md[MIGRATION_KEY] = MIGRATION_VERSION
+    md[MIGRATION_STATS_KEY] = stats
+
+    printf("[EDT][GAMMA_VISUAL] one-shot save migration complete version=%s scanned=%s migrated=%s detached_state_visual=%s pstor_cleaned=%s stale_id_registry_discarded=%s preserved_stable_live=%s",
+        tostring(MIGRATION_VERSION), tostring(stats.scanned), tostring(stats.migrated), tostring(stats.detached),
+        tostring(stats.pstor_cleaned), tostring(stats.stale_registry), tostring(stats.preserved_v5))
+end
+
+local function save_state(md)
+    -- Runtime queue is never serialized. Persistent cosmetics live in se_object vars.
+    active = {}
+    spawned_at = {}
+    if type(md) == "table" then
+        -- Never recreate legacy ID-only registries after the migration.
+        md.edt_v16_visual_applied = nil
+        md.edt_v16_deferred_visual = nil
+        if (tonumber(md[MIGRATION_KEY]) or 0) < MIGRATION_VERSION then
+            md[MIGRATION_KEY] = MIGRATION_VERSION
+        end
+    end
+end
+
+local function load_state(md)
+    active = {}
+    spawned_at = {}
+    migrate_legacy_state(md)
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", process_all)
+    RegisterScriptCallback("npc_on_net_spawn", queue_persistent_after_spawn)
+    RegisterScriptCallback("npc_on_net_destroy", on_net_destroy)
+    RegisterScriptCallback("save_state", save_state)
+    RegisterScriptCallback("load_state", load_state)
+    printf("[EDT][GAMMA_VISUAL] stable-live backend v7 initialized override_core_api=true immediate=true restart=false soft_alife=false direct_switch=false stpk=false state_visual=false clone=false delayed_respawn_apply=true spawn_safe_delay=%sms unregister_hook=false quiet=true", tostring(SPAWN_SAFE_DELAY_MS))
+end
