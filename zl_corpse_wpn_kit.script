@@ -1,0 +1,251 @@
+--[[
+	ZL Corpse Weapon Kit  |  S.T.A.L.K.E.R. Anomaly 1.5.x (X-Ray 1.6, LuaJIT)
+	-------------------------------------------------------------------------
+	[ZLP26] Данные для правой панели оружия в окне обыска трупа (zl_corpse_loot_ui, draw_weapon_panel).
+	Модуль ничего не рисует и ничего не меняет в игре - только собирает снимок состояния оружия:
+
+	  snapshot(info) -> {
+	      ok     = true|false,
+	      cond   = 0..1,                     общее состояние оружия
+	      slots  = { { kind, label, state, name, info, actions = { { id, label } } } ... },
+	                 kind  : "scope" | "sil" | "gl" | "mag" | "chamber"
+	                 state : "on" (установлен) | "free" (свободно) | "fixed" (встроен, не снимается) | "none"
+	                 actions[i].id - идентификатор для zl_corpse_loot.run_action(): detach_scope / detach_sil / detach_gl /
+	                                 eject (снять магазин) / unload_mag (разрядить магазин) / unload (разрядить оружие)
+	      ammo   = { { sec, name, active } ... },       патроны, которые поддерживает оружие (ammo_class)
+	      ammo_loaded, ammo_cap,                        сколько патронов заряжено / ёмкость магазина
+	      parts  = { { key, sec, label, name, cond } ... },   состояние деталей (Weapon Parts Overhaul), cond = 0..100 или -1 (нет детали)
+	      parts_avg = 0..100 | nil,
+	      parts_ok  = true|false                        есть ли вообще данные о деталях
+	  }
+
+	Все обращения к движку и чужим скриптам обёрнуты в pcall: при любом сбое соответствующий раздел просто пуст.
+	Тексты: названия предметов приходят из game.translate_string (уже в нужной кодировке), собственные - через L.u8.
+]]
+
+local L = zl_corpse_loot
+local function U(s) return L.u8(s) end
+
+-- ------------------------------------------------------------------------------------------
+-- вспомогательное
+-- ------------------------------------------------------------------------------------------
+local function s_of(sec, key)
+	if not (sec and ini_sys:section_exist(sec) and ini_sys:line_exist(sec, key)) then return nil end
+	local ok, v = pcall(function() return ini_sys:r_string(sec, key) end)
+	if ok and v and v ~= "" then return v end
+	return nil
+end
+
+local function with_parent(sec, key)
+	local v = s_of(sec, key)
+	if v then return v end
+	local p = s_of(sec, "parent_section")
+	return p and s_of(p, key) or nil
+end
+
+local function csv(s)
+	local t = {}
+	if not s then return t end
+	for item in string.gmatch(s, "[^,%s]+") do t[#t + 1] = item end
+	return t
+end
+
+local function tr_name(sec)
+	local nm = with_parent(sec, "inv_name")
+	if nm then
+		local ok, v = pcall(game.translate_string, nm)
+		if ok and v and v ~= "" then return v end
+	end
+	return sec
+end
+
+local function obj_alive(id)
+	if not id then return nil end
+	local ok, o = pcall(level.object_by_id, id)
+	if ok then return o end
+	return nil
+end
+
+-- ------------------------------------------------------------------------------------------
+-- магазин / патроны в оружии (то же определение, что в zl_corpse_loot.mag_state)
+-- ------------------------------------------------------------------------------------------
+local function mag_state(obj)
+	local okm, cnt = pcall(function() return obj:get_ammo_in_magazine() end)
+	local elapsed = (okm and tonumber(cnt)) or 0
+	local has_mag, loaded, supported = false, 0, false
+	local mb = rawget(_G, "magazine_binder")
+	if mb then
+		if type(mb.is_supported_weapon) == "function" then
+			local oks, sv = pcall(mb.is_supported_weapon, obj)
+			supported = oks and sv and true or false
+		end
+		local ok, d = pcall(function()
+			if mb.get_mag_loaded then return mb.get_mag_loaded(obj:id()) end
+			return mb.get_data(obj:id())
+		end)
+		if ok and d ~= nil and d ~= false then
+			has_mag = true
+			if type(d) == "table" and type(d.loaded) == "table" then loaded = #d.loaded end
+		end
+	end
+	return elapsed, has_mag, loaded, supported
+end
+
+-- ------------------------------------------------------------------------------------------
+-- обвесы
+-- ------------------------------------------------------------------------------------------
+local KINDS = {
+	{ kind = "scope", label = "Прицел",       action = "detach_scope", key = "scope_name",            alt = "scopes" },
+	{ kind = "sil",   label = "Глушитель",    action = "detach_sil",   key = "silencer_name",         alt = "silencer_status" },
+	{ kind = "gl",    label = "Подствольник", action = "detach_gl",    key = "grenade_launcher_name", alt = "grenade_launcher_status" },
+}
+
+local function slot_for(obj, wsec, kd, kit)
+	local attached = false
+	local ok, v = pcall(L.addon_attached, obj, kd.kind)
+	if ok and v then attached = true end
+	local status
+	local oks, sv = pcall(L.addon_status, obj, kd.kind)
+	if oks and type(sv) == "number" then status = sv end
+
+	if attached then
+		local baked = false
+		if kd.kind == "scope" then
+			local okb, bs = pcall(function() return L.baked_scope(obj:section()) end)
+			baked = okb and bs and true or false
+		end
+		local row = kit[kd.kind]
+		local nm = row and row.name or U("установлен")
+		if status == 1 and not baked then
+			return { kind = kd.kind, label = U(kd.label), state = "fixed", name = nm, actions = {} }
+		end
+		return { kind = kd.kind, label = U(kd.label), state = "on", name = nm,
+			actions = { { id = kd.action, label = U("Снять") } } }
+	end
+
+	local has_place = (status == 2)
+	if status == nil then
+		has_place = (with_parent(wsec, kd.key) ~= nil) or (kd.alt == "scopes" and with_parent(wsec, "scopes") ~= nil)
+	end
+	if has_place then
+		return { kind = kd.kind, label = U(kd.label), state = "free", name = U("свободно"), actions = {} }
+	end
+	return nil
+end
+
+-- ------------------------------------------------------------------------------------------
+-- детали оружия (Weapon Parts Overhaul: item_parts.get_parts_con)
+-- ------------------------------------------------------------------------------------------
+local PART_KINDS = {   -- порядок = порядок вывода; более длинные ключи выше коротких
+	{ "barrel",       "Ствол" },
+	{ "receiver",     "Ствольная коробка" },
+	{ "bolt_carrier", "Затворная рама" },
+	{ "slide",        "Затвор-кожух" },
+	{ "bolt",         "Затвор" },
+	{ "gas_tube",     "Газовая трубка" },
+	{ "piston",       "Газовый поршень" },
+	{ "trigger",      "Спусковой механизм" },
+	{ "hammer",       "Ударный механизм" },
+	{ "handguard",    "Цевьё" },
+	{ "forend",       "Цевьё" },
+	{ "pump",         "Помпа" },
+	{ "spring",       "Пружина" },
+	{ "magazine",     "Магазин" },
+	{ "stock",        "Приклад" },
+}
+
+local function part_label(psec)
+	for i, kd in ipairs(PART_KINDS) do
+		if psec:find(kd[1], 1, true) then return U(kd[2]), i end
+	end
+	return tr_name(psec), 99
+end
+
+local function read_parts(obj)
+	local out, sum, n = {}, 0, 0
+	local ip = rawget(_G, "item_parts")
+	if not (ip and type(ip.get_parts_con) == "function") then return out, nil, false end
+	local ok, data = pcall(ip.get_parts_con, obj, nil, true)
+	if not (ok and type(data) == "table") then return out, nil, false end
+	for k, v in pairs(data) do
+		if type(k) == "string" and k:find("^prt_") and type(v) == "number" then
+			local label, order = part_label(k)
+			out[#out + 1] = { key = k, sec = k, label = label, name = tr_name(k), cond = v, order = order }
+			if v >= 0 then sum = sum + v; n = n + 1 end
+		end
+	end
+	table.sort(out, function(a, b)
+		if a.order ~= b.order then return a.order < b.order end
+		return a.key < b.key
+	end)
+	return out, (n > 0) and (sum / n) or nil, #out > 0
+end
+
+-- ------------------------------------------------------------------------------------------
+-- основной вызов
+-- ------------------------------------------------------------------------------------------
+function snapshot(info)
+	local snap = { ok = false, cond = (info and info.cond) or 1, slots = {}, ammo = {}, parts = {}, parts_ok = false }
+	local obj = info and info.obj
+	if not obj then return snap end
+	if info.id and not obj_alive(info.id) then return snap end
+
+	local okc, cond = pcall(function() return obj:condition() end)
+	if okc and tonumber(cond) then snap.cond = cond end
+
+	local okw, wsec = pcall(function() return obj:section() end)
+	if not (okw and type(wsec) == "string") then return snap end
+
+	-- обвесы
+	local kit = {}
+	local okk, kl = pcall(L.addon_kit, obj)
+	if okk and type(kl) == "table" then
+		for _, r in ipairs(kl) do kit[r.kind] = r end
+	end
+	for _, kd in ipairs(KINDS) do
+		local okS, slot = pcall(slot_for, obj, wsec, kd, kit)
+		if okS and slot then snap.slots[#snap.slots + 1] = slot end
+	end
+
+	-- магазин / патроны в оружии
+	local elapsed, has_mag, loaded, supported = mag_state(obj)
+	local cap = tonumber(with_parent(wsec, "ammo_mag_size") or "") or nil
+	snap.ammo_cap = cap
+	if has_mag then
+		snap.ammo_loaded = loaded
+		local acts = {}
+		if loaded > 0 then acts[#acts + 1] = { id = "unload_mag", label = U("Разрядить") } end
+		acts[#acts + 1] = { id = "eject", label = U("Снять") }
+		snap.slots[#snap.slots + 1] = { kind = "mag", label = U("Магазин"), state = "on",
+			name = U("установлен") .. ", " .. U("патронов") .. ": " .. tostring(loaded) .. (cap and (" / " .. tostring(math.floor(cap))) or ""),
+			actions = acts }
+	elseif supported then
+		snap.ammo_loaded = 0
+		snap.slots[#snap.slots + 1] = { kind = "mag", label = U("Магазин"), state = "free", name = U("не установлен"), actions = {} }
+	end
+	if (not has_mag) and elapsed > 0 then
+		snap.ammo_loaded = elapsed
+		snap.slots[#snap.slots + 1] = { kind = "chamber", label = U("Патроны в оружии"), state = "on",
+			name = tostring(elapsed) .. (cap and (" / " .. tostring(math.floor(cap))) or ""),
+			actions = { { id = "unload", label = U("Разрядить") } } }
+	end
+
+	-- поддерживаемые патроны
+	local active
+	pcall(function() active = obj:get_ammo_type() end)
+	local has_charge = (elapsed > 0) or (loaded > 0)
+	local list = csv(with_parent(wsec, "ammo_class"))
+	for i, a in ipairs(list) do
+		local oke = pcall(function() return ini_sys:section_exist(a) end)
+		if oke and ini_sys:section_exist(a) then
+			snap.ammo[#snap.ammo + 1] = { sec = a, name = tr_name(a), active = (has_charge and active ~= nil and (tonumber(active) or -9) + 1 == i) }
+		end
+	end
+
+	-- детали
+	local okp, parts, avg, pok = pcall(read_parts, obj)
+	if okp then snap.parts, snap.parts_avg, snap.parts_ok = parts, avg, pok end
+
+	snap.ok = true
+	return snap
+end

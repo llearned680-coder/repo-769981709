@@ -1,0 +1,209 @@
+--[[
+	Made by tdef
+	Edited by ^Nastor^
+	Last Edit: 24/09/2022
+	NPC weapon jam with conditional companion jamming
+
+	STABILITY PATCH (X-Ray Modding Dashboard):
+	 [1] CRASH  : unknown NPC rank (modded ranks / missing LTX key) no longer
+	              causes "attempt to perform arithmetic on a nil value".
+	 [2] LOGIC  : chance == 0 no longer jams the gun (was 1/101 with random(0,100) <= 0).
+	 [3] LEAK   : companion weapon boosted to condition 1.0 is now ALWAYS restored:
+	              holstered weapon, weapon switch, NPC offline, NPC death,
+	              MCM option turned off, save/load in the middle of a fight.
+	 [4] SAFETY : SETTINGS can never be nil, "enabled" is parsed strictly.
+--]]
+
+local enable_companions_wont_jam = true
+
+local enable_debug = false
+local GUN_TRACKING = {}
+local LAST_WEAPON = {}        -- [npc_id]    = weapon_id (weapon currently boosted)
+local LAST_WEAPON_COND = {}   -- [weapon_id] = original condition
+local SETTINGS = {}
+local WARNED_RANKS = {}
+
+local RESTORE_PERIOD = 250    -- ms between restore checks
+local NEXT_RESTORE_CHECK = 0
+
+function print_dbg(frmt, ...)
+	if enable_debug then
+		printf("%s", strformat(frmt, ...))
+	end
+end
+
+local function is_true(v)
+	return v == true or v == "true" or v == "on" or v == "yes" or v == "1" or v == 1
+end
+
+-- Put the original condition back on a boosted weapon (online or offline) and forget the pair
+local function restore_weapon(npc_id, wpn_id)
+	local cond = LAST_WEAPON_COND[wpn_id]
+	LAST_WEAPON[npc_id] = nil
+	LAST_WEAPON_COND[wpn_id] = nil
+	if not cond then return end
+
+	local wpn = level.object_by_id(wpn_id)
+	if wpn then
+		wpn:set_condition(cond)
+		return
+	end
+
+	-- weapon (or its owner) is offline: patch the server object instead
+	local sim = alife()
+	local se_wpn = sim and sim:object(wpn_id)
+	if se_wpn then
+		pcall(function() se_wpn.condition = cond end)
+	end
+end
+
+function restore_weapons()
+	if not next(LAST_WEAPON) then return end
+
+	local tg = time_global()
+	if tg < NEXT_RESTORE_CHECK then return end
+	NEXT_RESTORE_CHECK = tg + RESTORE_PERIOD
+
+	for npc_id, wpn_id in pairs(LAST_WEAPON) do
+		local npc = level.object_by_id(npc_id)
+		local need = (not enable_companions_wont_jam) or (not npc) or (not npc:alive()) or (not npc:best_enemy())
+		if not need then
+			local aw = npc:active_item()
+			need = (not aw) or aw:id() ~= wpn_id
+		end
+		if need then
+			restore_weapon(npc_id, wpn_id)
+		end
+	end
+end
+
+local function on_npc_death(npc, who)
+	if not npc then return end
+	local npc_id = npc:id()
+	local wpn_id = LAST_WEAPON[npc_id]
+	if wpn_id then
+		restore_weapon(npc_id, wpn_id)
+	end
+end
+
+function npc_on_update(npc)
+	if not (SETTINGS.enabled and db.actor and npc and npc:alive()) then
+		return
+	end
+
+	local itm = npc:active_item()
+	if not itm then return end -- skip if npc has no gun in hand
+	if not IsWeapon(itm) then return end -- skip if npc isn't holding a weapon
+	if not npc:best_enemy() then return end -- [stutter-fix] moved here: expensive call only for armed npcs
+
+	local npc_id = npc:id()
+	local gun_id = itm:id()
+
+	-- Conditional companion eval skipping
+	-- While in combat the companion weapon gets 100 condition, original value is restored in restore_weapons()
+	if enable_companions_wont_jam and npc:has_info("npcx_is_companion") then
+		local prev = LAST_WEAPON[npc_id]
+		if prev == gun_id then return end
+		if prev then
+			restore_weapon(npc_id, prev) -- companion switched weapon: give the old one back
+		end
+		if not LAST_WEAPON_COND[gun_id] then
+			LAST_WEAPON_COND[gun_id] = itm:condition()
+		end
+		LAST_WEAPON[npc_id] = gun_id
+		itm:set_condition(1)
+		return
+	end
+
+	local tracking = GUN_TRACKING[gun_id]
+	if not tracking then
+		tracking = {}
+		GUN_TRACKING[gun_id] = tracking
+	end
+
+	local ammo_now = itm:get_ammo_in_magazine()
+	local ammo_then = tracking.ammo_last_update or ammo_now
+	local ammo_spent = ammo_then - ammo_now
+	tracking.ammo_last_update = ammo_now
+
+	print_dbg('ammo difference: %s - %s = %s', ammo_then, ammo_now, ammo_spent)
+
+	if ammo_spent <= 0 then return end
+
+	-- Calculate and apply jam
+	local npc_rank = ranks.get_obj_rank_name(npc)
+	local base_ch = npc_rank and SETTINGS['base_ch_' .. npc_rank]
+	local max_ch = npc_rank and SETTINGS['max_ch_' .. npc_rank]
+
+	if not (base_ch and max_ch) then
+		-- unknown rank (e.g. added by a ranks mod): never crash, just don't jam
+		local key = tostring(npc_rank)
+		if not WARNED_RANKS[key] then
+			WARNED_RANKS[key] = true
+			printf("%s", "[xr_weapon_jam] no jam settings for rank '" .. key .. "' in ai_tweaks\\xr_weapon_jam.ltx, jam skipped")
+		end
+		return
+	end
+
+	local chance = clamp(base_ch * ammo_spent, 0, max_ch)
+	if chance <= 0 then return end
+
+	print_dbg('npc %s (%s) chance to jam is %s', npc_id, npc_rank, chance)
+
+	if math.random(1, 100) <= chance then
+		itm:unload_magazine()
+		print_dbg('jamming gun %s (%s) on npc %s (%s)', gun_id, itm:section(), npc_id, npc_rank)
+	end
+end
+
+local function load_settings()
+	if ui_mcm then
+		local v = ui_mcm.get("companions_wont_jam/enable_companions_wont_jam")
+		if v ~= nil then
+			enable_companions_wont_jam = v and true or false
+		end
+	end
+end
+
+local function save_state(m_data)
+	m_data.companions_wont_jam = {
+		npc = LAST_WEAPON,
+		cond = LAST_WEAPON_COND,
+	}
+end
+
+local function load_state(m_data)
+	local d = m_data and m_data.companions_wont_jam
+	LAST_WEAPON = (d and d.npc) or {}
+	LAST_WEAPON_COND = (d and d.cond) or {}
+	GUN_TRACKING = {}
+	NEXT_RESTORE_CHECK = 0
+end
+
+function on_game_start()
+	if dph_mcm_save_storage then
+		dph_mcm_save_storage.register_module("companions_wont_jam")
+	end
+
+	GUN_TRACKING = {}
+	LAST_WEAPON = {}
+	LAST_WEAPON_COND = {}
+	WARNED_RANKS = {}
+
+	local ini = ini_file("ai_tweaks\\xr_weapon_jam.ltx")
+	SETTINGS = utils_data.parse_ini_section_to_array(ini, "settings") or {}
+	for k, v in pairs(SETTINGS) do
+		if string.find(k, '_ch_') then
+			SETTINGS[k] = tonumber(v)
+		end
+	end
+	SETTINGS.enabled = is_true(SETTINGS.enabled)
+
+	RegisterScriptCallback("actor_on_first_update", load_settings)
+	RegisterScriptCallback("on_option_change", load_settings)
+	RegisterScriptCallback("npc_on_update", npc_on_update)
+	RegisterScriptCallback("npc_on_death_callback", on_npc_death)
+	RegisterScriptCallback("actor_on_update", restore_weapons)
+	RegisterScriptCallback("save_state", save_state)
+	RegisterScriptCallback("load_state", load_state)
+end
