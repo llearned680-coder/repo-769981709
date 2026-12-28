@@ -1,0 +1,175 @@
+-- ======================================================================
+-- СЮЖЕТНЫЙ МОД: ЗАСАДА (ФИНАЛЬНАЯ ВЕРСИЯ: ТАЙНИК + ХИТ-РЕАКЦИЯ + ЗАЧИСТКА ЗОНЫ)
+-- ======================================================================
+
+local AMBUSH_POINTS = {
+    ["to_garbage"] = { pos = vector():set(-153.0061, 1.5907, -315.1544), lvid = 11845, gvid = 1469, dir = vector():set(1.2, 0, 1.0), radius = 100 },
+    ["to_darkscape"] = { pos = vector():set(-154.6371, 0.4841, -417.9300), lvid = 11001, gvid = 1547, dir = vector():set(1, 0, 0), radius = 100 },
+    ["to_truck_cemetery"] = { pos = vector():set(-48.1895, 0.4341, -539.0240), lvid = 115510, gvid = 1556, dir = vector():set(0, 0, 1), radius = 100 },
+    ["to_swamps"] = { pos = vector():set(-175.4359, 2.4563, -182.6927), lvid = 3641, gvid = 1455, dir = vector():set(1, 0, -1), radius = 100 },
+    ["to_road_exit"] = { pos = vector():set(76.7084, 0.9010, 101.3207), lvid = 252899, gvid = 1669, dir = vector():set(1, 0, 0), radius = 100 },
+    ["lab_exit"] = { pos = vector():set(122.7400, -2.8423, -271.6574), lvid = 302550, gvid = 1624, dir = vector():set(0, 0, 1), radius = 30 }
+}
+
+local SPACING = 1.2 
+local ambush_spawned = false
+local killed_count = 0
+local TOTAL_ENEMIES = 8
+local chat_timer = 0
+local chat_step = 0
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("npc_on_update", npc_on_update)
+    RegisterScriptCallback("npc_on_death", npc_on_death)
+    RegisterScriptCallback("actor_on_hit_callback", actor_on_hit_callback)
+end
+
+-- Вспомогательная функция: Удаление всех НПС и Мутантов в радиусе 20 метров
+function clear_ambush_zone(center_pos)
+    local radius_sq = 400 -- 20 метров в квадрате для оптимизации расчетов
+    for id, obj in pairs(db.storage) do
+        local npc = level.object_by_id(id)
+        -- Проверяем: это НПС или Монстр, он жив, и это не игрок и не бандит из нашей засады
+        if npc and (IsStalker(npc) or IsMonster(npc)) and npc:alive() then
+            if id ~= db.actor:id() and npc:section() ~= "my_story_bandit_ambush" then
+                if npc:position():distance_to_sqr(center_pos) <= radius_sq then
+                    local se_obj = alife_object(id)
+                    if se_obj then
+                        alife():release(se_obj, true)
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- 1. РЕАКЦИЯ НА ПЕРВОЕ ПОПАДАНИЕ ПО ИГРОКУ
+function actor_on_hit_callback(obj, amount, local_direction, who, bone_index)
+    if not ambush_spawned or not who or has_alife_info("st_ms_ambush_hit_msg_sent") then return end
+    
+    if who:section() == "my_story_bandit_ambush" and amount > 0.01 then
+        db.actor:give_info_portion("st_ms_ambush_hit_msg_sent")
+        CreateTimeEvent("ms_ambush_shout", "shout_hit", 0.5, function()
+            db.actor:give_game_news(
+                game.translate_string("st_ms_ambush_name_1"), 
+                game.translate_string("st_ms_ambush_hit_msg"), 
+                "ui_inGame2_bandit_1", 0, 10000
+            )
+            xr_sound.set_sound_play(db.actor:id(), "pda_tips")
+            return true
+        end)
+    end
+end
+
+-- 2. ЛОГИКА ПОВЕДЕНИЯ NPC
+function npc_on_update(npc)
+    if not ambush_spawned or npc:section() ~= "my_story_bandit_ambush" then return end
+    
+    if npc:alive() then
+        if npc:relation(db.actor) ~= game_object.enemy then
+            npc:set_relation(game_object.enemy, db.actor)
+        end
+
+        local enemy = npc:best_enemy()
+        if enemy and (enemy:id() ~= db.actor:id()) then
+            npc:enable_memory_object(enemy, false)
+        end
+
+        if not enemy or (enemy:id() ~= db.actor:id()) then
+            npc:set_movement_type(move.stand)
+            local dir = db.actor:position():sub(npc:position())
+            npc:set_sight(look.direction, dir, 0)
+            state_mgr.set_state(npc, "guard", nil, nil, {look_object = db.actor}, {fast_set = true})
+        else
+            npc:set_movement_type(move.run)
+        end
+    end
+end
+
+-- 3. МОНИТОРИНГ ДИСТАНЦИИ
+function actor_on_update()
+    if not db.actor or level.name() ~= "l04_darkvalley" then return end
+    
+    if not has_alife_info("st_ms_stash_opened") or has_alife_info("st_ms_ambush_triggered") then 
+        if ambush_spawned and killed_count < TOTAL_ENEMIES then 
+            process_ambush_chat() 
+        end
+        return 
+    end
+
+    local actor_pos = db.actor:position()
+    for id, data in pairs(AMBUSH_POINTS) do
+        local current_radius = data.radius or 100
+        if actor_pos:distance_to(data.pos) < current_radius then
+            trigger_sleep_ambush(data)
+            break
+        end
+    end
+end
+
+-- 4. КИНЕМАТОГРАФИЧНЫЙ СПАВН
+function trigger_sleep_ambush(data)
+    ambush_spawned = true
+    db.actor:give_info_portion("st_ms_ambush_triggered")
+    
+    -- ЗАЧИСТКА ЗОНЫ ПЕРЕД СПАВНОМ (20 метров вокруг точки засады)
+    clear_ambush_zone(data.pos)
+    
+    level.add_pp_effector("sleep_fade.ppe", 2025, false) 
+    level.add_cam_effector("camera_effects\\sleep.anm", 2026, false, "")
+    
+    xr_sound.set_sound_play(db.actor:id(), "pda_alarm")
+    chat_timer = time_global() + 5000 
+    
+    for i=1, TOTAL_ENEMIES do
+        local multiplier = i - (TOTAL_ENEMIES / 2 + 0.5)
+        local spawn_pos = vector():set(
+            data.pos.x + (data.dir.x * multiplier * SPACING),
+            data.pos.y,
+            data.pos.z + (data.dir.z * multiplier * SPACING)
+        )
+        
+        local se_obj = alife():create("my_story_bandit_ambush", spawn_pos, data.lvid, data.gvid)
+        
+        if se_obj then
+            CreateTimeEvent("ms_init_hostility", se_obj.id, 0.1, function()
+                local obj = level.object_by_id(se_obj.id)
+                if obj then
+                    obj:set_relation(game_object.enemy, db.actor)
+                    obj:force_set_goodwill(-3000, db.actor)
+                    return true
+                end
+                return false
+            end)
+        end
+    end
+end
+
+-- 5. ДИАЛОГИ И ЗАВЕРШЕНИЕ
+function process_ambush_chat()
+    if chat_step > 3 or time_global() < chat_timer then return end
+    local phrases = {
+        [0] = {msg = "st_ms_ambush_msg_1", sender = "st_ms_ambush_name_1"},
+        [1] = {msg = "st_ms_ambush_msg_2", sender = "st_ms_ambush_name_2"},
+        [2] = {msg = "st_ms_ambush_msg_3", sender = "st_ms_ambush_name_3"},
+        [3] = {msg = "st_ms_ambush_msg_4", sender = "st_ms_ambush_name_4"},
+    }
+    local data = phrases[chat_step]
+    if data then
+        db.actor:give_game_news(game.translate_string(data.sender), game.translate_string(data.msg), "ui_inGame2_bandit_1", 0, 7000)
+        xr_sound.set_sound_play(db.actor:id(), "pda_tips")
+    end
+    chat_step = chat_step + 1
+    chat_timer = time_global() + math.random(6000, 9000)
+end
+
+function npc_on_death(npc, killer)
+    if npc and npc:section() == "my_story_bandit_ambush" then
+        killed_count = killed_count + 1
+        if killed_count >= TOTAL_ENEMIES then
+            db.actor:give_info_portion("st_ms_ambush_defeated")
+            db.actor:give_game_news("Система КПК", "Сигнал восстановлен. Путь свободен.", "ui_inGame2_Radiopomehi", 0, 8000)
+        end
+    end
+end

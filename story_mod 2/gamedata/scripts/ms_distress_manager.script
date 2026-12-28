@@ -1,0 +1,225 @@
+-- = ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+-- СЮЖЕТНЫЙ МОД: КЛАДБИЩЕ ТЕХНИКИ (EVENT: Distress Call) - V45 (FINAL AI LOCK)
+-- = ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+local WOUNDED_POS = vector():set(0.8345, 13.2515, 300.9541)
+local EXIT_POS = vector():set(-215.0, 4.0, -320.0) 
+local SCI_LVID = 445545
+local SCI_GVID = 5252
+local ms_sub_ui = nil
+local can_shout = false 
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("npc_on_before_hit", npc_on_before_hit)
+end
+
+function npc_on_before_hit(npc, hit_data, bone_id, flags)
+    if not npc then return end
+    local s_id = load_var(db.actor, "ms_steiner_id")
+    local c_id = load_var(db.actor, "ms_colleague_id")
+    if (s_id and npc:id() == s_id) or (c_id and npc:id() == c_id) then
+        hit_data.power = 0
+        hit_data.impulse = 0
+        if flags then flags.ret_value = false end
+    end
+end
+
+function actor_on_update()
+    if not has_alife_info("st_ms_tower_cutscene_done") then return end
+    if load_var(db.actor, "ms_distress_event_active") then return end
+    save_var(db.actor, "ms_distress_event_active", true)
+    CreateTimeEvent("ms_shout_delay", "activate_shouting", 15, function()
+        can_shout = true
+        return true
+    end)
+    start_event_chain()
+end
+
+local function clear_nearby_entities(pos, radius)
+    local radius_sqr = radius * radius
+    for id, v in pairs(db.storage) do
+        local obj = v.object or level.object_by_id(id)
+        if obj and id ~= db.actor:id() and (IsStalker(obj) or IsMonster(obj)) then
+            if obj:position():distance_to_sqr(pos) <= radius_sqr then
+                local se_obj = alife_object(id)
+                if se_obj then alife_release(se_obj) end
+            end
+        end
+    end
+end
+
+function spawn_scientists()
+    level.add_pp_effector("teleport.ppe", 3030, false)
+    level.add_pp_effector("teleport.ppe", 3031, false)
+    clear_nearby_entities(WOUNDED_POS, 25)
+
+    CreateTimeEvent("ms_spawn_delay", "spawn", 0.5, function()
+        local colleague = alife_create("sim_default_ecolog_1", WOUNDED_POS, SCI_LVID, SCI_GVID)
+        local steiner_pos = vector():set(WOUNDED_POS.x + 1.2, WOUNDED_POS.y, WOUNDED_POS.z - 0.8)
+        local steiner = alife_create("sim_default_ecolog_2", steiner_pos, SCI_LVID, SCI_GVID)
+
+        save_var(db.actor, "ms_steiner_id", steiner.id)
+        save_var(db.actor, "ms_colleague_id", colleague.id)
+
+        CreateTimeEvent("ms_sci_logic", "setup", 0.5, function()
+            local s_obj = level.object_by_id(steiner.id)
+            local c_obj = level.object_by_id(colleague.id)
+            if s_obj and c_obj then
+                s_obj.invulnerable = true
+                c_obj.invulnerable = true
+                s_obj:set_character_community("ecolog", 0, 0)
+                c_obj:set_character_community("ecolog", 0, 0)
+                s_obj:activate_slot(0)
+                s_obj:movement_enabled(false) 
+                c_obj:movement_enabled(false)
+                
+                -- Начальная стадия
+                c_obj.health = 0.01
+                state_mgr.set_state(c_obj, "wounded_heavy", nil, nil, nil, {locked = true})
+                
+                local scene_initialized = false
+                CreateTimeEvent("ms_init_delay", "init", 3.0, function() scene_initialized = true return true end)
+
+                local function force_anim()
+                    local s_live = level.object_by_id(steiner.id)
+                    local c_live = level.object_by_id(colleague.id)
+                    if not (s_live and c_live) then return true end
+                    if s_live:position().y < -5 then return true end
+
+                    if load_var(db.actor, "ms_scientists_fleeing") then return true end
+
+                    -- [ПОМОЩЬ ИГРОКА]
+                    -- Проверяем, что здоровье стало выше 50% (аптечка дает много)
+                    if scene_initialized and c_live.health > 0.5 then
+                        if s_live:position():distance_to(db.actor:position()) < 4 then
+                            save_var(db.actor, "ms_scientists_fleeing", true)
+                            s_live:movement_enabled(true)
+                            c_live:movement_enabled(true)
+                            c_live:wounded(false) 
+                            s_live:set_character_community("ecolog", 0, 0)
+                            c_live:set_character_community("ecolog", 0, 0)
+                            
+                            play_steiner_final_voice()
+                            
+                            local target_lvid = level.vertex_id(EXIT_POS)
+                            CreateTimeEvent("ms_escape_force", "sprint", 0.2, function()
+                                local s_move = level.object_by_id(steiner.id)
+                                local c_move = level.object_by_id(colleague.id)
+                                if not (s_move and c_move) then return true end
+                                if s_move:position().y < -5 then return true end
+                                s_move:set_dest_level_vertex_id(target_lvid)
+                                c_move:set_dest_level_vertex_id(target_lvid)
+                                state_mgr.set_state(s_move, "sprint", nil, nil, {look_position = EXIT_POS}, {locked = true})
+                                state_mgr.set_state(c_move, "sprint", nil, nil, {look_position = EXIT_POS}, {locked = true})
+                                return s_move:position():distance_to(EXIT_POS) < 5
+                            end)
+                            return true 
+                        end
+                    end
+
+                    -- [ФИКСАЦИЯ СОСТОЯНИЯ]
+                    if db.storage[steiner.id] then db.storage[steiner.id].danger_flag = false end
+                    if db.storage[colleague.id] then 
+                        local st = db.storage[colleague.id]
+                        st.danger_flag = false
+                        -- Запрещаем логике ранения думать самостоятельно
+                        if st.wounded then st.wounded_state = "wounded_heavy" end
+                    end
+
+                    -- Штейнер машет
+                    if s_live:position():distance_to(db.actor:position()) > 4 then
+                        state_mgr.set_state(s_live, "claim", nil, nil, {look_object = db.actor}, {locked = true})
+                    else
+                        state_mgr.set_state(s_live, "wait_na", nil, nil, {look_object = db.actor}, {locked = true})
+                    end
+                    
+                    -- ЖЕСТКИЙ ЗАМОК РАНЕНОГО
+                    if not load_var(db.actor, "ms_scientists_fleeing") then
+                        c_live.health = 0.01 -- Удерживаем HP на грани
+                        c_live:wounded(true) -- Форсируем флаг движка
+                        state_mgr.set_state(c_live, "wounded_heavy", nil, nil, nil, {locked = true})
+                    end
+
+                    if can_shout and s_live:position():distance_to(db.actor:position()) < 35 and not has_alife_info("st_ms_steiner_shouted") then
+                        db.actor:give_info_portion("st_ms_steiner_shouted")
+                        play_steiner_proximity_voice()
+                    end
+                    return false 
+                end
+                CreateTimeEvent("ms_force_steiner_anim", "repeat", 1.0, force_anim)
+                s_obj:disable_talk()
+                return true
+            end
+            return false
+        end)
+        return true
+    end)
+end
+
+function ms_show_subtitle(text_id, duration)
+    local hud = get_hud()
+    if not hud or not text_id then return end
+    if not ms_sub_ui then
+        ms_sub_ui = CUITextWnd()
+        ms_sub_ui:SetWndRect(Frect():set(0, 630, 1024, 60)) 
+        ms_sub_ui:SetFont(GetFontLetterica18Russian())
+        ms_sub_ui:SetTextColor(GetARGB(255, 255, 255, 255))
+        ms_sub_ui:SetTextAlignment(2) 
+        ms_sub_ui:SetTextComplexMode(true)
+    end
+    ms_sub_ui:SetText(game.translate_string(text_id))
+    hud:AddDialogToRender(ms_sub_ui)
+    CreateTimeEvent("ms_sub_timer", "clear_" .. text_id, duration, function()
+        hud:RemoveDialogToRender(ms_sub_ui)
+        return true
+    end)
+end
+
+function play_steiner_proximity_voice()
+    local snd1 = sound_object([[scripts\my_story\ms_steiner_call_1]])
+    if snd1 then snd1:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+    ms_show_subtitle("st_ms_steiner_call_1", 3)
+    CreateTimeEvent("ms_distress_voice", "steiner_p2", 3.5, function()
+        local snd2 = sound_object([[scripts\my_story\ms_steiner_call_2]])
+        if snd2 then snd2:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+        ms_show_subtitle("st_ms_steiner_call_2", 5)
+        return true
+    end)
+end
+
+function play_steiner_final_voice()
+    local snd = sound_object([[scripts\my_story\ms_steiner_final_run]])
+    if snd then snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+    ms_show_subtitle("st_ms_steiner_final_run", 6)
+end
+
+function send_ms_news(header_id, text_id, icon, time)
+    local header = game.translate_string(header_id)
+    local text = game.translate_string(text_id)
+    db.actor:give_game_news(header, text, icon, 0, time or 10000)
+end
+
+function start_event_chain()
+    CreateTimeEvent("ms_distress", "hydromet", 15, function()
+        send_ms_news("st_ms_hydromet_sender", "st_ms_hydromet_msg", "ui_inGame2_Radiopomehi", 12000)
+        xr_sound.set_sound_play(db.actor:id(), "pda_tips")
+        return true
+    end)
+    CreateTimeEvent("ms_distress", "steiner_sos_1", 40, function()
+        send_ms_news("st_ms_steiner_name", "st_ms_steiner_sos_1", "ui_inGame2_Ecolog", 12000)
+        local snd = sound_object([[device\pda\pda_sos]])
+        if snd then snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+        spawn_scientists()
+        return true
+    end)
+    CreateTimeEvent("ms_distress", "steiner_sos_2", 50, function()
+        send_ms_news("st_ms_steiner_name", "st_ms_steiner_sos_2", "ui_inGame2_Ecolog", 10000)
+        return true
+    end)
+    CreateTimeEvent("ms_distress", "bandit_reply", 65, function()
+        send_ms_news("st_ms_bandit_sender", "st_ms_bandit_distress_reply", "ui_inGame2_Bandit_1", 10000)
+        xr_sound.set_sound_play(db.actor:id(), "pda_tips")
+        return true
+    end)
+end

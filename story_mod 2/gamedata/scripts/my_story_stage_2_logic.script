@@ -1,0 +1,275 @@
+-- ======================================================================
+-- СЮЖЕТНЫЙ МОД: ИЛЛЮЗИЯ РЕАЛЬНОСТИ (ЭТАП 2: ФИНАЛЬНАЯ ВЕРСИЯ)
+-- ======================================================================
+
+local msg_actor_time = 0
+local msg_boris_time = 0
+local TARGET_BOX_ID = 4490
+
+-- Переменные для сцены обстрела
+local sniper_shots_count = 0
+local next_shot_time = 0
+local sniper_active = false
+
+-- ПЕРЕМЕННЫЕ ДЛЯ КОНТРОЛЯ ДИСТАНЦИИ (ТЕХНИЧЕСКИЕ)
+local TARGET_POS = vector():set(60.919, -5.197, -322.793)
+local DIST_TRIGGER = 3.0
+local approach_monologue_done = false
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("actor_on_item_take_from_box", actor_on_item_take_from_box)
+    RegisterScriptCallback("on_key_press", on_key_press)
+end
+
+-- 1. ЛОГИКА ВЗАИМОДЕЙСТВИЯ С ТАЙНИКОМ
+function on_key_press(key)
+    if key == bind_to_dik(key_bindings.kUSE) then
+        local obj = level.get_target_obj() 
+        if obj and obj:id() == TARGET_BOX_ID then
+            process_box_interact()
+        end
+    end
+end
+
+function actor_on_item_take_from_box(box, item)
+    if box:id() == TARGET_BOX_ID then
+        process_box_interact()
+    end
+end
+
+function process_box_interact()
+    remove_forced_marker()
+    
+    -- ВПРАВКА: Выдаем инфопоршень открытия тайника для активации засады
+    if not has_alife_info("st_ms_stash_opened") then
+        db.actor:give_info_portion("st_ms_stash_opened")
+    end
+    
+    -- Запускаем обстрел, если он еще не был пройден
+    if not has_alife_info("st_ms_sniper_event_done") and not sniper_active then
+        start_fake_sniper_scene()
+    end
+end
+
+-- 2. ОСНОВНОЙ ЦИКЛ ОБНОВЛЕНИЯ
+function actor_on_update()
+    if not db.actor then return end
+    local tg = time_global()
+
+    -- НОВАЯ ЛОГИКА: ПРОВЕРКА ПРИБЛИЖЕНИЯ К ЗАПОРОЖЦУ (ДОБАВЛЕНО)
+    if level.name() == "l04_darkvalley" 
+       and has_alife_info("st_ms_forced_marker_set") 
+       and not has_alife_info("st_ms_approach_done") 
+       and not approach_monologue_done then
+        
+        if db.actor:position():distance_to(TARGET_POS) <= DIST_TRIGGER then
+            play_cache_approach_monologue()
+            approach_monologue_done = true
+            db.actor:give_info_portion("st_ms_approach_done")
+        end
+    end
+
+    -- А. ЛОГИКА ОБСТРЕЛА (ФЕЙК)
+    if sniper_active and tg >= next_shot_time then
+        play_fake_sniper_shot()
+        sniper_shots_count = sniper_shots_count + 1
+        
+        if sniper_shots_count >= 4 then
+            sniper_active = false
+            db.actor:give_info_portion("st_ms_sniper_event_done")
+        else
+            -- Интервал между последующими выстрелами (от 1.2 до 2.5 сек)
+            next_shot_time = tg + math.random(1200, 2500)
+        end
+    end
+
+    -- Б. ЦЕПОЧКА СООБЩЕНИЙ (ГГ И БОРИС)
+    if msg_actor_time ~= 0 and tg >= msg_actor_time then
+        msg_actor_time = 0
+        local loc_id = "st_ms_loc_" .. level.name()
+        local loc_name = game.translate_string(loc_id)
+        if loc_name == loc_id then loc_name = level.name() end
+
+        local raw_text = game.translate_string("st_my_story_stage2_actor_chat_text")
+        db.actor:give_game_news(db.actor:character_name(), string.format(raw_text, loc_name), db.actor:character_icon(), 0, 15000)
+        msg_boris_time = tg + 7000 
+    end
+
+    if msg_boris_time ~= 0 and tg >= msg_boris_time then
+        msg_boris_time = 0
+        db.actor:give_game_news(game.translate_string("st_my_story_stage2_npc_reply_name"), game.translate_string("st_my_story_stage2_npc_reply_text"), "ui_inGame2_bandit_1", 0, 12000)
+        
+        -- ВОТ ЭТОТ БЛОК НУЖНО ВСТАВИТЬ:
+        CreateTimeEvent("ms_pda_rage_event", "delayed_start", 10, function()
+            play_rage_monologue()
+            return true
+        end)
+
+        local current_min = level.get_time_days() * 1440 + level.get_time_hours() * 60 + level.get_time_minutes()
+        save_var(db.actor, "st_ms_marker_timer", current_min + 60)
+    end
+
+    -- В. ПРОВЕРКА ТАЙМЕРА МЕТКИ
+    local marker_timer = load_var(db.actor, "st_ms_marker_timer")
+    if marker_timer and not has_alife_info("st_ms_forced_marker_set") then
+        local now = level.get_time_days() * 1440 + level.get_time_hours() * 60 + level.get_time_minutes()
+        if now >= marker_timer then
+            apply_forced_marker()
+        end
+    end
+    
+    -- Г. СЮЖЕТНЫЙ ТАЙМЕР (3 ЧАСА)
+    if has_alife_info("my_story_ds_ambush_triggered") and not has_alife_info("st_my_story_stage2_hacked") then
+        local current_min = level.get_time_days() * 1440 + level.get_time_hours() * 60 + level.get_time_minutes()
+        local target_time = load_var(db.actor, "st_my_story_stage2_timer")
+        if not target_time then
+            save_var(db.actor, "st_my_story_stage2_timer", current_min + 180)
+            return
+        end
+        if current_min >= target_time then trigger_pda_hack() end
+    end
+end
+
+-- 3. ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+function trigger_pda_hack()
+    if not db.actor then return end
+    xr_sound.set_sound_play(db.actor:id(), "pda_alarm")
+    db.actor:give_game_news(game.translate_string("st_my_story_stage2_marker_sys_sender"), game.translate_string("st_my_story_stage2_hack_text"), "ui_inGame2_Radiopomehi", 0, 10000)
+    if not has_alife_info("st_my_story_stage2_hacked") then db.actor:give_info_portion("st_my_story_stage2_hacked") end
+    msg_actor_time = time_global() + 10000
+end
+
+function apply_forced_marker()
+    local obj = alife_object(TARGET_BOX_ID)
+    if obj then
+        -- СПАВН ФОТО В ЯЩИК (если его там еще нет)
+        if not has_alife_info("st_ms_photo_spawned") then
+            alife_create_item("ms_unknown_photo", obj)
+            db.actor:give_info_portion("st_ms_photo_spawned")
+        end
+
+        level.map_add_object_spot_ser(obj.id, "red_location", game.translate_string("st_my_story_stage2_marker_hint"))
+        xr_sound.set_sound_play(db.actor:id(), "pda_alarm")
+        db.actor:give_game_news(game.translate_string("st_my_story_stage2_marker_sys_sender"), game.translate_string("st_my_story_stage2_marker_sys_text"), "ui_inGame2_Radiopomehi", 0, 10000)
+        db.actor:give_info_portion("st_ms_forced_marker_set")
+    end
+end
+
+function remove_forced_marker()
+    if level.map_has_object_spot(TARGET_BOX_ID, "red_location") ~= 0 then
+        level.map_remove_object_spot(TARGET_BOX_ID, "red_location")
+        db.actor:give_info_portion("st_ms_marker_removed")
+    end
+end
+
+function start_fake_sniper_scene()
+    sniper_active = true
+    sniper_shots_count = 0
+    -- ПАУЗА 2 СЕКУНДЫ ПОСЛЕ ОТКРЫТИЯ (2000 мс)
+    next_shot_time = time_global() + 2000 
+end
+
+function play_fake_sniper_shot()
+    -- Свист пули проигрывается всегда
+    local whiz_sounds = {
+        "material\\bullet\\whiz\\whiz01",
+        "material\\bullet\\whiz\\whiz02",
+        "material\\bullet\\whiz\\whiz03",
+        "material\\bullet\\whiz\\whiz04"
+    }
+    local whiz = sound_object(whiz_sounds[math.random(#whiz_sounds)])
+    whiz:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0)
+
+    CreateTimeEvent("ms_sniper_delay", "shot_" .. sniper_shots_count, 0.15, function()
+        -- Звук выстрела СВД проигрывается всегда
+        local shot = sound_object("weapons\\n_svd_shot")
+        shot:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 0.8, 1.0)
+        
+        -- Условие: если это НЕ 3-й выстрел (индекс 2), то добавляем тряску и урон
+        if sniper_shots_count ~= 2 then
+            level.add_cam_effector("camera_effects\\head_shot.anm", 8064, false, "")
+            
+            if db.actor.health > 0.15 then
+                db.actor.health = db.actor.health - 0.1
+            end
+
+            -- ВОТ ЕДИНСТВЕННОЕ ДОБАВЛЕНИЕ: ЗВУК РАНЕНИЯ НА 4-М ВЫСТРЕЛЕ
+            if sniper_shots_count == 3 then
+                local wound = sound_object([[scripts\my_story\actor_wound_heavy]])
+                wound:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0)
+            end
+        end
+        
+        return true
+    end)
+end
+
+-- ВНЕДРЕНИЕ: ОЗВУЧКА ЯРОСТИ ГГ
+function play_rage_monologue()
+    local snd = sound_object("scripts\\my_story\\actor_pda_rage")
+    if snd then
+        snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0)
+    end
+
+    local sub_logic = my_story_after_td_logic
+    if sub_logic then
+        -- Таймкоды субтитров
+        CreateTimeEvent("ms_pda_rage_subs", "p1", 0,  function() sub_logic.update_subtitle("st_ms_pda_rage_p1") return true end)
+        CreateTimeEvent("ms_pda_rage_subs", "p2", 3,  function() sub_logic.update_subtitle("st_ms_pda_rage_p2") return true end)
+        CreateTimeEvent("ms_pda_rage_subs", "p3", 7,  function() sub_logic.update_subtitle("st_ms_pda_rage_p3") return true end)
+        CreateTimeEvent("ms_pda_rage_subs", "p4", 10, function() sub_logic.update_subtitle("st_ms_pda_rage_p4") return true end)
+        
+        -- ФИНАЛ: Очистка субтитров + Завершение квеста
+        CreateTimeEvent("ms_pda_rage_subs", "clear", 15, function() 
+            sub_logic.clear_subtitle() 
+            
+            -- ВЫДАЕМ ПОРШЕНЬ ДЛЯ ЗАВЕРШЕНИЯ КВЕСТА "SIGNAL"
+            if not has_alife_info("my_story_signal_phase_done") then
+                db.actor:give_info_portion("my_story_signal_phase_done")
+                -- Звук выполненного задания для фидбека игроку
+                xr_sound.set_sound_play(db.actor:id(), "pda_task")
+            end
+            
+            return true 
+        end)
+    end
+end
+
+-- НОВАЯ ФУНКЦИЯ ОЗВУЧКИ ПРИ ПРИБЛИЖЕНИИ К ЗАПОРОЖЦУ (ДОБАВЛЕНО)
+function play_cache_approach_monologue()
+    local snd = sound_object("scripts\\my_story\\actor_cache_approach")
+    if snd then
+        snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 0.7, 1.0)
+    end
+
+    local sub_logic = my_story_after_td_logic
+    if sub_logic then
+        CreateTimeEvent("ms_cache_sub", "p1", 0, function() 
+            sub_logic.update_subtitle("st_ms_cache_approach_p1") 
+            return true 
+        end)
+        
+        CreateTimeEvent("ms_cache_sub", "clear", 6, function() 
+            sub_logic.clear_subtitle() 
+            return true 
+        end)
+    end
+end
+
+
+-- ======================================================================
+-- ФУНКЦИИ ДЛЕ ДЕБАГА (ВЫЗЫВАТЬ ЧЕРЕЗ F7 -> G)
+-- ======================================================================
+
+function debug_force_marker()
+    apply_forced_marker()
+end
+
+function debug_force_sniper()
+    start_fake_sniper_scene()
+end
+
+function debug_force_hack()
+    trigger_pda_hack()
+end

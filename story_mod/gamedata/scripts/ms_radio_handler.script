@@ -1,0 +1,236 @@
+-- ======================================================================
+-- СЮЖЕТНЫЙ МОД: ОБРАБОТЧИК РАДИО И ДИАЛОГОВ (ФИКС МЕТКИ ПРИ ЗАГРУЗКЕ)
+-- ======================================================================
+
+local relay_pos = vector():set(-26.4884, 17.71, 267.7436)
+local relay_lvid = 9658
+local relay_gvid = 152
+
+local is_tuning = false
+local tuning_done_time = 0
+local tuning_duration = 5500 
+
+local surge_pending = false
+local surge_start_time = 0
+
+-- ПЕРЕМЕННЫЕ ДЛЯ КУЛДАУНА ОЗВУЧКИ
+local reaction_timer = 0
+local waiting_for_reaction = false
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("on_key_press", on_key_press)
+    RegisterScriptCallback("npc_on_update", npc_on_update)
+    -- ДОБАВЛЕНО: Восстановление данных при загрузке
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+end
+
+-- НОВАЯ ФУНКЦИЯ: Перерегистрация Story ID и метки после загрузки сейва
+function actor_on_first_update()
+    local relay_id = load_var(db.actor, "my_story_relay_id")
+    if relay_id then
+        local se_obj = alife_object(relay_id)
+        if se_obj then
+            -- Восстанавливаем Story ID для Task Manager
+            if story_objects then
+                story_objects.register(relay_id, "mar_my_story_relay_device")
+            end
+            
+            -- Если квест активен, но не завершен - принудительно возвращаем метку
+            if has_alife_info("my_story_kholod_quest_started") and not has_alife_info("my_story_radio_tuned") then
+                if level.map_has_object_spot(relay_id, "red_location") == 0 then
+                    level.map_add_object_spot_ser(relay_id, "red_location", "st_my_story_relay_hint")
+                end
+            end
+        end
+    end
+end
+
+function npc_on_update(npc)
+    if not db.actor then return end
+    if npc:profile_name() == "mar_smart_terrain_base_stalker_leader_marsh" then
+        local need_start = has_alife_info("my_story_novikov_disappeared") and not has_alife_info("my_story_kholod_quest_started")
+        local need_complete = has_alife_info("my_story_radio_tuned") and not has_alife_info("my_story_kholod_quest_done")
+        
+        if need_start then
+            npc:set_start_dialog("my_story_kholod_start_dialog")
+        elseif need_complete then
+            npc:set_start_dialog("my_story_kholod_complete_dialog")
+        else
+            npc:restore_default_start_dialog()
+        end
+    end
+end
+
+-- ВЫДАЧА ПДА В НАЧАЛЕ
+function action_give_pda_start(a, b)
+    local npc = (a and b and a.id and b.id) and dialogs.who_is_npc(a, b) or nil
+    if npc then
+        dialogs.relocate_item_section(npc, "device_pda_1", "in", 1)
+    else
+        alife_create_item("device_pda_1", db.actor)
+        news_manager.relocate_item(db.actor, "in", "device_pda_1", 1)
+    end
+    
+    local se_obj = alife_create("transiver", relay_pos, relay_lvid, relay_gvid)
+    if se_obj then
+        if story_objects then story_objects.register(se_obj.id, "mar_my_story_relay_device") end
+        save_var(db.actor, "my_story_relay_id", se_obj.id)
+        -- Ставим метку сразу при спавне
+        level.map_add_object_spot_ser(se_obj.id, "red_location", "st_my_story_relay_hint")
+    end
+
+    local stash_obj = alife():object(896)
+    if stash_obj then
+        alife_create_item("novikov_blueprint", stash_obj)
+    else
+        alife_create_item("novikov_blueprint", db.actor)
+    end
+
+    task_manager.get_task_manager():give_task("my_story_kholod_radio_quest")
+    db.actor:give_info_portion("my_story_kholod_quest_started")
+end
+
+-- НАГРАДА В КОНЦЕ
+function action_give_reward_final(a, b)
+    local npc = (a and b and a.id and b.id) and dialogs.who_is_npc(a, b) or nil
+    if db.actor:object("device_pda_1") then
+        if npc then
+            dialogs.relocate_item_section(npc, "device_pda_1", "out", 1)
+        else
+            local itm = db.actor:object("device_pda_1")
+            alife():release(alife_object(itm:id()), true)
+            news_manager.relocate_item(db.actor, "out", "device_pda_1", 1)
+        end
+    end
+
+    db.actor:give_money(5000)
+    if npc then
+        dialogs.relocate_money(npc, 5000, "in")
+    else
+        news_manager.relocate_money(db.actor, "in", 5000)
+    end
+
+    if npc then
+        dialogs.relocate_item_section(npc, "device_pda_1", "in", 1)
+    else
+        alife_create_item("device_pda_1", db.actor)
+        news_manager.relocate_item(db.actor, "in", "device_pda_1", 1)
+    end
+
+    local relay_id = load_var(db.actor, "my_story_relay_id")
+    if relay_id then
+        local se_relay = alife_object(relay_id)
+        if se_relay then alife():release(se_relay, true) end
+        -- Удаляем метку при удалении объекта
+        level.map_remove_object_spot(relay_id, "red_location")
+    end
+    
+    task_manager.get_task_manager():set_task_completed("my_story_kholod_radio_quest")
+    db.actor:give_info_portion("my_story_kholod_quest_done")
+end
+
+function on_key_press(key)
+    if is_tuning or not (has_alife_info("my_story_kholod_quest_started") and not has_alife_info("my_story_radio_tuned")) then return end
+    if key == bind_to_dik(key_bindings.kUSE) then
+        local actor_pos = db.actor:position()
+        local dist = actor_pos:distance_to(relay_pos)
+        
+        -- Радиус комфортного взаимодействия 3.5 метра
+        if dist <= 3.5 then
+            -- Проверяем, смотрит ли игрок примерно в сторону прибора (конус ~120 градусов)
+            local dir_to_relay = vector():sub(relay_pos, actor_pos):normalize()
+            local actor_dir = device().cam_dir
+            local dot = actor_dir:dotproduct(dir_to_relay)
+            
+            if dot > 0.4 then
+                is_tuning = true
+                tuning_done_time = time_global() + tuning_duration
+                db.actor:activate_slot(0)
+                level.add_cam_effector("camera_effects\\item_use.anm", 8063, false, "")
+                xr_sound.set_sound_play(db.actor:id(), "inv_repair_kit_with_brushes")
+            end
+        end
+    end
+end
+
+-- ПОЛНАЯ ЗАМЕНА ФУНКЦИИ actor_on_update
+function actor_on_update()
+    local tg = time_global()
+    
+    -- 1. СТАРТ ВЫБРОСА
+    if surge_pending then
+        if tg >= surge_start_time then
+            surge_pending = false
+            if surge_manager then surge_manager.start_surge(true) end
+            
+            -- ЗАПУСК ТАЙМЕРА ПЕРЕД ОЗВУЧКОЙ (3 СЕКУНДЫ)
+            waiting_for_reaction = true
+            reaction_timer = tg + 3000
+        end
+        return
+    end
+
+    -- 2. ЛОГИКА ОЗВУЧКИ ПО ТАЙМЕРУ
+    if waiting_for_reaction and tg >= reaction_timer then
+        waiting_for_reaction = false
+        play_surge_reaction_monologue()
+    end
+
+    -- 3. ПОДСКАЗКА: НАЖАТЬ [F] ДЛЯ КАЛИБРОВКИ (С КОМФОРТНЫМ РАДИУСОМ И КОНУСОМ ВЗГЛЯДА)
+    if not is_tuning and has_alife_info("my_story_kholod_quest_started") and not has_alife_info("my_story_radio_tuned") then
+        local actor_pos = db.actor:position()
+        local dist = actor_pos:distance_to(relay_pos)
+        
+        if dist <= 3.5 then
+            local dir_to_relay = vector():sub(relay_pos, actor_pos):normalize()
+            local actor_dir = device().cam_dir
+            local dot = actor_dir:dotproduct(dir_to_relay)
+            
+            if dot > 0.4 then
+                actor_menu.set_msg(1, game.translate_string("st_my_story_press_f_to_tune"), 1)
+            end
+        end
+    end
+
+    -- 4. НАСТРОЙКА РАДИО
+    if is_tuning then
+        if tg < tuning_done_time then
+            local remain = math.ceil((tuning_done_time - tg) / 1000)
+            actor_menu.set_msg(1, game.translate_string("st_my_story_tuning_process") .. " " .. remain .. " sec.", 1)
+        else
+            is_tuning = false
+            db.actor:give_info_portion("my_story_radio_tuned")
+            actor_menu.set_msg(1, game.translate_string("st_my_story_tuning_success"), 5)
+            xr_sound.set_sound_play(db.actor:id(), "pda_task")
+            
+            -- Убираем метку, так как настройка закончена
+            local relay_id = load_var(db.actor, "my_story_relay_id")
+            if relay_id then level.map_remove_object_spot(relay_id, "red_location") end
+
+            surge_pending = true
+            surge_start_time = tg + 1000 
+        end
+    end
+end
+
+-- ФУНКЦИЯ ПРОИГРЫВАНИЯ ОЗВУЧКИ
+function play_surge_reaction_monologue()
+    local snd = sound_object("scripts\\my_story\\actor_monologue_3")
+    if snd then
+        snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0)
+    end
+
+    local sub_logic = my_story_after_td_logic
+    if sub_logic then
+        CreateTimeEvent("ms_surge_reaction", "p1", 0, function() 
+            sub_logic.update_subtitle("st_ms_mono_surge_p1") 
+            return true 
+        end)
+        
+        CreateTimeEvent("ms_surge_reaction", "clear", 5, function() 
+            sub_logic.clear_subtitle() 
+            return true 
+        end)
+    end
+end
