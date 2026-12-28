@@ -1,0 +1,1350 @@
+-- Courier paperwork and the stalker who brings a whole order at once.
+-- The paper only counts when it is bought in the same deal as the gear.
+-- One trader can have three such deliveries at once. The limit and the other numbers live in MCM.
+
+local format = string.format
+local random = math.random
+local concat = table.concat
+
+local DOC = "twd_courier_order"
+local NPC = "twd_courier"
+local DIALOG_ID = "twd_courier_dialog"
+local SAVE_KEY = "twd_courier"
+local GOODWILL_MIN = 1000
+local COURIER_LIMIT = 3
+local SAFE_DIST = 55
+local MEET_DIST = 50
+local SPAWN_MIN = 30
+local SPAWN_MAX = 40
+local TALK_DIST = 2.6
+local SAFE_ZONES = {
+	"zat_a2_sr_no_assault",
+	"jup_a6_sr_no_assault",
+	"jup_b41_sr_no_assault",
+}
+
+local function mcm_call(name, ...)
+	local mod = trader_weapon_overhaul_mcm
+	if not mod or type(mod[name]) ~= "function" then
+		return nil
+	end
+	local ok, a, b = pcall(mod[name], ...)
+	if not ok then
+		return nil
+	end
+	return a, b
+end
+
+local function courier_on()
+	local value = mcm_call("service_on")
+	if value == nil then
+		return true
+	end
+	return value == true
+end
+
+local function goodwill_need()
+	local value = mcm_call("goodwill_need")
+	if type(value) ~= "number" then
+		return GOODWILL_MIN
+	end
+	return value
+end
+
+local function courier_cap()
+	local value = mcm_call("courier_cap")
+	if type(value) ~= "number" then
+		return COURIER_LIMIT
+	end
+	return value
+end
+
+local function price_span()
+	local lo, hi = mcm_call("price_span")
+	if type(lo) ~= "number" or type(hi) ~= "number" then
+		return 11000, 25000
+	end
+	if lo > hi then
+		return hi, lo
+	end
+	return lo, hi
+end
+
+local function price_roll()
+	local lo, hi = price_span()
+	if lo < 1 then
+		lo = 1
+	end
+	if hi < lo then
+		hi = lo
+	end
+	return random(lo, hi)
+end
+
+local function safe_radius()
+	local value = mcm_call("safe_radius")
+	if type(value) ~= "number" then
+		return SAFE_DIST
+	end
+	return value
+end
+
+local function spawn_span()
+	local lo, hi = mcm_call("spawn_span")
+	if type(lo) ~= "number" or type(hi) ~= "number" then
+		return SPAWN_MIN, SPAWN_MAX
+	end
+	if lo > hi then
+		return hi, lo
+	end
+	return lo, hi
+end
+
+local function talk_reach()
+	local value = mcm_call("talk_reach")
+	if type(value) ~= "number" then
+		return TALK_DIST
+	end
+	return value
+end
+
+local prices = {}
+local jobs = {}
+local by_npc = {}
+local by_order = {}
+local trade_open = false
+
+local function log(text, ...)
+	printf("[TWD] " .. text, ...)
+end
+
+local function flag(value)
+	return value == true or value == 1
+end
+
+local function text(id, ...)
+	local template = game.translate_string(id)
+	local count = select("#", ...)
+	if count == 0 then
+		return template
+	end
+	local args = {}
+	for i = 1, count do
+		args[i] = tostring(select(i, ...)):gsub("%%", "%%%%")
+	end
+	local ok, line = pcall(format, template, unpack(args))
+	if ok then
+		return line
+	end
+	return template
+end
+
+local function same_id(a, b)
+	if a == b then
+		return true
+	end
+	local left = tonumber(a)
+	local right = tonumber(b)
+	return left ~= nil and left == right
+end
+
+local function send_news(caption, message, icon)
+	if not db.actor or not message or message == "" then
+		return
+	end
+	db.actor:give_game_news(caption or text("st_twd_trader"), message, icon or "ui_inGame2_neutral_1", 0, 8000)
+end
+
+local function roll_courier_name()
+	local name_cnt = 123
+	local last_cnt = 836
+	if ini_sys and ini_sys.r_float_ex then
+		local first_count = ini_sys:r_float_ex("stalker_names_stalker", "name_cnt")
+		local last_count = ini_sys:r_float_ex("stalker_names_stalker", "last_name_cnt")
+		if type(first_count) == "number" and first_count > 1 then
+			name_cnt = first_count
+		end
+		if type(last_count) == "number" and last_count > 1 then
+			last_cnt = last_count
+		end
+	end
+	local first_id = format("name_stalker_%s", random(0, name_cnt - 1))
+	local last_id = format("lname_stalker_%s", random(0, last_cnt - 1))
+	local first = game.translate_string(first_id)
+	local last = game.translate_string(last_id)
+	if type(first) ~= "string" or first == "" or first == first_id then
+		return text("st_twd_courier_who")
+	end
+	if type(last) ~= "string" or last == "" or last == last_id then
+		return first
+	end
+	return first .. " " .. last
+end
+
+local function courier_speaker(order)
+	if type(order.courier_name) == "string" and order.courier_name ~= "" then
+		return order.courier_name
+	end
+	order.courier_name = roll_courier_name()
+	return order.courier_name
+end
+
+local function apply_courier_name(se, npc, order)
+	local speaker = courier_speaker(order)
+	pcall(function()
+		if se and se.set_character_name then
+			se:set_character_name(speaker)
+		end
+		if npc and npc.set_character_name then
+			npc:set_character_name(speaker)
+		end
+	end)
+	return speaker
+end
+
+local function courier_news(order, message)
+	send_news(courier_speaker(order), message, "ui_inGame2_neutral_1")
+end
+
+local function item_label(section)
+	if ui_item and ui_item.get_sec_name then
+		local name = ui_item.get_sec_name(section)
+		if type(name) == "string" and name ~= "" then
+			return name
+		end
+	end
+	return game.translate_string(section)
+end
+
+local function order_list()
+	if not trader_weapon_overhaul or not trader_weapon_overhaul.twd_orders then
+		return nil
+	end
+	local ok, list = pcall(trader_weapon_overhaul.twd_orders)
+	if ok and type(list) == "table" then
+		return list
+	end
+	return nil
+end
+
+local function find_order(order_id)
+	local list = order_list()
+	if not list then
+		return nil
+	end
+	for i = 1, #list do
+		if same_id(list[i].id, order_id) then
+			return list[i]
+		end
+	end
+	return nil
+end
+
+local function courier_count(trader_id)
+	local list = order_list()
+	if not list then
+		return 0
+	end
+	local count = 0
+	for i = 1, #list do
+		local order = list[i]
+		if same_id(order.trader_id, trader_id) and flag(order.courier) and not flag(order.handed) then
+			count = count + 1
+		end
+	end
+	return count
+end
+
+local function cargo_label(order)
+	if not order or type(order.items) ~= "table" then
+		return ""
+	end
+	local names = {}
+	for i = 1, #order.items do
+		local snap = order.items[i]
+		if not flag(snap.given) then
+			names[#names + 1] = item_label(snap.section)
+		end
+	end
+	return concat(names, ", ")
+end
+
+local function rebuild_job_index()
+	by_npc = {}
+	by_order = {}
+	local kept = {}
+	for i = 1, #jobs do
+		local job = jobs[i]
+		if type(job) == "table" and job.order_id then
+			kept[#kept + 1] = job
+			by_order[tonumber(job.order_id) or job.order_id] = job
+			if job.npc_id then
+				by_npc[tonumber(job.npc_id) or job.npc_id] = job
+			end
+		end
+	end
+	jobs = kept
+end
+
+local function is_shop(npc)
+	if not npc or not npc.id or not db.storage then
+		return false
+	end
+	local st = db.storage[npc:id()]
+	if not st or not st.ini or not st.section_logic then
+		return false
+	end
+	local ok, has = pcall(function()
+		return st.ini:line_exist(st.section_logic, "trade")
+	end)
+	return ok and has and true or false
+end
+
+local function goodwill_ok(npc)
+	if not relation_registry or not relation_registry.community_goodwill or not character_community then
+		return false
+	end
+	local ok, community = pcall(character_community, npc)
+	if not ok or type(community) ~= "string" or community == "" or community == "monster" then
+		return false
+	end
+	local actor_id = db.actor:id()
+	if type(AC_ID) == "number" then
+		actor_id = AC_ID
+	end
+	local known, value = pcall(relation_registry.community_goodwill, community, actor_id)
+	return known and type(value) == "number" and value >= goodwill_need()
+end
+
+local function remember_price(item_id)
+	item_id = tonumber(item_id) or item_id
+	if not item_id then
+		return price_roll()
+	end
+	if not prices[item_id] then
+		prices[item_id] = price_roll()
+	end
+	return prices[item_id]
+end
+
+local function papers_in(npc)
+	local ids = {}
+	local ok = pcall(function()
+		npc:iterate_inventory(function(first, second)
+			local item = second
+			if not item or not item.section then
+				item = first
+			end
+			if item and item.section and item:section() == DOC then
+				ids[#ids + 1] = item:id()
+			end
+		end)
+	end)
+	if not ok then
+		return {}
+	end
+	return ids
+end
+
+local function drop_object(object_id)
+	prices[object_id] = nil
+	prices[tonumber(object_id) or object_id] = nil
+	local obj = level.object_by_id(object_id)
+	if obj then
+		pcall(alife_release, obj)
+	end
+end
+
+local function stock_trader(npc)
+	if trade_open or not is_shop(npc) or npc:section() == NPC then
+		return
+	end
+	local ids = papers_in(npc)
+	local allowed = courier_on() and goodwill_ok(npc) and courier_count(npc:id()) < courier_cap()
+	if not allowed then
+		for i = 1, #ids do
+			drop_object(ids[i])
+		end
+		return
+	end
+	for i = 2, #ids do
+		drop_object(ids[i])
+	end
+	if #ids >= 1 then
+		remember_price(ids[1])
+		return
+	end
+	local created = alife_create_item(DOC, npc)
+	if not created or not created.id then
+		log("failed to stock courier paper on %s", tostring(npc:id()))
+		return
+	end
+	remember_price(created.id)
+	log("courier paper %s on trader %s for %s", tostring(created.id), tostring(npc:id()), tostring(prices[created.id]))
+end
+
+local function living_stalker(npc, actor_id)
+	if not npc or not npc.clsid or not IsStalker(npc) then
+		return false
+	end
+	if actor_id and npc:id() == actor_id then
+		return false
+	end
+	return npc:alive()
+end
+
+local function living_fighter(npc, actor_id)
+	if not npc or not npc.clsid then
+		return false
+	end
+	local cls = npc:clsid()
+	if not (IsStalker(nil, cls) or (IsMonster and IsMonster(nil, cls))) then
+		return false
+	end
+	if actor_id and npc:id() == actor_id then
+		return false
+	end
+	return npc:alive()
+end
+
+local function stock_nearby()
+	if not db.actor or not db.storage or trade_open then
+		return
+	end
+	local pos = db.actor:position()
+	for _, st in pairs(db.storage) do
+		local npc = st.object
+		if living_stalker(npc, db.actor:id()) then
+			local ok, dist = pcall(function()
+				return npc:position():distance_to_sqr(pos)
+			end)
+			if ok and dist <= 2500 then
+				stock_trader(npc)
+			end
+		end
+	end
+end
+
+local function actor_under_fire()
+	local actor = db.actor
+	local pos = actor:position()
+	local actor_id = actor:id()
+	for _, st in pairs(db.storage) do
+		local npc = st.object
+		if living_fighter(npc, actor_id) then
+			local ok, enemy = pcall(function()
+				return npc:best_enemy()
+			end)
+			if ok and enemy and enemy.id and enemy:id() == actor_id then
+				local near, dist = pcall(function()
+					return npc:position():distance_to_sqr(pos)
+				end)
+				if near and dist < 2500 then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function actor_in_safe_zone()
+	if not db.actor or actor_under_fire() then
+		return false
+	end
+	if utils_obj and utils_obj.npc_in_zone then
+		for i = 1, #SAFE_ZONES do
+			if utils_obj.npc_in_zone(db.actor, SAFE_ZONES[i]) then
+				return true
+			end
+		end
+	end
+	local near = smart_terrain and smart_terrain.nearest_to_actor_smart
+	if not near or not near.id or type(near.dist) ~= "number" or near.dist > safe_radius() then
+		return false
+	end
+	local smart = alife_object(near.id)
+	return smart and smart.props and smart.props.base and smart.props.base > 0
+end
+
+-- Surge shelters on this level. A cover is rejected when a living stalker or
+-- mutant within 50m is an enemy, or already treats the actor as best enemy.
+local function zone_position(zone)
+	local ok, pos = pcall(function()
+		return zone:position()
+	end)
+	if ok then
+		return pos
+	end
+	return nil
+end
+
+local function actor_inside_zone(zone)
+	if not zone or not db.actor then
+		return false
+	end
+	local ok, inside = pcall(function()
+		return zone:inside(db.actor:position())
+	end)
+	return ok and inside and true or false
+end
+
+local function zone_by_id(object_id)
+	object_id = tonumber(object_id)
+	if not object_id or not db.zone_by_name then
+		return nil
+	end
+	for _, zone in pairs(db.zone_by_name) do
+		if zone then
+			local ok, id = pcall(function()
+				return zone:id()
+			end)
+			if ok and id == object_id then
+				return zone
+			end
+		end
+	end
+	return nil
+end
+
+local function fighter_hostile(npc, actor, actor_id)
+	if IsMonster and npc.clsid and IsMonster(nil, npc:clsid()) then
+		return true
+	end
+	local named, community = pcall(function()
+		return npc.character_community and npc:character_community()
+	end)
+	if named and community == "zombied" then
+		return true
+	end
+	local rel_ok, rel = pcall(function()
+		return npc:relation(actor)
+	end)
+	if rel_ok and type(rel) == "number" and rel >= game_object.enemy then
+		return true
+	end
+	local be_ok, enemy = pcall(function()
+		return npc:best_enemy()
+	end)
+	if not (be_ok and enemy and enemy.id) then
+		return false
+	end
+	local id_ok, enemy_id = pcall(function()
+		return enemy:id()
+	end)
+	return id_ok and enemy_id == actor_id
+end
+
+local function shelter_hostile(zone)
+	local pos = zone and zone_position(zone)
+	if not pos or not db.actor or not db.storage then
+		return true
+	end
+	local actor = db.actor
+	local actor_id = actor:id()
+	local limit = MEET_DIST * MEET_DIST
+	for _, st in pairs(db.storage) do
+		local npc = st.object
+		if living_fighter(npc, actor_id) and fighter_hostile(npc, actor, actor_id) then
+			local raw_ok, raw = pcall(function()
+				return npc:position()
+			end)
+			if raw_ok and raw then
+				local near, dist = pcall(function()
+					return raw:distance_to_sqr(pos)
+				end)
+				if near and type(dist) == "number" and dist <= limit then
+					return true
+				end
+				local in_ok, inside = pcall(function()
+					return zone:inside(raw)
+				end)
+				if in_ok and inside then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function surge_covers()
+	if not surge_manager or not surge_manager.get_surge_manager then
+		return nil
+	end
+	local ok, mgr = pcall(surge_manager.get_surge_manager)
+	if not ok or not mgr then
+		return nil
+	end
+	if not mgr.covers and mgr.init_surge_covers then
+		pcall(function()
+			mgr:init_surge_covers()
+		end)
+	end
+	if type(mgr.covers) ~= "table" then
+		return nil
+	end
+	return mgr.covers
+end
+
+local function nearest_shelters()
+	local rows = {}
+	local covers = surge_covers()
+	if not covers or not db.actor or not db.zone_by_name then
+		return rows
+	end
+	local origin = db.actor:position()
+	for name in pairs(covers) do
+		local zone = db.zone_by_name[name]
+		if zone then
+			local pos = zone_position(zone)
+			local id_ok, id = pcall(function()
+				return zone:id()
+			end)
+			id = id_ok and tonumber(id) or nil
+			if pos and id then
+				local dist_ok, dist = pcall(function()
+					return pos:distance_to_sqr(origin)
+				end)
+				if dist_ok and type(dist) == "number" then
+					rows[#rows + 1] = { id = id, dist = dist, zone = zone }
+				end
+			end
+		end
+	end
+	table.sort(rows, function(a, b)
+		return a.dist < b.dist
+	end)
+	return rows
+end
+
+local function pick_meeting(skip_id)
+	skip_id = tonumber(skip_id)
+	local rows = nearest_shelters()
+	for i = 1, #rows do
+		local row = rows[i]
+		if row.id ~= skip_id and not shelter_hostile(row.zone) then
+			return row.id, row.zone
+		end
+	end
+	return nil
+end
+
+local meet_retry = {}
+
+local function meet_news(order)
+	courier_news(order, text("st_twd_courier_meet", order.trader_name))
+end
+
+local function coming_news(order)
+	if flag(order.coming_sent) then
+		return
+	end
+	order.coming_sent = true
+	courier_news(order, text("st_twd_courier_coming"))
+	log("order %s courier almost there", tostring(order.id))
+end
+
+local function arm_spawn_wait(order)
+	order.arrived = true
+	order.spawn_after = time_global() + 15000
+end
+
+local function note_coming(order)
+	order.meet = nil
+	order.coming_sent = false
+	arm_spawn_wait(order)
+	coming_news(order)
+end
+
+local function spawn_wait_done(order)
+	if not flag(order.arrived) then
+		return false
+	end
+	local now = time_global()
+	local due = tonumber(order.spawn_after)
+	if not due or due > now + 20000 then
+		order.spawn_after = now + 15000
+		return false
+	end
+	return now >= due
+end
+
+local function tell_meeting(order)
+	if flag(order.arrived) then
+		coming_news(order)
+	else
+		meet_news(order)
+	end
+end
+
+local function wait_news(order)
+	send_news(order.trader_name, text("st_twd_courier_wait", order.trader_name), order.trader_icon)
+end
+
+local function claim_meeting(order, id, zone)
+	order.meet = id
+	order.arrived = false
+	if not zone or not actor_inside_zone(zone) then
+		return false
+	end
+	if shelter_hostile(zone) then
+		order.meet = nil
+		return false
+	end
+	order.arrived = true
+	arm_spawn_wait(order)
+	return true
+end
+
+function assign_courier_meet(order)
+	if type(order) ~= "table" or flag(order.handed) or not flag(order.courier_go) then
+		return false
+	end
+	if order.meet or flag(order.arrived) then
+		-- Если задана точная точка заказа на карте
+		if order.drop and not flag(order.arrived) and db.actor then
+			if level.name() == order.drop.lv then
+				local apos = db.actor:position()
+				local dpos = vector():set(order.drop.x, order.drop.y, order.drop.z)
+				if apos:distance_to(dpos) <= 35 then
+					order.arrived = true
+					arm_spawn_wait(order)
+					coming_news(order)
+					log("order %s arrived at player chosen waypoint", tostring(order.id))
+					return true
+				end
+			end
+		end
+		return order.meet ~= nil
+	end
+	if not db.actor or actor_in_safe_zone() then
+		return false
+	end
+	local key = tonumber(order.id) or order.id
+	if meet_retry[key] and time_global() < meet_retry[key] then
+		return false
+	end
+	local id, zone = pick_meeting()
+	if not id then
+		meet_retry[key] = time_global() + 10000
+		return false
+	end
+	meet_retry[key] = nil
+	if not claim_meeting(order, id, zone) and not order.meet then
+		meet_retry[key] = time_global() + 10000
+		return false
+	end
+	log("order %s meeting %s", tostring(order.id), tostring(order.meet))
+	tell_meeting(order)
+	return true
+end
+
+
+local function retarget_meeting(order)
+	local previous = tonumber(order.meet)
+	order.meet = nil
+	order.arrived = false
+	order.spawn_after = nil
+	order.coming_sent = false
+	if actor_in_safe_zone() then
+		note_coming(order)
+		return
+	end
+	local id, zone = pick_meeting(previous)
+	if not id then
+		log("order %s meeting dropped", tostring(order.id))
+		wait_news(order)
+		return
+	end
+	if not claim_meeting(order, id, zone) and not order.meet then
+		log("order %s meeting dropped", tostring(order.id))
+		wait_news(order)
+		return
+	end
+	log("order %s meeting moved to %s", tostring(order.id), tostring(order.meet))
+	tell_meeting(order)
+end
+
+local function refresh_meeting(order)
+	if not order.meet or flag(order.handed) then
+		return
+	end
+	local key = tonumber(order.id) or order.id
+	if by_order[key] then
+		return
+	end
+	local zone = zone_by_id(order.meet)
+	if not zone or not actor_inside_zone(zone) then
+		return
+	end
+	if shelter_hostile(zone) then
+		retarget_meeting(order)
+		return
+	end
+	if not flag(order.arrived) then
+		log("order %s reached meeting %s", tostring(order.id), tostring(order.meet))
+		arm_spawn_wait(order)
+		coming_news(order)
+		return
+	end
+	order.arrived = true
+end
+
+local function shelter_zones()
+	local zones = {}
+	local covers = surge_covers()
+	if not covers or not db.actor or not db.zone_by_name then
+		return zones
+	end
+	local pos = db.actor:position()
+	for name in pairs(covers) do
+		local zone = db.zone_by_name[name]
+		if zone then
+			local ok, inside = pcall(function()
+				return zone:inside(pos)
+			end)
+			if ok and inside then
+				zones[#zones + 1] = zone
+			end
+		end
+	end
+	return zones
+end
+
+local function point_outside(pos, zones)
+	for i = 1, #zones do
+		local ok, inside = pcall(function()
+			return zones[i]:inside(pos)
+		end)
+		if ok and inside then
+			return false
+		end
+	end
+	return true
+end
+
+local function take_vertex(actor, origin, vid, min_gap, max_gap, zones)
+	if type(vid) ~= "number" or vid <= 0 or vid >= 4294967295 then
+		return nil
+	end
+	local placed, raw = pcall(level.vertex_position, vid)
+	if not placed or not raw then
+		return nil
+	end
+	local pos = vector():set(raw.x, raw.y, raw.z)
+	local gap = pos:distance_to(origin)
+	if gap <= min_gap or gap >= max_gap or not point_outside(pos, zones) then
+		return nil
+	end
+	return pos, vid, actor:game_vertex_id()
+end
+
+local function aim_vertex(actor, origin, base, dir, dist, min_gap, max_gap, zones)
+	local ok, vid = pcall(level.vertex_in_direction, base, dir, dist)
+	if not ok then
+		return nil
+	end
+	return take_vertex(actor, origin, vid, min_gap, max_gap, zones)
+end
+
+local function pick_spawn()
+	local actor = db.actor
+	local origin = actor:position()
+	local base = actor:level_vertex_id()
+	local near_m, far_m = spawn_span()
+	local zones = shelter_zones()
+	local close_lim = near_m - 5
+	if close_lim < 8 then
+		close_lim = 8
+	end
+	for _ = 1, 24 do
+		local dist = near_m
+		if far_m > near_m then
+			dist = near_m + random() * (far_m - near_m)
+		end
+		local ang = random() * 6.283185
+		local dir = vector():set(math.cos(ang), 0, math.sin(ang))
+		local pos, vid, gvid = aim_vertex(actor, origin, base, dir, dist, close_lim, far_m + 6, zones)
+		if pos then
+			return pos, vid, gvid
+		end
+	end
+	local steps = 16
+	local mid = (near_m + far_m) * 0.5
+	for i = 0, steps - 1 do
+		local ang = (i / steps) * 6.283185
+		local dir = vector():set(math.cos(ang), 0, math.sin(ang))
+		local pos, vid, gvid = aim_vertex(actor, origin, base, dir, mid, close_lim, far_m + 6, zones)
+		if pos then
+			return pos, vid, gvid
+		end
+	end
+	-- The MCM ring is still inside the shelter. Step farther until the vertex is on the street.
+	if #zones > 0 then
+		local extra = far_m + 10
+		local cap = far_m + 50
+		while extra <= cap do
+			for i = 0, steps - 1 do
+				local ang = (i / steps) * 6.283185
+				local dir = vector():set(math.cos(ang), 0, math.sin(ang))
+				local pos, vid, gvid = aim_vertex(actor, origin, base, dir, extra, close_lim, extra + 8, zones)
+				if pos then
+					log("courier spawn stepped out to %sm", tostring(extra))
+					return pos, vid, gvid
+				end
+			end
+			extra = extra + 10
+		end
+	end
+	return nil
+end
+
+local function befriend(npc, community)
+	pcall(function()
+		-- Фракция "trader" делает курьера полным нейтралом для всех сталкеров и мутантов
+		npc:set_character_community("trader", 0, 0)
+		npc:set_relation(game_object.friend, db.actor)
+		npc:force_set_goodwill(3000, db.actor)
+		db.actor:force_set_goodwill(3000, npc)
+		npc:invulnerable(true)
+	end)
+end
+
+local released = {}
+
+local function hand_to_alife(npc)
+	if not npc or (npc.is_talking and npc:is_talking()) then
+		return false
+	end
+	local st = db.storage and db.storage[npc:id()]
+	if st and st.active_section and xr_logic and xr_logic.switch_to_section then
+		pcall(xr_logic.switch_to_section, npc, st.ini, "nil")
+	end
+	pcall(function()
+		npc:invulnerable(false)
+		npc:disable_talk()
+	end)
+	released[npc:id()] = true
+	return true
+end
+
+local function courier_offline(object_id)
+	local se = alife_object(object_id)
+	if not se then
+		return true
+	end
+	return not se.online
+end
+
+local function nudge(npc)
+	if not npc or not npc:alive() or npc:is_talking() then
+		return
+	end
+	local job = by_npc[npc:id()]
+	if job and job.given then
+		return
+	end
+	local dist = npc:position():distance_to(db.actor:position())
+	if dist <= talk_reach() then
+		if job and job.quiet_until and time_global() < job.quiet_until then
+			return
+		end
+		pcall(function()
+			npc:enable_talk()
+			npc:allow_break_talk_dialog(true)
+			npc:set_start_dialog(DIALOG_ID)
+			db.actor:run_talk_dialog(npc, true)
+		end)
+		return
+	end
+	pcall(function()
+		if npc:path_type() ~= game_object.level_path then
+			npc:set_path_type(game_object.level_path)
+		end
+		utils_obj.send_to_nearest_accessible_vertex(npc, db.actor:level_vertex_id(), "twd_courier")
+	end)
+end
+
+local function release_npc(object_id)
+	if not object_id then
+		return true
+	end
+	local npc = level and level.object_by_id and level.object_by_id(object_id)
+	if npc and npc.is_talking and npc:is_talking() then
+		return false
+	end
+	local se = alife_object(object_id)
+	if not se then
+		return true
+	end
+	local ok, removed = pcall(alife_release, se)
+	if not (ok and removed) and alife_object(object_id) then
+		pcall(function()
+			alife():release(se, true)
+		end)
+	end
+	return alife_object(object_id) == nil
+end
+
+local function drop_job(job)
+	local kept = {}
+	for i = 1, #jobs do
+		if jobs[i] ~= job then
+			kept[#kept + 1] = jobs[i]
+		end
+	end
+	jobs = kept
+	rebuild_job_index()
+end
+
+local function hand_failed_courier(job, news_id)
+	local order = find_order(job.order_id)
+	local label = cargo_label(order)
+	local ok = false
+	if trader_weapon_overhaul and trader_weapon_overhaul.deliver_courier_order then
+		local delivered, err = pcall(trader_weapon_overhaul.deliver_courier_order, job.order_id)
+		ok = delivered and err
+	end
+	if ok then
+		send_news(job.trader_name, text(news_id, job.trader_name, label), order and order.trader_icon)
+		release_npc(job.npc_id)
+		drop_job(job)
+	end
+	return ok
+end
+
+local function spawn_courier(order)
+	-- Жесткая защита от повторного спавна курьера под один и тот же заказ
+	if order.courier_spawned then
+		return false
+	end
+	if device and device().precache_frame > 1 then
+		return false
+	end
+	if ini_sys and ini_sys.section_exist and not ini_sys:section_exist(NPC) then
+		log("spawn section [%s] is missing", NPC)
+		return false
+	end
+	local pos, vid, gvid = pick_spawn()
+	if not pos then
+		return false
+	end
+	local se = alife_create(NPC, pos, vid, gvid)
+	if not se or not se.id then
+		log("failed to spawn courier for order %s", tostring(order.id))
+		return false
+	end
+
+	order.courier_spawned = true
+	order.courier_npc_id = se.id
+
+	-- Снимаем метку с точки рандеву и ставим прямо на курьера
+	if order.meet then
+		pcall(level.map_remove_object_spot, order.meet, "ui_pda2_quest_npc_location")
+	end
+	pcall(level.map_add_object_spot_ser, se.id, "ui_pda2_quest_npc_location", text("st_twd_task_courier", order.trader_name))
+
+	if utils_obj and utils_obj.switch_online then
+		pcall(utils_obj.switch_online, se.id)
+	end
+	apply_courier_name(se, nil, order)
+	local job = {
+		order_id = order.id,
+		npc_id = se.id,
+		trader_name = order.trader_name,
+		community = "trader",
+		coming_sent = true,
+		given = false,
+		born = time_global(),
+	}
+	jobs[#jobs + 1] = job
+	rebuild_job_index()
+	local npc = level.object_by_id(se.id)
+	apply_courier_name(se, npc, order)
+	if npc then
+		befriend(npc, "trader")
+		nudge(npc)
+	end
+	log("single courier %s successfully spawned for order %s", tostring(se.id), tostring(order.id))
+	return true
+end
+
+local function update_job(job)
+	local order = find_order(job.order_id)
+	if job.given or not order or flag(order.handed) then
+		if order and order.courier_npc_id then
+			pcall(level.map_remove_object_spot, order.courier_npc_id, "ui_pda2_quest_npc_location")
+		end
+		local npc = job.npc_id and level.object_by_id(job.npc_id)
+		if not job.dismiss or (job.depart_at and time_global() < job.depart_at) then
+			return
+		end
+		if not npc then
+			if courier_offline(job.npc_id) and release_npc(job.npc_id) then
+				released[job.npc_id] = nil
+				drop_job(job)
+			end
+			return
+		end
+		if hand_to_alife(npc) then
+			job.freed = true
+		end
+		return
+	end
+	if not flag(order.courier_go) then
+		return
+	end
+
+	-- Если NPC еще не заспавнен, только dispatch() имеет право его создать
+	if not job.npc_id then
+		return
+	end
+
+	local se = alife_object(job.npc_id)
+	local dead = not se
+	if se then
+		local alive_ok, alive = pcall(function() return se:alive() end)
+		dead = alive_ok and not alive
+	end
+	if dead then
+		hand_failed_courier(job, "st_twd_courier_dead")
+		return
+	end
+
+	local npc = level.object_by_id(job.npc_id)
+	if not npc then
+		if se and not se.online then
+			if utils_obj and utils_obj.switch_online then
+				pcall(utils_obj.switch_online, job.npc_id)
+			end
+		end
+		return
+	end
+	befriend(npc, "trader")
+	nudge(npc)
+end
+
+local function dispatch()
+	local list = order_list()
+	if not list or not db.actor then
+		return
+	end
+
+	for i = 1, #list do
+		local order = list[i]
+		if flag(order.courier) and flag(order.courier_go) and not flag(order.handed) then
+			local key = tonumber(order.id) or order.id
+			-- Спавним курьера СТРОГО один раз, как только вышло время и игрок на нужной локации
+			if not order.courier_spawned and not by_order[key] then
+				local target_lv = order.drop and order.drop.lv or level.name()
+				if level.name() == target_lv then
+					spawn_courier(order)
+					coming_news(order)
+				end
+			end
+		end
+	end
+
+	local snapshot = {}
+	for i = 1, #jobs do
+		snapshot[i] = jobs[i]
+	end
+	for i = 1, #snapshot do
+		update_job(snapshot[i])
+	end
+
+	if db.storage then
+		for _, st in pairs(db.storage) do
+			local npc = st.object
+			if npc and npc.clsid and IsStalker(npc) and npc:section() == NPC and not by_npc[npc:id()] then
+				hand_to_alife(npc)
+			end
+		end
+	end
+
+	for object_id in pairs(released) do
+		if courier_offline(object_id) and release_npc(object_id) then
+			released[object_id] = nil
+		end
+	end
+end
+
+
+local function on_tick()
+	if db.actor then
+		local ok, err = pcall(stock_nearby)
+		if not ok then
+			log("stock failed: %s", tostring(err))
+		end
+		ok, err = pcall(dispatch)
+		if not ok then
+			log("dispatch failed: %s", tostring(err))
+		end
+	end
+	ResetTimeEvent("twdc", "tick", 2)
+	return false
+end
+
+local function arm_tick()
+	RemoveTimeEvent("twdc", "tick")
+	CreateTimeEvent("twdc", "tick", 2, on_tick)
+end
+
+local function on_save_state(data)
+	local packed = {}
+	for id, price in pairs(prices) do
+		packed[#packed + 1] = { id = id, price = price }
+	end
+	data[SAVE_KEY] = {
+		prices = packed,
+		jobs = jobs,
+	}
+end
+
+local function on_load_state(data)
+	prices = {}
+	jobs = {}
+	trade_open = false
+	local saved = data and data[SAVE_KEY]
+	if type(saved) == "table" then
+		if type(saved.prices) == "table" then
+			for _, row in pairs(saved.prices) do
+				if type(row) == "table" and row.id and tonumber(row.price) then
+					prices[tonumber(row.id) or row.id] = tonumber(row.price)
+				end
+			end
+		end
+		if type(saved.jobs) == "table" then
+			for _, job in pairs(saved.jobs) do
+				if type(job) == "table" and job.order_id then
+					job.order_id = tonumber(job.order_id) or job.order_id
+					job.npc_id = tonumber(job.npc_id) or job.npc_id
+					job.given = flag(job.given)
+					job.coming_sent = flag(job.coming_sent)
+					job.dismiss = flag(job.dismiss) or job.given
+					job.freed = flag(job.freed)
+					job.quiet_until = nil
+					job.depart_at = job.dismiss and time_global() or nil
+					job.born = job.npc_id and time_global() or nil
+					jobs[#jobs + 1] = job
+				end
+			end
+		end
+	end
+	rebuild_job_index()
+end
+
+local function on_first_update()
+	arm_tick()
+	stock_nearby()
+end
+
+local function on_trade_started()
+	trade_open = true
+end
+
+local function on_trade_closed()
+	trade_open = false
+	stock_nearby()
+end
+
+local function on_dismiss()
+	local snapshot = {}
+	for i = 1, #jobs do
+		snapshot[i] = jobs[i]
+	end
+	local waiting = false
+	for i = 1, #snapshot do
+		local job = snapshot[i]
+		if job.dismiss or job.given then
+			local npc = job.npc_id and level.object_by_id(job.npc_id)
+			if job.depart_at and time_global() < job.depart_at then
+				waiting = true
+			elseif npc and npc.is_talking and npc:is_talking() then
+				waiting = true
+			elseif npc then
+				if hand_to_alife(npc) then
+					job.freed = true
+				else
+					waiting = true
+				end
+			elseif courier_offline(job.npc_id) and release_npc(job.npc_id) then
+				drop_job(job)
+			else
+				waiting = true
+			end
+		end
+	end
+	if waiting then
+		ResetTimeEvent("twdc", "dismiss", 1)
+		return false
+	end
+	return true
+end
+
+local function on_leave_dialog(npc_id)
+	npc_id = tonumber(npc_id) or npc_id
+	local job = npc_id and by_npc[npc_id]
+	if not job then
+		return
+	end
+	if not job.given then
+		job.quiet_until = time_global() + 4000
+		return
+	end
+	job.dismiss = true
+	job.depart_at = time_global() + 1000
+	CreateTimeEvent("twdc", "dismiss", 1, on_dismiss)
+	ResetTimeEvent("twdc", "dismiss", 1)
+end
+
+function on_item_cost(kind, obj, profile, calculated_cost, ret)
+	if not obj or not obj.section or obj:section() ~= DOC then
+		return
+	end
+	ret.new_cost = remember_price(obj:id())
+end
+
+function courier_line(first_speaker, second_speaker)
+	local npc = dialogs and dialogs.who_is_npc(first_speaker, second_speaker)
+	local name = text("st_twd_trader")
+	if npc then
+		local job = by_npc[npc:id()]
+		if job and type(job.trader_name) == "string" and job.trader_name ~= "" then
+			name = job.trader_name
+		end
+	end
+	return text("st_twd_courier_line", name)
+end
+
+function give_cargo(first_speaker, second_speaker)
+	local npc = dialogs and dialogs.who_is_npc(first_speaker, second_speaker)
+	if not npc then
+		return
+	end
+	local job = by_npc[npc:id()]
+	if not job or job.given then
+		return
+	end
+	if not trader_weapon_overhaul or not trader_weapon_overhaul.deliver_courier_order then
+		return
+	end
+	local delivered, result = pcall(trader_weapon_overhaul.deliver_courier_order, job.order_id)
+	if delivered and result then
+		job.given = true
+		log("courier %s handed order %s", tostring(npc:id()), tostring(job.order_id))
+	end
+end
+
+function on_game_start()
+	RegisterScriptCallback("save_state", on_save_state)
+	RegisterScriptCallback("load_state", on_load_state)
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+	RegisterScriptCallback("actor_on_leave_dialog", on_leave_dialog)
+	RegisterScriptCallback("ActorMenu_on_trade_started", on_trade_started)
+	RegisterScriptCallback("ActorMenu_on_trade_closed", on_trade_closed)
+	RegisterScriptCallback("on_get_item_cost", on_item_cost)
+	arm_tick()
+	log("courier logic loaded")
+end
