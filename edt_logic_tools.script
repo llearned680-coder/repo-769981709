@@ -1,0 +1,103 @@
+-- Existing LTX behavior + explicit one-shot Lua execution, replacing stock assert().
+local C=edt_world_common.api
+local L={};api=L
+local originals={}
+local function context(obj)
+    if not obj or not IsStalker(obj) or not obj:alive() or C.story(obj:id(),obj) then return nil end
+    local st=db.storage[obj:id()]
+    return st and st.ini and st.stype~=nil and st or nil
+end
+function L.current(obj)
+    local st=context(obj);if not st then return nil end
+    return {file=st.ini_filename or '<customdata>',logic=st.section_logic or 'logic',section=st.active_section or '',scheme=st.active_scheme or '',gulag=st.gulag_name or ''}
+end
+local function clean(s) return tostring(s or ''):gsub('^%s+',''):gsub('%s+$','') end
+local function read(obj,path)
+    local st=context(obj);if not st then return nil,'logic_no_npc' end
+    path=clean(path):gsub('/','\\')
+    if path==(st.ini_filename or '<customdata>') and st.ini then return st.ini,path end
+    if path=='<customdata>' then return nil,'logic_use_current_file' end
+    if path:find('..',1,true) or path:find(':',1,true) or path:sub(1,1)=='\\' or not path:lower():match('%.ltx$') then return nil,'logic_bad_file' end
+    if not getFS or not getFS():exist('$game_config$',path) then return nil,'logic_file_missing' end
+    local ok,ini=pcall(ini_file,path)
+    if not ok or not ini then return nil,'logic_file_missing' end
+    return ini,path
+end
+local function allowed(obj,section)
+    local st=context(obj);local scheme=section and section:match('^([^@]+)')
+    return scheme and schemes and schemes[scheme] and schemes_by_stype and st and schemes_by_stype[st.stype]
+        and schemes_by_stype[st.stype][scheme] and _G[schemes[scheme]] and _G[schemes[scheme]].set_scheme
+end
+function L.sections(obj,path)
+    local ini,filename=read(obj,path);if not ini then return nil,filename end
+    local out={}
+    ini:section_for_each(function(section) if allowed(obj,section) then out[#out+1]=section end;return false end)
+    table.sort(out);return out,filename
+end
+function L.check(obj,file,logic,section)
+    local ini,filename=read(obj,file);if not ini then return nil,filename end
+    logic=clean(logic);section=clean(section)
+    if logic=='' or not ini:section_exist(logic) then return nil,'logic_root_missing' end
+    if section=='' or not ini:section_exist(section) or not allowed(obj,section) then return nil,'logic_section_missing' end
+    if level.patrol_path_exists and ini.line_exist then
+        local st=context(obj)
+        for _,key in ipairs({'path_walk','path_look'}) do
+            if ini:line_exist(section,key) then
+                local path=ini:r_string(section,key);local name=st.gulag_name and st.gulag_name~='' and (st.gulag_name..'_'..path) or path
+                if path~='' and not level.patrol_path_exists(name) then return nil,'logic_patrol_missing: '..name end
+            end
+        end
+    end
+    return {ini=ini,file=filename,logic=logic,section=section}
+end
+local function snapshot(obj)
+    local st=context(obj);local value=L.current(obj)
+    value.ini=st.ini;value.identity=obj:name();value.overrides=st.overrides
+    return value
+end
+local function commit(obj,data)
+    local st=context(obj);assert(st,'logic_no_npc')
+    if st.active_section and xr_logic.issue_event then xr_logic.issue_event(obj,st[st.active_scheme],'deactivate',obj,st[st.active_scheme]) end
+    st.active_section=nil;st.active_scheme=nil
+    st.ini=data.ini;st.ini_filename=data.file;st.section_logic=data.logic;st.gulag_name=data.gulag or st.gulag_name
+    local section=data.section~='' and data.section or 'nil'
+    assert(xr_logic.switch_to_section(obj,data.ini,section),'logic_switch_failed')
+    if section=='nil' and st.active_section~=nil or section~='nil' and st.active_section~=section then error('logic_switch_failed') end
+end
+function L.apply(obj,file,logic,section)
+    local data,why=L.check(obj,file,logic,section);if not data then return false,why end
+    local prior=snapshot(obj);data.gulag=prior.gulag
+    local ok,err=pcall(commit,obj,data)
+    if not ok then pcall(commit,obj,prior);return false,tostring(err) end
+    if not originals[obj:id()] or originals[obj:id()].identity~=obj:name() then originals[obj:id()]=prior end
+    return true
+end
+function L.restore(obj)
+    if not context(obj) then return false,'logic_no_npc' end
+    local prior=originals[obj:id()]
+    if not prior or prior.identity~=obj:name() then return false,'logic_no_snapshot' end
+    local current=snapshot(obj);local ok,why=pcall(commit,obj,prior)
+    if not ok then pcall(commit,obj,current);return false,tostring(why) end
+    originals[obj:id()]=nil;return true
+end
+function L.execute(code,obj,run)
+    code=clean(code);if code=='' then return false,'lua_empty' end
+    local chunk,why=loadstring(code,'EDT Lua editor')
+    if not chunk then return false,tostring(why) end
+    if not run then return true,'lua_valid' end
+    local output={}
+    local environment=setmetatable({actor=db.actor,npc=obj,id=obj and obj:id(),print=function(...)
+        local row={};for i=1,select('#',...) do row[#row+1]=tostring(select(i,...)) end
+        if #output<12 then output[#output+1]=table.concat(row,'\t'):sub(1,500) end
+    end},{__index=_G})
+    setfenv(chunk,environment)
+    local ok,result=pcall(chunk)
+    if not ok then return false,tostring(result) end
+    if result~=nil then output[#output+1]='return: '..tostring(result) end
+    return true,#output>0 and table.concat(output,'\n') or 'lua_done'
+end
+function on_game_start()
+    originals={}
+    RegisterScriptCallback('on_before_load_input',function() originals={} end)
+    RegisterScriptCallback('on_before_level_changing',function() originals={} end)
+end
