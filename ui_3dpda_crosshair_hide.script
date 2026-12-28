@@ -1,0 +1,77 @@
+--[[
+Battery Warning Script
+19/11/2020
+This work is licensed under a Creative Commons Attribution-NonCommercial-ShareAlike 3.0 Unported License
+Author: RavenAscendant
+
+PATCH NOTES (crosshair restore fix):
+- "video/hud/show_crosshair" is a console-bound (cmd) option. Such options are NOT cached
+  in axr_options.ltx, so axr_main.config:r_value("options", ...) always returned nil and
+  the crosshair was never turned back on after closing the PDA (stayed OFF forever,
+  persisted in user.ltx).
+- Now the real console state (hud_crosshair) is remembered right before hiding and
+  restored when the PDA closes.
+- The "hidden by mod" flag is stored in the savegame, and the crosshair is restored on
+  load / disconnect, so saving or quitting with the PDA open can no longer leave it stuck.
+- Added nil guards for the PDA menu object.
+--]]
+
+local hidden_by_mod = false -- true while this script is the reason the crosshair is off
+local prev_crosshair = true -- crosshair state before we hid it
+last_pda_state = false
+
+function restore_crosshair()
+	if hidden_by_mod then
+		hidden_by_mod = false
+		if prev_crosshair then
+			exec_console_cmd("hud_crosshair on") -- user had it on before the PDA opened
+		end
+	end
+end
+
+function hide_crosshair()
+	local pda = ActorMenu and ActorMenu.get_pda_menu and ActorMenu.get_pda_menu()
+	if not pda then
+		return
+	end
+	local pda_state = pda:IsShown() --findout where we are
+	if pda_state == last_pda_state then -- if where we are is where we were we are done
+		return
+	end
+	last_pda_state = pda_state -- update last_pda_state
+	if pda_state then
+		if not hidden_by_mod then
+			prev_crosshair = get_console():get_bool("hud_crosshair") -- remember REAL current state
+			hidden_by_mod = true
+		end
+		exec_console_cmd("hud_crosshair off") -- pda is open: hide crosshair
+	else
+		restore_crosshair() -- pda closed: bring it back only if it was on before
+	end
+end
+
+function on_save_state(m_data)
+	m_data.pda_xhair_hidden = hidden_by_mod
+	m_data.pda_xhair_prev = prev_crosshair
+end
+
+function on_load_state(m_data)
+	restore_crosshair() -- leftover state from the previously loaded game
+	last_pda_state = false
+	hidden_by_mod = m_data.pda_xhair_hidden == true
+	prev_crosshair = m_data.pda_xhair_prev ~= false
+	restore_crosshair() -- saved while PDA was open: crosshair is still off in user.ltx
+end
+
+function on_net_destroy()
+	last_pda_state = false
+	restore_crosshair() -- leaving to menu / disconnect with PDA open
+end
+
+function on_game_start()
+	RegisterScriptCallback("ActorMenu_on_mode_changed", hide_crosshair)
+	RegisterScriptCallback("actor_on_update", hide_crosshair)
+	RegisterScriptCallback("save_state", on_save_state)
+	RegisterScriptCallback("load_state", on_load_state)
+	RegisterScriptCallback("actor_on_net_destroy", on_net_destroy)
+end
