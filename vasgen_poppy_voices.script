@@ -1,0 +1,248 @@
+-- Звуки прошлого в маковом поле.
+--
+-- Голоса звучат, только пока поле действует на игрока: об этом спрашиваем сам
+-- скрипт аномалии (actor_affected), чтобы не заводить второй счётчик того же.
+-- Вышел из поля -- всё смолкает, вернулся -- заход считается новым, и разовые
+-- реплики звучат заново.
+--
+-- Слоёв два и они не мешают друг другу:
+--   фон  -- шорохи haunt_1..4 без конца, вперемешку, вокруг главной точки;
+--   речь -- один канал на все реплики. Занят -- следующая ждёт очереди. Так
+--           выполняется «никогда одновременно» и держится пауза между репликами.
+
+-- Лог выключен: printf в этом файле молчит, пока LOG = false. Аварийные строки
+-- (начинаются с «!» или содержат «!!!») проходят всегда.
+local LOG = false
+local _printf = printf
+local function printf(fmt, ...)
+    if LOG or (type(fmt) == "string" and (string.sub(fmt, 1, 1) == "!" or string.find(fmt, "!!!", 1, true))) then
+        _printf(fmt, ...)
+    end
+end
+
+
+local LEVEL = "l01_escape"
+local DEBUG = false
+
+local SND = [[vasgen\poppy_past\]]
+
+-- Главная точка: вокруг неё разбрасываем шорохи и четыре реплики.
+local HUB  = { -122.5015, 7.6151, 470.4801 }
+local NEAR, FAR = 5.0, 10.0             -- кольцо разброса, метры
+
+-- Фон. Длина у всех пяти одинаковая -- 10 секунд.
+local HAUNT      = { "haunt_1", "haunt_2", "haunt_3", "haunt_4" }
+local HAUNT_SOLO = "haunt_5"            -- этот один раз за заход
+local HAUNT_LEN  = 10000
+local HGAP_MIN, HGAP_MAX = 2000, 8000   -- пауза между шорохами
+local HAUNT_FIRST_MIN, HAUNT_FIRST_MAX = 3000, 8000
+
+-- Реплики вокруг главной точки: по одной за заход, порядок каждый раз новый.
+local WHISPER = {
+    { snd = "v_home",  len =  7600 },
+    { snd = "v_heal",  len = 10900 },
+    { snd = "v_sorry", len =  9900 },
+    { snd = "v_stop",  len =  6200 },
+}
+local WGAP_MIN, WGAP_MAX = 15000, 20000     -- пауза между репликами
+local WFIRST_MIN, WFIRST_MAX = 15000, 25000 -- и перед самой первой
+
+-- Реплики на своих местах: подошёл ближе r -- прозвучит, но только раз за заход.
+local SPOT = {
+    { snd = "v_crash",  x = -108.3132, y = 7.3151, z = 476.2094, r = 2.0, len = 21300 },
+    { snd = "v_fire",   x = -157.1800, y = 8.1021, z = 460.5267, r = 5.0, len =  6800 },
+    { snd = "v_shoot",  x = -150.3977, y = 7.3151, z = 531.3473, r = 5.0, len = 46000 },
+    { snd = "v_weapon", x = -128.0605, y = 7.1151, z = 503.8704, r = 5.0, len =  8400 },
+}
+
+local STEP_MS    = 250      -- шаг опроса; мельче незачем, крупнее -- проскочит 2 м
+local OUT_END_MS = 20000    -- столько вне поля -- и заход считается законченным
+local EAR        = 1.3      -- на сколько поднять источник над землёй
+
+local cur_level
+local snd_cache  = {}
+local active     = false
+local out_since
+local tick       = 0
+local next_haunt = 0
+local last_haunt = 0
+local solo_done  = false
+local voice_free = 0        -- когда освободится речевой канал
+local next_wsp   = 0        -- не раньше этого времени -- следующая реплика
+local queue      = {}       -- реплики, ещё не сказанные за этот заход
+local pend       = {}       -- точечные, ждущие свободного канала
+local spot_done  = {}
+-- Шёпоты и «шум» звучат вокруг площадки -- запускаем их, только когда игрок рядом с ней (03.10.2026):
+-- раньше шли по таймеру с входа в поле и в другом его конце играли впустую.
+local HEAR_R      = 25.0
+local ARRIVE_MIN, ARRIVE_MAX = 2000, 5000   -- пауза после прихода к площадке
+local at_hub      = false
+
+local function say(fmt, ...)
+    if DEBUG then printf("[poppy_voices] " .. fmt, ...) end
+end
+
+local function here()
+    if cur_level == nil then cur_level = level.name() end
+    return cur_level == LEVEL
+end
+
+-- Объект звука создаём один раз на файл: это обращение к движку, и делать его на
+-- каждую реплику незачем. Не нашёлся файл -- запоминаем отказ и больше не пробуем.
+local function get(name)
+    local s = snd_cache[name]
+    if s == nil then
+        local ok, v = pcall(function() return sound_object(SND .. name) end)
+        s = (ok and v) or false
+        snd_cache[name] = s
+        if not s then say("нет звука %s", tostring(name)) end
+    end
+    return s or nil
+end
+
+local function play(name, pos)
+    local s = get(name)
+    if not s then return false end
+    local ok = pcall(function() s:play_at_pos(db.actor, pos, 0, sound_object.s3d) end)
+    if ok then pcall(function() vasgen_poppy_subs.start(name) end) end   -- субтитры (англ.)
+    if ok then say("%s в %s %s", tostring(name),
+                   tostring(math.floor(pos.x)), tostring(math.floor(pos.z))) end
+    return ok
+end
+
+local function hush()
+    pcall(function() vasgen_poppy_subs.stop() end)
+    for _, s in pairs(snd_cache) do
+        if s then pcall(function() if s:playing() then s:stop() end end) end
+    end
+end
+
+-- Точка в кольце вокруг главной координаты. Высоту берём у сетки: поле неровное,
+-- и звук, повешенный на высоту центра, у края кольца ушёл бы под землю или повис
+-- в воздухе.
+local function scatter()
+    local a = math.random() * math.pi * 2
+    local r = NEAR + math.random() * (FAR - NEAR)
+    local x = HUB[1] + math.cos(a) * r
+    local z = HUB[3] + math.sin(a) * r
+    local y = HUB[2]
+    pcall(function()
+        local v = level.vertex_id(vector():set(x, HUB[2], z))
+        if v and v < 4294967295 then y = level.vertex_position(v).y end
+    end)
+    return vector():set(x, y + EAR, z)
+end
+
+-- Новый заход в поле: разовые реплики снова доступны, порядок тасуем.
+local function begin_entry(tg)
+    queue, pend, spot_done = {}, {}, {}
+    for i = 1, #WHISPER do queue[i] = WHISPER[i] end
+    for i = #queue, 2, -1 do
+        local j = math.random(i)
+        queue[i], queue[j] = queue[j], queue[i]
+    end
+    solo_done  = false
+    next_haunt = tg + math.random(HAUNT_FIRST_MIN, HAUNT_FIRST_MAX)
+    next_wsp   = tg + math.random(WFIRST_MIN, WFIRST_MAX)
+    voice_free = 0
+    say("заход в поле, реплик в очереди %s", tostring(#queue))
+end
+
+local function on_update()
+    if not here() then return end
+    local tg = time_global()
+    if tg < tick then return end
+    tick = tg + STEP_MS
+
+    local on = false
+    pcall(function() on = vasgen_poppy_anomaly.actor_affected() end)
+
+    if not on then
+        if active then
+            hush()
+            active, out_since = false, tg
+            say("поле отпустило, звуки сняты")
+        end
+        return
+    end
+
+    if not active then
+        if out_since == nil or tg - out_since >= OUT_END_MS then begin_entry(tg) end
+        active, out_since = true, nil
+    end
+
+    local p = db.actor:position()
+    local hx, hz = p.x - HUB[1], p.z - HUB[3]
+    local near_hub = hx * hx + hz * hz <= HEAR_R * HEAR_R
+    if near_hub and not at_hub then
+        next_wsp   = math.max(next_wsp, tg + math.random(ARRIVE_MIN, ARRIVE_MAX))
+        next_haunt = math.max(next_haunt, tg + math.random(ARRIVE_MIN, ARRIVE_MAX))
+    end
+    at_hub = near_hub
+
+    -- Точечные: пришёл в радиус -- ставим в очередь речевого канала. Именно в
+    -- очередь, а не сразу: канал может быть занят, а терять реплику нельзя.
+    for i = 1, #SPOT do
+        local s = SPOT[i]
+        if not spot_done[i] then
+            local dx, dz = p.x - s.x, p.z - s.z
+            if dx * dx + dz * dz <= s.r * s.r then
+                spot_done[i] = true
+                pend[#pend + 1] = i
+                say("подошёл к точке %s", tostring(s.snd))
+            end
+        end
+    end
+
+    -- Речевой канал: сначала точечные (они привязаны к месту и ждать им обиднее),
+    -- потом разовые реплики вокруг главной точки.
+    if tg >= voice_free then
+        if #pend > 0 then
+            local s = SPOT[table.remove(pend, 1)]
+            if play(s.snd, vector():set(s.x, s.y + EAR, s.z)) then
+                voice_free = tg + s.len + 1500
+                next_wsp = math.max(next_wsp, voice_free + math.random(WGAP_MIN, WGAP_MAX))
+            end
+        elseif #queue > 0 and near_hub and tg >= next_wsp then
+            local w = table.remove(queue, 1)
+            if play(w.snd, scatter()) then
+                voice_free = tg + w.len
+                next_wsp = voice_free + math.random(WGAP_MIN, WGAP_MAX)
+            end
+        end
+    end
+
+    -- Фон. Первым за заход идёт пятый шорох, дальше -- случайные из четырёх, и
+    -- никогда тот же самый подряд.
+    if near_hub and tg >= next_haunt then
+        local name
+        if not solo_done then
+            name, solo_done = HAUNT_SOLO, true
+        else
+            local k = math.random(#HAUNT)
+            if k == last_haunt then k = k % #HAUNT + 1 end
+            last_haunt, name = k, HAUNT[k]
+        end
+        play(name, scatter())
+        next_haunt = tg + HAUNT_LEN + math.random(HGAP_MIN, HGAP_MAX)
+    end
+end
+
+local function on_first_update()
+    -- Имя уровня перечитываем на каждом входе: оно кэшируется, и без сброса кэш
+    -- с Кордона поехал бы на другую локацию.
+    cur_level = nil
+    active, out_since, tick = false, nil, 0
+end
+
+function on_game_start()
+    cur_level = nil
+    snd_cache = {}
+    active, out_since = false, nil
+    tick, next_haunt, next_wsp, voice_free = 0, 0, 0, 0
+    last_haunt, solo_done = 0, false
+    queue, pend, spot_done = {}, {}, {}
+    RegisterScriptCallback("actor_on_update",       on_update)
+    RegisterScriptCallback("actor_on_first_update", on_first_update)
+    RegisterScriptCallback("actor_on_net_destroy",  hush)
+end
