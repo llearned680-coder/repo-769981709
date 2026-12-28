@@ -1,0 +1,109 @@
+diff -ruN a/Layers/xrRender/rendertarget_phase_sunshafts.cpp b/Layers/xrRender/rendertarget_phase_sunshafts.cpp
+--- a/Layers/xrRender/rendertarget_phase_sunshafts.cpp
++++ b/Layers/xrRender/rendertarget_phase_sunshafts.cpp
+@@ -4,7 +4,7 @@
+ void CRenderTarget::phase_sunshafts()
+ {
+ 	CEnvDescriptor& env = *g_pGamePersistent->Environment().CurrentEnv;
+-	if (env.m_fSunShaftsIntensity <= 0.001) return;
++	if (env.m_fSunShaftsIntensitySS <= 0.001) return;
+ 
+ 	u32 Offset;
+ 	Fvector2 p0, p1;
+@@ -26,7 +26,7 @@
+ 	// constants
+ 
+ 	Fvector4 params = {0, 0, 0, 0};
+-	params.x = env.m_fSunShaftsIntensity < 1.f ? (env.m_fSunShaftsIntensity * 2.0f) : 1.f;
++	params.x = env.m_fSunShaftsIntensitySS < 1.f ? (env.m_fSunShaftsIntensitySS * 2.0f) : 1.f;
+ 	params.y = ps_r2_ss_sunshafts_length;
+ 	params.w = ps_r2_ss_sunshafts_radius;
+ 
+diff -ruN a/xrEngine/Environment.h b/xrEngine/Environment.h
+--- a/xrEngine/Environment.h
++++ b/xrEngine/Environment.h
+@@ -186,6 +186,7 @@
+ 	Fvector3 sun_color;
+ 	Fvector3 sun_dir;
+ 	float m_fSunShaftsIntensity;
++	float m_fSunShaftsIntensitySS; // screen-space radial blur only: own floor (r2_sunshafts_min_ss), NOT affected by r2_sunshafts_min
+ 	float m_fWaterIntensity;
+ 
+ 	float m_fHemiVibrance;
+diff -ruN a/xrEngine/Environment_misc.cpp b/xrEngine/Environment_misc.cpp
+--- a/xrEngine/Environment_misc.cpp
++++ b/xrEngine/Environment_misc.cpp
+@@ -14,6 +14,7 @@
+ 
+ extern float ps_r2_sun_shafts_min;
+ extern float ps_r2_sun_shafts_value;
++extern float ps_r2_sun_shafts_min_ss;
+ extern Fvector3 ssfx_wetness_multiplier;
+ 
+ void CEnvModifier::load(IReader* fs, u32 version)
+@@ -237,6 +238,7 @@
+ 	sun_dir.set(0, -1, 0);
+ 
+ 	m_fSunShaftsIntensity = 0;
++	m_fSunShaftsIntensitySS = 0;
+ 	m_fWaterIntensity = 1;
+ 
+ 	m_fHemiVibrance	= 1.f;
+@@ -477,6 +479,14 @@
+ 	m_fSunShaftsIntensity = fi * A.m_fSunShaftsIntensity + f * B.m_fSunShaftsIntensity;
+ 	m_fWaterIntensity = fi * A.m_fWaterIntensity + f * B.m_fWaterIntensity;
+ 
++	// screen-space shafts (radial blur towards the projected sun) get their own floor, so raising
++	// r2_sunshafts_min for the volumetric part no longer produces hard converging lines
++	m_fSunShaftsIntensitySS = m_fSunShaftsIntensity;
++	m_fSunShaftsIntensitySS *= 1.0f - ps_r2_sun_shafts_min_ss;
++	m_fSunShaftsIntensitySS += ps_r2_sun_shafts_min_ss;
++	m_fSunShaftsIntensitySS *= ps_r2_sun_shafts_value;
++	clamp(m_fSunShaftsIntensitySS, 0.0f, 1.0f);
++
+ 	m_fSunShaftsIntensity *= 1.0f - ps_r2_sun_shafts_min;
+ 	m_fSunShaftsIntensity += ps_r2_sun_shafts_min;
+ 	m_fSunShaftsIntensity *= ps_r2_sun_shafts_value;
+diff -ruN a/xrEngine/xr_ioc_cmd.cpp b/xrEngine/xr_ioc_cmd.cpp
+--- a/xrEngine/xr_ioc_cmd.cpp
++++ b/xrEngine/xr_ioc_cmd.cpp
+@@ -1063,6 +1063,7 @@
+ 
+ ENGINE_API int ps_r__Supersample = 1;
+ ENGINE_API float ps_r2_sun_shafts_min = 0.f;
++ENGINE_API float ps_r2_sun_shafts_min_ss = 0.f; // floor of the screen-space shafts only
+ ENGINE_API float ps_r2_sun_shafts_value = 1.f;
+ ENGINE_API float hit_modifier = 1.0f;
+ 
+@@ -1178,6 +1179,7 @@
+     CMD4(CCC_Float, "r_wallmarks_ssa_k", &r_wallmarks_ssa_k, 0.25f, 10.f);
+ 
+ 	CMD4(CCC_Float, "r2_sunshafts_min", &ps_r2_sun_shafts_min, 0.0, 0.5);
++	CMD4(CCC_Float, "r2_sunshafts_min_ss", &ps_r2_sun_shafts_min_ss, 0.0, 0.5);
+ 	CMD4(CCC_Float, "r2_sunshafts_value", &ps_r2_sun_shafts_value, 0.5, 2.0);
+ 
+ 	CMD3(CCC_Mask, "rs_v_sync", &psDeviceFlags, rsVSync);
+diff -ruN a/xrGame/level_script.cpp b/xrGame/level_script.cpp
+--- a/xrGame/level_script.cpp
++++ b/xrGame/level_script.cpp
+@@ -71,6 +71,7 @@
+ 
+ extern ENGINE_API float ps_r2_sun_shafts_min;
+ extern ENGINE_API float ps_r2_sun_shafts_value;
++extern ENGINE_API float ps_r2_sun_shafts_min_ss;
+ bool g_block_all_except_movement;
+ bool g_actor_allow_ladder = true;
+ 
+@@ -1452,6 +1453,12 @@
+ 		E.wind_direction = deg2rad(val);
+ 	else if (0 == xr_strcmp(name, "sun_shafts_intensity"))
+ 	{
++		E.m_fSunShaftsIntensitySS = val;
++		E.m_fSunShaftsIntensitySS *= 1.0f - ps_r2_sun_shafts_min_ss;
++		E.m_fSunShaftsIntensitySS += ps_r2_sun_shafts_min_ss;
++		E.m_fSunShaftsIntensitySS *= ps_r2_sun_shafts_value;
++		clamp(E.m_fSunShaftsIntensitySS, 0.0f, 1.0f);
++
+ 		E.m_fSunShaftsIntensity = val;
+ 		E.m_fSunShaftsIntensity *= 1.0f - ps_r2_sun_shafts_min;
+ 		E.m_fSunShaftsIntensity += ps_r2_sun_shafts_min;
