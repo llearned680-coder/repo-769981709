@@ -1,0 +1,263 @@
+-- RC10 physical ground vehicles, measured fuel and inherited stock binder lifecycle.
+local C=edt_world_common.api
+local B={};api=B
+local TRANSPORT=edt_release_config and edt_release_config.transport_enabled()==true or false
+local sections={'veh_niva','veh_uaz_01','veh_uaz_02','veh_uaz_buhanka','veh_zaz','veh_zaz_968','veh_moskvich','veh_tr13','veh_zil_130','veh_zil_131','veh_kamaz_fura','veh_kamaz','veh_laz','veh_kavz','veh_gaz','veh_btr','veh_hl2baggi'}
+local lookup={};for _,name in ipairs(sections) do lookup['edt_'..name]=true end
+local PIN_KEY="edt_vehicle_pin_restore"
+local FUEL_KEY='edt_vehicle_fuel'
+local ready={}
+local spawn_at=-1000
+local spawn_index=0
+local native_ids={}
+local next_native_scan=0
+function B.managed(obj)
+    if not obj then return false end
+    if IsCar then return IsCar(obj) end -- actual engine type, including custom sections
+    if lookup[obj:section()] then return true end
+    local ini=system_ini();local class=ini.r_string_ex and ini:r_string_ex(obj:section(),'class')
+    return class=='SCRPTCAR' or class=='C_NIVA'
+end
+function B.sections() local out={};for _,name in ipairs(sections) do out[#out+1]='edt_'..name end;return out end
+function B.interface(obj)
+    if not B.managed(obj) then return nil,'not_edt_vehicle' end
+    local car=obj:get_car()
+    if not car then return nil,'car_engine_unavailable' end
+    for _,method in ipairs({'SetTargetSpeed','ClearTargetSpeed','SetThrottle','SetSteer',
+        'GetfFuelTank','GetfFuel','SetfFuel','SetfFuelConsumption','GetfHealth','GetSpeed',
+        'StartEngine','StopEngine','HandBreak','ReleaseHandBreak'}) do
+        if not car[method] then return nil,'car_engine_unavailable' end
+    end
+    return car
+end
+-- Vehicle-specific coordinate convention and seating data; no global INI edits.
+local profiles={}
+function B.profile(obj)
+    local section=obj:section();local ini=system_ini();local visual=ini.r_string_ex and ini:r_string_ex(section,'visual') or section
+    if profiles[visual] then return profiles[visual] end
+    local identity=(section..' '..visual):lower()
+    local bus=identity:find('veh_laz',1,true) or identity:find('veh_kavz',1,true) or identity:find('veh_bus',1,true)
+    local profile={forward=bus and -1 or 1,view_forward=1,sport=identity:find('moskv',1,true)~=nil,
+        camera={-0.35,1.6,0.5},chase=bus and 13 or 8}
+    if edt_vehicle_dynamics and edt_vehicle_dynamics.api then
+        profile.spec=edt_vehicle_dynamics.api.spec(section,visual)
+        profile.chase=math.max(7,profile.spec.length+3)
+    end
+    local models=edt_vehicle_models and edt_vehicle_models.api
+    if models and models.metadata then
+        local ok,model=pcall(models.metadata,section)
+        if ok and model and model.ini and model.ini.car_definition then
+            profile.camera=models.components(model.ini.car_definition.camera_pos,3) or profile.camera
+            profile.driver_bone=model.ini.car_definition.driver_place
+            profile.gun_bone=model.ini.mounted_weapon_definition and model.ini.mounted_weapon_definition.fire_bone
+        end
+    end
+    profiles[visual]=profile;return profile
+end
+function B.pin(obj,online,offline)
+    if not B.managed(obj) or type(online)~="boolean" or type(offline)~="boolean" then error("car_switch_unavailable") end
+    local record={identity=obj:name(),online=online,offline=offline}
+    se_save_var(obj:id(),obj:name(),PIN_KEY,record)
+    if se_load_var(obj:id(),obj:name(),PIN_KEY)~=record then error("car_pin_persist_failed") end
+    alife():set_switch_online(obj:id(),true);alife():set_switch_offline(obj:id(),false)
+end
+function B.recover_pin(id,identity,hint)
+    local se=alife_object(id)
+    if not se or se:name()~=identity then return false end
+    local record=se_load_var(id,identity,PIN_KEY)
+    if type(record)~="table" then record=hint end
+    if type(record)~="table" or record.identity~=identity or type(record.online)~="boolean" or type(record.offline)~="boolean" then return false end
+    local ok=pcall(function()
+        alife():set_switch_online(id,record.online);alife():set_switch_offline(id,record.offline)
+    end)
+    if ok then se_save_var(id,identity,PIN_KEY,nil) end
+    return ok
+end
+-- RC9 did not put the held car ID/flags in the autosave. Its owned sections
+-- are spawned with automatic switching; restore only this confirmed legacy case.
+function B.recover_legacy_pins()
+    local restored=0
+    alife():iterate_objects(function(se)
+        local ok=pcall(function()
+            local section=se:section_name()
+            if lookup[section] and se_load_var(se.id,se:name(),FUEL_KEY)~=nil
+                and not se_load_var(se.id,se:name(),PIN_KEY) and not se:can_switch_offline() then
+                alife():set_switch_online(se.id,true);alife():set_switch_offline(se.id,true);restored=restored+1
+            end
+        end)
+        return false
+    end)
+    printf("%s",string.format("[EDT][CAR] legacy RC9 active-autosave pins recovered: %d",restored))
+    return restored
+end
+function B.initialize(obj)
+    local car,err=B.interface(obj);if not car then return false,err end
+    if ready[obj:id()]==obj:name() then return true end
+    B.recover_pin(obj:id(),obj:name())
+    local tank=car:GetfFuelTank();if not C.finite(tank) or tank<=0 then return false,'car_tank_invalid' end
+    local fuel=se_load_var(obj:id(),obj:name(),FUEL_KEY)
+    fuel=C.finite(fuel) and math.max(0,math.min(tank,fuel)) or (lookup[obj:section()] and 0 or math.max(0,math.min(tank,car:GetfFuel())))
+    local settings=edt_vehicle_dynamics and edt_vehicle_dynamics.api.settings(obj,B.profile(obj))
+    car:StopEngine();car:SetfFuel(fuel);car:SetfFuelConsumption(0.00002*(settings and settings.fuel_factor or 1));car:HandBreak()
+    se_save_var(obj:id(),obj:name(),FUEL_KEY,fuel);ready[obj:id()]=obj:name()
+    return true
+end
+function B.persist(obj)
+    if ready[obj:id()]~=obj:name() then return end
+    local car=B.interface(obj);if not car then return end
+    local fuel=car:GetfFuel();if C.finite(fuel) then se_save_var(obj:id(),obj:name(),FUEL_KEY,math.max(0,fuel)) end
+end
+function B.nearest(range)
+    if not db.actor then return end
+    local p=db.actor:position();local aimed=C.target()
+    if B.managed(aimed) and p:distance_to_sqr(aimed:position())<=range*range then return aimed end
+    local obj,dist=nil,range*range
+    for _,st in pairs(db.storage or {}) do local o=st and st.object
+        if B.managed(o) then local d=p:distance_to_sqr(o:position());if d<dist then obj=o;dist=d end end
+    end
+    -- Cars without a stock Lua binder are absent from db.storage. Discover
+    -- native car IDs only when the fast aimed/storage path found nothing.
+    if not obj and IsCar then
+        if time_global()>=next_native_scan then
+            next_native_scan=time_global()+10000;native_ids={}
+            alife():iterate_objects(function(se)
+                if IsCar(se) then native_ids[#native_ids+1]={id=se.id,identity=se:name()} end
+                return false
+            end)
+        end
+        for _,row in ipairs(native_ids) do local o=C.resolve(row.id)
+            if B.managed(o) and o:name()==row.identity then local d=p:distance_to_sqr(o:position());if d<dist then obj=o;dist=d end end
+        end
+    end
+    return obj
+end
+function B.refuel(item,vehicle)
+    if not db.actor or not item or item:section()~='explo_jerrycan_fuel' or not item:parent() or item:parent():id()~=db.actor:id() then return false,'fuel_not_owned' end
+    local obj=vehicle or B.nearest(6);if not B.managed(obj) then return false,'fuel_no_vehicle' end
+    local initialized,err=B.initialize(obj);if not initialized then return false,err end
+    local car=B.interface(obj);if car:GetfHealth()<=0 then return false,'vehicle_destroyed' end
+    local uses=item:get_remaining_uses();local old=car:GetfFuel();local tank=car:GetfFuelTank()
+    if not C.finite(uses) or uses<1 or uses~=math.floor(uses) then return false,'fuel_empty' end
+    if not C.finite(old) or not C.finite(tank) then return false,'car_tank_invalid' end
+    if tank-old<0.1 then return false,'fuel_tank_full' end
+    local amount=math.min(2.5,tank-old)
+    local ok,reason=pcall(function()
+        car:SetfFuel(old+amount)
+        if math.abs(car:GetfFuel()-(old+amount))>0.001 then error('fuel_write_failed') end
+        item:set_remaining_uses(uses-1)
+        if item:get_remaining_uses()~=uses-1 then error('fuel_use_failed') end
+    end)
+    if not ok then pcall(function() car:SetfFuel(old);item:set_remaining_uses(uses) end);printf("[EDT][CAR] refuel rolled back: %s",tostring(reason));return false,tostring(reason):match("fuel_[%w_]+") or tostring(reason) end
+    B.persist(obj);car:StartEngine()
+    C.say(string.format(C.tr('edt_world_fuel_added','Added %.1f L. Tank: %.1f / %.1f L.'),amount,car:GetfFuel(),tank))
+    return true
+end
+function B.spawn(section,pos,lvid,gvid)
+    if not lookup[section] then return nil,'not_edt_vehicle' end
+    local valid,reason=edt_vehicle_models.api.check(section);if not valid then C.say(section..': '..C.tr('edt_world_model_unavailable','Cannot spawn this model safely: ')..tostring(reason));return nil,reason end
+    if not db.actor then return nil,'actor_missing' end
+    local p=pos or db.actor:position();local ground=level.vertex_position(lvid)
+    if not ground or p:distance_to_sqr(ground)>25 then return nil,'spawn_no_ground' end
+    local at=vector():set(p.x,ground.y+0.6,p.z)
+    local se=alife_create(section,at,lvid,gvid)
+    if not se then return nil,'spawn_failed' end
+    se_save_var(se.id,se:name(),FUEL_KEY,0)
+    return se
+end
+function B.spawn_at_look(section)
+    local p=vector():set(db.actor:position());local dir=vector():set(device().cam_dir);dir.y=0
+    local d=math.sqrt(dir.x*dir.x+dir.z*dir.z);if d<0.01 then return nil,'spawn_no_direction' end
+    local now=time_global();spawn_index=now-spawn_at<500 and spawn_index+1 or 0;spawn_at=now
+    local col=spawn_index%3;local side=col==1 and 18 or col==2 and -18 or 0
+    local right=vector():set(dir.z/d,0,-dir.x/d)
+    p:add(dir:mul((10+math.floor(spawn_index/3)*22)/d));p:add(right:mul(side));local lvid=level.vertex_id(p)
+    if not lvid or lvid==4294967295 then return nil,'spawn_no_ground' end
+    return B.spawn(section,p,lvid,db.actor:game_vertex_id())
+end
+function B.catalog()
+    local yes,no=0,0;local lines={}
+    for _,section in ipairs(B.sections()) do local ok,reason=edt_vehicle_models.api.check(section)
+        if ok then yes=yes+1 else no=no+1 end
+        local spec=edt_vehicle_dynamics and edt_vehicle_dynamics.api.spec(section)
+        lines[#lines+1]=section..': '..(ok and 'OK' or reason)..(spec and (' | '..spec.name..' | '..spec.max..' km/h') or '')
+    end
+    for _,line in ipairs(lines) do printf('[EDT][CAR-MODEL] %s',line) end
+    C.say(string.format(C.tr('edt_world_car_catalog','Models ready: %d; unavailable: %d. Details are in the log.'),yes,no));return yes,no
+end
+function B.status()
+    local obj=B.nearest(8);if not obj then C.say(C.tr('edt_world_err_fuel_no_vehicle','No EDT vehicle nearby.'));return end
+    local ok,err=B.initialize(obj);if not ok then C.say(tostring(err));return end
+    local car=B.interface(obj)
+    C.say(C.name(obj)..' ID: '..obj:id()..' | '..string.format(C.tr('edt_world_car_status','Fuel %.1f / %.1f L; HP %.0f%%; speed %.0f km/h'),car:GetfFuel(),car:GetfFuelTank(),car:GetfHealth()*100,math.abs(car:GetSpeed())*3.6))
+end
+function before_use() return true end -- preserve the native use/seat path
+function init(obj) obj:bind_object(EDTVehicleBinder(obj)) end
+class 'EDTVehicleBinder' (bind_car.car_binder)
+function EDTVehicleBinder:__init(obj) super(obj)
+    self.edt_next_save=0
+end
+function EDTVehicleBinder:net_spawn(se)
+    local ok=bind_car.car_binder.net_spawn(self,se)
+    if ok then ready[self.object:id()]=nil;self.object:set_nonscript_usable(true) end
+    return ok
+end
+function EDTVehicleBinder:update(delta)
+    bind_car.car_binder.update(self,delta)
+    if not TRANSPORT then return end
+    if not db.actor then return end
+    local safe,initialized,err=pcall(B.initialize,self.object)
+    if not safe or not initialized then if not self.edt_error then self.edt_error=true;printf('[EDT][CAR] initialize failed: %s',tostring(safe and err or initialized)) end;return end
+    if edt_vehicle_dynamics then
+        local ok,err=pcall(edt_vehicle_dynamics.api.check_anomalies,self.object)
+        if not ok and not self.edt_hazard_error then self.edt_hazard_error=true;printf('%s','[EDT][CAR] anomaly check failed: '..tostring(err)) end
+    end
+    if time_global()>=self.edt_next_save then self.edt_next_save=time_global()+1000;B.persist(self.object) end
+end
+function EDTVehicleBinder:save(packet)
+    B.persist(self.object);bind_car.car_binder.save(self,packet)
+end
+function EDTVehicleBinder:net_destroy()
+    pcall(B.persist,self.object);ready[self.object:id()]=nil
+    bind_car.car_binder.net_destroy(self)
+end
+-- E uses a can from actor inventory; inventory Use keeps its original behavior.
+local next_refuel=0
+function B.refuel_held(vehicle)
+    if not db.actor or time_global()<next_refuel then return false end
+    local item
+    db.actor:iterate_inventory(function(_,obj)
+        if not item and obj:section()=='explo_jerrycan_fuel' and obj:get_remaining_uses()>0 then item=obj end
+    end,db.actor)
+    if not item then return false end
+    next_refuel=time_global()+500
+    local ok,err=B.refuel(item,vehicle)
+    if not ok then C.say(C.tr('edt_world_err_'..tostring(err),tostring(err))) end
+    return ok
+end
+function B.patch_inventory() return true end -- compatibility with older callers
+function on_game_start()
+    ready={};next_refuel=0;native_ids={};next_native_scan=0
+    if not TRANSPORT then return end
+    RegisterScriptCallback('actor_on_first_update',function()
+        ready={};native_ids={};next_native_scan=0;next_refuel=0
+    end)
+    -- CALifeStorageManager emits save_state BEFORE marshal.encode and before
+    -- object_binder:save. Flush current fuel at the serialization boundary.
+    RegisterScriptCallback('save_state',function()
+        for id,identity in pairs(ready) do local obj=C.resolve(id)
+            if B.managed(obj) and obj:name()==identity then local ok,err=pcall(B.persist,obj);if not ok then printf('[EDT][CAR] fuel save failed: %s',tostring(err)) end end
+        end
+    end)
+    local next_hazards=0
+    RegisterScriptCallback('actor_on_update',function()
+        if not edt_vehicle_dynamics or time_global()<next_hazards then return end
+        next_hazards=time_global()+100
+        for id,name in pairs(ready) do
+            local obj=C.resolve(id)
+            if obj and obj:name()==name and B.managed(obj) then
+                local ok,err=pcall(edt_vehicle_dynamics.api.check_anomalies,obj)
+                if not ok then printf('%s','[EDT][CAR] anomaly check failed: '..tostring(err));next_hazards=time_global()+2000;break end
+            else ready[id]=nil end
+        end
+    end)
+end

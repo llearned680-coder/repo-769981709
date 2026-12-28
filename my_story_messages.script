@@ -1,0 +1,189 @@
+-- ======================================================================
+-- СЮЖЕТНЫЙ МОД: ЦЕПОЧКА СООБЩЕНИЙ + МОНОЛОГ ГГ (ФИНАЛЬНАЯ ВЕРСИЯ)
+-- ======================================================================
+
+local HI = has_alife_info
+local GI = give_info
+
+local next_check_time = 0
+
+-- [PATCH] Задержка до первого сообщения «Неизвестного абонента» (игровые МИНУТЫ).
+-- Было 360 (6 ч), стало 180 (3 ч).
+local MS_FIRST_MSG_DELAY = 180
+
+function check_messages()
+    if not HI("ms_story_mode_active") then return end
+    -- ГЛАВНОЕ: Выходим из цикла только когда завершен финальный монолог
+    if HI("my_story_monologue_done") then return end
+
+    local current_minutes = ms_utils.game_minutes()
+    local target_time = load_var(db.actor, "my_story_msg_1_time")
+
+    -- ЭТАП 1: Первый контакт от Неизвестного
+    if not HI("my_story_first_msg_done") then
+        -- [MS-PATCH v2: pda_gate] Отсчёт до первого сообщения идёт ТОЛЬКО когда у игрока есть любой КПК
+        -- (все секции, включая мод Fatal Error). Пока КПК нет - сюжет не стартует.
+        local has_pda = ms_pda_utils.has_any_pda()
+        local last_tick = load_var(db.actor, "my_story_msg_1_last")
+        save_var(db.actor, "my_story_msg_1_last", current_minutes)
+
+        if not HI("ms_pda_acquired") then
+            if not has_pda then return end
+            GI("ms_pda_acquired")
+            save_var(db.actor, "my_story_msg_1_time", current_minutes + MS_FIRST_MSG_DELAY)
+            return
+        end
+
+        -- КПК потерян/продан до первого сообщения: таймер замирает
+        if (not has_pda) and target_time and last_tick and current_minutes > last_tick then
+            target_time = target_time + (current_minutes - last_tick)
+            save_var(db.actor, "my_story_msg_1_time", target_time)
+        end
+
+        if not target_time then
+            save_var(db.actor, "my_story_msg_1_time", current_minutes + MS_FIRST_MSG_DELAY)
+            return
+        end
+
+        -- [PATCH] Старые сохранения: дедлайн мог быть выставлен на 360 мин. Ужимаем до 180.
+        if (target_time - current_minutes) > MS_FIRST_MSG_DELAY then
+            target_time = current_minutes + MS_FIRST_MSG_DELAY
+            save_var(db.actor, "my_story_msg_1_time", target_time)
+        end
+
+        if current_minutes >= target_time and has_pda then -- [MS-PATCH v2: pda_gate_send]
+            send_mysterious_message_1()
+            GI("my_story_msg_1_sent")
+            save_var(db.actor, "my_story_reply_timer", time_global() + 30000)
+            GI("my_story_first_msg_done")
+        end
+        return 
+    end
+
+    -- ЭТАП 2: Ответ ГГ + Системная ошибка (через 30 секунд после первого сообщения)
+    if HI("my_story_first_msg_done") and not HI("my_story_quests_given") then
+        local reply_timer = load_var(db.actor, "my_story_reply_timer")
+        reply_timer = ms_utils.fix_deadline(reply_timer, 30000)
+        
+        if reply_timer and time_global() >= reply_timer then
+            send_actor_reply_1()
+            send_system_error_msg()
+            save_var(db.actor, "my_story_quests_timer", time_global() + 10000)
+            GI("my_story_quests_given") 
+        end
+        return
+    end
+
+    -- ЭТАП 3: Выдача квестов (через 10 секунд после ошибки)
+    if HI("my_story_quests_given") and not HI("my_story_quests_actually_given") then
+        local quests_timer = load_var(db.actor, "my_story_quests_timer")
+        quests_timer = ms_utils.fix_deadline(quests_timer, 10000)
+        
+        if quests_timer and time_global() >= quests_timer then
+            task_manager.get_task_manager():give_task("my_story_task_illusion")
+            task_manager.get_task_manager():give_task("my_story_task_signal")
+            xr_sound.set_sound_play(db.actor:id(), "pda_task")
+            GI("my_story_quests_actually_given")
+            save_var(db.actor, "my_story_liman_timer", time_global() + 15000)
+        end
+        return
+    end
+
+    -- ЭТАП 4: Сообщение от Лимана (через 15 секунд после квестов)
+    if HI("my_story_quests_actually_given") and not HI("my_story_liman_msg_done") then
+        local liman_timer = load_var(db.actor, "my_story_liman_timer")
+        liman_timer = ms_utils.fix_deadline(liman_timer, 15000)
+        
+        if liman_timer and time_global() >= liman_timer then
+            local sender_name = game.translate_string("my_story_msg_liman_sender")
+            local text = game.translate_string("my_story_msg_liman_text")
+            local icon = ms_utils.unknown_icon() -- [MS-PATCH v2: unknown_icon_use]
+            
+            dynamic_news_helper.send_tip(text, sender_name, nil, 15, icon, nil, "npc")
+            xr_sound.set_sound_play(db.actor:id(), "pda_tips")
+            
+            GI("my_story_liman_msg_done")
+            -- Таймер для этапа 5: монолог начнется через 3 сек после СМС Лимана
+            save_var(db.actor, "my_story_monologue_timer", time_global() + 10000)
+        end
+        return
+    end
+
+    -- ЭТАП 5: Внутренний монолог ГГ
+    if HI("my_story_liman_msg_done") and not HI("my_story_monologue_done") then
+        local mono_timer = load_var(db.actor, "my_story_monologue_timer")
+        mono_timer = ms_utils.fix_deadline(mono_timer, 10000)
+        if mono_timer and time_global() >= mono_timer then
+            play_actor_monologue()
+            GI("my_story_monologue_done")
+        end
+    end
+end
+
+-- ======================================================================
+-- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+-- ======================================================================
+
+function send_mysterious_message_1()
+    local sender_name = game.translate_string("my_story_msg_1_sender")
+    local text = game.translate_string("my_story_msg_1_text")
+    local icon = "ui_inGame2_no_data"
+    
+    local snd = sound_object("scripts\\my_story\\unknown_msg_1")
+    if snd then snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+    
+    -- СУБТИТРЫ (unknown_msg_1)
+    local sub_logic = my_story_after_td_logic
+    if sub_logic then
+        CreateTimeEvent("ms_sub_event_1", "p1", 0,  function() sub_logic.update_subtitle("st_ms_v_start_p1") return true end)
+        CreateTimeEvent("ms_sub_event_1", "p2", 8,  function() sub_logic.update_subtitle("st_ms_v_start_p2") return true end)
+        CreateTimeEvent("ms_sub_event_1", "p3", 15, function() sub_logic.update_subtitle("st_ms_v_start_p3") return true end)
+        CreateTimeEvent("ms_sub_event_1", "clear", 22, function() sub_logic.clear_subtitle() return true end)
+    end
+    
+    dynamic_news_helper.send_tip(text, sender_name, nil, 15, icon, nil, "npc")
+end
+
+function play_actor_monologue()
+    -- Звук мыслей ГГ
+    local snd = sound_object("scripts\\my_story\\actor_monologue_1")
+    if snd then snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 0.7, 1.0) end
+
+    -- СУБТИТРЫ МОНОЛОГА
+    local sub_logic = my_story_after_td_logic
+    if sub_logic then
+        CreateTimeEvent("ms_mono", "p1", 0,  function() sub_logic.update_subtitle("st_ms_mono_p1") return true end)
+        CreateTimeEvent("ms_mono", "p2", 4.5,  function() sub_logic.update_subtitle("st_ms_mono_p2") return true end)
+        CreateTimeEvent("ms_mono", "p3", 11.5, function() sub_logic.update_subtitle("st_ms_mono_p3") return true end)
+        CreateTimeEvent("ms_mono", "p4", 19.5, function() sub_logic.update_subtitle("st_ms_mono_p4") return true end)
+        CreateTimeEvent("ms_mono", "clear", 25.5, function() sub_logic.clear_subtitle() return true end)
+    end
+end
+
+function send_actor_reply_1()
+    local sender_name = db.actor:character_name()
+    local text = game.translate_string("my_story_msg_1_reply_text")
+    local icon = db.actor:character_icon()
+    dynamic_news_helper.send_tip(text, sender_name, nil, 10, icon, nil, "npc")
+    xr_sound.set_sound_play(db.actor:id(), "pda_news")
+end
+
+function send_system_error_msg()
+    local sender_name = game.translate_string("my_story_msg_1_sys_sender")
+    local text = game.translate_string("my_story_msg_1_sys_text")
+    local icon = "ui_inGame2_Radiopomehi"
+    dynamic_news_helper.send_tip(text, sender_name, nil, 10, icon, nil, "npc")
+    xr_sound.set_sound_play(db.actor:id(), "pda_alarm")
+end
+
+function actor_on_update()
+    local tg = time_global()
+    if tg < next_check_time then return end
+    next_check_time = tg + 1000 
+    
+    check_messages()
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+end
