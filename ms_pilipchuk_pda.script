@@ -1,0 +1,245 @@
+-- ======================================================================
+-- MY STORY: ЛИЧНЫЙ КПК ИОСИФА ПИЛИПЧУКА (секция ms_pilipchuk_pda)   [PATCH v10]
+-- ======================================================================
+-- ПКМ -> «Читать»: в руки поднимается НАСТОЯЩИЙ 3D-КПК (dev_pda_hud.ogf), проигрывается анимация
+-- доставания, затем открывается окно с двумя вкладками «Сообщения» и «Заметки»
+-- (ms_pilipchuk_pda_ui). Закрыли окно - КПК убирается, оружие возвращается.
+--
+-- КАК ЭТО РАБОТАЕТ (и почему нет вылетов):
+--   * Сам предмет - обычный квестовый (class II_ATTCH). Это НЕ D_PDA, поэтому мод Fatal Error и
+--     ванильное меню КПК его не видят и ничего не «ловят».
+--   * 3D-модель - временный HUD-предмет tch_ms_pilipchuk_pda_hud (слот 14, тот же приём, что у
+--     осмотра артефактов: af_inspect). Секции - в mod_items_ms_pilipchuk.ltx.
+--   * Всё, что может упасть, обёрнуто в pcall; любая ошибка -> abort(): окно закрыто, руки убраны,
+--     управление возвращено.
+--   * Окно (ms_pilipchuk_pda_ui) собрано только из виджетов, созданных движком из XML:
+--     никакого CUIListBoxItem из Lua (его конструктор принимает float, а не 3 строки - это и
+--     вешало игру) и никаких Lua-объектов, которыми владеют сразу Lua и C++.
+-- ======================================================================
+
+local PDA_SEC       = "ms_pilipchuk_pda"
+local HUD_SEC       = "tch_ms_pilipchuk_pda_hud"
+local INFO_FINISHED = "ms_pilipchuk_pda_finished"
+
+local OPEN_DELAY_MS   = 150     -- пауза после закрытия инвентаря
+local T_HANDS_WAIT    = 3500    -- максимум ждём, пока руки с КПК поднимутся
+local T_DRAW_MS       = 1000    -- играет анимация доставания, потом открываем окно
+local T_LOWER_WAIT    = 2500    -- максимум ждём возврата оружия
+
+local pending_open = nil        -- когда начинать сцену
+local sc           = nil        -- состояние сцены {phase, t0, prev_slot, ...}
+
+-- ---------------------------------------------------------------- вспомогательное
+local function artefact_scene_busy()
+    local b = false
+    pcall(function()
+        b = ms_unknown_artefact ~= nil and ms_unknown_artefact.is_busy ~= nil and ms_unknown_artefact.is_busy()
+    end)
+    return b and true or false
+end
+
+local function wnd_shown()
+    local r = false
+    pcall(function() r = ms_pilipchuk_pda_ui.is_shown() end)
+    return r and true or false
+end
+
+local function close_inventory()
+    pcall(function()
+        if zl_corpse_loot_ui and zl_corpse_loot_ui.is_open and zl_corpse_loot_ui.is_open() then
+            zl_corpse_loot_ui.close()
+        end
+    end)
+    pcall(function()
+        local hud = get_hud()
+        if hud then hud:HideActorMenu() end
+    end)
+end
+
+local function remove_hud_item()
+    pcall(function()
+        local it = db.actor:object(HUD_SEC)
+        if it then
+            local se = alife_object(it:id())
+            if se then alife():release(se, true) end
+        end
+    end)
+end
+
+local function hands_ready()
+    local ok, res = pcall(function()
+        if db.actor:active_slot() ~= 14 then return false end
+        local it = db.actor:item_in_slot(14)
+        return it ~= nil and it:section() == HUD_SEC
+    end)
+    return ok and res
+end
+
+-- true, пока идёт чтение (сцена не должна запускаться дважды)
+function is_busy()
+    return sc ~= nil or pending_open ~= nil
+end
+
+-- ---------------------------------------------------------------- пункт меню ПКМ
+function get_read_text(obj, bag, mode)
+    if is_busy() then return nil end
+    local ok, res = pcall(function()
+        local p = obj and obj:parent()
+        return p ~= nil and db.actor ~= nil and p:id() == db.actor:id()
+    end)
+    if not (ok and res) then return nil end
+    return "st_ms_pilipchuk_pda_read_btn"
+end
+
+function on_read_click(obj, bag, mode)
+    if not (obj and db.actor) then return end
+    if is_busy() then return end
+    close_inventory()
+    -- сцену запускаем на следующем апдейте: меню инвентаря уже закрыто
+    pending_open = time_global() + OPEN_DELAY_MS
+end
+
+-- ---------------------------------------------------------------- сцена
+local function begin_scene()
+    pending_open = nil
+    if sc or not db.actor or not db.actor:alive() then return end
+    if artefact_scene_busy() then
+        pending_open = time_global() + 700      -- подождём конца сцены артефакта
+        return
+    end
+    local prev = 0
+    pcall(function() prev = db.actor:active_slot() end)
+    if prev == nil or prev == 14 or prev > 20 then prev = 0 end
+    sc = { phase = "raise", t0 = time_global(), prev_slot = prev, hud_given = false, slot_set = false }
+    pcall(function() level.disable_input() end)
+end
+
+local function start_lower(c)
+    c.phase = "lower"
+    c.t3 = time_global()
+    pcall(function() level.disable_input() end)
+    pcall(function() db.actor:activate_slot(c.prev_slot) end)
+end
+
+local function finish()
+    remove_hud_item()
+    sc = nil
+    pending_open = nil
+    pcall(function() level.enable_input() end)
+    if db.actor and has_alife_info("ms_pilipchuk_pda_read") and not has_alife_info(INFO_FINISHED) then
+        db.actor:give_info_portion(INFO_FINISHED)
+    end
+end
+
+local function abort(why)
+    printf("!ms_pilipchuk_pda: scene aborted: %s", tostring(why))
+    pcall(function()
+        if wnd_shown() then ms_pilipchuk_pda_ui.get_ui():HideDialog() end
+    end)
+    pcall(function()
+        if sc and db.actor:active_slot() == 14 then db.actor:activate_slot(sc.prev_slot or 0) end
+    end)
+    finish()
+end
+
+local function open_window()
+    local ok, err = pcall(function()
+        local wnd = ms_pilipchuk_pda_ui.get_ui()
+        if wnd and not wnd:IsShown() then
+            wnd:ShowDialog(true)
+        end
+    end)
+    if not ok then
+        printf("!ms_pilipchuk_pda: cannot open window: %s", tostring(err))
+        pcall(function() ms_pilipchuk_pda_ui.release_ui() end)
+        pcall(function()
+            db.actor:give_game_news(game.translate_string("st_ms_pilipchuk_pda_name"),
+                game.translate_string("st_ms_pda_busy"), "ui_iconsTotal_grouping", 0, 5000, 0)
+        end)
+    end
+    return ok
+end
+
+-- Вызывается окном при закрытии (кнопка «Закрыть» / Esc)
+function on_window_closed()
+    if sc and sc.phase == "open" then
+        start_lower(sc)
+    end
+end
+
+local function scene_update(tg)
+    local c = sc
+    local t = tg - c.t0
+    if not db.actor:alive() then return abort("actor dead") end
+
+    if c.phase == "raise" then
+        if not c.hud_given then
+            c.hud_given = true
+            local ok = pcall(function() give_object_to_actor(HUD_SEC) end)
+            if not ok then return abort("cannot give hud item " .. HUD_SEC) end
+        end
+        if not c.slot_set and db.actor:object(HUD_SEC) then
+            c.slot_set = true
+            pcall(function() db.actor:activate_slot(14) end)
+        end
+        if hands_ready() or t > T_HANDS_WAIT then
+            c.phase = "draw"
+            c.t1 = tg
+        end
+
+    elseif c.phase == "draw" then
+        if tg - c.t1 >= T_DRAW_MS then
+            pcall(function() level.enable_input() end)
+            if open_window() then
+                c.phase = "open"
+                c.t2 = tg
+            else
+                start_lower(c)
+            end
+        end
+
+    elseif c.phase == "open" then
+        -- окно закрыли не через нашу кнопку (смерть, чужой скрипт, ...) -> тоже убираем КПК
+        if tg - c.t2 > 800 and not wnd_shown() then
+            start_lower(c)
+        end
+
+    elseif c.phase == "lower" then
+        local back = false
+        pcall(function() back = (db.actor:active_slot() == c.prev_slot) end)
+        if back or (tg - c.t3) > T_LOWER_WAIT then
+            finish()
+        end
+    end
+end
+
+-- ---------------------------------------------------------------- апдейт
+function actor_on_update()
+    if not db.actor then return end
+    local tg = time_global()
+    if pending_open and tg >= pending_open then
+        begin_scene()
+    end
+    if sc then
+        local ok, err = pcall(scene_update, tg)
+        if not ok then abort(err) end
+    end
+end
+
+-- после загрузки сохранения: гарантированно убираем «хвосты» (рука-предмет, заблокированный ввод)
+function actor_on_first_update()
+    sc, pending_open = nil, nil
+    if not db.actor then return end
+    pcall(function() level.enable_input() end)
+    remove_hud_item()
+end
+
+function actor_on_net_destroy()
+    sc, pending_open = nil, nil
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("actor_on_net_destroy", actor_on_net_destroy)
+end

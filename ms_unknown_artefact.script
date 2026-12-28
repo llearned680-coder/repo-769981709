@@ -1,0 +1,651 @@
+-- ======================================================================
+-- MY STORY: «ЛАКУНА» - НЕОПОЗНАННЫЙ АРТЕФАКТ (секция ms_af_unknown)   [PATCH v9]
+-- ======================================================================
+-- Лежит на трупе Иосифа Пилипчука (кладётся туда my_story_dark_forest.ds_on_npc_death).
+--
+--   * Настоящие свойства - плохие - считает этот скрипт, пока артефакт лежит НА ПОЯСЕ:
+--     копится радиация, «съедается» психика, изредка - «озноб».
+--
+--   * [v9] СЦЕНА ПОКАЗА. Запускается СРАЗУ после того, как игрок взял с трупа КПК
+--     Пилипчука (секция ms_pilipchuk_pda) в свой инвентарь. Один раз за игру.
+--     Игрок не может прервать сцену (ввод заблокирован); по окончании руки убираются,
+--     оружие возвращается, управление возвращается ВСЕГДА (restore_control).
+--
+--       0)  подъём рук (ждём, пока анимация реально началась)
+--       1)  5 с  «В РУКАХ»  - обычная анимация осмотра, НИКАКИХ эффектов (ни света, ни
+--                              частиц, ни звука)
+--       2)  5 с  «ПАРТИКЛЫ» - новые партиклы ms\af_unknown_show (вихрь огоньков, кольца,
+--                              звёздные блики, ядро), мягкий свет, нарастающее гудение
+--       3)  5 с  «ТРЯСКА»   - тряска камеры + пси-эффект; частицы больше не создаются
+--       4)  руки убираются
+--
+--   * [v9] Артефакт нельзя: осмотреть (кнопки «Осмотреть» в ПКМ нет), выбросить
+--     (выброшенный экземпляр удаляется, в рюкзак возвращается новый), продать/сдать/
+--     положить в чужой контейнер (ActorMenu_on_item_before_move).
+--
+--   * [v9] Никакого Lua-UI в сцене (прежняя версия падала на CUIStatic:SetHeadingPivot и на
+--     текстуре ui\ui_pda_offline). Все внешние вызовы - через pcall; если файла партиклов
+--     нет на диске, сцена идёт без них (обращение к несуществующей системе частиц в движке
+--     = фатальный вылет, поэтому наличие файла проверяется заранее).
+--
+--   Настройка триггера: TRIGGER_ON = "pda" (по умолчанию) | "artefact" | "any".
+-- ======================================================================
+
+local SECTION        = "ms_af_unknown"
+local PDA_SECTION    = "ms_pilipchuk_pda"
+local INFO_FIRST     = "ms_af_unknown_felt"
+local INFO_SHOWN     = "ms_af_unknown_presented"
+local HUD_ITEM_SEC   = "tch_ms_af_unknown_hud"
+
+local TRIGGER_ON     = "artefact"   -- [v10] сцена - при взятии АРТЕФАКТА (раньше "pda": брал КПК - играла анимация артефакта)
+local INFO_OWNED     = "ms_af_unknown_owned"   -- [v10] игрок получил артефакт; сторож вернёт его, если он пропадёт из инвентаря
+
+-- свойства на поясе
+local TICK_MS        = 1000
+local RAD_PER_TICK   = 0.00022      -- +1.3% радиации в минуту
+local PSY_PER_TICK   = -0.00005     -- -0.3% психики в минуту
+local SHIVER_MIN_MS  = 150000
+local SHIVER_MAX_MS  = 330000
+
+-- тайминги сцены (мс)
+local CLOSE_DELAY_MS = 450          -- через сколько закрыть окно инвентаря/трупа
+local START_DELAY_MS = 1100          -- пауза до начала сцены
+local T_HANDS_WAIT   = 4000         -- максимум ждать, пока руки поднимутся
+local T_HOLD         = 5000         -- этап 1: просто держит, без эффектов
+local T_FX           = 5000         -- этап 2: партиклы
+local T_SHAKE        = 5000         -- этап 3: тряска камеры
+local T_RELEASE_WAIT = 2500         -- ожидание возврата оружия
+local T_FAILSAFE     = 40000        -- всё, что длится дольше - прерываем
+
+local E_BIG          = 2091         -- id эффектора камеры
+
+-- эффекты
+local PARTICLE_GROUP = "ms\\af_unknown_show"                           -- gamedata\particles\ms\af_unknown_show.pg
+local PARTICLE_FILE  = "ms\\af_unknown_show.pg"
+local HUM_CANDIDATES = {
+    "ms\\af_unknown\\hum",
+    "ms\\af\\hum",
+    "ambient\\special\\light_humming",
+}
+local PULSE_SND      = "anomaly\\electra_blast"
+
+local next_tick      = 0
+local next_shiver    = 0
+local pending_t      = nil          -- когда запускать сцену
+local pending_close  = nil          -- когда закрыть окна инвентаря
+local cine           = nil          -- состояние сцены
+local lt             = nil          -- световой объект
+local dropped_ids    = {}           -- [id] = true: выброшенные экземпляры, которые мы уже обрабатываем
+local regive_cnt     = 0
+
+local function tr(id)
+    return game.translate_string(id)
+end
+
+local function news(text)
+    pcall(function()
+        db.actor:give_game_news(tr("st_ms_af_unknown_caption"), text, "ui_iconsTotal_grouping", 0, 6000, 0)
+    end)
+end
+
+local function find_on_belt()
+    local ok, res = pcall(function()
+        local af = db.actor:object(SECTION)
+        if af and db.actor:is_on_belt(af) then return af end
+        return nil
+    end)
+    if ok then return res end
+    return nil
+end
+
+local function smooth01(x)
+    if x < 0 then x = 0 elseif x > 1 then x = 1 end
+    return x * x * (3 - 2 * x)
+end
+
+-- ----------------------------------------------------------------------
+-- ВСПОМОГАТЕЛЬНОЕ
+-- ----------------------------------------------------------------------
+local function file_exists(alias, name)
+    local ok, res = pcall(function() return getFS():exist(alias, name) end)
+    return (ok and res ~= nil and res ~= false) and true or false
+end
+
+local function snd_exists(name)
+    return file_exists("$game_sounds$", name .. ".ogg")
+end
+
+local function close_loot_windows()
+    pcall(function()
+        if zl_corpse_loot_ui and zl_corpse_loot_ui.is_open and zl_corpse_loot_ui.is_open() then
+            zl_corpse_loot_ui.close()
+        end
+    end)
+    pcall(function()
+        local hud = get_hud()
+        if hud then hud:HideActorMenu() end
+    end)
+end
+
+-- ----------------------------------------------------------------------
+-- СВЕТ (только на этапах 2-3)
+-- ----------------------------------------------------------------------
+local light_rgb = { 0.85, 0.12, 0.38 }
+
+local function light_rgb_from_cfg()
+    pcall(function()
+        if system_ini():line_exist(SECTION, "trail_light_color") then
+            local rgb = system_ini():r_string_ex(SECTION, "trail_light_color", "")
+            local r, g, b = rgb:match("([^,]+),([^,]+),([^,]+)")
+            if r and g and b then light_rgb = { tonumber(r) or 1, tonumber(g) or 1, tonumber(b) or 1 } end
+        end
+    end)
+end
+
+local function light_set(bright, range)
+    if not lt then
+        local ok = pcall(function()
+            lt = script_light()
+            lt.type = 1
+            lt.range = range
+            lt.hud_mode = false
+            lt.shadow = false
+            lt.volumetric = false
+            lt.enabled = true
+        end)
+        if not ok then lt = nil return end
+    end
+    pcall(function()
+        local d = vector():set(device().cam_dir)
+        local p = vector():set(device().cam_pos)
+        p:add(vector():set(d):mul(0.3))
+        p.y = p.y - 0.2
+        lt.range = range
+        lt.color = fcolor():set(light_rgb[1], light_rgb[2], light_rgb[3], bright)
+        lt:set_position(p)
+        lt:set_direction(d)
+        lt:update()
+    end)
+end
+
+local function light_off()
+    if not lt then return end
+    pcall(function()
+        lt.enabled = false
+        lt:update()
+    end)
+    lt = nil
+end
+
+-- ----------------------------------------------------------------------
+-- ПАРТИКЛЫ И ЗВУК
+-- ----------------------------------------------------------------------
+-- где у игрока «в руках» артефакт (чуть впереди и ниже камеры)
+local function hand_pos()
+    local d = device().cam_dir
+    local p = device().cam_pos
+    local pos = vector():set(p)
+    pos:add(vector():set(d):mul(0.55))
+    pos.y = pos.y - 0.22
+    return pos
+end
+
+local function fx_start()
+    if cine.ptc then return end
+    if not file_exists("$game_particles$", PARTICLE_FILE) then
+        printf("ms_unknown_artefact: particle file gamedata\\particles\\%s not found - scene runs without particles", PARTICLE_FILE)
+        return
+    end
+    pcall(function()
+        local p = particles_object(PARTICLE_GROUP)
+        p:play_at_pos(hand_pos())
+        cine.ptc = p
+    end)
+end
+
+local function fx_move()
+    if not cine or not cine.ptc then return end
+    pcall(function()
+        cine.ptc:move_to(hand_pos(), vector():set(0, 0, 0))
+    end)
+end
+
+-- мягкая остановка: новые частицы не создаются, живые докручивают жизнь
+local function fx_stop(hard)
+    if not cine or not cine.ptc then return end
+    local p = cine.ptc
+    cine.ptc = nil
+    if hard then
+        pcall(function() p:stop() end)
+    else
+        local ok = pcall(function() p:stop_deffered() end)
+        if not ok then pcall(function() p:stop() end) end
+    end
+end
+
+-- [v10] ФИНАЛЬНАЯ ВСПЫШКА: одноразовая группа ms\af_unknown_burst (кольца + искры наружу) в начале этапа «ТРЯСКА».
+-- Если файла нет на диске - сцена идёт без неё (обращение к несуществующей системе частиц = вылет).
+local BURST_GROUP = "ms\\af_unknown_burst"
+local BURST_FILE  = "ms\\af_unknown_burst.pg"
+
+local function burst_start()
+    if not cine or cine.burst then return end
+    if not file_exists("$game_particles$", BURST_FILE) then return end
+    pcall(function()
+        local p = particles_object(BURST_GROUP)
+        p:play_at_pos(hand_pos())
+        cine.burst = p
+    end)
+end
+
+local function burst_stop()
+    if not cine or not cine.burst then return end
+    local p = cine.burst
+    cine.burst = nil
+    pcall(function() p:stop() end)
+end
+
+local function hum_start()
+    if cine.hum then return end
+    for _, name in ipairs(HUM_CANDIDATES) do
+        if snd_exists(name) then
+            local ok = pcall(function()
+                local s = sound_object(name)
+                s:play_at_pos(db.actor, db.actor:position(), 0, sound_object.s2d + sound_object.looped)
+                s.volume = 0.15
+                cine.hum = s
+            end)
+            if ok and cine.hum then return end
+        end
+    end
+end
+
+local function hum_volume(v)
+    if cine and cine.hum then
+        pcall(function() cine.hum.volume = v end)
+    end
+end
+
+local function hum_stop()
+    if cine and cine.hum then
+        pcall(function() cine.hum:stop() end)
+        cine.hum = nil
+    end
+end
+
+local function play_pulse(vol)
+    if not snd_exists(PULSE_SND) then return end
+    pcall(function()
+        local s = sound_object(PULSE_SND)
+        s:play_at_pos(db.actor, db.actor:position(), 0, sound_object.s2d)
+        s.volume = vol
+        if cine then cine.pulse_ref = s end
+    end)
+end
+
+-- ----------------------------------------------------------------------
+-- ВОССТАНОВЛЕНИЕ УПРАВЛЕНИЯ (вызывается при ЛЮБОМ исходе)
+-- ----------------------------------------------------------------------
+local function restore_control()
+    pcall(function() level.enable_input() end)
+    pcall(function() level.remove_cam_effector(E_BIG) end)
+    pcall(function() level.show_weapon(true) end)
+    pcall(function()
+        if af_inspect then
+            af_inspect.is_inspecting = false
+            af_inspect.af_anim_item = nil
+        end
+    end)
+end
+
+local function remove_hud_item()
+    pcall(function()
+        local it = db.actor:object(HUD_ITEM_SEC)
+        if it then
+            local se = alife_object(it:id())
+            if se then alife():release(se, true) end
+        end
+    end)
+end
+
+local function finish_cine()
+    burst_stop()
+    fx_stop(true)
+    hum_stop()
+    light_off()
+    remove_hud_item()
+    cine, pending_t, pending_close = nil, nil, nil
+    restore_control()
+end
+
+local function abort_cine(why)
+    printf("ms_unknown_artefact: scene aborted: %s", tostring(why))
+    pcall(function()
+        if cine and cine.prev_slot and db.actor:active_slot() == 14 then
+            db.actor:activate_slot(cine.prev_slot)
+        end
+    end)
+    finish_cine()
+end
+
+-- ----------------------------------------------------------------------
+-- СЦЕНА
+-- ----------------------------------------------------------------------
+local function start_cine()
+    pending_t = nil
+    if cine or not db.actor or not db.actor:alive() then return end
+
+    close_loot_windows()
+    light_rgb_from_cfg()
+
+    local prev = 0
+    pcall(function() prev = db.actor:active_slot() end)
+    if prev == nil or prev == 14 or prev > 20 then prev = 0 end
+
+    local tg = time_global()
+    cine = {
+        phase = "raise", t0 = tg, prev_slot = prev,
+        hud_given = false, slot_set = false,
+        next_big = 0, next_pp = 0, next_pulse = 0,
+        shake_started = false,
+    }
+
+    -- ввод блокируем сразу: прервать сцену нельзя
+    pcall(function() level.disable_input() end)
+end
+
+local function give_hands()
+    if cine.hud_given then return end
+    cine.hud_given = true
+    local ok = pcall(function() give_object_to_actor(HUD_ITEM_SEC) end)
+    if not ok then cine.hud_given = false end
+end
+
+local function hands_ready()
+    local ok, res = pcall(function()
+        if db.actor:active_slot() ~= 14 then return false end
+        local it = db.actor:item_in_slot(14)
+        return it ~= nil and it:section() == HUD_ITEM_SEC
+    end)
+    return ok and res
+end
+
+local function cine_update(tg)
+    local c = cine
+    local t = tg - c.t0
+    if t > T_FAILSAFE then return abort_cine("failsafe") end
+    if not db.actor:alive() then return abort_cine("actor dead") end
+
+    -- ---------- подъём рук
+    if c.phase == "raise" then
+        give_hands()
+        if c.hud_given and not c.slot_set and db.actor:object(HUD_ITEM_SEC) then
+            c.slot_set = true
+            pcall(function() db.actor:activate_slot(14) end)
+        end
+        if hands_ready() or t > T_HANDS_WAIT then
+            c.phase = "hold"
+            c.tB = tg
+        end
+
+    -- ---------- ЭТАП 1: артефакт в руке, 5 с, БЕЗ эффектов
+    elseif c.phase == "hold" then
+        if tg - c.tB >= T_HOLD then
+            c.phase = "fx"
+            c.tC = tg
+            c.next_pulse = tg + 1500
+            fx_start()
+            hum_start()
+        end
+
+    -- ---------- ЭТАП 2: партиклы, 5 с
+    elseif c.phase == "fx" then
+        local tc = tg - c.tC
+        local k = smooth01(tc / T_FX)
+        light_set(14 + 26 * k + 5 * math.sin(tc / 260), 1.2)
+        hum_volume(0.2 + 0.8 * k)
+        fx_move()
+        if tg >= c.next_pulse then
+            c.next_pulse = tg + 1700
+            play_pulse(0.25 + 0.3 * k)
+        end
+        if tc >= T_FX then
+            c.phase = "shake"
+            c.tD = tg
+            c.next_big = tg
+            c.next_pp = tg
+            fx_stop(false)           -- новые частицы больше не создаются
+        end
+
+    -- ---------- ЭТАП 3: тряска камеры, 5 с
+    elseif c.phase == "shake" then
+        local td = tg - c.tD
+        if not c.shake_started then
+            c.shake_started = true
+            pcall(function() level.add_pp_effector("snd_shock.ppe", 2083, false) end)
+            play_pulse(0.9)
+            burst_start()
+        end
+        -- дрожь камеры: перезапускаем эффектор каждые ~1.6 с, пока идёт этап
+        if tg >= c.next_big then
+            c.next_big = tg + 1600
+            pcall(function() level.remove_cam_effector(E_BIG) end)
+            pcall(function() level.add_cam_effector("camera_effects\\earthquake.anm", E_BIG, false, "") end)
+        end
+        if tg >= c.next_pp then
+            c.next_pp = tg + 1100
+            pcall(function() level.add_pp_effector("deimos1.ppe", 2084, false) end)
+        end
+        local k = math.max(0, math.sin(((td % 700) / 700) * math.pi))
+        light_set(18 + 40 * k * k, 1.4)
+        hum_volume(1.0 - 0.5 * smooth01(td / T_SHAKE))
+        if tg >= c.next_pulse then
+            c.next_pulse = tg + 1300
+            play_pulse(0.45)
+        end
+        if td >= T_SHAKE then
+            c.phase = "release"
+            c.t_rel = tg
+            hum_stop()
+            pcall(function() level.remove_cam_effector(E_BIG) end)
+            pcall(function() db.actor:activate_slot(c.prev_slot) end)
+        end
+
+    -- ---------- конец: убираем руки, возвращаем оружие и управление
+    elseif c.phase == "release" then
+        light_set(math.max(0, 14 - (tg - c.t_rel) / 60), 0.9)
+        local back = false
+        pcall(function() back = (db.actor:active_slot() == c.prev_slot) end)
+        if back or (tg - c.t_rel) > T_RELEASE_WAIT then
+            finish_cine()
+        end
+    end
+end
+
+-- ----------------------------------------------------------------------
+-- ВХОД: взятие КПК (или артефакта) с трупа
+-- ----------------------------------------------------------------------
+local function is_trigger(sec)
+    if TRIGGER_ON == "any" then return sec == PDA_SECTION or sec == SECTION end
+    if TRIGGER_ON == "artefact" then return sec == SECTION end
+    return sec == PDA_SECTION
+end
+
+function actor_on_item_take(item)
+    if not item then return end
+    local ok, sec = pcall(function() return item:section() end)
+    -- [v10] запоминаем, что артефакт был получен (для сторожа от пропажи)
+    if ok and sec == SECTION and db.actor and not has_alife_info(INFO_OWNED) then
+        db.actor:give_info_portion(INFO_OWNED)
+    end
+    if not ok or not is_trigger(sec) then return end
+    if has_alife_info(INFO_SHOWN) or pending_t or cine then return end
+    db.actor:give_info_portion(INFO_SHOWN)
+
+    -- окно трупа/инвентаря закрываем сами (чуть позже - не прямо из обработчика окна)
+    pending_close = time_global() + CLOSE_DELAY_MS
+    pending_t = time_global() + START_DELAY_MS
+end
+
+-- ----------------------------------------------------------------------
+-- ЗАПРЕТЫ: нельзя продать / отдать / выбросить
+-- ----------------------------------------------------------------------
+-- [v10] продажа / перекладывание в чужие контейнеры ЗАПРЕЩЕНЫ, брать с трупа - МОЖНО.
+-- Раньше стояло `bag_from ~= "npc_bag"`, но 5-й параметр колбэка - ЧИСЛО (EDDListType.*), а не строка:
+-- условие было истинным всегда и в режиме "loot" блокировало вообще любые перемещения, в том числе взятие с трупа.
+function ActorMenu_on_item_before_move(flags, npc_id, item, mode, bag_from)
+    if not item then return end
+    local ok, sec = pcall(function() return item:section() end)
+    if not ok or sec ~= SECTION then return end
+    if mode == "trade" then
+        flags.ret_value = false
+        return
+    end
+    if mode == "loot" then
+        local actor_bag = (EDDListType and EDDListType.iActorBag) or 1
+        -- источник = рюкзак игрока -> значит кладём в труп/ящик: нельзя
+        if bag_from == actor_bag or bag_from == "actor_bag" then
+            flags.ret_value = false
+        end
+    end
+end
+
+-- выброс: удаляем выброшенный экземпляр и возвращаем игроку новый
+function actor_on_item_drop(item)
+    if not item or not db.actor then return end
+    local ok, sec = pcall(function() return item:section() end)
+    if not ok or sec ~= SECTION then return end
+    local id = item:id()
+    if dropped_ids[id] then return end
+    dropped_ids[id] = true
+    regive_cnt = regive_cnt + 1
+    if regive_cnt > 20 then return end        -- защита от зацикливания
+
+    CreateTimeEvent("ms_af_unknown_regive", "r" .. id, 0.05, function()
+        pcall(function()
+            local se = alife_object(id)
+            if se then alife():release(se, true) end
+        end)
+        pcall(function()
+            if db.actor and not db.actor:object(SECTION) then
+                alife_create_item(SECTION, db.actor)
+            end
+        end)
+        dropped_ids[id] = nil
+        return true
+    end)
+end
+
+-- ----------------------------------------------------------------------
+-- АПДЕЙТ
+-- ----------------------------------------------------------------------
+-- ----------------------------------------------------------------------
+-- [v10] СТОРОЖ: артефакт нельзя потерять
+-- ----------------------------------------------------------------------
+-- Артефакт «Лакуна» - сюжетный. Если игрок его получал (INFO_OWNED), а в инвентаре (рюкзак/пояс)
+-- его нет больше 3 секунд, причём ни одно окно не открыто и сцена не идёт - создаём новый.
+-- Не чаще 4 раз за сессию (защита от зацикливания); каждый случай пишется в лог.
+local next_guard    = 0
+local missing_since = nil
+local regive_total  = 0
+
+local function actor_has_artefact()
+    local ok, res = pcall(function() return db.actor:object(SECTION) ~= nil end)
+    return ok and res
+end
+
+local function ui_busy()
+    local busy = false
+    pcall(function() busy = (level.main_input_receiver() ~= nil) end)
+    return busy
+end
+
+local function guard_artefact(tg)
+    if tg < next_guard then return end
+    next_guard = tg + 1000
+    if not has_alife_info(INFO_OWNED) then return end
+    if cine or pending_t or pending_close then missing_since = nil return end
+    if actor_has_artefact() or ui_busy() or not db.actor:alive() then missing_since = nil return end
+    if not missing_since then missing_since = tg return end
+    if tg - missing_since < 3000 then return end
+    missing_since = nil
+    if regive_total >= 4 then return end
+    regive_total = regive_total + 1
+    printf("ms_unknown_artefact: artefact vanished from the inventory - re-created (%d)", regive_total)
+    pcall(function() alife_create_item(SECTION, db.actor) end)
+end
+
+-- true, пока идёт сцена показа (используется ms_pilipchuk_pda: КПК не поднимается во время сцены)
+function is_busy()
+    return (cine ~= nil) or (pending_t ~= nil)
+end
+
+function actor_on_update()
+    if not db.actor then return end
+    local tg = time_global()
+    guard_artefact(tg)
+
+    if pending_close and tg >= pending_close then
+        pending_close = nil
+        close_loot_windows()
+    end
+
+    if pending_t and tg >= pending_t then
+        local ok, err = pcall(start_cine)
+        if not ok then
+            printf("ms_unknown_artefact: start error: %s", tostring(err))
+            pending_t = nil
+            finish_cine()
+        end
+    end
+    if cine then
+        local ok, err = pcall(cine_update, tg)
+        if not ok then abort_cine(err) end
+    end
+
+    if tg < next_tick then return end
+    next_tick = tg + TICK_MS
+
+    if not find_on_belt() then return end
+
+    -- первый раз: короткое сообщение, без объяснений
+    if not has_alife_info(INFO_FIRST) then
+        db.actor:give_info_portion(INFO_FIRST)
+        next_shiver = tg + math.random(SHIVER_MIN_MS, SHIVER_MAX_MS)
+        news(tr("st_ms_af_unknown_first"))
+    end
+
+    -- тихие плохие свойства
+    pcall(function()
+        local rad = db.actor.radiation
+        if rad < 0.98 then
+            db.actor.radiation = rad + RAD_PER_TICK
+        end
+    end)
+    pcall(function() db.actor:change_psy_health(PSY_PER_TICK) end)
+
+    -- редкий «озноб»
+    if tg >= next_shiver then
+        next_shiver = tg + math.random(SHIVER_MIN_MS, SHIVER_MAX_MS)
+        pcall(function() level.add_pp_effector("snd_shock.ppe", 2079, false) end)
+        news(tr("st_ms_af_unknown_shiver_" .. tostring(math.random(1, 3))))
+    end
+end
+
+-- после загрузки сохранения: гарантированно снимаем возможную блокировку
+function actor_on_first_update()
+    cine, pending_t, pending_close, lt = nil, nil, nil, nil
+    dropped_ids, regive_cnt = {}, 0
+    missing_since, next_guard = nil, time_global() + 8000   -- [v10] 8 с «тишины» после загрузки сейва
+    restore_control()
+    -- «хвост» руки-предмета от прерванной сцены
+    remove_hud_item()
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("actor_on_item_take", actor_on_item_take)
+    RegisterScriptCallback("actor_on_item_drop", actor_on_item_drop)
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    RegisterScriptCallback("ActorMenu_on_item_before_move", ActorMenu_on_item_before_move)
+end
