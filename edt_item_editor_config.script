@@ -1,0 +1,88 @@
+-- RC8: update editor-owned keys without deleting the shared pSettings object.
+-- Cached system_ini handles in Anomaly/GAMMA remain valid.
+local touched={}
+local function mark(sec,key)
+    touched[sec]=touched[sec] or {};touched[sec][key]=true
+end
+function track(profiles)
+    for sec,row in pairs(profiles or {}) do
+        for key in pairs(row.values or {}) do mark(sec,key) end
+        if next(row.immune or {}) then
+            mark(sec,"immunities_sect")
+            for key in pairs(row.immune) do mark("edt_ie_im_"..sec,key) end
+        end
+    end
+end
+local function constructor_present(value)
+    -- Native luabind classes are callable userdata (or class tables), not
+    -- ordinary functions. Their metatable can be protected. The actual call
+    -- stays inside sync's pcall, before any shared INI writes.
+    local kind=type(value)
+    return kind=="function" or kind=="table" or kind=="userdata"
+end
+function available()
+    local ok,reason=pcall(function()
+        local ini=system_ini()
+        if not ini then return "system_ini_missing" end
+        for _,key in ipairs({"w_string","set_readonly","set_override_names","remove_line"}) do
+            if not ini[key] then return "system_ini."..key.."_missing" end
+        end
+        if not constructor_present(ini_file) then return "ini_file_type:"..type(ini_file) end
+        if not constructor_present(get_console) then return "get_console_type:"..type(get_console) end
+    end)
+    if not ok then return false,"capability_probe_failed:"..tostring(reason) end
+    return reason==nil,reason
+end
+function sync(profiles)
+    track(profiles)
+    local supported,reason=available()
+    if not supported then
+        printf("%s","[EDT][ITEM-EDITOR] config unavailable: "..tostring(reason))
+        return false,"safe_config_update_unavailable"
+    end
+    local live=system_ini()
+    local console=get_console()
+    local old_cache=console:get_bool("dltx_use_cache")
+    local fresh
+    local loaded,why=pcall(function()
+        -- A separate reader must see current DLTX, rather than cached system.ltx.
+        console:execute("dltx_use_cache 0")
+        fresh=ini_file("system.ltx")
+    end)
+    console:execute(old_cache and "dltx_use_cache 1" or "dltx_use_cache 0")
+    if not loaded or not fresh then return false,why or "config_reader_failed" end
+    local writes,prior={},{}
+    for sec,keys in pairs(touched) do
+        -- Private immunity sections inherit the complete original table.
+        if sec:match("^edt_ie_im_") and fresh:section_exist(sec) then
+            for i=0,fresh:line_count(sec)-1 do
+                local ok,key=fresh:r_line(sec,i)
+                if ok and key then keys[key]=true end
+            end
+        end
+        for key in pairs(keys) do
+            local before=live:section_exist(sec) and live:line_exist(sec,key) and live:r_string(sec,key) or nil
+            local after=fresh:section_exist(sec) and fresh:line_exist(sec,key) and fresh:r_string(sec,key) or nil
+            writes[#writes+1]={sec=sec,key=key,value=after}
+            prior[#prior+1]={sec=sec,key=key,value=before}
+        end
+    end
+    local function put(row)
+        if row.value~=nil then live:w_string(row.sec,row.key,row.value)
+        elseif live:section_exist(row.sec) and live:line_exist(row.sec,row.key) then live:remove_line(row.sec,row.key) end
+    end
+    local ok,err=pcall(function()
+        live:set_readonly(false);live:set_override_names(true)
+        for _,row in ipairs(writes) do put(row) end
+        for _,row in ipairs(writes) do
+            local actual=live:section_exist(row.sec) and live:line_exist(row.sec,row.key) and live:r_string(row.sec,row.key) or nil
+            if actual~=row.value then error("config_verify_failed:"..row.sec..":"..row.key) end
+        end
+    end)
+    if not ok then pcall(function() for _,row in ipairs(prior) do put(row) end end) end
+    live:set_override_names(false);live:set_readonly(true)
+    if clear_ini_cache then clear_ini_cache(live) end
+    _G.ini_sys=live
+    -- fresh is Lua-owned; do not close or free the shared live system INI.
+    return ok,err
+end

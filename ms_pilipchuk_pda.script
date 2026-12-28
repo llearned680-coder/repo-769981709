@@ -1,0 +1,117 @@
+-- ======================================================================
+-- MY STORY: ЛИЧНЫЙ КПК ИОСИФА ПИЛИПЧУКА (секция ms_pilipchuk_pda)   [PATCH v8]
+-- ======================================================================
+-- Лежит на его трупе. ПКМ -> «Читать»: открывается ОТДЕЛЬНОЕ окно с тремя
+-- вкладками: «Сообщения», «Заметки», «Контакты» (ms_pilipchuk_pda_ui).
+--
+-- ЧТО ИСПРАВЛЕНО В v8:
+--   * Раньше КПК брался в руки как настоящий (class = D_PDA, g_3d_pda), а
+--     содержимое подставлялось в обычное меню КПК через подмену
+--     pda.set_active_subdialog. Мод Fatal Error (FE) видел «чужой» D_PDA
+--     и выбрасывал экран «Fatal Error», а вместо трёх вкладок открывалось
+--     стандартное окно «Карта / Задания / ...».
+--   * Теперь предмет - обычный квестовый (class II_ATTCH, см. ltx), меню КПК
+--     игрока и 3D-КПК НЕ трогаются вообще -> FE не срабатывает.
+--     Окно открывается напрямую через CUIScriptWnd:ShowDialog().
+--   * На случай, если какой-то мод всё же подхватит КПК в руки, есть
+--     «страховка»: если активный предмет - наш КПК, он возвращается в рюкзак.
+-- ======================================================================
+
+local PDA_SEC       = "ms_pilipchuk_pda"
+local INFO_FINISHED = "ms_pilipchuk_pda_finished"
+
+local opened_t      = 0
+
+local function is_mine(obj)
+    if obj == nil then return false end
+    local ok, sec = pcall(function() return obj:section() end)
+    return ok and sec == PDA_SEC
+end
+
+-- ---------------------------------------------------------------- пункт меню
+function get_read_text(obj, bag, mode)
+    local ok, res = pcall(function()
+        local p = obj and obj:parent()
+        return p ~= nil and db.actor ~= nil and p:id() == db.actor:id()
+    end)
+    if not (ok and res) then return nil end
+    return "st_ms_pilipchuk_pda_read_btn"
+end
+
+local function close_inventory()
+    pcall(function()
+        if zl_corpse_loot_ui and zl_corpse_loot_ui.is_open and zl_corpse_loot_ui.is_open() then
+            zl_corpse_loot_ui.close()
+        end
+    end)
+    pcall(function()
+        local hud = get_hud()
+        if hud then hud:HideActorMenu() end
+    end)
+end
+
+-- ---------------------------------------------------------------- ПКМ -> Читать
+local pending_open = nil
+
+function on_read_click(obj, bag, mode)
+    if not (obj and db.actor) then return end
+    close_inventory()
+    -- окно открываем на следующем апдейте: меню инвентаря уже закрыто
+    pending_open = time_global() + 150
+end
+
+local function open_window()
+    local ok, err = pcall(function()
+        local wnd = ms_pilipchuk_pda_ui.get_ui()
+        if wnd and not wnd:IsShown() then
+            wnd:ShowDialog(true)
+        end
+    end)
+    if not ok then
+        printf("!ms_pilipchuk_pda: cannot open window: %s", tostring(err))
+        pcall(function()
+            db.actor:give_game_news(game.translate_string("st_ms_pilipchuk_pda_name"),
+                game.translate_string("st_ms_pda_busy"), "ui_iconsTotal_grouping", 0, 5000, 0)
+        end)
+    else
+        opened_t = time_global()
+    end
+end
+
+-- Вызывается окном при закрытии
+function on_window_closed()
+    if db.actor and has_alife_info("ms_pilipchuk_pda_read") and not has_alife_info(INFO_FINISHED) then
+        db.actor:give_info_portion(INFO_FINISHED)
+    end
+end
+
+-- ---------------------------------------------------------------- страховка и таймер
+function actor_on_update()
+    if not db.actor then return end
+    if pending_open and time_global() >= pending_open then
+        pending_open = nil
+        open_window()
+    end
+
+    -- страховка: КПК Пилипчука не должен оказаться в руках / в слоте КПК
+    local ok = pcall(function()
+        local ai = db.actor:active_item()
+        if is_mine(ai) then
+            local item = ai
+            db.actor:move_to_ruck(item)
+        end
+        local s14 = db.actor:item_in_slot(14)
+        if is_mine(s14) then
+            db.actor:move_to_ruck(s14)
+        end
+    end)
+end
+
+function actor_on_first_update()
+    pending_open = nil
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+end

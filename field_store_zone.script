@@ -1,0 +1,1426 @@
+VERSION = "1.0.0"
+CFG = {
+	min_donate = 500, max_donate = 100000,
+	money_k = 16000,          -- rubles per 1 index point at an empty fund (diminishing returns, see room)
+	item_k = 16000,           -- value of items per 1 index point (items are worth a bit more than cash: you carry them yourself)
+	max_boost = 8,          -- the player influence is limited to +-14 index points
+	half_life_h = 36,        -- game hours: the influence fades by half
+	rep_per_1500 = 1,        -- goodwill per 1500 rub (cap per action = 60)
+	rep_day_cap = 150,       -- goodwill per faction per game day
+	ops_per_day = 2,         -- sabotage actions per game day
+	cache_ttl_h = 24,        -- the cache lives 24 game hours
+	cache_dist_min = 45, cache_dist_max = 150,
+	pro_rank = 600,          -- NPCs with a rank below this keep (almost) nothing when their faction is weak
+	thin_npc = true, thin_stash = true,
+	board_size = 5, board_rotate_h = 12, board_max_same = 2,
+	contract_per_day = 1,   -- [CONTRACT:cfg] заказов на розыск за игровые сутки
+	contract_ttl_h = 36,    -- игровых часов на выполнение взятого заказа
+	boost_rate_h = 0.35, gain_cap = 1.6, day_cap = 2.5, ops_eff_k = 0.5,
+	-- [PATCH:cache_balance] баланс помощи предметами
+	item_value_k = 0.55,   -- доля цены предмета, которую засчитывает группировка
+	item_day_cap = 1,     -- индекс от предметов на группировку в игровые сутки
+	item_gain_cap = 0.6,   -- индекс за одну сдачу
+	item_rep_div = 2400, item_rep_cap = 30,
+	item_pts_div = 1500, item_sup_div = 2200,
+	cache_cd_h = 4,          -- пауза до нового тайника после сдачи (игровые часы)
+}
+local FACTS = { "stalker", "dolg", "freedom", "csky", "ecolog", "killer", "army", "bandit", "monolith", "renegade", "greh", "isg" }
+local FSET = {}
+for _, c in ipairs(FACTS) do FSET[c] = true end
+local FNAME = {
+	stalker = "Одиночки", dolg = "Долг", freedom = "Свобода", csky = "Чистое небо", ecolog = "Учёные", killer = "Наёмники",
+	army = "Военные", bandit = "Бандиты", monolith = "Монолит", renegade = "Ренегаты", greh = "Грех", isg = "ИИГ",
+}
+local LEADER = {
+	stalker = "Староста лагеря одиночек", dolg = "Командир Долга", freedom = "Лидер Свободы", csky = "Куратор Чистого неба",
+	ecolog = "Руководитель Учёных", killer = "Контакт наёмников", army = "Штаб Военных", bandit = "Главарь бандитов",
+	monolith = "Голос Монолита", renegade = "Старший ренегатов", greh = "Проповедник Греха", isg = "Командир ИИГ",
+}
+local CATS = { "food", "med", "ammo", "weapon", "armor" }
+local CAT_NAME = { food = "Провизия", med = "Медицина", ammo = "Патроны", weapon = "Оружие", armor = "Снаряжение", art = "Артефакты", junk = "Хлам" }
+local TIERS = { { 0, "Незнакомец" }, { 15, "Помощник" }, { 50, "Покровитель" }, { 130, "Меценат" }, { 280, "Почётный друг" }, { 520, "Легенда фракции" } }
+local OPS = {
+	{ id = "rumor", icon = "rumor", name = "Пустить грязный слух", desc = "Через барыг и костры: у поставщиков пропадает доверие к группировке.", cost = 7000, eff = 1.2, risk = 0.10, cd = 2, heat = 4, hit = { "food" } },
+	{ id = "supply", icon = "truck", name = "Сорвать поставку", desc = "Оплатить перехват груза на дороге к лагерю группировки.", cost = 14000, eff = 2.4, risk = 0.18, cd = 4, heat = 8, hit = { "food", "med" } },
+	{ id = "courier", icon = "aim", name = "Охота на курьеров", desc = "Назначить цену за каждого курьера группировки. Остальное сделают сталкеры.", cost = 22000, eff = 3.6, risk = 0.26, cd = 6, heat = 12, hit = { "weapon", "ammo" } },
+	{ id = "bribe", icon = "coin", name = "Подкупить поставщика", desc = "Торговцы перестают продавать группировке по старым ценам.", cost = 50000, eff = 6.5, risk = 0.22, cd = 10, heat = 14, hit = { "armor", "med" } },
+	{ id = "ambush", icon = "skull", name = "Засада на колонну", desc = "Наёмники нападут на крупный конвой снабжения группировки.", cost = 40000, eff = 5.0, risk = 0.32, cd = 8, heat = 16, hit = { "ammo", "weapon", "food" } },
+	{ id = "raid", icon = "bolt", name = "Диверсия на складе", desc = "Поджог и порча запасов. Самый громкий и самый дорогой удар.", cost = 90000, eff = 9.0, risk = 0.40, cd = 14, heat = 22, hit = { "food", "med", "ammo", "weapon", "armor" } },
+}
+local OPS_BY = {}
+for _, o in ipairs(OPS) do OPS_BY[o.id] = o end
+-- [PATCH:xp_risk] риск провала диверсии: в начале игры высокий, дальше медленно падает до 10-15%
+-- RISK_RANGE[id] = { риск при нулевом опыте, риск при максимальном опыте }
+local RISK_RANGE = {
+	rumor   = { 0.38, 0.10 },
+	supply  = { 0.46, 0.11 },
+	bribe   = { 0.52, 0.12 },
+	courier = { 0.55, 0.13 },
+	ambush  = { 0.62, 0.14 },
+	raid    = { 0.70, 0.15 },
+}
+CFG.xp_rep_max = 1800                                   -- очков репутации для полного бонуса
+CFG.xp_days_max = 80                                    -- игровых суток в Зоне для полного бонуса
+CFG.xp_kills_max = 600                                  -- убийств (NPC + мутанты) для полного бонуса
+CFG.xp_w_rep, CFG.xp_w_days, CFG.xp_w_kills = 0.40, 0.30, 0.30
+CFG.risk_floor, CFG.risk_cap = 0.08, 0.88               -- итоговый риск всегда между 8% и 88%
+local PUB_OPS = {
+	rumor = "Шепчутся, что поставщики перестали доверять «%s»: кто-то хорошо поработал языком.",
+	supply = "У «%s» сорвали поставку: груз на дороге не дошёл до лагеря.",
+	courier = "Курьеров «%s» отстреливают на тропах. За каждого кто-то платит.",
+	bribe = "Торговцы подняли цены для «%s». Говорят, их поставщика подкупили.",
+	ambush = "Колонну «%s» накрыли на дороге. Ящики растащили за час.",
+	raid = "Склад «%s» горел всю ночь. Что осталось, спасать не стали.",
+}
+local PUB_DON = {
+	"Кто-то щедро помог «%s»: склады пополнены, бойцы стали сытее.",
+	"В лагере «%s» заметно прибавилось провизии. Говорят, нашёлся меценат.",
+	"«%s» закупили патроны и аптечки на крупную сумму. Откуда деньги, не говорят.",
+}
+local BOUNTY_FEED = {
+	posted = "Новый заказ: %s, награда %s, ищет: %s.",
+	claimed = "%s больше никому не навредит: награду забрал сталкер с КПК.",
+	other = "%s мёртв. Заказчик остался ни с чем, а награда сгорела.",
+}
+local CRIMES = {
+	{ "Ограбил караван снабжения", 2 }, { "Обманул торговцев: продавал подделки", 1 }, { "Ограбил своих при дележе добычи", 2 },
+	{ "Надругался над телами павших бойцов", 2 }, { "Выдал позиции патруля", 3 }, { "Продал оружие врагам фракции", 3 },
+	{ "Бросил отряд в аномальном поле", 2 }, { "Украл общак из тайника", 2 }, { "Убил курьера и забрал посылку", 3 },
+	{ "Сбежал с задатком за заказ", 1 }, { "Дезертировал с боевого поста", 1 }, { "Шантажировал торговцев на дороге", 2 },
+	{ "Подставил проводника под стаю мутантов", 3 }, { "Присвоил чужие артефакты", 1 }, { "Не заплатил наёмникам", 1 },
+	{ "Застрелил безоружного у костра", 3 }, { "Торговал краденым у блокпоста", 1 }, { "Навёл бандитов на склад", 3 },
+	{ "Украл детали из ремонтной мастерской", 1 }, { "Стрелял в спину при зачистке", 3 }, { "Подпалил лагерь после ссоры", 2 },
+	{ "Угнал грузовик с припасами", 2 }, { "Продавал фальшивые карты тайников", 1 }, { "Заманил новичков в засаду", 3 },
+}
+local WEIGHTS = { stalker = 5, bandit = 4, killer = 3, renegade = 3, dolg = 1, freedom = 1, csky = 1, army = 1, ecolog = 0.4, greh = 1, isg = 1, monolith = 0.5 }
+local SEEKERS = { "stalker", "dolg", "freedom", "csky", "ecolog", "killer", "army", "bandit", "renegade", "isg" }
+
+local S = nil
+local RC = nil
+local NEXT_TICK, NEXT_CACHE, NEXT_BOARD = 0, 0, 0
+local FEEDQ = {}
+
+-- ---------------------------------------------------------------------------------------------
+-- helpers
+-- ---------------------------------------------------------------------------------------------
+local function U(s)
+	local ok, r = pcall(function() return field_store_market_view.u8(s) end)
+	if ok and type(r) == "string" then return r end
+	return s
+end
+local function clamp(v, a, b) return math.max(a, math.min(b, v)) end
+local function gsec()
+	local ok, v = pcall(function() return field_store.game_sec() end)
+	return ok and tonumber(v) or 0
+end
+local function fmt_money(v)
+	local n = math.floor(v + 0.5)
+	local r = tostring(math.abs(n)):reverse():gsub("(%d%d%d)", "%1 "):reverse():gsub("^%s+", "")
+	return (n < 0 and "-" or "") .. r .. U(" руб.")
+end
+-- [V3:bounty] --------------------------------------------------------------------------------------
+-- Объявления эфира о заказах: разные формулировки, у "грубых" группировок грубее. Текст UTF-8, переводится U().
+local BF = {
+	posted = {
+		"Новый заказ: {name}, награда {bounty}, ищет: {fac}.",
+		"{fac} объявили розыск: {name}. {bounty} за его голову.",
+		"Внимание. {name}. {bounty}. Заказчик: {fac}.",
+		"Кто найдёт {name}, получит {bounty} от «{fac}». Вопросов не задаём.",
+		"«{fac}» подняли ставку на {name}: теперь {bounty}.",
+		"{name} в списке. {bounty}. Подробности у заказчика.",
+	},
+	posted_rough = {
+		"{name}, сука, объявлен в розыск. {bounty} тому, кто притащит. Заказчик: {fac}.",
+		"Короче, {name} должен. {bounty}, и разговор окончен. {fac}.",
+		"Пацаны, {name} теперь стоит {bounty}. {fac} не шутят, так что шевелитесь.",
+		"{fac} ищут {name}. {bounty}. Кто спрячет, тот огребёт вместе с ним.",
+		"Блядь, сколько можно бегать? {name}, {bounty}. Заказ от «{fac}».",
+		"{bounty} за {name}. Живым, мёртвым, похер. {fac}.",
+	},
+	claimed = {
+		"{name} больше никому не навредит: награду забрал сталкер с КПК.",
+		"С {name} покончено. Награду получил сталкер, всё честно.",
+		"Готово. {name} больше не проблема. Награда выплачена.",
+		"{name} закрыт. Деньги ушли тому, кто справился.",
+	},
+	claimed_rough = {
+		"{name} лежит в канаве. Деньги ушли сталкеру с КПК, всё по чести.",
+		"Сдох {name}, туда ему и дорога. Награду забрал тот, кто шлёпнул.",
+		"{name} больше не дышит. Кто-то неплохо заработал, сука везучая.",
+	},
+	other = {
+		"{name} мёртв. Заказчик остался ни с чем, а награда сгорела.",
+		"Кто-то опередил всех: {name} убит. Награды не будет.",
+		"{name} погиб, и не от руки охотников. Заказ закрыт.",
+	},
+	other_rough = {
+		"{name} сдох сам, без наших денег. Награда пропала зря, блядь.",
+		"Кто-то пришил {name} раньше всех. Вот пиздец, а мы столько ждали.",
+		"{name} кончился, и не от нашей пули. Заказ закрыт, расходимся.",
+	},
+}
+local BF_ROUGH = { bandit = true, renegade = true, killer = true, stalker = true, freedom = true, greh = true }
+function bounty_line(kind, e, comm)
+	local pool = BF[kind]
+	if BF_ROUGH[comm] and math.random() < 0.7 then pool = BF[kind .. "_rough"] or pool end
+	local tpl = pool[math.random(#pool)]
+	local ok, cl = pcall(function() return field_store_market_view.clean(tpl) end)
+	if ok and type(cl) == "string" then tpl = cl end
+	local vars = { name = e.name, bounty = fmt_money(e.bounty or 0), fac = U(FNAME[comm] or "") }
+	return (U(tpl):gsub("{(%w+)}", vars))
+end
+-- [V3:bounty:end]
+local function lerr(msg) pcall(function() field_store.log_error("[ZONE] " .. tostring(msg)) end) end
+local function new_state()
+	return { v = 1, boost = {}, sup = {}, pts = {}, heat = {}, gw = {}, cd = {}, log = {}, public = {}, board = {}, paid = {}, dead = {},
+		tot = { money = 0, items = 0, sab = 0, gw = 0, bounty = 0, thinned = 0 }, last_t = nil, dayops = { d = -1, n = 0 }, cache = nil,
+		board_rot = 0, pub_n = 0, ev = { n = 0 }, z0 = nil, kills = 0, ctr = { d = -1, n = 0 }, contract = nil, ctr_last = nil } -- [CONTRACT:state]
+end
+local function st()
+	if not S then S = new_state() end
+	return S
+end
+-- the faction of the player
+function own()
+	local c = "stalker"
+	pcall(function()
+		local s = db.actor:character_community()
+		if type(s) == "string" then
+			s = (s:gsub("^actor_", ""))
+			if FSET[s] then c = s end
+		end
+	end)
+	return c
+end
+local function hostile(a, b)
+	if a == b then return false end
+	local h = false
+	local function probe(x, y)
+		local ok, r = pcall(function() return relation_registry.community_relation(x, y) end)
+		if ok and type(r) == "number" and r <= -1000 then h = true end
+	end
+	probe(a, b)
+	probe(a, "actor_" .. b)
+	pcall(function()
+		if game_relations and game_relations.is_factions_enemies and game_relations.is_factions_enemies(a, b) then h = true end
+	end)
+	return h
+end
+function is_hostile(a, b) return hostile(a, b) end
+local function goodwill(comm, d)
+	if not d or d == 0 or comm == own() then return end
+	pcall(function() relation_registry.change_community_goodwill(comm, 0, d) end)
+end
+local function money() local ok, m = pcall(function() return db.actor:money() end) return ok and m or 0 end
+local function add_money(d) pcall(function() db.actor:give_money(d) end) end
+-- personal message in the top-left corner (PDA tip), text in UTF-8
+function msg(sender, text, icon)
+	pcall(function() db.actor:give_game_news(U(sender), U(text), field_store.echo_icon(), 0, 9000) end)
+end
+local function log(kind, text, delta)
+	local s = st()
+	s.log[#s.log + 1] = { t = gsec(), k = kind, tx = text, d = delta }
+	while #s.log > 30 do table.remove(s.log, 1) end
+	s.ev = { n = (s.ev.n or 0) + 1, k = kind, d = delta, t = time_global() }
+end
+local function public(text)
+	local s = st()
+	s.pub_n = (s.pub_n or 0) + 1
+	s.public[#s.public + 1] = { t = gsec(), tx = text }
+	while #s.public > 8 do table.remove(s.public, 1) end
+end
+function stamp() return tostring(st().pub_n or 0) end
+function public_recent(n)
+	local out, t = {}, gsec()
+	local s = st()
+	for i = #s.public, 1, -1 do
+		local p = s.public[i]
+		if t - p.t < 24 * 3600 and #out < (n or 2) then out[#out + 1] = { text = p.tx } end
+	end
+	return out
+end
+local function sup_of(comm)
+	local s = st()
+	local t = s.sup[comm]
+	if not t then
+		t = {}
+		for i, c in ipairs(CATS) do t[c] = 38 + ((i * 17 + #comm * 7 + comm:byte(1)) % 26) end
+		s.sup[comm] = t
+	end
+	return t
+end
+-- [V3:smooth] influence the player has paid for (target) and the influence visible in the economy (creeps towards the target)
+function tboost(c)
+	local s = st()
+	s.cur, s.curt = s.cur or {}, s.curt or {}
+	if s.cur[c] == nil then s.cur[c], s.curt[c] = s.boost[c] or 0, gsec() end -- the visible value starts from the old state before any change
+	return s.boost[c] or 0
+end
+function boost(c)
+	local s = st()
+	s.cur, s.curt = s.cur or {}, s.curt or {}
+	local tgt = s.boost[c] or 0
+	local now = gsec()
+	if s.cur[c] == nil then s.cur[c], s.curt[c] = tgt, now; return tgt end
+	local dt = (now - (s.curt[c] or now)) / 3600
+	s.curt[c] = now
+	if dt > 0 then
+		local step = CFG.boost_rate_h * dt
+		local d = tgt - s.cur[c]
+		if math.abs(d) <= step then s.cur[c] = tgt else s.cur[c] = s.cur[c] + (d > 0 and step or -step) end
+	end
+	return s.cur[c]
+end
+-- how much more index the player may buy for this faction today
+local function day_left(comm)
+	local s = st()
+	s.dg = s.dg or {}
+	local d = math.floor(gsec() / 86400)
+	local e = s.dg[comm]
+	if not e or e.d ~= d then e = { d = d, v = 0 }; s.dg[comm] = e end
+	return math.max(0, CFG.day_cap - e.v), e
+end
+function tier_of(comm)
+	local p = st().pts[comm] or 0
+	local idx = 1
+	for i, t in ipairs(TIERS) do if p >= t[1] then idx = i end end
+	local nxt = TIERS[idx + 1]
+	return idx - 1, TIERS[idx][2], p, nxt and nxt[1] or nil, TIERS[idx][1]
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- economy rank of factions -> poor loot of the weak ones
+-- ---------------------------------------------------------------------------------------------
+local WEAK_K = { 0.55, 0.40, 0.28, 0.18 }
+function ranks()
+	local now = time_global()
+	if RC and now - RC.t < 20000 then return RC end
+	local old = RC
+	RC = { t = now, by = {}, n = 0 }
+	local ok = pcall(function()
+		local E = field_store_market_view.econ_snapshot()
+		if E and E.list then
+			for i, e in ipairs(E.list) do RC.by[e.comm] = i; RC.n = i end
+		end
+	end)
+	if (not ok or RC.n == 0) and old then RC = { t = now, by = old.by, n = old.n } end
+	return RC
+end
+-- 1 = normal, 0.55 .. 0.18 = bottom 4 places of the rating
+function loot_factor(comm)
+	local r = ranks()
+	local pos = r.by[comm]
+	if not pos or r.n < 6 then return 1 end
+	local from = r.n - 3
+	if pos < from then return 1 end
+	return WEAK_K[pos - from + 1] or 0.18
+end
+function level_factor()
+	local pool = {}
+	pcall(function() pool = field_store_market_view.real_npcs() or {} end)
+	local sum, w = 0, 0
+	for _, p in ipairs(pool) do
+		if p.comm and FSET[p.comm] then sum = sum + loot_factor(p.comm); w = w + 1 end
+	end
+	if w < 3 then return 1 end
+	return sum / w
+end
+local function in_story(id)
+	local sid
+	pcall(function() sid = story_objects.get_story_objects_registry():get_story_id(id) end)
+	return sid ~= nil
+end
+local function thin_stash(box)
+	if not CFG.thin_stash then return end
+	local id = box:id()
+	local caches = treasure_manager.caches
+	local s = caches and caches[id]
+	if type(s) ~= "string" or s == "" then return end
+	local k = level_factor()
+	if k >= 0.92 then return end
+	local kk = k ^ 1.4
+	local items = {}
+	for it in string.gmatch(s, "[^,]+") do
+		it = it:gsub("^%s+", ""):gsub("%s+$", "")
+		if it ~= "" then items[#items + 1] = { sec = it, cost = 0 } end
+	end
+	if #items == 0 then return end
+	for _, it in ipairs(items) do
+		local ok, c = pcall(function() return ini_sys:r_float_ex(it.sec, "cost") end)
+		it.cost = (ok and tonumber(c)) or 0
+	end
+	table.sort(items, function(a, b) if a.cost ~= b.cost then return a.cost < b.cost end return a.sec < b.sec end)
+	local keep = clamp(math.floor(#items * kk + math.random() * 0.8), 1, #items)
+	local out = {}
+	for i = 1, keep do out[i] = items[i].sec end
+	if keep < #items then
+		caches[id] = table.concat(out, ",")
+		st().tot.thinned = (st().tot.thinned or 0) + (#items - keep)
+	end
+end
+local function install_hooks()
+	local ok, tm = pcall(function() return treasure_manager end)
+	if not ok or type(tm) ~= "table" or rawget(tm, "fs_zone_wrapped") then return end
+	local orig = tm.try_spawn_treasure
+	if type(orig) ~= "function" then return end
+	tm.try_spawn_treasure = function(box, ...)
+		pcall(thin_stash, box)
+		return orig(box, ...)
+	end
+	tm.fs_zone_wrapped = true
+end
+local function do_thin(id, f)
+	local o = level.object_by_id(id)
+	if not o then return end
+	local drop, ammo_kept = {}, false
+	local extra = false
+	o:iterate_inventory(function(owner, item)
+		local sec = item:section()
+		local keep = false
+		local is_w, is_ammo, is_armor = false, false, false
+		pcall(function() is_w = IsWeapon(item) end)
+		pcall(function() is_ammo = ini_sys:r_string_ex(sec, "box_size") ~= nil end)
+		pcall(function() is_armor = ini_sys:r_string_ex(sec, "burn_protection") ~= nil end)
+		if sec:find("^quest") or sec:find("^device_pda") or sec:find("^fs_") then keep = true
+		elseif is_w or is_armor then keep = true
+		elseif is_ammo then
+			if not ammo_kept then
+				ammo_kept = true
+				keep = true
+				pcall(function()
+					local n = item:ammo_get_count()
+					item:ammo_set_count(math.min(n, 6 + math.random(0, 10)))
+				end)
+			end
+		elseif not extra and math.random() < 0.25 * f then
+			extra = true
+			keep = true
+		end
+		if not keep then drop[#drop + 1] = item:id() end
+	end, o) -- [FSFIX2:iter_arg]
+	for _, did in ipairs(drop) do
+		pcall(function() alife_release_id(did) end)
+	end
+	pcall(function()
+		local m = o:money()
+		if m and m > 40 then o:give_money(-math.floor(m * (1 - f))) end
+	end)
+	st().tot.thinned = (st().tot.thinned or 0) + #drop
+end
+local function thin_npc(victim)
+	if not CFG.thin_npc or not victim then return end
+	if not IsStalker(victim) then return end
+	local id = victim:id()
+	if id == 0 then return end
+	local comm = victim:character_community()
+	if not FSET[comm] then return end
+	local f = loot_factor(comm)
+	if f >= 0.99 then return end
+	if (tonumber(victim:character_rank()) or 0) >= CFG.pro_rank then return end
+	if in_story(id) then return end
+	CreateTimeEvent("fs_zone_thin", "t" .. id, 0.9, function()
+		pcall(do_thin, id, f)
+		return true
+	end)
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- FACTION AID: money
+-- ---------------------------------------------------------------------------------------------
+function efficiency(comm)
+	if comm == own() then return 1.0 end
+	if hostile(comm, own()) then return nil end
+	return 0.6
+end
+local function gw_left(comm)
+	local s = st()
+	local d = math.floor(gsec() / 86400)
+	local e = s.gw[comm]
+	if not e or e.d ~= d then e = { d = d, n = 0 }; s.gw[comm] = e end
+	return math.max(0, CFG.rep_day_cap - e.n), e
+end
+-- diminishing returns inside ONE transaction too: b(a) = M - (M - b0) * exp(-a * eff / (k * M))
+local function gain_of(b, amount, eff, k)
+	local span = math.min(CFG.max_boost - b, 1.6 * CFG.max_boost)
+	if span <= 0 then return 0 end
+	return math.min(span * (1 - math.exp(-amount * eff / (k * CFG.max_boost))), CFG.gain_cap)
+end
+function preview_donate(comm, amount)
+	amount = math.floor(tonumber(amount) or 0)
+	local eff = efficiency(comm) or 0
+	local b = tboost(comm)
+	local gain = gain_of(b, amount, eff, CFG.money_k)
+	local dl = day_left(comm)
+	gain = math.min(gain, dl)
+	local left = gw_left(comm)
+	local rep = math.min(left, math.floor(math.min(60, amount / 1500 * CFG.rep_per_1500) * eff))
+	return { gain = gain, rep = rep, pts = amount / 1000 * eff, eff = eff, left = left, day_left = dl, after = clamp(b + gain, -CFG.max_boost, CFG.max_boost) }
+end
+local function check_tier(comm, before)
+	local after = tier_of(comm)
+	if after > before then
+		local _, name = tier_of(comm)
+		goodwill(comm, 20 * after)
+		msg(LEADER[comm] or FNAME[comm], string.format("Ты поднялся до статуса «%s». Наши двери для тебя открыты. Репутация выросла.", name))
+		log("tier", string.format("Новый статус у «%s»: %s", FNAME[comm], name), nil)
+		return after, name
+	end
+end
+local function add_sup(comm, cat, pts)
+	local t = sup_of(comm)
+	if cat and t[cat] ~= nil then
+		t[cat] = clamp(t[cat] + pts, 0, 100)
+	else
+		for _, c in ipairs(CATS) do t[c] = clamp(t[c] + pts * 0.35, 0, 100) end
+	end
+end
+function donate(comm, amount, focus)
+	if not FSET[comm] then return false, "target" end
+	local eff = efficiency(comm)
+	if not eff then return false, "hostile" end
+	amount = math.floor(tonumber(amount) or 0)
+	if amount < CFG.min_donate then return false, "min" end
+	if amount > CFG.max_donate then amount = CFG.max_donate end
+	if money() < amount then return false, "money" end
+	local s = st()
+	local pv = preview_donate(comm, amount)
+	local tb = tier_of(comm)
+	add_money(-amount)
+	s.boost[comm] = pv.after
+	do local _, de = day_left(comm); de.v = de.v + pv.gain end
+	s.pts[comm] = (s.pts[comm] or 0) + pv.pts
+	if pv.rep > 0 then
+		local _, e = gw_left(comm)
+		e.n = e.n + pv.rep
+		goodwill(comm, pv.rep)
+		s.tot.gw = s.tot.gw + pv.rep
+	end
+	add_sup(comm, focus, amount / 1500 * eff)
+	s.tot.money = s.tot.money + amount
+	local tu, tname = check_tier(comm, tb)
+	log("donate", string.format("Пожертвование «%s»: %d руб.", FNAME[comm], amount), pv.gain)
+	if math.random() < 0.4 then public(string.format(PUB_DON[math.random(#PUB_DON)], FNAME[comm])) end
+	return true, { kind = "donate", amount = amount, gain = pv.gain, rep = pv.rep, tier_up = tu, tier_name = tname, comm = comm }
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- FACTION AID: sabotage
+-- ---------------------------------------------------------------------------------------------
+function ops() return OPS end
+function op_state(id)
+	local s = st()
+	local left = math.max(0, (s.cd[id] or 0) - gsec())
+	local d = math.floor(gsec() / 86400)
+	if s.dayops.d ~= d then s.dayops = { d = d, n = 0 } end
+	return left, math.max(0, CFG.ops_per_day - s.dayops.n)
+end
+-- [PATCH:xp_risk] опыт игрока в Зоне: репутация + время + убийства (0..1)
+local function actor_rep()
+	local r = 0
+	pcall(function() r = tonumber(db.actor:character_reputation()) or 0 end)
+	return r
+end
+function xp_info()
+	local s = st()
+	local now = gsec()
+	if not s.z0 or s.z0 > now then s.z0 = now end
+	local rep = actor_rep()
+	local days = math.max(0, (now - s.z0) / 86400)
+	local kills = tonumber(s.kills) or 0
+	local kr = clamp(rep / CFG.xp_rep_max, -0.5, 1)
+	local kd = clamp(days / CFG.xp_days_max, 0, 1)
+	local kk = clamp(kills / CFG.xp_kills_max, 0, 1)
+	local xp = clamp(CFG.xp_w_rep * kr + CFG.xp_w_days * kd + CFG.xp_w_kills * kk, 0, 1)
+	return { xp = xp, rep = rep, days = days, kills = kills, kr = kr, kd = kd, kk = kk }
+end
+function op_preview(id, target)
+	local op = OPS_BY[id]
+	if not op then return nil end
+	local b = tboost(target)
+	local room = clamp((b + CFG.max_boost) / CFG.max_boost, 0.1, 1)
+	local heat = st().heat[target] or 0
+	local xi = xp_info()
+	local rr = RISK_RANGE[id] or { math.min(0.8, op.risk * 2.2 + 0.1), op.risk * 0.6 }
+	local risk = rr[1] + (rr[2] - rr[1]) * xi.xp + heat / 400
+	local p = clamp(1 - risk, 1 - CFG.risk_cap, 1 - CFG.risk_floor)
+	return { cost = op.cost, eff = op.eff * room * CFG.ops_eff_k, p = p, heat = heat, room = room, xp = xi.xp, xinfo = xi }
+end
+function sabotage(id, target)
+	local op = OPS_BY[id]
+	if not op then return false, "op" end
+	if not FSET[target] or target == own() then return false, "target" end
+	local left, ops_left = op_state(id)
+	if left > 0 then return false, "cd", left end
+	if ops_left <= 0 then return false, "limit" end
+	if money() < op.cost then return false, "money" end
+	local s = st()
+	add_money(-op.cost)
+	s.tot.sab = s.tot.sab + op.cost
+	s.cd[id] = gsec() + op.cd * 3600
+	s.dayops.n = s.dayops.n + 1
+	local pv = op_preview(id, target)
+	local heat = s.heat[target] or 0
+	if math.random() < pv.p then
+		local b = tboost(target)
+		s.boost[target] = clamp(b - pv.eff, -CFG.max_boost, CFG.max_boost)
+		local ob = tboost(own())
+		s.boost[own()] = clamp(ob + pv.eff * 0.25, -CFG.max_boost, CFG.max_boost)
+		s.heat[target] = math.min(100, heat + op.heat)
+		for _, c in ipairs(op.hit or {}) do add_sup(target, c, -pv.eff * 2.2) end
+		log("sab_ok", string.format("%s против «%s»: удар прошёл", op.name, FNAME[target]), -pv.eff)
+		if math.random() < 0.55 then public(string.format(PUB_OPS[id] or PUB_OPS.supply, FNAME[target])) end
+		return true, { kind = "sab", ok = true, eff = pv.eff, op = id, target = target, heat = s.heat[target] }
+	end
+	add_money(math.floor(op.cost * 0.4))
+	s.tot.sab = s.tot.sab - math.floor(op.cost * 0.4)
+	local pen = 25 + math.random(0, 25)
+	goodwill(target, -pen)
+	s.heat[target] = math.min(100, heat + op.heat * 1.6)
+	local war = s.heat[target] >= 70 and math.random() < 0.35
+	if war then goodwill(target, -120) end
+	log("sab_fail", string.format("%s против «%s»: исполнителей поймали", op.name, FNAME[target]), -pen)
+	msg(LEADER[target] or FNAME[target], war and "Мы знаем, кто за этим стоит. Теперь это война." or "Твои люди пойманы. Мы знаем, чьи деньги они брали. Не попадайся на глаза.")
+	return true, { kind = "sab", ok = false, pen = pen, op = op, target = target, war = war, heat = s.heat[target], op_id = id }
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- FACTION AID: cache with coordinates (items)
+-- ---------------------------------------------------------------------------------------------
+local end_cache, flush_cache
+local function item_class(o, sec)
+	local c = "junk"
+	pcall(function()
+		if isArtefact and isArtefact(o) then c = "art"
+		elseif ini_sys:r_string_ex(sec, "ammo_class") then c = "weapon"
+		elseif ini_sys:r_string_ex(sec, "box_size") then c = "ammo"
+		elseif ini_sys:r_string_ex(sec, "burn_protection") then c = "armor"
+		elseif (tonumber(ini_sys:r_float_ex(sec, "eat_health")) or 0) > 0 or ini_sys:r_string_ex(sec, "wounds_heal_perc") then c = "med"
+		elseif ini_sys:r_string_ex(sec, "eat_satiety") then c = "food" end
+	end)
+	return c
+end
+local function item_value(o)
+	local sec = o:section()
+	local cost = 0
+	pcall(function() cost = tonumber(ini_sys:r_float_ex(sec, "cost")) or 0 end)
+	local cat = item_class(o, sec)
+	local qty = 1
+	if cat == "ammo" then
+		pcall(function()
+			local box = tonumber(ini_sys:r_float_ex(sec, "box_size")) or 1
+			qty = o:ammo_get_count() or box
+			cost = cost * qty / math.max(1, box)
+		end)
+	end
+	local cond = 1
+	if cat == "weapon" or cat == "armor" then pcall(function() cond = o:condition() or 1 end) end
+	return math.floor(cost * (0.35 + 0.65 * cond) * (CFG.item_value_k or 0.55)), cat, qty
+end
+local function dir_name(dx, dz)
+	local a = math.deg(math.atan2(dx, dz))
+	if a < 0 then a = a + 360 end
+	local names = { "С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З", "СЗ" }
+	return names[math.floor((a + 22.5) / 45) % 8 + 1]
+end
+function cache_info()
+	local c = st().cache
+	if not c then return nil end
+	local d, dir = nil, nil
+	pcall(function()
+		if level.name() == c.lv then
+			local p = db.actor:position()
+			d = math.sqrt((p.x - c.x) ^ 2 + (p.z - c.z) ^ 2)
+			dir = dir_name(c.x - p.x, c.z - p.z)
+		end
+	end)
+	local lvn = c.lv
+	pcall(function() lvn = field_store.level_display(c.lv) end)
+	return { c = c, dist = d, dir = dir, level = lvn, left = math.max(0, c.exp - gsec()) }
+end
+-- [PATCH:cache_place] поиск места для тайника: прямые лучи, затем «ломаный» маршрут через узкие места, затем лучший из найденных
+function find_cache_spot(a)
+	local pos = a:position()
+	local lvid = a:level_vertex_id()
+	local dmin, dmax = CFG.cache_dist_min, CFG.cache_dist_max
+	local best_v, best_p, best_d = nil, nil, -1
+	local function consider(v, need)
+		if not v or v >= 4000000000 then return false end
+		local okp, p = pcall(level.vertex_position, v)
+		if not okp or not p then return false end
+		local d = p:distance_to(pos)
+		if d > best_d then best_v, best_p, best_d = v, p, d end
+		return d >= need
+	end
+	for _ = 1, 24 do
+		local ang = math.random() * 6.2832
+		local dist = dmin + math.random() * (dmax - dmin)
+		local ok, v = pcall(level.vertex_in_direction, lvid, vector():set(math.cos(ang), 0, math.sin(ang)), dist)
+		if ok and consider(v, dmin * 0.8) then return best_v, best_p end
+	end
+	for _ = 1, 16 do
+		local v = lvid
+		local ang = math.random() * 6.2832
+		for _ = 1, 5 do
+			ang = ang + (math.random() - 0.5) * 1.6
+			local ok, nv = pcall(level.vertex_in_direction, v, vector():set(math.cos(ang), 0, math.sin(ang)), 60)
+			if ok and nv and nv < 4000000000 then
+				v = nv
+				if consider(v, dmin * 0.8) then return best_v, best_p end
+			else
+				break
+			end
+		end
+	end
+	if best_v and best_d >= 12 then return best_v, best_p end
+	return nil
+end
+function request_cache(comm)
+	local s = st()
+	if s.cache then return false, "active" end
+	if (s.cache_next or 0) > gsec() then return false, "cooldown" end
+	if not FSET[comm] then return false, "target" end
+	if not efficiency(comm) then return false, "hostile" end
+	local a = db.actor
+	local pos = a:position()
+	local lvid = a:level_vertex_id()
+	local tv, tp = find_cache_spot(a)
+	if not tv then
+		lerr("cache: no free spot near the actor")
+		return false, "place"
+	end
+	local sid, mode = nil, "ground"
+	pcall(function()
+		local se = alife_create("fs_supply_crate", tp, tv, a:game_vertex_id())
+		if se then sid = se.id; mode = "box" end
+	end)
+	local lv = level.name()
+	-- requests: the two categories the faction lacks most
+	local t = sup_of(comm)
+	local order = {}
+	for _, c in ipairs(CATS) do order[#order + 1] = c end
+	table.sort(order, function(x, y) if t[x] ~= t[y] then return t[x] < t[y] end return x < y end)
+	local need = { food = 6, med = 4, ammo = 90, weapon = 1, armor = 1 }
+	local reqs = {}
+	for i = 1, 2 do reqs[#reqs + 1] = { cat = order[i], need = need[order[i]], have = 0 } end
+	local c = { id = sid, mode = mode, lv = lv, x = tp.x, y = tp.y, z = tp.z, comm = comm, exp = gsec() + CFG.cache_ttl_h * 3600,
+		reqs = reqs, got = 0, items = 0, drops = {}, t0 = gsec() }
+	s.cache = c
+	if sid then
+		pcall(function() level.map_add_object_spot_ser(sid, "blue_location", U("Тайник: " .. FNAME[comm])) end)
+	end
+	local info = cache_info()
+	-- [PATCH:cache_nodir] без направления света
+	local txt = string.format("Тайник готов. Локация: %s, примерно %d м от тебя. Метка на карте. Нам нужно: %s и %s. Остальное тоже примем.",
+		info.level, math.floor(info.dist or 0), CAT_NAME[reqs[1].cat], CAT_NAME[reqs[2].cat])
+	c.msg = txt
+	msg(LEADER[comm] or FNAME[comm], txt)
+	log("cache", string.format("«%s» передали координаты тайника", FNAME[comm]), nil)
+	return true, { kind = "cache", comm = comm }
+end
+end_cache = function(reason)
+	local s = st()
+	local c = s.cache
+	if not c then return end
+	if reason ~= "done" then pcall(flush_cache, c) end
+	if c.id then
+		pcall(function() level.map_remove_object_spot(c.id, "blue_location") end)
+		pcall(function() alife_release_id(c.id) end)
+	end
+	s.cache = nil
+	if (c.items or 0) > 0 or reason == "done" then s.cache_next = gsec() + (CFG.cache_cd_h or 4) * 3600 end
+	if reason == "done" then
+		goodwill(c.comm, 15)
+		msg(LEADER[c.comm] or FNAME[c.comm], "Запрос закрыт полностью. Спасибо, это нам очень помогло.")
+	elseif reason == "expired" then
+		msg(LEADER[c.comm] or FNAME[c.comm], "Тайник мы закрыли: ты не успел. Если что, запроси новый.")
+	end
+end
+function cache_cooldown()
+	local left = (st().cache_next or 0) - gsec()
+	return math.max(0, math.min(left, (CFG.cache_cd_h or 4) * 3600))
+end
+function cancel_cache()
+	if not st().cache then return false end
+	end_cache("cancel")
+	return true
+end
+local function item_day_left(comm)
+	local s = st()
+	s.dgi = s.dgi or {}
+	local d = math.floor(gsec() / 86400)
+	local e = s.dgi[comm]
+	if not e or e.d ~= d then e = { d = d, v = 0 }; s.dgi[comm] = e end
+	return math.max(0, (CFG.item_day_cap or 1.0) - e.v), e
+end
+local function apply_items(c, list)
+	local s = st()
+	-- [PATCH:cache_balance] предмет, уже засчитанный раньше, второй раз не считается (если сервер не успел убрать его из ящика)
+	c.seen = c.seen or {}
+	local fresh = {}
+	for _, o in ipairs(list) do
+		local oid = o:id()
+		if c.seen[oid] then
+			pcall(function() alife_release_id(oid) end)
+		else
+			fresh[#fresh + 1] = o
+		end
+	end
+	list = fresh
+	local total, bycat = 0, {}
+	local ids = {}
+	for _, o in ipairs(list) do
+		local v, cat, qty = item_value(o)
+		local m = 1.0
+		if cat == "junk" then m = 0.55 end
+		for _, r in ipairs(c.reqs) do
+			if r.cat == cat and r.have < r.need then
+				m = 1.5
+				r.have = math.min(r.need, r.have + ((cat == "ammo") and qty or 1))
+			end
+		end
+		v = math.floor(v * m)
+		total = total + v
+		bycat[cat] = (bycat[cat] or 0) + v
+		ids[#ids + 1] = o:id()
+		c.seen[o:id()] = true
+	end
+	for _, id in ipairs(ids) do pcall(function() alife_release_id(id) end) end
+	if total <= 0 then return 0 end
+	local comm = c.comm
+	local eff = efficiency(comm) or 0.6
+	local b = tboost(comm)
+	local il = item_day_left(comm)
+	local gain = math.min(gain_of(b, total, eff, CFG.item_k), CFG.item_gain_cap or 0.6, il, (day_left(comm)))
+	gain = math.max(0, gain)
+	do local _, de = day_left(comm); de.v = de.v + gain end
+	do local _, ie = item_day_left(comm); ie.v = ie.v + gain end
+	local tb = tier_of(comm)
+	s.boost[comm] = clamp(b + gain, -CFG.max_boost, CFG.max_boost)
+	s.pts[comm] = (s.pts[comm] or 0) + total / (CFG.item_pts_div or 1500) * eff
+	local left, e = gw_left(comm)
+	local rep = math.min(left, math.floor(math.min(CFG.item_rep_cap or 30, total / (CFG.item_rep_div or 2400)) * eff))
+	if rep > 0 then e.n = e.n + rep; goodwill(comm, rep); s.tot.gw = s.tot.gw + rep end
+	for cat, v in pairs(bycat) do
+		if CAT_NAME[cat] and sup_of(comm)[cat] ~= nil then add_sup(comm, cat, v / (CFG.item_sup_div or 2200) * eff) end
+	end
+	s.tot.items = s.tot.items + total
+	c.got = c.got + total
+	c.items = c.items + #ids
+	check_tier(comm, tb)
+	log("items", string.format("Тайник «%s»: принято предметов на %d руб.", FNAME[comm], total), gain)
+	msg(LEADER[comm] or FNAME[comm], string.format("Получили: %d предм. на %d руб. %s", #ids, total, gain > 0.05 and "Группировка стала сильнее." or "Спасибо. Запасы уже пополнены, больше влияния от предметов на сегодня не будет, но репутацию это не отменяет."))
+	return total, gain
+end
+local function gather(c)
+	local list = {}
+	if c.id then
+		local o = level.object_by_id(c.id)
+		if o then pcall(function() o:iterate_inventory_box(function(box, item) list[#list + 1] = item end, o) end) end
+	else
+		for id in pairs(c.drops) do
+			local o = level.object_by_id(id)
+			if o and not o:parent() then list[#list + 1] = o end
+		end
+		c.drops = {}
+	end
+	return list
+end
+flush_cache = function(c)
+	local list = gather(c)
+	if #list > 0 then apply_items(c, list) end
+end
+local function actor_busy()
+	local busy = false
+	pcall(function()
+		local m = ActorMenu.get_menu_mode()
+		if m and m ~= 0 then busy = true end
+	end)
+	return busy
+end
+local function cache_tick()
+	local s = st()
+	local c = s.cache
+	if not c then return end
+	if gsec() >= c.exp then
+		end_cache("expired")
+		return
+	end
+	if actor_busy() then c.stable = 0; return end
+	local list = gather(c)
+	if #list == 0 then c.stable = 0; c.last_n = 0; return end
+	-- the same stack must stay for two scans: the player has finished putting things in
+	if c.last_n == #list then c.stable = (c.stable or 0) + 1 else c.stable = 0 end
+	c.last_n = #list
+	if c.stable < 1 then return end
+	apply_items(c, list)
+	c.stable, c.last_n = 0, 0
+	local done = true
+	for _, r in ipairs(c.reqs) do if r.have < r.need then done = false end end
+	if done then end_cache("done") end
+end
+local function on_item_drop(obj)
+	pcall(function()
+		local c = st().cache
+		if not c or c.id or not obj then return end
+		if level.name() ~= c.lv then return end
+		local p = obj:position()
+		if math.sqrt((p.x - c.x) ^ 2 + (p.z - c.z) ^ 2) <= 9 then c.drops[obj:id()] = true end
+	end)
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- BOUNTY BOARD ("Розыск")
+-- ---------------------------------------------------------------------------------------------
+local function find_board(id)
+	local s = st()
+	for i, e in ipairs(s.board) do if e.id == id then return e, i end end
+end
+-- [CONTRACT:core-early] цель личного заказа игрока (нужна доске до объявления основного блока)
+local CTR_DEAD = nil
+local function ctr_is_target(id)
+	local c = st().contract
+	return c ~= nil and id ~= nil and c.id == id
+end
+local function se_level(se)
+	local lv
+	pcall(function() lv = alife():level_name(game_graph():vertex(se.m_game_vertex_id):level_id()) end)
+	return lv
+end
+local function calc_bounty(rank, sev, comm)
+	local rk = clamp(rank, 0, 2400)
+	local b = 3000 + rk * 4 + sev * 2800
+	local f = { killer = 1.2, army = 1.1, dolg = 1.1, ecolog = 1.15, freedom = 1.0, csky = 1.0, stalker = 0.85, bandit = 0.8,
+		renegade = 0.8, greh = 0.9, isg = 1.1, monolith = 1.2 }
+	b = b * (f[comm] or 1) * (0.78 + math.random() * 0.5)
+	return clamp(math.floor(b / 500 + 0.5) * 500, 3500, 36000)
+end
+local function pick_seeker(comm)
+	local hs, all = {}, {}
+	for _, c in ipairs(SEEKERS) do
+		if c ~= comm then
+			all[#all + 1] = c
+			if hostile(c, comm) then hs[#hs + 1] = c end
+		end
+	end
+	local pool = (#hs > 0) and hs or all
+	return pool[math.random(#pool)]
+end
+local function queue_feed(ev) FEEDQ[#FEEDQ + 1] = ev; while #FEEDQ > 8 do table.remove(FEEDQ, 1) end end
+function drain_feed()
+	local out = FEEDQ
+	FEEDQ = {}
+	return out
+end
+local function candidate_ok(p)
+	if not p or not p.id or not FSET[p.comm] or p.trader then return false end
+	local s = st()
+	if s.paid[p.id] or s.dead[p.id] or find_board(p.id) then return false end
+	local ok, res = pcall(function()
+		local se = alife_object(p.id)
+		if not se or not se:alive() then return false end
+		if in_story(p.id) then return false end
+		local so = db.storage[p.id]
+		if so and so.object and so.object.has_info and so.object:has_info("npcx_is_companion") then return false end
+		return true
+	end)
+	return ok and res
+end
+-- [V3:board] ---------------------------------------------------------------------------------------
+-- Розыск: разброс по группировкам, преимущество слабых и дерзких (бандиты, ренегаты, одиночки, Свобода, Грех);
+-- не больше CFG.board_max_same человек одной группировки; старый "перекос" в сохранении выправляется сам.
+local BOARD_W = { bandit = 5, renegade = 4.5, stalker = 4, freedom = 2.6, greh = 2.4, killer = 1.4, csky = 1.2,
+	monolith = 0.5, dolg = 0.7, army = 0.6, ecolog = 0.3, isg = 0.5 }
+local function weak_weight(c)
+	local ok, f = pcall(loot_factor, c)
+	f = (ok and type(f) == "number") and f or 1
+	return 1 + (1 - f) * 2.2
+end
+local function sim_candidates()
+	local out, seen = {}, {}
+	pcall(function()
+		local sb = SIMBOARD or sim_board.get_sim_board()
+		local gg, al = game_graph(), alife()
+		local n = 0
+		for _, info in pairs(sb.smarts) do
+			for _, sq in pairs(info.squads or {}) do
+				local comm = sq.player_id
+				if FSET[comm] and n < 160 then
+					for mem in sq:squad_members() do
+						local se = al:object(mem.id)
+						if se and n < 160 and not seen[mem.id] then
+							local nm = se:character_name()
+							if type(nm) == "string" and nm ~= "" then
+								seen[mem.id] = true
+								local lvl = al:level_name(gg:vertex(se.m_game_vertex_id):level_id())
+								n = n + 1
+								out[n] = { name = nm, comm = comm, id = mem.id, rank = tonumber(se:rank()) or 0, lv = lvl, remote = true }
+							end
+						end
+					end
+				end
+			end
+		end
+	end)
+	return out
+end
+local function rebalance_board()
+	local s = st()
+	local cnt = {}
+	local i = 1
+	while i <= #s.board do
+		local c = s.board[i].comm
+		cnt[c] = (cnt[c] or 0) + 1
+		if cnt[c] > CFG.board_max_same and not ctr_is_target(s.board[i].id) then table.remove(s.board, i) else i = i + 1 end
+	end
+end
+local function refill_board()
+	local s = st()
+	local okc, pool = pcall(field_store_market_view.zone_candidates)
+	if not okc or type(pool) ~= "table" then pool = {} end
+	local me = own()
+	local byc = {}
+	local function feed(list)
+		for _, p in ipairs(list) do
+			if candidate_ok(p) then
+				local e = byc[p.comm]
+				if not e then e = { list = {}, ids = {} }; byc[p.comm] = e end
+				if not e.ids[p.id] then
+					e.ids[p.id] = true
+					e.list[#e.list + 1] = p
+				end
+			end
+		end
+	end
+	feed(pool)
+	local nf = 0
+	for _ in pairs(byc) do nf = nf + 1 end
+	if nf < 5 then feed(sim_candidates()) end
+	local cnt, used = {}, {}
+	for _, e in ipairs(s.board) do
+		cnt[e.comm] = (cnt[e.comm] or 0) + 1
+		used[e.crime] = true
+	end
+	for limit = CFG.board_max_same, CFG.board_max_same + 2 do
+		local guard = 0
+		while #s.board < CFG.board_size and guard < 40 do
+			guard = guard + 1
+			local tot, opts = 0, {}
+			for comm, e in pairs(byc) do
+				local n = cnt[comm] or 0
+				if #e.list > 0 and n < limit then
+					local w = (BOARD_W[comm] or 1) * weak_weight(comm) * (0.25 ^ n)
+					if comm == me then w = w * 0.35 end
+					opts[#opts + 1] = { comm = comm, w = w }
+					tot = tot + w
+				end
+			end
+			if #opts == 0 then break end
+			table.sort(opts, function(a, b) return a.comm < b.comm end)
+			local r = math.random() * tot
+			local pick = opts[#opts].comm
+			for _, o in ipairs(opts) do
+				r = r - o.w
+				if r <= 0 then pick = o.comm; break end
+			end
+			local list = byc[pick].list
+			local p = table.remove(list, math.random(#list))
+			local crime
+			for _ = 1, 8 do
+				crime = CRIMES[math.random(#CRIMES)]
+				if not used[crime[1]] then break end
+			end
+			used[crime[1]] = true
+			cnt[pick] = (cnt[pick] or 0) + 1
+			local rank = tonumber(p.rank) or 0
+			local e = { id = p.id, name = p.name, comm = p.comm, rank = rank, seeker = pick_seeker(p.comm), crime = crime[1], sev = crime[2],
+				t = gsec(), lv = p.lv }
+			e.bounty = calc_bounty(rank, crime[2], p.comm)
+			e.danger = e.bounty >= 20000 and 3 or (e.bounty >= 11000 and 2 or 1)
+			s.board[#s.board + 1] = e
+			queue_feed({ text = bounty_line("posted", e, e.seeker), who = e.name, comm = e.seeker, danger = e.danger, leader = true })
+		end
+		if #s.board >= CFG.board_size then break end
+	end
+end
+-- [V3:board:end]
+-- [CONTRACT:core] ------------------------------------------------------------------------------------
+-- ЛИЧНЫЙ ЗАКАЗ НА РОЗЫСК. Награда выплачивается ТОЛЬКО за цель, которую игрок сам взял в окне «Розыск».
+--   * не больше CFG.contract_per_day заказов за игровые сутки (граница суток: 00:00 игрового времени);
+--   * одновременно активен один заказ, живёт CFG.contract_ttl_h игровых часов;
+--   * пока заказ активен, цель не вылетает с доски (ротация и перебалансировка её пропускают);
+--   * убийство любой другой цели с доски наград не даёт.
+local function ctr_counter()
+	local s = st()
+	local d = math.floor(gsec() / 86400)
+	if type(s.ctr) ~= "table" or s.ctr.d ~= d then s.ctr = { d = d, n = 0 } end
+	return s.ctr
+end
+local function contract_close(res)
+	local s = st()
+	local c = s.contract
+	if not c then return nil end
+	s.contract = nil
+	CTR_DEAD = nil
+	s.ctr_last = { res = res, name = c.name, bounty = c.bounty, t = gsec() }
+	return c
+end
+local function contract_expire()
+	local c = st().contract
+	if c and gsec() >= (tonumber(c.exp) or 0) then
+		contract_close("expired")
+		msg(LEADER[c.seeker] or FNAME[c.seeker], string.format("Заказ на %s просрочен. Мы нашли другого исполнителя.", c.name))
+		log("bounty", string.format("Заказ на %s просрочен", c.name), nil)
+	end
+end
+-- цель умерла не от руки игрока: ждём колбэк смерти 6 секунд (гонка серверного alive()), затем закрываем заказ
+local function contract_grace(id)
+	local s = st()
+	local c = s.contract
+	if not c or c.id ~= id then return false end
+	local now = time_global()
+	if not CTR_DEAD or CTR_DEAD.id ~= id then CTR_DEAD = { id = id, t = now } end
+	if now - CTR_DEAD.t < 6000 then return true end
+	contract_close("lost")
+	s.dead[id] = true
+	queue_feed({ text = bounty_line("other", c, c.seeker), who = c.name, comm = c.seeker, danger = c.danger, leader = true })
+	msg(LEADER[c.seeker] or FNAME[c.seeker], string.format("Заказ на %s аннулирован: цель погибла, и не от твоей руки. Награды не будет.", c.name))
+	log("bounty", string.format("Заказ на %s аннулирован: цель погибла", c.name), nil)
+	return false
+end
+local function contract_tick()
+	contract_expire()
+	local c = st().contract
+	if not c then return end
+	local live = false
+	pcall(function() local se = alife_object(c.id); live = (se ~= nil) and se:alive() end)
+	if live ~= true then contract_grace(c.id) else CTR_DEAD = nil end
+end
+local function ctr_drop_oldest(n)
+	local s = st()
+	local i = 1
+	while n > 0 and i <= #s.board do
+		if ctr_is_target(s.board[i].id) then
+			i = i + 1
+		else
+			table.remove(s.board, i)
+			n = n - 1
+		end
+	end
+end
+-- состояние для окна: { can, reason = "active"|"day", active = {...}, used, limit, day_left, last }
+function contract_state()
+	local s = st()
+	contract_expire()
+	local ctr = ctr_counter()
+	local t = gsec()
+	local out = { limit = CFG.contract_per_day, used = ctr.n, day_left = 86400 - (t % 86400), can = false, last = s.ctr_last }
+	local c = s.contract
+	if c then
+		out.reason = "active"
+		out.active = { id = c.id, name = c.name, comm = c.comm, seeker = c.seeker, bounty = c.bounty, crime = c.crime,
+			danger = c.danger, left = math.max(0, (tonumber(c.exp) or t) - t) }
+	elseif ctr.n >= CFG.contract_per_day then
+		out.reason = "day"
+	else
+		out.can = true
+	end
+	return out
+end
+-- взять заказ на цель с доски. Возвращает true, "ok" либо false, причина ("active" | "day" | "gone")
+function contract_take(id)
+	local s = st()
+	contract_expire()
+	if s.contract then return false, "active" end
+	local ctr = ctr_counter()
+	if ctr.n >= CFG.contract_per_day then return false, "day" end
+	local e = find_board(id)
+	if not e or s.paid[id] or s.dead[id] then return false, "gone" end
+	local live = false
+	pcall(function() local se = alife_object(id); live = (se ~= nil) and se:alive() end)
+	if live ~= true then return false, "gone" end
+	local t = gsec()
+	s.contract = { id = e.id, name = e.name, comm = e.comm, seeker = e.seeker, crime = e.crime, sev = e.sev, bounty = e.bounty,
+		danger = e.danger, t = t, exp = t + CFG.contract_ttl_h * 3600, lv = e.lv }
+	ctr.n = ctr.n + 1
+	CTR_DEAD = nil
+	log("bounty", string.format("Взят заказ на %s: %d руб.", e.name, e.bounty), nil)
+	msg(LEADER[e.seeker] or FNAME[e.seeker], string.format("Заказ принят: %s. Награда %d руб. Платим только за него: убьёшь другого из списка, денег не будет.", e.name, e.bounty))
+	return true, "ok"
+end
+function contract_cancel()
+	local c = contract_close("cancel")
+	if not c then return false end
+	log("bounty", string.format("Отказ от заказа на %s", c.name), nil)
+	return true
+end
+-- [CONTRACT:core:end]
+local function board_tick()
+	pcall(contract_tick) -- [CONTRACT:tick]
+	local s = st()
+	local changed = false
+	for i = #s.board, 1, -1 do
+		local e = s.board[i]
+		local alive, se = false, nil
+		pcall(function() se = alife_object(e.id); alive = se and se:alive() end)
+		if not alive and contract_grace(e.id) then alive = true end -- [CONTRACT:grace]
+		if not alive then
+			if not (s.paid[e.id] or s.dead[e.id]) then
+				s.dead[e.id] = true
+				queue_feed({ text = bounty_line("other", e, e.seeker), who = e.name, comm = e.seeker, danger = e.danger, leader = true })
+			end
+			table.remove(s.board, i)
+			changed = true
+		else
+			local lv = se_level(se)
+			if lv then e.lv = lv end
+		end
+	end
+	local t = gsec()
+	if t - (s.board_rot or 0) >= CFG.board_rotate_h * 3600 then
+		s.board_rot = t
+		if #s.board >= CFG.board_size then
+			ctr_drop_oldest(2) -- [CONTRACT:rotate]
+			changed = true
+		end
+	end
+	pcall(rebalance_board)
+	if #s.board < CFG.board_size then refill_board() end
+end
+function board_list()
+	local now = time_global()
+	if now >= NEXT_BOARD then
+		NEXT_BOARD = now + 4000
+		local ok, err = pcall(board_tick)
+		if not ok then lerr("board_tick: " .. tostring(err)) end
+	end
+	local out = {}
+	for _, e in ipairs(st().board) do
+		local loc = ""
+		pcall(function() if e.lv then loc = field_store.level_display(e.lv) end end)
+		out[#out + 1] = { id = e.id, name = e.name, comm = e.comm, seeker = e.seeker, crime = U(e.crime), bounty = e.bounty, loc = loc,
+			danger = e.danger, rank = e.rank, live = true }
+	end
+	table.sort(out, function(a, b) if a.bounty ~= b.bounty then return a.bounty > b.bounty end return a.name < b.name end)
+	return out
+end
+-- [CONTRACT:pay] выплата ТОЛЬКО по личному заказу игрока
+local function bounty_on_death(victim, who)
+	local id = victim:id()
+	local s = st()
+	local by_actor = false
+	pcall(function() by_actor = (who ~= nil and who:id() == 0) end)
+	local c = s.contract
+	local e, idx = find_board(id)
+	if idx then
+		table.remove(s.board, idx)
+		NEXT_BOARD = 0
+	end
+	if c and c.id == id then
+		if by_actor and not s.paid[id] then
+			contract_close("done")
+			s.paid[id] = true
+			add_money(c.bounty)
+			s.tot.bounty = (s.tot.bounty or 0) + c.bounty
+			goodwill(c.seeker, 15 + (tonumber(c.sev) or 1) * 5)
+			local thanks = {
+				"Спасибо, сталкер. %s больше никому не навредит. %d руб. уже на твоём счету.",
+				"Работа сделана чисто. %s вычеркнут из списка. Перевели тебе %d руб.",
+				"Мы получили подтверждение: %s мёртв. Награда %d руб. твоя, заслужил.",
+				"Хорошая работа. %s был занозой. На твой КПК упало %d руб.",
+			}
+			msg(LEADER[c.seeker] or FNAME[c.seeker], string.format(thanks[math.random(#thanks)], c.name, c.bounty))
+			log("bounty", string.format("Награда за %s: %d руб.", c.name, c.bounty), nil)
+			queue_feed({ text = bounty_line("claimed", c, c.seeker), who = c.name, comm = c.seeker, danger = c.danger, leader = true })
+		else
+			contract_close("lost")
+			s.dead[id] = true
+			queue_feed({ text = bounty_line("other", c, c.seeker), who = c.name, comm = c.seeker, danger = c.danger, leader = true })
+			msg(LEADER[c.seeker] or FNAME[c.seeker], string.format("Заказ на %s аннулирован: цель убита не тобой. Награды не будет.", c.name))
+			log("bounty", string.format("Заказ на %s аннулирован: цель убита не тобой", c.name), nil)
+		end
+		return
+	end
+	if not e then return end
+	-- цель с доски, но заказ на неё не брали: награды нет, список просто чистится
+	s.dead[id] = true
+	queue_feed({ text = bounty_line("other", e, e.seeker), who = e.name, comm = e.seeker, danger = e.danger, leader = true })
+	-- [PATCH:no_bounty_notice] уведомление «заказ на него ты не брал / награда не положена» удалено полностью
+end
+function leader_name(comm) return U(LEADER[comm] or FNAME[comm] or "") end
+
+-- ---------------------------------------------------------------------------------------------
+-- UI-facing getters
+-- ---------------------------------------------------------------------------------------------
+function info(comm)
+	local s = st()
+	local ti, tname, pts, nxt, base = tier_of(comm)
+	local left = gw_left(comm)
+	return { boost = boost(comm), boost_to = tboost(comm), sup = sup_of(comm), pts = pts, tier = ti, tier_name = tname, next_pts = nxt, base_pts = base,
+		heat = s.heat[comm] or 0, gw_left = left, eff = efficiency(comm), own = (comm == own()), hostile = hostile(comm, own()),
+		loot = loot_factor(comm) }
+end
+function totals() return st().tot end
+function log_list() return st().log end
+function last_event() return st().ev end
+function cats() return CATS, CAT_NAME end
+function tiers() return TIERS end
+function money_now() return money() end
+function ver() return VERSION end
+function pro_rank() return CFG.pro_rank end
+
+-- ---------------------------------------------------------------------------------------------
+-- callbacks
+-- ---------------------------------------------------------------------------------------------
+-- [PATCH:xp_risk] счётчик убийств игрока (NPC и мутанты)
+local function count_kill(victim, who)
+	pcall(function()
+		if who and victim and who:id() == 0 and victim:id() ~= 0 then
+			local s = st()
+			s.kills = (tonumber(s.kills) or 0) + 1
+		end
+	end)
+end
+local function on_monster_death(victim, who)
+	pcall(count_kill, victim, who)
+end
+local function on_npc_death(victim, who)
+	pcall(count_kill, victim, who)
+	pcall(bounty_on_death, victim, who)
+	pcall(thin_npc, victim)
+end
+local function tick()
+	local s = st()
+	local t = gsec()
+	if not s.z0 or s.z0 > t then s.z0 = t end -- [PATCH:xp_risk] старт счётчика времени в Зоне
+	local last = s.last_t
+	s.last_t = t
+	if last and t > last and t - last < 3 * 86400 then
+		local dt = t - last
+		local kb = 0.5 ^ (dt / (CFG.half_life_h * 3600))
+		for c, b in pairs(s.boost) do
+			b = b * kb
+			if math.abs(b) < 0.05 then b = 0 end
+			s.boost[c] = b
+		end
+		local ks = 1 - 0.5 ^ (dt / (72 * 3600))
+		for c, tt in pairs(s.sup) do
+			for _, cat in ipairs(CATS) do if tt[cat] then tt[cat] = tt[cat] + (40 - tt[cat]) * ks end end
+		end
+		local kh = 0.5 ^ (dt / (36 * 3600))
+		for c, h in pairs(s.heat) do s.heat[c] = h * kh end
+	end
+end
+local function on_update()
+	local now = time_global()
+	if now < NEXT_TICK then return end
+	NEXT_TICK = now + 1000
+	pcall(tick)
+	if now >= NEXT_CACHE then
+		NEXT_CACHE = now + 2500
+		local ok, err = pcall(cache_tick)
+		if not ok then lerr("cache_tick: " .. tostring(err)) end
+	end
+	if now >= NEXT_BOARD then
+		NEXT_BOARD = now + 5000
+		pcall(board_tick)
+	end
+end
+local function save_state(m_data)
+	m_data.field_store_zone = st()
+end
+local function load_state(m_data)
+	S = new_state()
+	RC, NEXT_BOARD, CTR_DEAD = nil, 0, nil
+	FEEDQ = {}
+	local d = m_data.field_store_zone
+	if type(d) ~= "table" then return end
+	local function nums(dst, src)
+		if type(src) ~= "table" then return end
+		for k, v in pairs(src) do if type(k) == "string" and tonumber(v) then dst[k] = tonumber(v) end end
+	end
+	nums(S.boost, d.boost); nums(S.pts, d.pts); nums(S.heat, d.heat); nums(S.cd, d.cd)
+	S.cur, S.curt, S.dg, S.dgi = {}, {}, {}, {}
+	nums(S.cur, d.cur); nums(S.curt, d.curt)
+	if type(d.dg) == "table" then
+		for c, e in pairs(d.dg) do
+			if type(e) == "table" then S.dg[c] = { d = tonumber(e.d) or 0, v = tonumber(e.v) or 0 } end
+		end
+	end
+	if type(d.dgi) == "table" then
+		for c, e in pairs(d.dgi) do
+			if type(e) == "table" then S.dgi[c] = { d = tonumber(e.d) or 0, v = tonumber(e.v) or 0 } end
+		end
+	end
+	if type(d.sup) == "table" then
+		for c, t in pairs(d.sup) do
+			if FSET[c] and type(t) == "table" then S.sup[c] = {}; nums(S.sup[c], t) end
+		end
+	end
+	if type(d.gw) == "table" then
+		for c, e in pairs(d.gw) do if type(e) == "table" then S.gw[c] = { d = tonumber(e.d) or 0, n = tonumber(e.n) or 0 } end end
+	end
+	if type(d.tot) == "table" then nums(S.tot, d.tot) end
+	for _, k in ipairs({ "money", "items", "sab", "gw", "bounty", "thinned" }) do S.tot[k] = S.tot[k] or 0 end
+	if type(d.log) == "table" then
+		for _, e in ipairs(d.log) do
+			if type(e) == "table" and type(e.tx) == "string" then S.log[#S.log + 1] = { t = tonumber(e.t) or 0, k = tostring(e.k), tx = e.tx, d = tonumber(e.d) } end
+		end
+	end
+	if type(d.public) == "table" then
+		for _, e in ipairs(d.public) do
+			if type(e) == "table" and type(e.tx) == "string" then S.public[#S.public + 1] = { t = tonumber(e.t) or 0, tx = e.tx } end
+		end
+	end
+	if type(d.board) == "table" then
+		for _, e in ipairs(d.board) do
+			if type(e) == "table" and tonumber(e.id) and FSET[e.comm] and type(e.name) == "string" then
+				S.board[#S.board + 1] = { id = tonumber(e.id), name = e.name, comm = e.comm, rank = tonumber(e.rank) or 0, seeker = FSET[e.seeker] and e.seeker or "stalker",
+					crime = tostring(e.crime or ""), sev = tonumber(e.sev) or 1, t = tonumber(e.t) or 0, lv = e.lv, bounty = tonumber(e.bounty) or 5000, danger = tonumber(e.danger) or 1 }
+			end
+		end
+	end
+	if type(d.paid) == "table" then for k, v in pairs(d.paid) do if tonumber(k) then S.paid[tonumber(k)] = true end end end
+	if type(d.dead) == "table" then for k, v in pairs(d.dead) do if tonumber(k) then S.dead[tonumber(k)] = true end end end
+	S.board_rot = tonumber(d.board_rot) or 0
+	-- [CONTRACT:load] личный заказ, счётчик суток и итог последнего заказа
+	do
+		if type(d.ctr) == "table" then S.ctr = { d = tonumber(d.ctr.d) or -1, n = tonumber(d.ctr.n) or 0 } end
+		local k = d.contract
+		if type(k) == "table" and tonumber(k.id) and type(k.name) == "string" and FSET[k.comm] then
+			S.contract = { id = tonumber(k.id), name = k.name, comm = k.comm, seeker = FSET[k.seeker] and k.seeker or "stalker",
+				crime = tostring(k.crime or ""), sev = tonumber(k.sev) or 1, bounty = tonumber(k.bounty) or 5000,
+				danger = tonumber(k.danger) or 1, t = tonumber(k.t) or 0,
+				exp = tonumber(k.exp) or (gsec() + CFG.contract_ttl_h * 3600), lv = k.lv }
+		end
+		local l = d.ctr_last
+		if type(l) == "table" and type(l.res) == "string" then
+			S.ctr_last = { res = l.res, name = tostring(l.name or ""), bounty = tonumber(l.bounty) or 0, t = tonumber(l.t) or 0 }
+		end
+	end
+	S.pub_n = tonumber(d.pub_n) or 0
+	S.last_t = tonumber(d.last_t)
+	S.cache_next = tonumber(d.cache_next)
+	S.z0 = tonumber(d.z0); S.kills = tonumber(d.kills) or 0 -- [PATCH:xp_risk] сохранение опыта
+	if type(d.dayops) == "table" then S.dayops = { d = tonumber(d.dayops.d) or -1, n = tonumber(d.dayops.n) or 0 } end
+	local c = d.cache
+	if type(c) == "table" and FSET[c.comm] and tonumber(c.x) and tonumber(c.z) and type(c.lv) == "string" then
+		S.cache = { id = tonumber(c.id), mode = c.mode == "box" and "box" or "ground", lv = c.lv, x = tonumber(c.x), y = tonumber(c.y) or 0, z = tonumber(c.z),
+			comm = c.comm, exp = tonumber(c.exp) or 0, got = tonumber(c.got) or 0, items = tonumber(c.items) or 0, drops = {}, t0 = tonumber(c.t0) or 0,
+			msg = type(c.msg) == "string" and c.msg or "", reqs = {} }
+		if type(c.reqs) == "table" then
+			for _, r in ipairs(c.reqs) do
+				if type(r) == "table" and CAT_NAME[r.cat] then S.cache.reqs[#S.cache.reqs + 1] = { cat = r.cat, need = tonumber(r.need) or 1, have = tonumber(r.have) or 0 } end
+			end
+		end
+	end
+end
+function on_game_start()
+	pcall(RegisterScriptCallback, "npc_on_death_callback", on_npc_death)
+	pcall(RegisterScriptCallback, "monster_on_death_callback", on_monster_death) -- [PATCH:xp_risk]
+	pcall(RegisterScriptCallback, "actor_on_update", on_update)
+	pcall(RegisterScriptCallback, "actor_on_item_drop", on_item_drop)
+	pcall(RegisterScriptCallback, "save_state", save_state)
+	pcall(RegisterScriptCallback, "load_state", load_state)
+	pcall(RegisterScriptCallback, "actor_on_first_update", install_hooks)
+	pcall(RegisterScriptCallback, "on_game_load", install_hooks)
+end

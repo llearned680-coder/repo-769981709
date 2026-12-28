@@ -1,0 +1,571 @@
+-- ======================================================================
+-- MY STORY: ЭКРАН ЛИЧНОГО КПК ИОСИФА ПИЛИПЧУКА   [PATCH v7]
+-- ======================================================================
+-- Это НЕ отдельное окно: класс ms_pda_tab - обычная вкладка внутреннего
+-- меню КПК (CUIScriptWnd на 1024x768, рабочая область 28..792 x 41..708,
+-- как у ui_pda_taskboard_tab). Когда игрок читает КПК Пилипчука, в руки
+-- поднимается трёхмерная модель КПК (g_3d_pda), а на её экране показывается
+-- эта вкладка - см. ms_pilipchuk_pda.script (подмена pda.set_active_subdialog).
+--
+-- Три раздела:
+--   1) Сообщения - 3 переписки (Нелюбин А., Кваша, Библиотекарь)
+--   2) Заметки   - письма матери (черновики, не отправлены)
+--   3) Контакты  - 6 карточек с портретами
+--
+-- Все данные - в ms_pilipchuk_pda_data.script (ID строк), сами строки - в
+-- configs\text\rus\st_ms_pilipchuk.xml. Раскладка - configs\ui\ms_pilipchuk_pda.xml.
+-- ======================================================================
+
+local SINGLETON = nil
+local BLACK     = "ui_inGame2_white_rect"    -- [v8] ванильная белая плашка (красим SetTextureColor); "ui\\ui_pda_offline" в игре нет
+
+local ROW_W     = 476                        -- ширина строки в правой панели
+local BUB_W     = 372                        -- ширина пузыря сообщения
+local WIDE_W    = 748                        -- ширина строки на вкладке «Контакты»
+local CARD_W    = 366
+local CARD_H    = 176
+
+local resolved  = nil                        -- кэш: реальные имена/портреты из а-лайфа
+
+-- ---------------------------------------------------------------- утилиты
+local function tr(id)
+    return game.translate_string(id)
+end
+
+local function col(a, c)
+    return GetARGB(a, c[1], c[2], c[3])
+end
+
+local COL = {
+    bg       = { 22, 21, 18 },
+    bg_in    = { 34, 32, 27 },
+    bg_out   = { 26, 38, 31 },
+    edge     = { 70, 64, 52 },
+    text     = { 218, 214, 202 },
+    dim      = { 132, 128, 118 },
+    accent   = { 238, 154, 19 },
+    me       = { 140, 205, 150 },
+    csky     = { 110, 170, 230 },
+    stalker  = { 196, 192, 160 },
+    missing  = { 214, 72, 62 },
+}
+
+local function rect(parent, x, y, w, h, c, a)
+    local s = CUIStatic()
+    s:SetAutoDelete(true)
+    parent:AttachChild(s)
+    s:InitTexture(BLACK)
+    s:SetStretchTexture(true)
+    s:SetWndPos(vector2():set(x, y))
+    s:SetWndSize(vector2():set(w, h))
+    s:SetTextureColor(col(a or 255, c))
+    return s
+end
+
+local function text(parent, x, y, w, font, c, txt, align)
+    local t = CUITextWnd()
+    parent:AttachChild(t)
+    t:SetWndPos(vector2():set(x, y))
+    t:SetWndSize(vector2():set(w, 20))
+    t:SetFont(font)
+    t:SetTextComplexMode(true)
+    t:SetTextAlignment(align or 0)
+    t:SetTextColor(col(255, c))
+    t:SetText(txt or "")
+    t:AdjustHeightToText()
+    return t
+end
+
+local function portrait(parent, x, y, w, h, icon)
+    local s = CUIStatic()
+    s:SetAutoDelete(true)
+    parent:AttachChild(s)
+    s:SetWndPos(vector2():set(x, y))
+    s:SetWndSize(vector2():set(w, h))
+    s:InitTexture(icon or "ui_inGame2_no_data")
+    s:SetStretchTexture(true)
+    return s
+end
+
+-- ---------------------------------------------------------------- реальный а-лайф
+-- Имена и портреты Новикова / Библиотекаря - из живых NPC по story_id,
+-- двух одиночек и одного «чистонебовца» - случайно из а-лайфа (выбор
+-- запоминается в сохранении, чтобы контакты не менялись при каждом открытии).
+local function se_by_story(sid)
+    local id = sid and get_story_object_id(sid)
+    return id and alife_object(id) or nil
+end
+
+local function load_pick(key)
+    local n = load_var(db.actor, "ms_pda_" .. key .. "_n")
+    local i = load_var(db.actor, "ms_pda_" .. key .. "_i")
+    if n and i and n ~= "" and i ~= "" then return n, i end
+    return nil, nil
+end
+
+local function pick_alife(comm, used)
+    local cands = {}
+    pcall(function()
+        alife():iterate_objects(function(se)
+            if #cands >= 300 or not se then return end
+            if se.id and se.id ~= 0 and IsStalker(nil, se:clsid()) and se:alive()
+               and se:community() == comm and not get_object_story_id(se.id) and not used[se.id] then
+                local nm = se:character_name()
+                local ic = se:character_icon()
+                if nm and nm ~= "" and ic and ic ~= "" then
+                    cands[#cands + 1] = { id = se.id, name = nm, icon = ic }
+                end
+            end
+        end)
+    end)
+    if #cands == 0 then return nil end
+    return cands[math.random(1, #cands)]
+end
+
+-- [v8] запасной поиск портрета по имени среди сталкеров а-лайфа (один проход, результат кэшируется)
+local function icon_by_name(name)
+    local found = nil
+    pcall(function()
+        alife():iterate_objects(function(se)
+            if found or not se then return end
+            if se.id and se.id ~= 0 and IsStalker(nil, se:clsid()) and se:character_name() == name then
+                local ic = se:character_icon()
+                if ic and ic ~= "" then found = ic end
+            end
+        end)
+    end)
+    return found
+end
+
+-- [v8] Контакты - только РЕАЛЬНЫЕ персонажи игры: имя, группировка и портрет берутся
+-- из живого (или мёртвого) NPC по story_id; статические значения - запасные.
+local function resolve_contacts()
+    if resolved then return resolved end
+    resolved = {}
+    for _, c in ipairs(ms_pilipchuk_pda_data.contacts) do
+        local r = { id = c.id, name = tr(c.name), icon = c.icon, role = tr(c.role), about = tr(c.about),
+                    comm = c.comm, status = c.status or "online" }
+        local icon = nil
+        if c.story_id then
+            pcall(function()
+                local se = se_by_story(c.story_id)
+                if se then
+                    local ic = se:character_icon()
+                    if ic and ic ~= "" then icon = ic end
+                    local nm = se:character_name()
+                    if nm and nm ~= "" then r.name = nm end
+                end
+            end)
+        end
+        if not icon then icon = icon_by_name(tr(c.name)) end
+        if icon then r.icon = icon end
+        resolved[#resolved + 1] = r
+    end
+    return resolved
+end
+
+-- иконка и имя треда (для Библиотекаря - настоящий портрет)
+local function thread_icon(th)
+    local icon = th.icon
+    if th.story_id then
+        pcall(function()
+            local se = se_by_story(th.story_id)
+            local ic = se and se:character_icon()
+            if ic and ic ~= "" then icon = ic end
+        end)
+    end
+    return icon
+end
+
+-- ---------------------------------------------------------------- публичный API
+function get_ui()
+    if not SINGLETON then
+        SINGLETON = ms_pda_tab()
+    end
+    SINGLETON:Reset()
+    return SINGLETON
+end
+
+function release_ui()
+    SINGLETON = nil
+    resolved = nil
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_net_destroy", release_ui)
+    RegisterScriptCallback("main_menu_on_quit", release_ui)
+end
+
+-- ---------------------------------------------------------------- строка списка слева
+class "ms_pda_left_row" (CUIListBoxItem)
+function ms_pda_left_row:__init(icon, title, sub, hint, accent) super(title or "", sub or "", hint or "")
+    self:GetTextItem():SetText("")
+    self:SetWndSize(vector2():set(238, 74))
+    rect(self, 0, 0, 238, 72, COL.bg_in, 160)
+    -- подсветка выбранной строки
+    self.hl = rect(self, 0, 0, 238, 72, accent or COL.accent, 46)
+    self.hl_bar = rect(self, 0, 0, 5, 72, accent or COL.accent, 255)
+    self.hl:Show(false)
+    self.hl_bar:Show(false)
+    rect(self, 0, 0, 3, 72, accent or COL.accent, 255)
+    if icon then
+        portrait(self, 10, 10, 84, 48, icon)
+        text(self, 104, 8, 128, GetFontLetterica18Russian(), COL.text, title)
+        local s = text(self, 104, 30, 128, GetFontLetterica16Russian(), accent or COL.accent, sub)
+        s:SetEllipsis(true)
+        local h = text(self, 104, 48, 128, GetFontLetterica16Russian(), COL.dim, hint or "")
+        h:SetEllipsis(true)
+    else
+        text(self, 12, 8, 218, GetFontLetterica16Russian(), accent or COL.accent, sub)
+        local t = text(self, 12, 30, 218, GetFontLetterica18Russian(), COL.text, title)
+        t:SetEllipsis(true)
+    end
+end
+
+function ms_pda_left_row:SetSel(on)
+    self.hl:Show(on)
+    self.hl_bar:Show(on)
+end
+
+-- ---------------------------------------------------------------- вкладка
+class "ms_pda_tab" (CUIScriptWnd)
+
+function ms_pda_tab:__init() super()
+    self.tab = 1
+    self.sel = { 1, 1 }
+    self:InitControls()
+    self:InitCallBacks()
+end
+
+function ms_pda_tab:InitControls()
+    -- [v8] самостоятельное окно по центру экрана 1024x768 (раньше - вкладка внутри меню КПК)
+    self:SetWndRect(Frect():set(104, 0, 1128, 768))
+
+    local xml = CScriptXmlInit()
+    xml:ParseFile("ms_pilipchuk_pda.xml")
+
+    -- затемнение и корпус КПК (рисуем первыми, остальное - поверх)
+    rect(self, -104, 0, 1024, 768, { 0, 0, 0 }, 190)
+    rect(self, 8, 14, 808, 734, { 12, 11, 9 }, 255)
+    rect(self, 8, 14, 808, 2, COL.accent, 255)
+    rect(self, 8, 746, 808, 2, COL.edge, 255)
+    rect(self, 8, 14, 2, 734, COL.edge, 255)
+    rect(self, 814, 14, 2, 734, COL.edge, 255)
+    text(self, 28, 20, 600, GetFontLetterica16Russian(), COL.dim, tr("st_ms_pda_title"))
+
+    self.frame_left  = xml:InitFrame("frame_left", self)
+    self.frame_right = xml:InitFrame("frame_right", self)
+    self.frame_wide  = xml:InitFrame("frame_wide", self)
+
+    self.btn = {}
+    self.btn[1] = xml:Init3tButton("tab_msgs", self)
+    self.btn[2] = xml:Init3tButton("tab_notes", self)
+    self.btn[3] = xml:Init3tButton("tab_contacts", self)
+    self:Register(self.btn[1], "tab_msgs")
+    self:Register(self.btn[2], "tab_notes")
+    self:Register(self.btn[3], "tab_contacts")
+
+    self.btn_close = xml:Init3tButton("btn_close", self)
+    self:Register(self.btn_close, "btn_close")
+    self.btn_close:TextControl():SetText(tr("st_ms_pda_close"))
+
+    self.tab_line = rect(self, 28, 73, 250, 2, COL.accent, 255)
+
+    self.list_left = xml:InitListBox("list_left", self)
+    self:Register(self.list_left, "list_left")
+
+    self.scroll = xml:InitScrollView("scroll", self)
+    self:Register(self.scroll, "scroll")
+
+    self.scroll_wide = xml:InitScrollView("scroll_wide", self)
+    self:Register(self.scroll_wide, "scroll_wide")
+end
+
+function ms_pda_tab:InitCallBacks()
+    self:AddCallback("tab_msgs",     ui_events.BUTTON_CLICKED, self.OnTab1, self)
+    self:AddCallback("tab_notes",    ui_events.BUTTON_CLICKED, self.OnTab2, self)
+    self:AddCallback("tab_contacts", ui_events.BUTTON_CLICKED, self.OnTab3, self)
+    self:AddCallback("btn_close",    ui_events.BUTTON_CLICKED, self.OnClose, self)
+    self:AddCallback("list_left",    ui_events.LIST_ITEM_CLICKED, self.OnSelect, self)
+end
+
+function ms_pda_tab:OnTab1() self:SetTab(1) end
+function ms_pda_tab:OnTab2() self:SetTab(2) end
+function ms_pda_tab:OnTab3() self:SetTab(3) end
+
+function ms_pda_tab:Update()
+    CUIScriptWnd.Update(self)
+end
+
+-- [v8] закрытие окна: кнопка «Закрыть» и клавиша Esc
+function ms_pda_tab:OnClose()
+    self:Close()
+end
+
+function ms_pda_tab:Close()
+    if self:IsShown() then
+        self:HideDialog()
+    end
+    pcall(function() ms_pilipchuk_pda.on_window_closed() end)
+end
+
+function ms_pda_tab:OnKeyboard(dik, keyboard_action)
+    local res = CUIScriptWnd.OnKeyboard(self, dik, keyboard_action)
+    if res == false then
+        if keyboard_action == ui_events.WINDOW_KEY_PRESSED then
+            if dik == DIK_keys.DIK_ESCAPE then
+                self:Close()
+            end
+        end
+    end
+    return true
+end
+
+function ms_pda_tab:Reset()
+    -- каждый раз начинаем с «Сообщений»; прочитанное запоминаем
+    self.sel = { 1, 1 }
+    self:SetTab(1)
+    if db.actor and not has_alife_info("ms_pilipchuk_pda_read") then
+        db.actor:give_info_portion("ms_pilipchuk_pda_read")
+    end
+end
+
+-- ---------------------------------------------------------------- переключение
+function ms_pda_tab:SetTab(n)
+    self.tab = n
+    local names = { "st_ms_pda_tab_msgs", "st_ms_pda_tab_notes", "st_ms_pda_tab_contacts" }
+    for i = 1, 3 do
+        local tc = self.btn[i]:TextControl()
+        tc:SetText(tr(names[i]))
+        tc:SetTextColor(i == n and col(255, COL.accent) or GetARGB(255, 200, 200, 200))
+    end
+    self.tab_line:SetWndPos(vector2():set(28 + (n - 1) * 257, 73))
+
+    local wide = (n == 3)
+    self.frame_left:Show(not wide)
+    self.frame_right:Show(not wide)
+    self.list_left:Show(not wide)
+    self.scroll:Show(not wide)
+    self.frame_wide:Show(wide)
+    self.scroll_wide:Show(wide)
+
+    if n == 1 then
+        self:FillThreads()
+        self:ShowThread(self.sel[1])
+    elseif n == 2 then
+        self:FillNotes()
+        self:ShowNote(self.sel[2])
+    else
+        self:ShowContacts()
+    end
+end
+
+function ms_pda_tab:OnSelect()
+    if self.tab == 3 then return end
+    local idx = self.list_left:GetSelectedIndex()
+    if idx == nil or idx < 0 then return end
+    self.sel[self.tab] = idx + 1
+    self:MarkSel()
+    if self.tab == 1 then
+        self:ShowThread(idx + 1)
+    else
+        self:ShowNote(idx + 1)
+    end
+end
+
+local function refresh_scroll(sv)
+    -- принудительно пересчитать область прокрутки (приём из ui_pda_taskboard_tab)
+    local fake = CUIWindow()
+    sv:AddWindow(fake, true)
+    sv:RemoveWindow(fake)
+    pcall(function() sv:SetScrollPos(sv:GetCurrentScrollPos()) end)
+end
+
+-- ---------------------------------------------------------------- левая колонка
+function ms_pda_tab:MarkSel()
+    for i, row in ipairs(self.rows or {}) do
+        pcall(function() row:SetSel(i == self.sel[self.tab]) end)
+    end
+end
+
+function ms_pda_tab:FillThreads()
+    self.list_left:RemoveAll()
+    self.rows = {}
+    for _, th in ipairs(ms_pilipchuk_pda_data.threads) do
+        local last = th.msgs[#th.msgs]
+        local hint = last and (tr(last.day) .. ", " .. last.t) or ""
+        local row = ms_pda_left_row(thread_icon(th), tr(th.name), tr(th.sub), hint, th.accent)
+        self.list_left:AddExistingItem(row)
+        self.rows[#self.rows + 1] = row
+    end
+    pcall(function() self.list_left:SetSelectedIndex(self.sel[1] - 1) end)
+    self:MarkSel()
+end
+
+function ms_pda_tab:FillNotes()
+    self.list_left:RemoveAll()
+    self.rows = {}
+    for _, nt in ipairs(ms_pilipchuk_pda_data.notes) do
+        local row = ms_pda_left_row(nil, tr(nt.title), tr(nt.day), "", COL.accent)
+        self.list_left:AddExistingItem(row)
+        self.rows[#self.rows + 1] = row
+    end
+    pcall(function() self.list_left:SetSelectedIndex(self.sel[2] - 1) end)
+    self:MarkSel()
+end
+
+-- ---------------------------------------------------------------- правая колонка: переписка
+local function add_row(sv, h)
+    local row = CUIWindow()
+    row:SetWndSize(vector2():set(ROW_W, h))
+    sv:AddWindow(row, true)
+    return row
+end
+
+function ms_pda_tab:ShowThread(i)
+    local th = ms_pilipchuk_pda_data.threads[i]
+    if not th then return end
+    local sv = self.scroll
+    sv:Clear()
+
+    -- шапка: портрет + имя + подпись
+    local hdr = add_row(sv, 74)
+    rect(hdr, 0, 0, ROW_W, 70, COL.bg, 255)
+    rect(hdr, 0, 69, ROW_W, 1, th.accent or COL.accent, 255)
+    portrait(hdr, 10, 9, 92, 52, thread_icon(th))
+    text(hdr, 114, 10, 350, GetFontLetterica25(), COL.text, tr(th.name))
+    text(hdr, 114, 40, 350, GetFontLetterica16Russian(), th.accent or COL.accent, tr(th.sub))
+
+    local prev_day = nil
+    local me_c = COL.me
+    for _, m in ipairs(th.msgs) do
+        if m.day ~= prev_day then
+            prev_day = m.day
+            local d = add_row(sv, 34)
+            rect(d, 18, 16, 118, 1, COL.edge, 255)
+            rect(d, ROW_W - 136, 16, 118, 1, COL.edge, 255)
+            local dt = text(d, 0, 7, ROW_W, GetFontLetterica16Russian(), COL.dim, tr(m.day), 2)   -- 2 = по центру (CGameFont: 0 влево, 1 вправо, 2 центр)
+            dt:SetWndSize(vector2():set(ROW_W, 20))
+        end
+
+        -- пузырь: считаем высоту по тексту
+        local probe = CUIWindow()
+        local body = "%c[255,132,128,118]" .. m.t .. "%c[default]\\n" .. tr(m.txt)
+        local t = CUITextWnd()
+        probe:AttachChild(t)
+        t:SetWndSize(vector2():set(BUB_W - 26, 20))
+        t:SetFont(GetFontLetterica16Russian())
+        t:SetTextComplexMode(true)
+        t:SetText(body)
+        t:AdjustHeightToText()
+        local th_ = t:GetHeight()
+        probe = nil
+
+        local h = th_ + 18
+        local row = add_row(sv, h + 8)
+        local x = m.me and (ROW_W - BUB_W - 6) or 6
+        local bg = m.me and COL.bg_out or COL.bg_in
+        local bar = m.me and me_c or (th.accent or COL.accent)
+        rect(row, x, 2, BUB_W, h, bg, 255)
+        rect(row, m.me and (x + BUB_W - 3) or x, 2, 3, h, bar, 255)
+        local tx = text(row, x + (m.me and 10 or 14), 10, BUB_W - 26, GetFontLetterica16Russian(), COL.text, body)
+        tx:SetWndSize(vector2():set(BUB_W - 26, th_))
+    end
+
+    refresh_scroll(sv)
+    pcall(function() sv:ScrollToEnd() end)
+end
+
+-- ---------------------------------------------------------------- правая колонка: заметка
+function ms_pda_tab:ShowNote(i)
+    local nt = ms_pilipchuk_pda_data.notes[i]
+    if not nt then return end
+    local sv = self.scroll
+    sv:Clear()
+
+    local probe = CUIWindow()
+    local t = CUITextWnd()
+    probe:AttachChild(t)
+    t:SetWndSize(vector2():set(ROW_W - 44, 20))
+    t:SetFont(GetFontLetterica18Russian())
+    t:SetTextComplexMode(true)
+    t:SetText(tr(nt.body))
+    t:AdjustHeightToText()
+    local bh = t:GetHeight()
+    probe = nil
+
+    local total = 92 + bh + 26
+    local row = add_row(sv, total + 6)
+    rect(row, 0, 0, ROW_W, total, COL.bg, 255)
+    rect(row, 0, 0, ROW_W, 3, COL.accent, 255)
+    text(row, 22, 16, ROW_W - 44, GetFontLetterica16Russian(), COL.accent, tr(nt.day))
+    text(row, 22, 38, ROW_W - 44, GetFontLetterica25(), COL.text, tr(nt.title))
+    text(row, 22, 66, ROW_W - 44, GetFontLetterica16Russian(), COL.dim, tr("st_ms_pda_notes_hdr"))
+    rect(row, 22, 88, ROW_W - 44, 1, COL.edge, 255)
+    local body = text(row, 22, 100, ROW_W - 44, GetFontLetterica18Russian(), { 206, 202, 190 }, tr(nt.body))
+    body:SetWndSize(vector2():set(ROW_W - 44, bh))
+
+    refresh_scroll(sv)
+    pcall(function() sv:ScrollToBegin() end)
+end
+
+-- ---------------------------------------------------------------- контакты
+function ms_pda_tab:ShowContacts()
+    local sv = self.scroll_wide
+    sv:Clear()
+
+    local hdr = CUIWindow()
+    hdr:SetWndSize(vector2():set(WIDE_W, 40))
+    sv:AddWindow(hdr, true)
+    text(hdr, 8, 8, 400, GetFontLetterica18Russian(), COL.accent, tr("st_ms_pda_contacts_hdr"))
+
+    local list = resolve_contacts()
+    local i = 1
+    while i <= #list do
+        local row = CUIWindow()
+        row:SetWndSize(vector2():set(WIDE_W, CARD_H + 10))
+        sv:AddWindow(row, true)
+        for k = 0, 1 do
+            local c = list[i + k]
+            if c then
+                self:BuildCard(row, 4 + k * (CARD_W + 8), c)
+            end
+        end
+        i = i + 2
+    end
+
+    refresh_scroll(sv)
+    pcall(function() sv:ScrollToBegin() end)
+end
+
+function ms_pda_tab:BuildCard(row, x, c)
+    local acc = COL[c.comm] or COL.accent
+    rect(row, x, 0, CARD_W, CARD_H, COL.bg, 255)
+    rect(row, x, 0, CARD_W, 2, acc, 255)
+    rect(row, x, 0, 3, CARD_H, acc, 120)
+
+    -- рамка портрета
+    rect(row, x + 14, 16, 132, 76, COL.edge, 255)
+    portrait(row, x + 16, 18, 128, 72, c.icon)
+
+    local n = text(row, x + 160, 12, CARD_W - 172, GetFontLetterica25(), COL.text, c.name)
+    n:SetEllipsis(true)
+    local r = text(row, x + 160, 44, CARD_W - 172, GetFontLetterica16Russian(), acc, c.role)
+    r:SetEllipsis(true)
+
+    -- индикатор статуса: в сети / не в сети / пропал (красный)
+    local st = c.status or "online"
+    local sc = COL.dim
+    local stxt = "st_ms_pda_offline"
+    if st == "online" then
+        sc, stxt = COL.me, "st_ms_pda_online"
+    elseif st == "missing" then
+        sc, stxt = COL.missing, "st_ms_pda_missing"
+    end
+    rect(row, x + 160, 70, 8, 8, sc, 255)
+    text(row, x + 174, 64, CARD_W - 190, GetFontLetterica16Russian(), sc, tr(stxt))
+
+    rect(row, x + 14, 104, CARD_W - 28, 1, COL.edge, 255)
+    local ab = text(row, x + 14, 112, CARD_W - 28, GetFontLetterica16Russian(), COL.dim, c.about)
+    ab:SetWndSize(vector2():set(CARD_W - 28, 56))
+end
