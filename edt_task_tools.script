@@ -1,0 +1,53 @@
+-- Complete/fail an existing active task through the engine's normal callbacks.
+local C=edt_world_common.api
+local T={};api=T
+local function fold(s) return tostring(s or ''):lower():gsub('[\192-\223]',function(c) return string.char(c:byte()+32) end):gsub('\168','\184') end
+local function manager()
+    return task_manager and task_manager.get_task_manager and task_manager.get_task_manager()
+end
+function T.list(query,story_only)
+    if not db.actor then return {} end
+    local tm=manager();local ids={}
+    for id in pairs(tm and tm.task_info or {}) do ids[id]=true end
+    local ini=task_manager and task_manager.task_ini
+    if ini and ini.section_for_each then ini:section_for_each(function(id) ids[id]=true;return false end) end
+    local out={};query=fold(query)
+    if query~='' and db.actor:get_task_state(query)==task.in_progress then ids[query]=true end
+    for id in pairs(ids) do
+        local record=tm and tm.task_info[id]
+        if db.actor:get_task_state(id)==task.in_progress then
+            local native=db.actor:get_task(id,true)
+            local story=record and record.storyline==true or native and native.get_type and native:get_type()==task.storyline or false
+            local title=record and (record.current_title or record.title) or id
+            if native and native.get_title then title=native:get_title() end
+            title=C.tr(title,id)
+            if (not story_only or story) and (query=='' or fold(title..' '..id):find(query,1,true)) then
+                out[#out+1]={id=id,title=title,story=story,giver=record and record.task_giver_id}
+            end
+        end
+    end
+    table.sort(out,function(a,b) if a.story~=b.story then return a.story end;return a.id<b.id end)
+    return out
+end
+function T.finish(id,failed)
+    if not db.actor or not db.actor:alive() or type(id)~='string' or id=='' then return false,'task_unavailable' end
+    if db.actor:get_task_state(id)~=task.in_progress or not db.actor:get_task(id,true) then return false,'task_not_active' end
+    local tm=manager();local record=tm and tm.task_info and tm.task_info[id]
+    local prior=record and record.forced_status
+    local wanted=failed and task.fail or task.completed
+    local ok,why=pcall(function()
+        if record then
+            if failed then tm:set_task_failed(id) else tm:set_task_completed(id) end
+        end
+        -- This invokes the task's registered on_complete/on_fail, rewards and
+        -- story info portions. Never invoke task_callback a second time manually.
+        db.actor:set_task_state(wanted,id)
+    end)
+    if not ok then if record then record.forced_status=prior end;return false,tostring(why) end
+    if db.actor:get_task_state(id)~=wanted then
+        if record then record.forced_status=prior end
+        return false,'task_state_not_applied'
+    end
+    printf('%s',string.format('[EDT][TASK] id=%s state=%s native_callbacks=true',id,failed and 'fail' or 'completed'))
+    return true
+end

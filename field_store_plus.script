@@ -1,0 +1,290 @@
+-- ============================================================================
+-- field_store_plus.script
+-- Сгенерировано X-Ray Modding Dashboard & Inspector.
+-- Включённые модули:
+--   * Ночной чёрный рынок
+--   * Допуск к элитным обвесам
+--   * Выброс задерживает заказы (v2: trader_weapon_overhaul)
+--
+-- Файл самодостаточен: исходные field_store*.script не меняются. Все функции
+-- оборачиваются при старте игры через field_store.<имя> = обёртка(оригинал).
+-- Состояние хранится в m_data.fs_plus (сохранения игры).
+-- Опции sell_lock / wish_alert не выводятся в MCM (в MCM остаётся только вкладка REALITY: TEK) - работают значения по умолчанию.
+-- ============================================================================
+VERSION = "1.1.0"
+
+PLUS = PLUS or {}
+
+local INSTALL = {}
+local HOOKS = { price = {}, order = {}, immediate = {} }
+
+-- UTF-8 -> CP1251 тем же конвертером, что и в field_store_market
+local function RU(s)
+	local ok, r = pcall(function() return field_store_market.u8(s) end)
+	if ok and type(r) == "string" then return r end
+	return s
+end
+
+local function say(title, text)
+	pcall(function() field_store.news(RU(title), RU(text)) end)
+end
+
+local function money_fmt(n)
+	return string.format("%d RU", math.floor((tonumber(n) or 0) + 0.5))
+end
+
+-- настройка из MCM (если меню есть), иначе значение по умолчанию
+local function opt(id, def)
+	local ok, v = pcall(function() return ui_mcm and ui_mcm.get("field_store/" .. id) end)
+	if ok and v ~= nil then return v end
+	return def
+end
+
+local function is_sell_mode()
+	local S = field_store.S
+	return S ~= nil and S.current_npc_id ~= nil and S.trade_mode == "sell"
+end
+
+local function at_trader()
+	local S = field_store.S
+	return S ~= nil and S.current_npc_id ~= nil
+end
+
+local function item_cat(sec)
+	local S = field_store.S
+	local i = S and S.info and S.info[sec]
+	return i and i.cat or nil
+end
+
+local function trader_comm()
+	local ok, gw, comm = pcall(field_store.get_trader_goodwill)
+	if ok then return comm end
+	return nil
+end
+
+local function hour_now()
+	local ok, h = pcall(level.get_time_hours)
+	if ok and h then return h end
+	return 12
+end
+
+local function wrap(name, make)
+	local FS = field_store
+	if not FS then return false end
+	local orig = FS[name]
+	if type(orig) ~= "function" then
+		printf("! field_store_plus: field_store.%s не найдена, модуль пропущен", name)
+		return false
+	end
+	FS[name] = make(orig)
+	return true
+end
+
+-- [XRD:night_market] Ночной чёрный рынок
+do
+	local CRIM = { bandit = true, renegade = true, killer = true, greh = true }
+	local K_ADDON = 1 - 15 / 100
+	local K_AMMO = 1 - 8 / 100
+	local H_FROM, H_TO = 22, 5
+	local function is_night(h)
+		if H_FROM > H_TO then return h >= H_FROM or h < H_TO end
+		return h >= H_FROM and h < H_TO
+	end
+	HOOKS.price[#HOOKS.price + 1] = function(sec, p)
+		if not at_trader() then return p end
+		local cat = item_cat(sec)
+		local k
+		if cat == "addon" then k = K_ADDON elseif cat == "ammo" then k = K_AMMO else return p end
+		if k >= 1 then return p end
+		if not is_night(hour_now()) then return p end
+		local comm = trader_comm()
+		if not (comm and CRIM[comm]) then return p end
+		return math.max(1, math.floor(p * k + 0.5))
+	end
+end
+
+-- [XRD:elite_access] Допуск к элитным обвесам по репутации
+do
+	local T1, T2 = 15000, 40000
+	local R1, R2 = 500, 750
+	local CACHE = {}
+	INSTALL[#INSTALL + 1] = function()
+		wrap("get_item_rep_req", function(orig)
+			return function(sec)
+				local base = orig(sec)
+				if base and base > 0 then return base end
+				if item_cat(sec) ~= "addon" then return base or 0 end
+				local v = CACHE[sec]
+				if v == nil then
+					local ok, c = pcall(field_store.base_cost, sec)
+					c = (ok and tonumber(c)) or 0
+					if c >= T2 then v = R2 elseif c >= T1 then v = R1 else v = 0 end
+					CACHE[sec] = v
+				end
+				return v
+			end
+		end)
+	end
+end
+
+-- [XRD:surge_delay] Выброс задерживает заказы
+-- v2: реальные заказы живут в trader_weapon_overhaul (S.orders в ядре больше никто не заполняет),
+-- поэтому сдвигаем срок готовности (snap.due) у ещё не готовых позиций.
+do
+	local K_SURGE = 100 / 100
+	local K_POST = 50 / 100
+	local MD = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }
+	local st = { last = nil, t = 0, told = false }
+	local function mdays(y, m)
+		if m == 2 and y % 4 == 0 then return 29 end
+		return MD[m] or 30
+	end
+	local function shift(due, sec)
+		if type(due) ~= "table" or not due.d or not due.mo or not due.y then return end
+		local s = (tonumber(due.s) or 0) + sec
+		local carry = math.floor(s / 60)
+		s = s - carry * 60
+		local mi = (tonumber(due.mi) or 0) + carry
+		carry = math.floor(mi / 60)
+		mi = mi - carry * 60
+		local h = (tonumber(due.h) or 0) + carry
+		carry = math.floor(h / 24)
+		h = h - carry * 24
+		local d, mo, y = due.d + carry, due.mo, due.y
+		while d > mdays(y, mo) do
+			d = d - mdays(y, mo)
+			mo = mo + 1
+			if mo > 12 then
+				mo = 1
+				y = y + 1
+			end
+		end
+		due.y, due.mo, due.d, due.h, due.mi, due.s = y, mo, d, h, mi, s
+	end
+	local function delay_orders(sec)
+		local okm, list = pcall(function() return trader_weapon_overhaul.twd_orders() end)
+		if not okm or type(list) ~= "table" then return 0 end
+		local seen, cnt = {}, 0
+		local function bump(due)
+			if type(due) == "table" and not seen[due] then
+				seen[due] = true
+				shift(due, sec)
+				cnt = cnt + 1
+			end
+		end
+		for i = 1, #list do
+			local order = list[i]
+			if type(order) == "table" and not order.handed and type(order.items) == "table" then
+				for n = 1, #order.items do
+					local snap = order.items[n]
+					if type(snap) == "table" and not snap.given and not snap.ready then
+						bump(snap.due or order.due)
+					end
+				end
+			end
+		end
+		return cnt
+	end
+	local function tick()
+		local now = time_global()
+		if now < st.t then return end
+		st.t = now + 1000
+		local okg, gs = pcall(field_store.game_sec)
+		if not okg or not gs then return end
+		local dt = st.last and (gs - st.last) or 0
+		st.last = gs
+		if dt <= 0 or dt > 7200 then return end
+		local S = field_store.S
+		if not S then return end
+		local k = 0
+		if S.surge_was_running then
+			k = K_SURGE
+		else
+			local okp, post = pcall(field_store.is_post_surge_active)
+			if okp and post then k = K_POST end
+		end
+		if k <= 0 then
+			st.told = false
+			return
+		end
+		local cnt = delay_orders(dt * k)
+		if cnt > 0 and not st.told then
+			st.told = true
+			say("Выброс: поставки задерживаются", "Дороги закрыты, заказы у торговцев придут позже обычного.")
+		end
+	end
+	INSTALL[#INSTALL + 1] = function()
+		RegisterScriptCallback("actor_on_update", tick)
+	end
+end
+
+-- ============================================================================
+-- общие обёртки (ставятся один раз, вызывают зарегистрированные хуки)
+-- ============================================================================
+local function install_wrappers()
+	if #HOOKS.price > 0 then
+		wrap("price", function(orig)
+			return function(sec, count)
+				local p = orig(sec, count)
+				if is_sell_mode() then return p end
+				for i = 1, #HOOKS.price do
+					local ok, r = pcall(HOOKS.price[i], sec, p)
+					if ok and type(r) == "number" then p = r end
+				end
+				return p
+			end
+		end)
+	end
+	if #HOOKS.order > 0 then
+		wrap("place_order", function(orig)
+			return function(...)
+				local total = 0
+				local okc, t = pcall(field_store.cart_total)
+				if okc and tonumber(t) then total = tonumber(t) end
+				local r = orig(...)
+				if r == true then
+					for i = 1, #HOOKS.order do pcall(HOOKS.order[i], total) end
+				end
+				return r
+			end
+		end)
+	end
+	if #HOOKS.immediate > 0 then
+		wrap("buy_immediate", function(orig)
+			return function(sec, count)
+				local ok, cost = orig(sec, count)
+				if ok == true then
+					for i = 1, #HOOKS.immediate do pcall(HOOKS.immediate[i], tonumber(cost) or 0) end
+				end
+				return ok, cost
+			end
+		end)
+	end
+end
+
+local installed = false
+local function install_all()
+	if installed or not field_store then return end
+	installed = true
+	pcall(install_wrappers)
+	for i = 1, #INSTALL do
+		local ok, err = pcall(INSTALL[i])
+		if not ok then printf("! field_store_plus: модуль #%d не запущен: %s", i, tostring(err)) end
+	end
+	printf("field_store_plus %s: запущено модулей: %d", VERSION, #INSTALL)
+end
+
+local function save_state(m_data)
+	m_data.fs_plus = PLUS
+end
+
+local function load_state(m_data)
+	local d = m_data.fs_plus
+	PLUS = (type(d) == "table") and d or {}
+end
+
+function on_game_start()
+	RegisterScriptCallback("save_state", save_state)
+	RegisterScriptCallback("load_state", load_state)
+	install_all()
+end

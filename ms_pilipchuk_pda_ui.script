@@ -1,0 +1,333 @@
+-- ======================================================================
+-- MY STORY: ОКНО ЛИЧНОГО КПК ИОСИФА ПИЛИПЧУКА   [PATCH v11 - безопасная переписанная версия + плоские рамки кнопок]
+-- ======================================================================
+-- Две вкладки: «Сообщения» (3 переписки) и «Заметки» (письма матери).
+-- Данные - ms_pilipchuk_pda_data.script, строки - configs\text\rus\st_ms_pilipchuk.xml,
+-- раскладка - configs\ui\ms_pilipchuk_pda.xml (только ASCII).
+--
+-- ПОЧЕМУ ЭТА ВЕРСИЯ НЕ ВЕШАЕТ ИГРУ (что было не так в v9):
+--   1) class ms_pda_left_row (CUIListBoxItem): super(title, sub, hint) - 3 строки, а конструктор
+--      CUIListBoxItem в движке принимает ОДИН float (высоту). Список элементов удалён совсем.
+--   2) CUIWindow()/CUITextWnd(), созданные в Lua и добавленные в CUIScrollView/AttachChild:
+--      владеют и Lua-сборщик, и C++ (auto-delete) -> двойное удаление -> вылет. Теперь ВСЕ виджеты
+--      создаёт движок из XML (xml:InitStatic / InitTextWnd / Init3tButton / InitScrollView),
+--      в Lua нет ни одного «CUI...()» конструктора.
+--   3) текстура ui_inGame2_white_rect заменена на ui\ui_noise (с окраской в XML) - она точно есть.
+-- ======================================================================
+
+local SINGLETON   = nil
+local UI_OFFSET_X = 0          -- сдвиг окна по X (если на вашем разрешении окно смещено - подберите)
+local MAX_ROWS    = 3          -- строк в левой колонке (в XML row_1..row_3)
+
+local COL = {
+    dim     = { 132, 128, 118 },
+    accent  = { 238, 154, 19 },
+    me      = { 140, 205, 150 },
+    text    = { 218, 214, 202 },
+}
+
+local resolved_icons = {}
+
+-- ---------------------------------------------------------------- утилиты
+local function tr(id)
+    return game.translate_string(id)
+end
+
+local function argb(a, c)
+    return GetARGB(a, c[1], c[2], c[3])
+end
+
+-- цветовая метка для текста в режиме complex_mode: %c[a,r,g,b]
+local function mark(c)
+    return string.format("%%c[255,%d,%d,%d]", c[1], c[2], c[3])
+end
+
+local function se_by_story(sid)
+    local id = sid and get_story_object_id(sid)
+    return id and alife_object(id) or nil
+end
+
+-- портрет собеседника: у Библиотекаря - настоящий из а-лайфа (по story_id), иначе - из данных
+local function thread_icon(th)
+    local icon = th.icon
+    if th.story_id then
+        pcall(function()
+            local se = se_by_story(th.story_id)
+            local ic = se and se:character_icon()
+            if ic and ic ~= "" then icon = ic end
+        end)
+    end
+    return icon or "ui_inGame2_no_data"
+end
+
+-- ---------------------------------------------------------------- публичный API
+function get_ui()
+    if not SINGLETON then
+        SINGLETON = ms_pilipchuk_pda_wnd()
+    end
+    local ok, err = pcall(function() SINGLETON:Reset() end)
+    if not ok then
+        printf("!ms_pilipchuk_pda_ui: Reset failed: %s", tostring(err))
+        SINGLETON = nil
+        error(err)
+    end
+    return SINGLETON
+end
+
+function is_shown()
+    if not SINGLETON then return false end
+    local ok, res = pcall(function() return SINGLETON:IsShown() end)
+    return ok and res and true or false
+end
+
+function release_ui()
+    SINGLETON = nil
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_net_destroy", release_ui)
+    RegisterScriptCallback("main_menu_on_quit", release_ui)
+end
+
+-- ---------------------------------------------------------------- окно
+class "ms_pilipchuk_pda_wnd" (CUIScriptWnd)
+
+function ms_pilipchuk_pda_wnd:__init() super()
+    self.tab = 1
+    self.sel = { 1, 1 }
+    self.xml = CScriptXmlInit()
+    self.xml:ParseFile("ms_pilipchuk_pda.xml")
+    self:SetWndRect(Frect():set(UI_OFFSET_X, 0, UI_OFFSET_X + 1024, 768))
+    self:InitControls()
+    self:InitCallBacks()
+end
+
+function ms_pilipchuk_pda_wnd:InitControls()
+    local xml = self.xml
+
+    -- фон: затемнение, корпус КПК, рамка, акцентная линия, заголовок
+    xml:InitStatic("dim", self)
+    xml:InitStatic("plate_edge", self)
+    xml:InitStatic("plate", self)
+    xml:InitStatic("accent_line", self)
+    xml:InitStatic("title", self)
+    xml:InitStatic("left_bg", self)
+    xml:InitStatic("right_bg", self)
+
+    -- [PATCH v11] плоские плашки под прозрачными кнопками вкладок (вместо старых косых рамок)
+    for i = 1, 2 do
+        xml:InitStatic("tab_edge_" .. i, self)
+        xml:InitStatic("tab_bg_" .. i, self)
+    end
+
+    -- левая колонка: плашка + подсветка + акцент + кнопка + подпись (по MAX_ROWS штук)
+    self.edge, self.bg, self.bar = {}, {}, {}
+    self.hl, self.row, self.row_sub = {}, {}, {}
+    for i = 1, MAX_ROWS do
+        self.edge[i] = xml:InitStatic("row_edge_" .. i, self)
+        self.bg[i] = xml:InitStatic("row_bg_" .. i, self)
+        self.hl[i] = xml:InitStatic("row_hl_" .. i, self)
+        self.hl[i]:Show(false)
+        self.bar[i] = xml:InitStatic("row_bar_" .. i, self)
+        self.bar[i]:Show(false)
+        self.row[i] = xml:Init3tButton("row_" .. i, self)
+        self:Register(self.row[i], "row_" .. i)
+        self.row_sub[i] = xml:InitTextWnd("row_sub_" .. i, self)
+    end
+
+    -- шапка правой колонки
+    self.hdr_icon = xml:InitStatic("hdr_icon", self)
+    self.hdr_name = xml:InitTextWnd("hdr_name", self)
+    self.hdr_sub  = xml:InitTextWnd("hdr_sub", self)
+    xml:InitStatic("hdr_line", self)
+
+    -- прокручиваемая область (переписка / заметка)
+    self.scroll = xml:InitScrollView("scroll", self)
+    self:Register(self.scroll, "scroll")
+
+    -- вкладки и кнопка «Закрыть»
+    self.btn = {}
+    self.btn[1] = xml:Init3tButton("tab_msgs", self)
+    self.btn[2] = xml:Init3tButton("tab_notes", self)
+    self:Register(self.btn[1], "tab_msgs")
+    self:Register(self.btn[2], "tab_notes")
+    xml:InitStatic("close_edge", self)
+    xml:InitStatic("close_bg", self)
+    self.btn_close = xml:Init3tButton("btn_close", self)
+    self:Register(self.btn_close, "btn_close")
+    self.tab_line = xml:InitStatic("tab_line", self)
+end
+
+function ms_pilipchuk_pda_wnd:InitCallBacks()
+    self:AddCallback("tab_msgs",  ui_events.BUTTON_CLICKED, self.OnTab1, self)
+    self:AddCallback("tab_notes", ui_events.BUTTON_CLICKED, self.OnTab2, self)
+    self:AddCallback("btn_close", ui_events.BUTTON_CLICKED, self.OnClose, self)
+    self:AddCallback("row_1", ui_events.BUTTON_CLICKED, self.OnRow1, self)
+    self:AddCallback("row_2", ui_events.BUTTON_CLICKED, self.OnRow2, self)
+    self:AddCallback("row_3", ui_events.BUTTON_CLICKED, self.OnRow3, self)
+end
+
+function ms_pilipchuk_pda_wnd:OnTab1() self:SetTab(1) end
+function ms_pilipchuk_pda_wnd:OnTab2() self:SetTab(2) end
+function ms_pilipchuk_pda_wnd:OnRow1() self:Select(1) end
+function ms_pilipchuk_pda_wnd:OnRow2() self:Select(2) end
+function ms_pilipchuk_pda_wnd:OnRow3() self:Select(3) end
+
+function ms_pilipchuk_pda_wnd:Update()
+    CUIScriptWnd.Update(self)
+end
+
+function ms_pilipchuk_pda_wnd:OnClose()
+    self:Close()
+end
+
+function ms_pilipchuk_pda_wnd:Close()
+    if self:IsShown() then
+        self:HideDialog()
+    end
+    pcall(function() ms_pilipchuk_pda.on_window_closed() end)
+end
+
+function ms_pilipchuk_pda_wnd:OnKeyboard(dik, keyboard_action)
+    local res = CUIScriptWnd.OnKeyboard(self, dik, keyboard_action)
+    if res == false then
+        if keyboard_action == ui_events.WINDOW_KEY_PRESSED then
+            if dik == DIK_keys.DIK_ESCAPE then
+                self:Close()
+            end
+        end
+    end
+    return true
+end
+
+function ms_pilipchuk_pda_wnd:Reset()
+    -- каждый раз начинаем с «Сообщений»; факт прочтения запоминаем
+    self.sel = { 1, 1 }
+    self:SetTab(1)
+    if db.actor and not has_alife_info("ms_pilipchuk_pda_read") then
+        db.actor:give_info_portion("ms_pilipchuk_pda_read")
+    end
+end
+
+-- ---------------------------------------------------------------- вкладки и левая колонка
+function ms_pilipchuk_pda_wnd:Items()
+    if self.tab == 1 then return ms_pilipchuk_pda_data.threads end
+    return ms_pilipchuk_pda_data.notes
+end
+
+function ms_pilipchuk_pda_wnd:SetTab(n)
+    self.tab = n
+    local names = { "st_ms_pda_tab_msgs", "st_ms_pda_tab_notes" }
+    for i = 1, 2 do
+        local tc = self.btn[i]:TextControl()
+        tc:SetText(tr(names[i]))
+        tc:SetTextColor(i == n and argb(255, COL.accent) or GetARGB(255, 200, 200, 200))
+    end
+    self.tab_line:SetWndPos(vector2():set(28 + (n - 1) * 386, 73))
+
+    local items = self:Items()
+    for i = 1, MAX_ROWS do
+        local it = items[i]
+        if it then
+            local title, sub
+            if n == 1 then
+                title, sub = tr(it.name), tr(it.sub)
+            else
+                title, sub = tr(it.title), tr(it.day)
+            end
+            self.edge[i]:Show(true)
+            self.bg[i]:Show(true)
+            self.row[i]:Show(true)
+            self.row[i]:TextControl():SetText(title)
+            self.row_sub[i]:Show(true)
+            self.row_sub[i]:SetText(sub)
+            self.row_sub[i]:SetTextColor(argb(255, (n == 1 and it.accent) or COL.accent))
+        else
+            self.edge[i]:Show(false)
+            self.bg[i]:Show(false)
+            self.row[i]:Show(false)
+            self.row_sub[i]:Show(false)
+            self.hl[i]:Show(false)
+            self.bar[i]:Show(false)
+        end
+    end
+    self:Select(self.sel[n] or 1)
+end
+
+function ms_pilipchuk_pda_wnd:Select(i)
+    local items = self:Items()
+    if not items[i] then return end
+    self.sel[self.tab] = i
+    for k = 1, MAX_ROWS do
+        local on = (k == i and items[k] ~= nil)
+        self.hl[k]:Show(on)
+        self.bar[k]:Show(on)
+    end
+    if self.tab == 1 then
+        self:ShowThread(i)
+    else
+        self:ShowNote(i)
+    end
+end
+
+-- ---------------------------------------------------------------- правая колонка
+function ms_pilipchuk_pda_wnd:SetHeader(icon, name, sub, accent)
+    pcall(function() self.hdr_icon:InitTexture(icon or "ui_inGame2_no_data") end)
+    self.hdr_name:SetText(name or "")
+    self.hdr_sub:SetText(sub or "")
+    self.hdr_sub:SetTextColor(argb(255, accent or COL.accent))
+end
+
+-- текстовая плашка из XML-шаблона (tpl) в прокрутку; шаблон создаёт и удаляет движок (auto-delete = true)
+function ms_pilipchuk_pda_wnd:AddText(tpl, text)
+    local w = self.xml:InitTextWnd(tpl, nil)
+    w:SetText(text)
+    w:AdjustHeightToText()
+    self.scroll:AddWindow(w, true)
+    return w
+end
+
+function ms_pilipchuk_pda_wnd:AddGap()
+    local g = self.xml:InitStatic("msg_gap", nil)
+    self.scroll:AddWindow(g, true)
+end
+
+function ms_pilipchuk_pda_wnd:ShowThread(i)
+    local th = ms_pilipchuk_pda_data.threads[i]
+    if not th then return end
+    self:SetHeader(thread_icon(th), tr(th.name), tr(th.sub), th.accent)
+
+    local sv = self.scroll
+    sv:Clear()
+
+    local prev_day = nil
+    local acc = th.accent or COL.accent
+    for _, m in ipairs(th.msgs) do
+        if m.day ~= prev_day then
+            prev_day = m.day
+            self:AddGap()
+            self:AddText("msg_day", mark(COL.dim) .. "- " .. tr(m.day) .. " -")
+        end
+        if m.me then
+            self:AddText("msg_out", mark(COL.dim) .. m.t .. "%c[default]\\n" .. tr(m.txt))
+        else
+            self:AddText("msg_in", mark(acc) .. tr(th.name) .. "  " .. mark(COL.dim) .. m.t .. "%c[default]\\n" .. tr(m.txt))
+        end
+        self:AddGap()
+    end
+    pcall(function() sv:ScrollToEnd() end)
+end
+
+function ms_pilipchuk_pda_wnd:ShowNote(i)
+    local nt = ms_pilipchuk_pda_data.notes[i]
+    if not nt then return end
+    self:SetHeader("ui_inGame2_no_data", tr(nt.title), tr(nt.day), COL.accent)
+
+    local sv = self.scroll
+    sv:Clear()
+    self:AddGap()
+    self:AddText("note_day", tr("st_ms_pda_notes_hdr"))
+    self:AddGap()
+    self:AddText("note_body", tr(nt.body))
+    pcall(function() sv:ScrollToBegin() end)
+end
