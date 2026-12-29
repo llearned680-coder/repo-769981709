@@ -1,0 +1,378 @@
+-- Extended Debug Tools: robust F7 "Become companion" replacement.
+-- Fixes vanilla Anomaly's false story-NPC rejection for squad containers and
+-- supports safe standalone stalkers. Works in stock Anomaly and GAMMA.
+
+edt_companion_fix = edt_companion_fix or {}
+local M = edt_companion_fix
+
+local patched = false
+local retry_at = 0
+
+local function tr(id, fallback)
+    if game and game.translate_string then
+        local ok, v = pcall(game.translate_string, id)
+        if ok and v and v ~= "" and v ~= id then return v end
+    end
+    return fallback or id
+end
+
+local function out(msg)
+    if ui_debug_launcher and ui_debug_launcher.send_output then
+        pcall(ui_debug_launcher.send_output, "~[EDT] " .. tostring(msg))
+    end
+    printf("[EDT][COMPANION] %s", tostring(msg))
+end
+
+local function target()
+    if edt_npc_extended and edt_npc_extended.get_selected_npc then
+        local ok, obj = pcall(edt_npc_extended.get_selected_npc)
+        if ok and obj then return obj end
+    end
+    if level and level.get_target_obj then
+        local ok, obj = pcall(level.get_target_obj)
+        if ok and obj then return obj end
+    end
+    return nil
+end
+
+local function alive_stalker(obj)
+    if not obj then return false end
+    local ok_s, is_st = pcall(IsStalker, obj)
+    if not ok_s or is_st ~= true then return false end
+    local ok_a, alive = pcall(function() return obj:alive() end)
+    return ok_a and alive == true
+end
+
+local function obj_id(obj)
+    local ok, id = pcall(function() return obj:id() end)
+    return ok and id or nil
+end
+
+local function obj_name(obj)
+    local ok, n = pcall(function() return obj:character_name() end)
+    if ok and n and n ~= "" then return tostring(n) end
+    ok, n = pcall(function() return obj:name() end)
+    return ok and tostring(n or "NPC") or "NPC"
+end
+
+local function server_section(id)
+    local se = id and alife_object and alife_object(id) or nil
+    if not se then return nil end
+    local ok, sec = pcall(function() return se:section_name() end)
+    return ok and sec or nil
+end
+
+local function section_story_id(section)
+    if not (section and ini_sys and ini_sys:section_exist(section)) then return nil end
+    local ok, sid = pcall(function() return ini_sys:r_string_ex(section, "story_id") end)
+    if ok and sid and tostring(sid) ~= "" then return tostring(sid) end
+    return nil
+end
+
+local function service_section(section)
+    section = tostring(section or ""):lower()
+    if section == "" then return false end
+    return section:find("_trader", 1, true) ~= nil
+        or section:find("_mechanic", 1, true) ~= nil
+        or section:find("_medic", 1, true) ~= nil
+        or section:find("_barman", 1, true) ~= nil
+        or section:find("_guide", 1, true) ~= nil
+end
+
+local function active_task_reason(id)
+    if not (id and db and db.actor and task_manager and task_manager.get_task_manager) then return nil end
+    local ok, tm = pcall(task_manager.get_task_manager)
+    if not ok or not (tm and tm.task_info) then return nil end
+    local roles = {}
+    for task_id, tsk in pairs(tm.task_info) do
+        if tsk then
+            local hit = {}
+            if tonumber(tsk.task_giver_id) == tonumber(id) then hit[#hit + 1] = "giver" end
+            if tonumber(tsk.current_target) == tonumber(id) then hit[#hit + 1] = "target" end
+            if load_var then
+                local ok_v, stored = pcall(load_var, db.actor, tostring(task_id) .. "_target_id")
+                if ok_v and tonumber(stored) == tonumber(id) then hit[#hit + 1] = "stored_target" end
+            end
+            if #hit > 0 then roles[#roles + 1] = tostring(task_id) .. "[" .. table.concat(hit, "+") .. "]" end
+        end
+    end
+    if #roles == 0 then return nil end
+    table.sort(roles)
+    return table.concat(roles, ",")
+end
+
+local function squad_meta(squad)
+    if not squad then return nil, nil, false end
+    local sec, sid = nil, nil
+    pcall(function() sec = squad:section_name() end)
+    if get_object_story_id then pcall(function() sid = get_object_story_id(squad.id) end) end
+    if not sid then sid = section_story_id(sec) end
+    local common = false
+    if sec and ini_sys and ini_sys:section_exist(sec) then
+        pcall(function() common = ini_sys:r_bool_ex(sec, "common", false) == true end)
+    end
+    return sec, sid, common
+end
+
+local function generic_sim(section, squad_section, squad_common)
+    local nsec = tostring(section or ""):lower()
+    local ssec = tostring(squad_section or ""):lower()
+    if nsec:find("^sim_default_") then return true end
+    if squad_common then return true end
+    if ssec:find("^simulation_") or ssec:find("sim_squad", 1, true) then return true end
+    return false
+end
+
+local function protection_reason(obj, squad)
+    if not alive_stalker(obj) then return "not_living_stalker" end
+    local id = obj_id(obj)
+    if not id then return "no_id" end
+
+    local sid = nil
+    if get_object_story_id then pcall(function() sid = get_object_story_id(id) end) end
+    if sid then return "npc_story:" .. tostring(sid) end
+
+    local section = nil
+    pcall(function() section = obj:section() end)
+    section = section or server_section(id)
+    local sec_sid = section_story_id(section)
+    if sec_sid then return "section_story:" .. tostring(sec_sid) end
+
+    local task = active_task_reason(id)
+    if task then return "active_task:" .. task end
+
+    if dialogs_axr_companion and type(dialogs_axr_companion.is_not_hostage_task_giver) == "function" then
+        local ok, safe = pcall(dialogs_axr_companion.is_not_hostage_task_giver, db.actor, obj)
+        if ok and safe == false then return "hostage_or_task_giver" end
+    end
+
+    if service_section(section) then return "service_role:" .. tostring(section) end
+
+    local squad_section, squad_story, squad_common = squad_meta(squad)
+    if squad_story and not generic_sim(section, squad_section, squad_common) then
+        return "scripted_story_squad:" .. tostring(squad_story)
+    end
+    return nil
+end
+
+local function validate_squad(squad)
+    if not squad then return true, nil end
+    for k in squad:squad_members() do
+        if k and k.id then
+            local member = db and db.storage and db.storage[k.id] and db.storage[k.id].object or nil
+            if member and alive_stalker(member) then
+                local why = protection_reason(member, squad)
+                if why then return false, "member=" .. tostring(k.id) .. " reason=" .. tostring(why) end
+            else
+                local sid = nil
+                if get_object_story_id then pcall(function() sid = get_object_story_id(k.id) end) end
+                if sid then return false, "member=" .. tostring(k.id) .. " reason=npc_story:" .. tostring(sid) end
+                local sec = server_section(k.id)
+                local sec_sid = section_story_id(sec)
+                if sec_sid then return false, "member=" .. tostring(k.id) .. " reason=section_story:" .. tostring(sec_sid) end
+                local task = active_task_reason(k.id)
+                if task then return false, "member=" .. tostring(k.id) .. " reason=active_task:" .. tostring(task) end
+                if service_section(sec) then return false, "member=" .. tostring(k.id) .. " reason=service_role:" .. tostring(sec) end
+            end
+        end
+    end
+    return true, nil
+end
+
+local function is_companion(obj, squad)
+    if squad and axr_companions and type(axr_companions.companion_squads) == "table" then
+        if axr_companions.companion_squads[squad.id] ~= nil then return true end
+    end
+    local ok, yes = pcall(function() return obj:has_info("npcx_is_companion") end)
+    if ok and yes == true then return true end
+    local id = obj_id(obj)
+    if id and se_load_var then
+        local ok_v, v = pcall(se_load_var, id, obj:name(), "companion")
+        if ok_v and v then return true end
+    end
+    return false
+end
+
+local function recruit_squad(obj, squad)
+    if dialogs_axr_companion and type(dialogs_axr_companion.become_actor_companion) == "function" then
+        local ok, err = pcall(dialogs_axr_companion.become_actor_companion, db.actor, obj)
+        if ok then return true end
+        printf("! [EDT][COMPANION] stock squad recruit failed; fallback direct err=%s", tostring(err))
+    end
+
+    if not (axr_companions and type(axr_companions.add_to_actor_squad) == "function" and type(axr_companions.companion_squads) == "table") then
+        return false, "companion_backend_missing"
+    end
+    axr_companions.companion_squads[squad.id] = squad
+    if SIMBOARD and SIMBOARD.assign_squad_to_smart then pcall(SIMBOARD.assign_squad_to_smart, SIMBOARD, squad, nil) end
+    local online = 0
+    for k in squad:squad_members() do
+        local member = db and db.storage and db.storage[k.id] and db.storage[k.id].object or nil
+        if member and alive_stalker(member) then
+            local ok = pcall(axr_companions.add_to_actor_squad, member)
+            if ok then online = online + 1 end
+        end
+    end
+    return true, "direct online=" .. tostring(online)
+end
+
+local function make_companion_direct()
+    local obj = target()
+    if not alive_stalker(obj) then
+        out(tr("edt_comp_need_target", "Aim at a living stalker first."))
+        return
+    end
+    local id, name = obj_id(obj), obj_name(obj)
+    local squad = nil
+    pcall(function() squad = get_object_squad(obj) end)
+
+    if is_companion(obj, squad) then
+        out(string.format(tr("edt_comp_already", "%s is already a companion."), name))
+        return
+    end
+
+    local why = protection_reason(obj, squad)
+    if why then
+        printf("[EDT][COMPANION] blocked id=%s name=%s reason=%s squad=%s", tostring(id), tostring(name), tostring(why), tostring(squad and squad.id or "-"))
+        out(string.format(tr("edt_comp_blocked", "%s cannot be recruited: %s"), name, why))
+        return
+    end
+
+    if squad then
+        local safe, member_why = validate_squad(squad)
+        if not safe then
+            printf("[EDT][COMPANION] blocked squad=%s target=%s reason=%s", tostring(squad.id), tostring(id), tostring(member_why))
+            out(string.format(tr("edt_comp_squad_blocked", "%s belongs to a squad containing a protected NPC: %s"), name, member_why))
+            return
+        end
+        local ok, detail = recruit_squad(obj, squad)
+        if not ok then
+            out(string.format(tr("edt_comp_failed", "Could not make companion: %s"), tostring(detail)))
+            return
+        end
+        printf("[EDT][COMPANION] recruited id=%s squad=%s mode=squad detail=%s", tostring(id), tostring(squad.id), tostring(detail or "stock"))
+        out(string.format(tr("edt_comp_squad_done", "%s and the safe members of the squad are now companions."), name))
+        return
+    end
+
+    if not (axr_companions and type(axr_companions.add_to_actor_squad) == "function") then
+        out(tr("edt_comp_backend_missing", "Companion backend is unavailable."))
+        return
+    end
+    local ok, err = pcall(axr_companions.add_to_actor_squad, obj)
+    if not ok then
+        printf("! [EDT][COMPANION] standalone recruit failed id=%s err=%s", tostring(id), tostring(err))
+        out(string.format(tr("edt_comp_failed", "Could not make companion: %s"), tostring(err)))
+        return
+    end
+    printf("[EDT][COMPANION] recruited id=%s mode=standalone", tostring(id))
+    out(string.format(tr("edt_comp_standalone_done", "%s is now a standalone companion."), name))
+end
+
+-- Prefer the launcher's own command context when available. Its stock function owns
+-- the private F7 target variable (o1), which external addons cannot reliably read on
+-- every Anomaly executable. We only override the two companion predicates for the
+-- duration of this one F7 command, then restore them immediately. This fixes vanilla
+-- false "story NPC" rejections without changing normal dialogue recruitment rules.
+local function run_stock_context()
+    if not (ui_debug_launcher and type(ui_debug_launcher.set_npc_companion) == "function") then
+        return false, "launcher_command_missing"
+    end
+    if not (dialogs_axr_companion and type(dialogs_axr_companion.is_non_story) == "function" and type(dialogs_axr_companion.become_actor_companion) == "function") then
+        return false, "companion_dialog_backend_missing"
+    end
+
+    local stock_cmd = ui_debug_launcher.set_npc_companion
+    local old_non_story = dialogs_axr_companion.is_non_story
+    local old_become = dialogs_axr_companion.become_actor_companion
+    local recruited, mode, recruited_id = false, nil, nil
+    local blocked_reason = nil
+
+    dialogs_axr_companion.is_non_story = function(actor, npc)
+        local squad = nil
+        pcall(function() squad = get_object_squad(npc) end)
+        local why = protection_reason(npc, squad)
+        if not why and squad then
+            local safe, member_why = validate_squad(squad)
+            if not safe then why = "protected_squad_member:" .. tostring(member_why) end
+        end
+        blocked_reason = why
+        return why == nil
+    end
+
+    dialogs_axr_companion.become_actor_companion = function(actor, npc)
+        local squad = nil
+        pcall(function() squad = get_object_squad(npc) end)
+        recruited_id = obj_id(npc)
+        if squad then
+            recruited, mode = true, "stock_squad"
+            return old_become(actor, npc)
+        end
+        if axr_companions and type(axr_companions.add_to_actor_squad) == "function" then
+            recruited, mode = true, "standalone_direct"
+            return axr_companions.add_to_actor_squad(npc)
+        end
+        recruited, mode = false, "standalone_backend_missing"
+        return nil
+    end
+
+    local ok, err = pcall(stock_cmd)
+    dialogs_axr_companion.is_non_story = old_non_story
+    dialogs_axr_companion.become_actor_companion = old_become
+
+    if not ok then
+        printf("! [EDT][COMPANION] stock-context command failed err=%s", tostring(err))
+        return false, tostring(err)
+    end
+    if recruited then
+        printf("[EDT][COMPANION] recruited id=%s mode=%s source=stock_f7_context", tostring(recruited_id), tostring(mode))
+    elseif blocked_reason then
+        printf("[EDT][COMPANION] blocked source=stock_f7_context reason=%s", tostring(blocked_reason))
+    end
+    return true, recruited and mode or (blocked_reason or "handled_by_stock")
+end
+
+local function make_companion()
+    -- First use the original F7 command so its private target (o1) is preserved.
+    local handled, detail = run_stock_context()
+    if handled then return end
+    -- Fallback for altered launchers / third-party debug UIs.
+    printf("[EDT][COMPANION] stock-context unavailable; direct fallback reason=%s", tostring(detail))
+    return make_companion_direct()
+end
+
+local function patch_entry()
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return false end
+    if not ui_debug_launcher.content.target and ui_debug_launcher.prepare then pcall(ui_debug_launcher.prepare) end
+    local list = ui_debug_launcher.content.target
+    if not list then return false end
+    local found = false
+    for _, e in ipairs(list) do
+        local original = e and (e._edt_original_name or e.name) or nil
+        if original == "Become companion" then
+            e.functor = {make_companion}
+            e.cmd = nil; e.console = nil
+            e._edt_companion_fix = true
+            found = true
+        end
+    end
+    if found and not patched then
+        patched = true
+        printf("[EDT][COMPANION] stock Become companion patched vanilla=true gamma=true standalone=true story_guard=target_based")
+    end
+    return found
+end
+
+function M.make_companion() make_companion() end
+function M.protection_reason(obj, squad) return protection_reason(obj, squad) end
+
+function on_game_start()
+    patched = false; retry_at = 0
+    RegisterScriptCallback("actor_on_update", function()
+        local now = time_global and time_global() or 0
+        if now < retry_at then return end
+        retry_at = now + 1000
+        patch_entry()
+    end)
+    printf("[EDT][COMPANION] module initialized")
+end

@@ -1,0 +1,123 @@
+-- ======================================================================
+-- ms_item_guard.script  -  MY STORY [PATCH v11]
+-- Охранник сюжетных предметов: «Лакуна» (ms_af_unknown) с трупа Пилипчука.
+--
+--   1) НЕЛЬЗЯ ВЫБРОСИТЬ: кнопка «Выбросить» / «Выбросить все» убрана из
+--      контекстного меню инвентаря, перетаскивание предмета «за борт» (в корзину)
+--      тоже не работает. Достигается подменой UIInventory:Cond_NotQuest -
+--      именно это условие ui_inventory.script проверяет для кнопок drop / drop_all /
+--      donate и для корзины. Ставить quest_item = true в конфиге НЕЛЬЗЯ: движок
+--      тогда не отдаёт предмет из трупа.
+--   2) НЕЛЬЗЯ ПРОДАТЬ / ОТДАТЬ / ПОЛОЖИТЬ В ЧУЖОЙ КОНТЕЙНЕР:
+--        - can_trade = false и cost = 0 в конфиге (уже было);
+--        - ActorMenu_on_item_before_move: запрещён ЛЮБОЙ режим, кроме «inventory»;
+--          в режиме «loot» запрещено только перекладывание ИЗ инвентаря игрока
+--          (взять с трупа - можно);
+--        - страховка actor_on_trade: если какой-то мод всё же продал предмет -
+--          он тут же создаётся заново в инвентаре игрока.
+--   3) Любой предмет можно защитить одной строкой в конфиге:  ms_no_drop = true
+-- ======================================================================
+
+local PROTECTED = {
+    ms_af_unknown = true,
+}
+
+local patched      = false
+local regive_guard = {}
+
+local function is_protected_sec(sec)
+    if not sec then return false end
+    if PROTECTED[sec] then return true end
+    local res = false
+    pcall(function()
+        if ini_sys:section_exist(sec) and ini_sys:line_exist(sec, "ms_no_drop") then
+            res = ini_sys:r_bool(sec, "ms_no_drop") and true or false
+        end
+    end)
+    return res
+end
+
+-- публично: можно ли предмет выбрасывать / продавать (для других скриптов мода)
+function is_protected(obj)
+    if not obj then return false end
+    local ok, sec = pcall(function() return obj:section() end)
+    return ok and is_protected_sec(sec) or false
+end
+
+-- ----------------------------------------------------------------------
+-- 1) кнопка «Выбросить»
+-- ----------------------------------------------------------------------
+local function patch_inventory()
+    if patched then return end
+    local ok, err = pcall(function()
+        if not (ui_inventory and ui_inventory.UIInventory and ui_inventory.UIInventory.Cond_NotQuest) then
+            return
+        end
+        local orig = ui_inventory.UIInventory.Cond_NotQuest
+        function ui_inventory.UIInventory:Cond_NotQuest(obj, bag)
+            local o = obj
+            if type(o) == "number" then o = level.object_by_id(o) end
+            if o and is_protected(o) then
+                return false
+            end
+            return orig(self, obj, bag)
+        end
+        patched = true
+    end)
+    if not ok then
+        printf("!ms_item_guard: cannot patch UIInventory.Cond_NotQuest: %s", tostring(err))
+    end
+end
+
+-- ----------------------------------------------------------------------
+-- 2) перекладывание / продажа
+-- ----------------------------------------------------------------------
+function on_before_move(flags, npc_id, item, mode, bag_from)
+    if not (item and flags) then return end
+    local ok, sec = pcall(function() return item:section() end)
+    if not ok or not is_protected_sec(sec) then return end
+
+    if mode == "inventory" then return end       -- внутри инвентаря (пояс / рюкзак) - можно
+
+    if mode == "loot" then
+        -- взять с трупа - можно; положить в труп / ящик из инвентаря - нельзя
+        local from_corpse = (EDDListType and EDDListType.iDeadBodyBag) or 7
+        if bag_from ~= from_corpse then
+            flags.ret_value = false
+        end
+        return
+    end
+
+    -- trade, barter и любые чужие режимы: запрещено
+    flags.ret_value = false
+end
+
+function actor_on_trade(item, sell_bye, money)
+    if not (item and sell_bye) then return end
+    local ok, sec = pcall(function() return item:section() end)
+    if not ok or not is_protected_sec(sec) then return end
+    if regive_guard[sec] then return end
+    regive_guard[sec] = true
+    printf("ms_item_guard: protected item '%s' was sold - re-creating it", tostring(sec))
+    CreateTimeEvent("ms_item_guard_regive", sec .. tostring(time_global()), 0.2, function()
+        pcall(function()
+            if db.actor and not db.actor:object(sec) then
+                alife_create_item(sec, db.actor)
+            end
+        end)
+        regive_guard[sec] = nil
+        return true
+    end)
+end
+
+local function actor_on_first_update()
+    regive_guard = {}
+    patch_inventory()
+end
+
+function on_game_start()
+    patch_inventory()
+    RegisterScriptCallback("ActorMenu_on_item_before_move", on_before_move)
+    RegisterScriptCallback("actor_on_trade", actor_on_trade)
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+end
