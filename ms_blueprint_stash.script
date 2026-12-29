@@ -1,0 +1,90 @@
+-- ======================================================================
+-- СЮЖЕТНЫЙ МОД: ТАЙНИК НОВИКОВА (чертёж novikov_blueprint)   [v2 - COMPAT SHIM]
+-- ======================================================================
+-- Раньше этот модуль создавал СВОЙ второй контейнер (345.89, 15.67, 215.14),
+-- ставил на него красную метку и дублировал логику ms_cordon_stash.
+-- Из-за двух контейнеров рядом и пересекающихся очисток в тайнике оказывались
+-- посторонние предметы.
+--
+-- Теперь тайник ОДИН - его ведёт ms_cordon_stash. Этот файл оставлен только
+-- ради обратной совместимости API (deliver_blueprint / is_protected) и для
+-- одноразовой уборки контейнера старой версии в уже существующих сейвах.
+-- ======================================================================
+
+local VAR_STASH_ID = "ms_bp_stash_id" -- id контейнера старой версии
+local BP_SECTION   = "novikov_blueprint"
+local MAP_SPOTS    = { "red_location", "treasure", "treasure_new" }
+local cleaned      = false
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+end
+
+-- Положить чертёж в тайник на Кордоне (через ms_cordon_stash). true - принято.
+function deliver_blueprint()
+    if not db.actor then return false end
+    if ms_cordon_stash and ms_cordon_stash.deliver_item then
+        return ms_cordon_stash.deliver_item(BP_SECTION, 1) == true
+    end
+    return false
+end
+
+-- Для ms_cordon_stash/совместимости: этот контейнер не удалять?
+function is_protected(id)
+    if not (id and db.actor and ms_cordon_stash and ms_cordon_stash.get_stash_id) then return false end
+    if has_alife_info("ms_cordon_stash_opened") then return false end
+    return ms_cordon_stash.get_stash_id() == id
+end
+
+-- Одноразовая уборка контейнера старой версии
+local function cleanup_legacy()
+    if cleaned or not db.actor then return end
+    cleaned = true
+
+    local legacy_id = load_var(db.actor, VAR_STASH_ID)
+    if not legacy_id then return end
+
+    local keep_id = ms_cordon_stash and ms_cordon_stash.get_stash_id and ms_cordon_stash.get_stash_id()
+    if keep_id and keep_id == legacy_id then
+        save_var(db.actor, VAR_STASH_ID, nil)
+        return
+    end
+
+    local se_box = alife_object(legacy_id)
+    if se_box then
+        for _, spot in ipairs(MAP_SPOTS) do
+            pcall(function()
+                local n = 0
+                while n < 4 and level.map_has_object_spot(legacy_id, spot) ~= 0 and level.map_has_object_spot(legacy_id, spot) ~= false do
+                    level.map_remove_object_spot(legacy_id, spot)
+                    n = n + 1
+                end
+            end)
+        end
+
+        -- чертёж (если игрок его ещё не забирал) переезжает в основной тайник
+        local has_bp = false
+        local kids = {}
+        alife():iterate_objects(function(se)
+            if se and se.parent_id == legacy_id then kids[#kids + 1] = se end
+            return false
+        end)
+        for _, se in ipairs(kids) do
+            if se:section_name() == BP_SECTION then has_bp = true end
+            pcall(function()
+                if alife_release then alife_release(se) else alife():release(se, true) end
+            end)
+        end
+        pcall(function()
+            if alife_release then alife_release(se_box) else alife():release(se_box, true) end
+        end)
+        if has_bp and not has_alife_info("ms_bp_taken") then deliver_blueprint() end
+        printf("[MS_BP_STASH] legacy container id=%s removed (single stash is ms_cordon_stash)", tostring(legacy_id))
+    end
+    save_var(db.actor, VAR_STASH_ID, nil)
+end
+
+function actor_on_first_update()
+    local ok, err = pcall(cleanup_legacy)
+    if not ok then printf("[MS_BP_STASH] legacy cleanup failed: %s", tostring(err)) end
+end

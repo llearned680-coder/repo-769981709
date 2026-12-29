@@ -1,0 +1,557 @@
+-- EDT 1.9: complete config editor; isolated DLTX overrides, verified replacement.
+-- No original LTX file is rewritten. No item is deleted before its replacement
+-- has spawned and its condition, ammo and metadata have been restored.
+local M = {}
+api = M
+local profiles = nil
+local pending = nil
+local last_result = nil
+local FILE = "mod_system_zzzzzzzzzz_edt_item_profiles.ltx"
+local path_cache = nil
+
+function M.finite(v)
+    v = tonumber(v)
+    return v ~= nil and v == v and v > -math.huge and v < math.huge
+end
+local function copy(t)
+    if type(t) ~= "table" then return t end
+    local out = {}; for k,v in pairs(t) do out[k] = copy(v) end; return out
+end
+local function sorted(t)
+    local out = {}; for k in pairs(t or {}) do out[#out+1] = k end
+    table.sort(out); return out
+end
+local function log(s, ...) local ok,msg=pcall(string.format,s,...);printf("%s","[EDT][ITEM-EDITOR] "..(ok and msg or tostring(s))) end
+function M.tr(k, fallback)
+    local ok,v = pcall(function() return game.translate_string(k) end)
+    return ok and v and v ~= k and v ~= "" and v or fallback or k
+end
+function M.read(sec,key,default)
+    local ok,v = pcall(function()
+        local ini = system_ini()
+        if ini:section_exist(sec) and ini:line_exist(sec,key) then return ini:r_string(sec,key) end
+    end)
+    return ok and v ~= nil and v or default
+end
+local function safe_name(s) return type(s)=="string" and s:match("^[%w_%-]+$") ~= nil end
+local function file_path()
+    if not path_cache then path_cache = getFS():update_path("$game_config$",FILE) end
+    return path_cache
+end
+local function read_path(path)
+    local f = io.open(path,"rb"); if not f then return nil end
+    local s = f:read("*a"); f:close(); return s
+end
+local function read_file() return read_path(file_path()) end
+local function rescan(fs)
+    fs:rescan_path("$game_config$"); fs:rescan_pathes()
+end
+local function write_file(s)
+    -- X-Ray's sandbox omits os.remove/os.rename. Native FS operations return
+    -- void and only find indexed files: rescan staged writes, then verify disk
+    -- content rather than treating the Lua return value as a success flag.
+    local fs=getFS()
+    if not (fs.file_delete and fs.file_rename and fs.rescan_path and fs.rescan_pathes) then return false,"profile_fs_missing" end
+    local path=file_path(); local tmp=path..".tmp"; local bak=path..".bak"
+    local prior=read_file(); local text=s or "; EDT item editor: no active profiles\n"
+    local backed=false
+    local ok,why=pcall(function()
+        local f,err=io.open(tmp,"wb"); if not f then error(err or "profile_open_failed") end
+        local written,e=f:write(text); local closed,ce=f:close()
+        if not written or not closed then error(e or ce or "profile_write_failed") end
+        if read_path(tmp)~=text then error("profile_stage_verify_failed") end
+        rescan(fs)
+        fs:file_delete(bak)
+        if read_path(bak)~=nil then error("profile_backup_locked") end
+        if prior~=nil then
+            fs:file_rename(path,bak,false)
+            if read_path(bak)~=prior or read_file()~=nil then error("profile_backup_failed") end
+            backed=true
+        end
+        fs:file_rename(tmp,path,false)
+        if read_file()~=text then error("profile_replace_failed") end
+    end)
+    if not ok then
+        local restored,re=pcall(function()
+            rescan(fs)
+            if backed then
+                fs:file_delete(path); fs:file_rename(bak,path,false)
+                if read_file()~=prior then error("profile_restore_failed") end
+            end
+            fs:file_delete(tmp)
+            rescan(fs)
+        end)
+        if not restored then log("file restore failed: %s",tostring(re)) end
+        return false,tostring(why)
+    end
+    return true
+end
+local function reload()
+    local config=edt_item_editor_config
+    if not (config and config.sync) then return false,"safe_config_update_unavailable" end
+    local ok,loaded,err=pcall(config.sync,profiles)
+    return ok and loaded,ok and err or loaded
+end
+local function load_profiles()
+    if profiles then return profiles end
+    profiles = {}
+    local text = read_file() or ""
+    local active = nil
+    for line in text:gmatch("[^\r\n]+") do
+        local sec = line:match("^!%[([%w_%-]+)%]%s*$")
+        if sec then profiles[sec] = {values={},immune={}}; active=profiles[sec]
+        else
+            local immune,parent = line:match("^%[(edt_ie_im_[%w_%-]+)%]:([%w_%-]+)%s*$")
+            if immune then
+                local owner=immune:sub(11)
+                active=profiles[owner]
+                if active then active.immunity_base=parent end
+                active=active and active.immune or nil
+            else
+                local k,v=line:match("^([%w_]+)%s*=%s*(.-)%s*$")
+                if active and k then
+                    if active.values then
+                        if k ~= "immunities_sect" then active.values[k]=v end
+                    else active[k]=v end
+                end
+            end
+        end
+    end
+    if edt_item_editor_config and edt_item_editor_config.track then edt_item_editor_config.track(profiles) end
+    return profiles
+end
+function M.serialize(data)
+    local out={"; Generated by EDT 1.9. Back up this file with your saves.\n"}
+    for _,sec in ipairs(sorted(data)) do
+        assert(safe_name(sec),"invalid section")
+        local p=data[sec]
+        out[#out+1]="!["..sec.."]\n"
+        for _,key in ipairs(sorted(p.values)) do out[#out+1]=key.." = "..p.values[key].."\n" end
+        if next(p.immune or {}) then
+            assert(safe_name(p.immunity_base),"invalid immunity parent")
+            local isec="edt_ie_im_"..sec
+            out[#out+1]="immunities_sect = "..isec.."\n\n["..isec.."]:"..p.immunity_base.."\n"
+            for _,key in ipairs(sorted(p.immune)) do out[#out+1]=key.." = "..p.immune[key].."\n" end
+        end
+        out[#out+1]="\n"
+    end
+    return table.concat(out)
+end
+function M.projectile_sections(obj)
+    local targets={}
+    if not obj then return targets end
+    local function add(sec)
+        if safe_name(sec) and M.finite(M.read(sec,"blast")) and M.finite(M.read(sec,"blast_r")) then targets[sec]=true end
+    end
+    local sec=obj:section()
+    -- RPG7 uses rocket_class; RG6 and GL-derived mortars use ammunition's
+    -- fake_grenade_name. Resolve the running pack's values, not stock names.
+    add(sec); add(M.read(sec,"rocket_class")); add(M.read(sec,"fake_grenade_name"))
+    for _,list_key in ipairs({"ammo_class","grenade_class"}) do
+        local list=tostring(M.read(sec,list_key,"")):gsub(";.*$",""):gsub('"',"")
+        for ammo in list:gmatch("[^,%s]+") do
+            add(ammo); add(M.read(ammo,"fake_grenade_name")); add(M.read(ammo,"rocket_class"))
+        end
+    end
+    return sorted(targets)
+end
+function M.schema(kind,obj)
+    local source_kind=kind=="helmet" and "outfit" or kind
+    local out = copy(edt_item_editor_catalog.parameters[source_kind] or {})
+    local stock = ui_debug_item and ui_debug_item.parameters and ui_debug_item.parameters[source_kind]
+    for key,p in pairs(stock or {}) do if p.type and not p.line then out[key]=copy(p) end end
+    -- Match the engine's nonzero recoil denominators without unsafe runtime writes.
+    for key,p in pairs(out) do
+        if key:find("cam_max_angle",1,true) or key:find("cam_relax_speed",1,true) then p.min=0.01 end
+        if key=="cam_return" then p.min=0; p.max=1; p.integer=true end
+        -- Weapon state updates serialize the current count through w_u8.
+        if key=="ammo_elapsed" then p.min=0; p.max=255; p.integer=true end
+        if key=="ammo_mag_size" then p.min=1; p.max=255; p.integer=true end
+        if key=="artefact_count" or key=="cost" then p.integer=true end
+        if kind~="weapon" and (key=="inv_weight" or key=="additional_inventory_weight" or key=="additional_inventory_weight2") then p.min=0 end
+    end
+    if kind=="weapon" and obj and edt_weapon_safety.api.is_rg6(obj,M.read) then
+        out.ammo_mag_size.min=6;out.ammo_mag_size.max=6
+        out.ammo_elapsed.max=6
+    end
+    if kind=="helmet" then
+        out.additional_inventory_weight=nil; out.additional_inventory_weight2=nil; out.artefact_count=nil
+    end
+    if kind=="weapon" then
+        for _,sec in ipairs(M.projectile_sections(obj)) do
+            for field,prop in pairs(edt_item_editor_catalog.explosive_parameters) do
+                if M.finite(M.read(sec,field)) then
+                    local p=copy(prop); p.target_section=sec; p.field=field
+                    out["projectile__"..sec.."__"..field]=p
+                end
+            end
+        end
+    end
+    return out
+end
+function M.parse_value(text,p)
+    text=tostring(text or ""):match("^%s*(.-)%s*$")
+    if p.type==0 then
+        local v=text:lower()
+        if v=="1" or v=="true" or v=="on" or v=="yes" then return "true" end
+        if v=="0" or v=="false" or v=="off" or v=="no" then return "false" end
+        return nil,"boolean_required"
+    end
+    if text=="" or text:match("^,") or text:match(",$") or text:match(",%s*,") then return nil,"invalid_number" end
+    local nums={}
+    for token in text:gmatch("[^,]+") do
+        local n=tonumber(token)
+        if not M.finite(n) then return nil,"invalid_number" end
+        if p.min and n<p.min or p.max and n>p.max then return nil,"out_of_range" end
+        if p.integer and n~=math.floor(n) then return nil,"integer_required" end
+        nums[#nums+1]=n
+    end
+    local count=p.type==2 and 3 or p.type==3 and 4 or 1
+    if #nums==1 and count>1 then for i=2,count do nums[i]=nums[1] end end
+    if #nums~=count then return nil,"component_count" end
+    local t={}; for i,n in ipairs(nums) do t[i]=string.format("%.10g",n) end
+    return table.concat(t,", ")
+end
+function M.current_values(section,schema,obj)
+    local out={}
+    for key,p in pairs(schema) do
+        if p.type and not p.line then
+            local source=p.target_section or (p.from and M.read(section,p.from) or section)
+            local raw=source and M.read(source,p.field or key)
+            if key=="ammo_elapsed" and obj then pcall(function() raw=tostring(obj:get_ammo_in_magazine()) end) end
+            if raw==nil then
+                local defaults={}; for i,v in ipairs(p.def or {0}) do defaults[i]=tostring(v) end
+                raw=table.concat(defaults,", ")
+            end
+            out[key]=raw
+        end
+    end
+    return out
+end
+local function snapshot(obj,kind)
+    local id=obj:id(); local se=alife_object(id)
+    if not se or se.parent_id~=db.actor:id() then error("item_not_owned") end
+    if M.read(obj:section(),"quest_item","false")=="true" then error("quest_item_protected") end
+    local data=kind=="weapon" and utils_stpk.get_weapon_data(se) or utils_stpk.get_item_data(se)
+    if not data or (data.story_id and data.story_id~=4294967295 and data.story_id~=-1) then error("story_item_protected") end
+    local slot=0
+    for i=1,13 do local item=db.actor:item_in_slot(i); if item and item:id()==id then slot=i; break end end
+    local snap={id=id,sec=obj:section(),kind=kind,slot=slot,condition=obj:condition(),data=copy(data),se=se}
+    if not M.finite(snap.condition) or snap.condition<0 or snap.condition>1 then error("invalid_item_state") end
+    if obj.iterate_installed_upgrades then
+        snap.upgrades={}
+        obj:iterate_installed_upgrades(function(sec) snap.upgrades[tostring(sec)]=true; return false end)
+    end
+    local store=alife_storage_manager.get_state().se_object
+    snap.meta=copy(store[id])
+    snap.pstor=db.storage[id] and copy(db.storage[id].pstor) or nil
+    if kind=="weapon" then
+        snap.ammo=obj:get_ammo_in_magazine(); snap.ammo_type=obj:get_ammo_type()
+        if obj.weapon_in_grenade_mode and obj:weapon_in_grenade_mode() then error("grenade_mode_switch_required") end
+        snap.addons={}
+        for _,key in ipairs({"weapon_is_scope","weapon_is_silencer","weapon_is_grenadelauncher"}) do
+            if obj[key] then snap.addons[key]=obj[key](obj) and true or false end
+        end
+    end
+    return snap
+end
+local function migrate(s,new)
+    local store=alife_storage_manager.get_state().se_object
+    if s.meta then store[new.id]=copy(s.meta); store[new.id].name=new:name() end
+    if item_parts and item_parts.copy_parts_con then item_parts.copy_parts_con(s.id,new.id) end
+end
+local function notify(s)
+    log("%s",tostring(s))
+    if actor_menu and actor_menu.set_msg then pcall(actor_menu.set_msg,1,tostring(s),6) end
+end
+local function rollback(t,why)
+    local raw=tostring(why)
+    local code=raw:match(":%d+:%s*([%w_]+)$") or raw
+    local original=level.object_by_id(t.snap.id)
+    if original and t.in_place then
+        pcall(function() original:set_ammo_elapsed(t.snap.ammo) end)
+    end
+    if original and t.snap.slot>0 and t.equip_started then
+        pcall(function() db.actor:move_to_slot(original,t.snap.slot) end)
+    end
+    if t.new_id then
+        local new=alife_object(t.new_id)
+        if new then pcall(alife_release,new)
+        elseif t.counted then pcall(alife_record,nil,false) end
+        alife_storage_manager.get_state().se_object[t.new_id]=nil
+        if item_parts and item_parts.clear_parts_con then pcall(item_parts.clear_parts_con,t.new_id) end
+    end
+    profiles=t.before
+    local ok,err=write_file(t.old_text)
+    if ok then reload() else log("rollback file failed: %s",tostring(err)) end
+    pending=nil
+    last_result={ok=false,reason=code,section=t.snap.sec}
+    log("rollback reason=%s",raw)
+    notify(M.tr("edt_ie_failed","Item update cancelled; original retained")..": "..M.tr("edt_ie_err_"..code,code))
+end
+function M.is_busy() return pending~=nil end
+function M.result() return last_result end
+function M.cancel(why)
+    if not pending then return false end
+    rollback(pending,why or "editor_closed"); return true
+end
+function M.apply(obj,kind,changes,remove_profile)
+    if pending then return false,"transaction_busy" end
+    if not obj or not safe_name(obj:section()) then return false,"invalid_item" end
+    local config=edt_item_editor_config
+    if not (config and config.available) then return false,"safe_config_update_unavailable" end
+    local supported,reason=config.available()
+    if not supported then
+        log("config unavailable: %s (ini_file=%s)",tostring(reason),type(ini_file))
+        return false,"safe_config_update_unavailable"
+    end
+    local rg6=kind=="weapon" and edt_weapon_safety.api.is_rg6(obj,M.read)
+    local schema=M.schema(kind,obj); local validated={}
+    for key,v in pairs(changes or {}) do
+        local p=schema[key]
+        if not p or not p.type or p.line then return false,"unknown_parameter:"..key end
+        local value,err=M.parse_value(v,p); if not value then return false,key..":"..err end
+        validated[key]=value
+    end
+    if rg6 and obj:get_ammo_in_magazine()>6 and not (validated.ammo_mag_size=='6' and validated.ammo_elapsed=='0') then
+        return false,'rg6_recovery_required'
+    end
+    if not remove_profile and not next(validated) then return false,"no_changes" end
+    local all=M.current_values(obj:section(),schema,obj)
+    for k,v in pairs(validated) do all[k]=v end
+    if kind=="weapon" and not remove_profile then
+        if validated.misfire_start_condition or validated.misfire_end_condition then
+            local first,last=tonumber(all.misfire_start_condition),tonumber(all.misfire_end_condition)
+            if not M.finite(first) or not M.finite(last) then return false,"invalid_existing_config" end
+            if first<last then return false,"misfire_threshold_order" end
+        end
+        if validated.min_radius or validated.max_radius then
+            local first,last=tonumber(all.min_radius),tonumber(all.max_radius)
+            if not M.finite(first) or not M.finite(last) then return false,"invalid_existing_config" end
+            if first>last then return false,"ai_radius_order" end
+        end
+        -- Upgrades can enlarge the live magazine beyond the base LTX capacity.
+        -- Unrelated edits must preserve that ammunition without blocking them.
+        local limit=tonumber(all.ammo_mag_size)
+        if not M.finite(limit) then return false,"invalid_existing_config" end
+        if not validated.ammo_mag_size and not remove_profile then
+            limit=math.max(limit,tonumber(obj:get_ammo_in_magazine()) or 0)
+        end
+        if validated.ammo_elapsed and tonumber(all.ammo_elapsed)>limit then
+            return false,"ammo_exceeds_magazine"
+        end
+    end
+    if kind=="weapon" and obj.get_state then
+        local state=obj:get_state()
+        if state~=0 and state~=3 and state~=4 then return false,"weapon_busy" end
+    end
+    local ok,s=pcall(snapshot,obj,kind); if not ok then return false,s end
+    local prior=copy(load_profiles())
+    local t={snap=s,before=prior,old_text=read_file(),started=time_global(),values=validated}
+    local p=profiles[s.sec] or {values={},immune={}}; profiles[s.sec]=p
+    if remove_profile then
+        profiles[s.sec]=nil
+        for _,sec in ipairs(M.projectile_sections(obj)) do profiles[sec]=nil end
+    else
+        for key,v in pairs(validated) do
+            if schema[key].target_section then
+                local prop=schema[key]; local dest=profiles[prop.target_section] or {values={},immune={}}
+                profiles[prop.target_section]=dest; dest.values[prop.field]=v
+            elseif schema[key].from then
+                local original=M.read(s.sec,schema[key].from)
+                if original and original:match("^edt_ie_im_") then original=p.immunity_base end
+                if not safe_name(original) then profiles=prior; return false,"missing_immunity_section" end
+                p.immunity_base=original; p.immune[key]=v
+            elseif not (rg6 and key=="ammo_elapsed") then p.values[key]=v end
+        end
+    end
+    -- RG-6 loaded rounds belong to this instance, never the spawn default.
+    if rg6 and profiles[s.sec] then profiles[s.sec].values.ammo_elapsed=nil end
+    local saved,err=write_file(M.serialize(profiles))
+    if not saved then profiles=prior; return false,"profile_write_failed:"..tostring(err) end
+    local loaded,why=reload()
+    if not loaded then rollback(t,why); return false,why end
+    -- Verify that DLTX resolved the actual requested values before spawning.
+    if not remove_profile then
+        for key,value in pairs(validated) do
+            local prop=schema[key]
+            local sec=prop.target_section or (prop.from and M.read(s.sec,prop.from) or s.sec)
+            local actual=M.read(sec,prop.field or key)
+            local norm=actual and M.parse_value(actual,schema[key])
+            if not (rg6 and key=="ammo_elapsed") and norm~=value then rollback(t,"override_not_resolved:"..key); return false,"override_not_resolved:"..key end
+        end
+    end
+    local ammo_only=validated.ammo_elapsed~=nil
+    for key in pairs(validated) do if key~="ammo_elapsed" then ammo_only=false end end
+    local old_profile=prior[s.sec]
+    local changed_capacity=old_profile and old_profile.values and old_profile.values.ammo_mag_size
+    local can_fill_live=not changed_capacity or (validated.ammo_elapsed and tonumber(validated.ammo_elapsed)<=s.ammo)
+    if kind=="weapon" and not remove_profile and ammo_only and can_fill_live and #M.projectile_sections(obj)==0 then
+        -- Changing ordinary cartridges does not require deleting the weapon.
+        -- Keep its ID, HUD, callbacks, parts and third-party references intact.
+        t.in_place=true;pending=t;last_result=nil
+        return true,"pending"
+    end
+    if kind=="weapon" and (validated.ammo_mag_size or remove_profile) and s.ammo>tonumber(M.read(s.sec,"ammo_mag_size","0")) then
+        local unloaded,reason=pcall(function()
+            -- Native unloading returns the actual cartridges, including mixed
+            -- ammunition, to inventory once. Do not manufacture ammo boxes.
+            obj:unload_magazine(true)
+            if obj:get_ammo_in_magazine()~=0 then error("magazine_unload_failed") end
+            s=snapshot(obj,kind); t.snap=s
+        end)
+        if not unloaded then rollback(t,reason); return false,"magazine_unload_failed" end
+        log("magazine reduced; ammunition returned to inventory section=%s",s.sec)
+    end
+    local made,new=pcall(function()
+        if kind=="weapon" then
+            -- Call the native clone primitive, not alife_clone_weapon: the
+            -- latter deletes the old item before registration.
+            local n=alife():clone_weapon(s.se,s.sec,db.actor:position(),db.actor:level_vertex_id(),db.actor:game_vertex_id(),db.actor:id(),false)
+            if n then
+                -- The server copy can lag behind the live magazine. Set the
+                -- verified count BEFORE net_Spawn, when RPG/RG6 build their
+                -- rocket inventory; a later live setter only adds cartridges.
+                n:set_ammo_elapsed(tonumber(t.values.ammo_elapsed) or s.ammo)
+                t.base_capacity=n:get_ammo_magsize()
+            end
+            return n
+        end
+        -- Native create does not increment _ALIFE_CNT. The wrapper alife_create
+        -- already counts objects, and counting it again leaks the debug tally.
+        local n=alife():create(s.sec,db.actor:position(),db.actor:level_vertex_id(),db.actor:game_vertex_id(),db.actor:id(),false)
+        if n then
+            local data=utils_stpk.get_item_data(n)
+            if not data then error("replacement_packet_missing") end
+            data.condition=s.condition;data.upgrades=s.upgrades and sorted(s.upgrades) or copy(s.data.upgrades or {})
+            -- Preserve per-item script/visual customization, not stale server location/flags.
+            for _,key in ipairs({"custom_data","visual_name","visual_flags"}) do if s.data[key]~=nil then data[key]=copy(s.data[key]) end end
+            utils_stpk.set_item_data(data,n)
+        end
+        return n
+    end)
+    if not made or not new then rollback(t,new or "create_failed"); return false,"create_failed" end
+    t.new_id=new.id; pending=t; last_result=nil
+    local registered,result=pcall(function()
+        migrate(s,new); alife_record(new,true); t.counted=true
+        -- register/reprocess_spawn frees this temporary native object. The
+        -- returned object is a different allocation; never use `new` afterward.
+        return alife():register(new)
+    end)
+    new=nil
+    if not registered then rollback(t,result); return false,result end
+    local actual=(type(result)=="userdata" or type(result)=="table") and result or alife_object(t.new_id)
+    if not actual then rollback(t,"registration_failed"); return false,"registration_failed" end
+    local final_id=actual.id
+    if final_id~=t.new_id then
+        alife_storage_manager.get_state().se_object[t.new_id]=nil
+        if item_parts and item_parts.clear_parts_con then pcall(item_parts.clear_parts_con,t.new_id) end
+        t.new_id=final_id
+    end
+    return true,"pending"
+end
+function M.update()
+    local t=pending; if not t then return end
+    if not (db and db.actor and db.actor:alive()) then rollback(t,"actor_not_alive"); return end
+    if time_global()-t.started>10000 then rollback(t,"online_timeout"); return end
+    local old=level.object_by_id(t.snap.id); local new=level.object_by_id(t.new_id)
+    if not old then rollback(t,"original_missing"); return end
+    local owner=old:parent()
+    if not owner or owner:id()~=db.actor:id() then rollback(t,"original_item_changed"); return end
+    if t.in_place then
+        local ok,err=pcall(function()
+            if old:get_ammo_in_magazine()~=t.snap.ammo or old:get_ammo_type()~=t.snap.ammo_type then error("original_item_changed") end
+            old:set_ammo_elapsed(tonumber(t.values.ammo_elapsed))
+            if old:get_ammo_in_magazine()~=tonumber(t.values.ammo_elapsed) then error("ammo_verify_failed") end
+        end)
+        if not ok then rollback(t,err);return end
+        pending=nil;last_result={ok=true,section=t.snap.sec,new_id=t.snap.id}
+        notify(M.tr("edt_ie_applied","Applied")..": "..t.snap.sec)
+        log("committed in-place section=%s id=%s ammo=%s",t.snap.sec,tostring(t.snap.id),t.values.ammo_elapsed)
+        return
+    end
+    if not t.prepared then
+        local slotted=t.snap.slot>0 and db.actor:item_in_slot(t.snap.slot) or nil
+        if t.snap.slot>0 and (not slotted or slotted:id()~=t.snap.id) then rollback(t,"original_item_changed"); return end
+        if not M.finite(old:condition()) or math.abs(old:condition()-t.snap.condition)>0.0001 then rollback(t,"original_item_changed"); return end
+        if t.snap.kind=="weapon" and (old:get_ammo_in_magazine()~=t.snap.ammo or old:get_ammo_type()~=t.snap.ammo_type) then rollback(t,"original_item_changed"); return end
+    end
+    if not new then return end
+    local s=t.snap
+    if t.equip_started then
+        local equipped=db.actor:item_in_slot(s.slot)
+        if not equipped or equipped:id()~=new:id() then
+            if time_global()-t.equip_started>1500 then rollback(t,"equip_timeout") end
+            return
+        end
+    end
+    if not t.prepared then
+    local ok,err=pcall(function()
+        if new:section()~=s.sec or new:parent():id()~=db.actor:id() then error("replacement_identity") end
+        new:set_condition(s.condition)
+        if math.abs(new:condition()-s.condition)>0.0001 then error("condition_verify_failed") end
+        if s.kind=="weapon" then
+            if t.values.ammo_mag_size and t.base_capacity~=tonumber(t.values.ammo_mag_size) then error("magazine_capacity_verify_failed") end
+            for key,value in pairs(s.addons or {}) do
+                if not new[key] or (new[key](new) and true or false)~=value then error("addon_verify_failed") end
+            end
+            local count=tonumber(t.values.ammo_elapsed) or s.ammo
+            if edt_weapon_safety.api.is_rg6(new,M.read) and (new:get_ammo_type()~=s.ammo_type or new:get_ammo_in_magazine()~=count) then
+                error("launcher_spawn_state_mismatch")
+            end
+            if new:get_ammo_type()~=s.ammo_type then
+                -- SetAmmoType only changes the selected type; it does not
+                -- rebuild existing cartridges. Empty the replacement without
+                -- spawning ammo boxes, then fill it using the saved type.
+                new:set_ammo_elapsed(0); new:set_ammo_type(s.ammo_type)
+            end
+            if new:get_ammo_in_magazine()~=count then new:set_ammo_elapsed(count) end
+            if new:get_ammo_in_magazine()~=count or new:get_ammo_type()~=s.ammo_type then error("ammo_verify_failed") end
+        end
+        if s.upgrades then
+            if not new.iterate_installed_upgrades then error("upgrade_verify_failed") end
+            local actual={}; new:iterate_installed_upgrades(function(sec) actual[tostring(sec)]=true; return false end)
+            for key in pairs(s.upgrades) do if not actual[key] then error("upgrade_verify_failed") end end
+            for key in pairs(actual) do if not s.upgrades[key] then error("upgrade_verify_failed") end end
+        end
+        -- Copy metadata again after spawn callbacks, which may initialize parts.
+        local server=alife_object(t.new_id)
+        if not server then error("replacement_server_missing") end
+        migrate(s,server)
+        if s.pstor then
+            db.storage[t.new_id]=db.storage[t.new_id] or {}
+            db.storage[t.new_id].pstor=copy(s.pstor)
+        end
+        if s.slot>0 then
+            db.actor:move_to_ruck(old)
+            db.actor:move_to_slot(new,s.slot)
+            t.equip_started=time_global()
+        end
+    end)
+    if not ok then rollback(t,err); return end
+    t.prepared=true
+    if t.equip_started then return end
+    end
+    local released,why=pcall(alife_release,alife_object(s.id))
+    if not released then
+        if s.slot>0 then pcall(function() db.actor:move_to_ruck(new); db.actor:move_to_slot(old,s.slot) end) end
+        rollback(t,why); return
+    end
+    if item_parts and item_parts.clear_parts_con then pcall(item_parts.clear_parts_con,s.id) end
+    if s.slot>0 and s.kind=="weapon" then pcall(function() db.actor:activate_slot(s.slot) end) end
+    pending=nil
+    last_result={ok=true,section=s.sec,new_id=t.new_id}
+    notify(M.tr("edt_ie_applied","Applied")..": "..s.sec)
+    log("committed section=%s old=%s new=%s condition=%.4f slot=%s",s.sec,tostring(s.id),tostring(t.new_id),s.condition,tostring(s.slot))
+end
+
+function on_game_start()
+    profiles=nil; pending=nil; last_result=nil; path_cache=nil
+    RegisterScriptCallback("actor_on_update",M.update)
+    RegisterScriptCallback("on_before_save_input",function(flags)
+        if pending then flags.ret=true; notify(M.tr("edt_ie_busy","Wait for the current item update.")) end
+    end)
+    RegisterScriptCallback("on_before_load_input",function() M.cancel("load_requested") end)
+    RegisterScriptCallback("on_before_level_changing",function() M.cancel("level_change_requested") end)
+    log("v1.14.1 backend schema=stock+projectiles DLTX=true file_api=native_FS config_reader=%s magazine=ordinary_1..255_RG6_6 delete_after_verify=true metadata=WPO+server+pstor",type(ini_file))
+end

@@ -1,0 +1,887 @@
+-- ======================================================================
+-- MY STORY: «ПРИКЛАД» - СКРЫТЫЙ ТАЙМЕР И НАПАДЕНИЕ СТАЛКЕРА   [PATCH v12]
+-- ======================================================================
+-- Файл: gamedata\scripts\ms_knockout.script   (НОВЫЙ)
+--
+-- СЦЕНАРИЙ
+--   1) Игрок досмотрел сцену с артефактом «Лакуна» (ms_unknown_artefact.finish_cine
+--      вызывает ms_knockout.on_artefact_scene_finished) -> запускается СКРЫТЫЙ таймер
+--      на 60 реальных секунд (TIMER_MS). Игрок ничего не видит и не получает сообщений.
+--   2) Таймер ЗАМОРАЖИВАЕТСЯ, пока открыт квестовый КПК с трупа Пилипчука
+--      (ms_pilipchuk_pda_ui.is_shown()) или идёт сцена подъёма/опускания этого КПК
+--      (ms_pilipchuk_pda.is_busy()). Он также стоит, пока идёт сцена артефакта.
+--   3) Таймер вышел -> ждём «безопасный момент» (нет окон, диалога, техники, врагов рядом,
+--      игрока не били последние секунды). Потом СЗАДИ игрока (вне поля зрения) появляется
+--      сталкер-одиночка (секция ms_knockout_stalker) и подходит.
+--   4) Через STALK_MS (пара секунд) управление БЛОКИРУЕТСЯ, камера игрока быстро
+--      поворачивается к ЛИЦУ сталкера.
+--   5) Сталкер бьёт прикладом (только это действие: клипы norm_facer_<слот>_0/_1 - те же,
+--      что у ванильного состояния "punch", но БЕЗ побочных эффектов xr_effects.actor_punch:
+--      оружие не выбрасывается, vanilla-таймер блокировки ввода не трогается).
+--   6) Удар -> голова мотается из стороны в сторону -> игрок падает на землю (камера
+--      опускается на уровень земли, запрокидывается) -> ЧЁРНЫЙ ЭКРАН на 5 секунд.
+--   7) Во время чёрного экрана сталкер удаляется. Игрок «приходит в себя»: экран светлеет,
+--      камера поднимается, управление возвращается. Выдаётся инфо ms_knockout_done.
+--
+-- КАК РАБОТАЕТ КАМЕРА
+--   Используется API движка level.set_cam_custom_position_direction(pos, hpb, smoothing,
+--   hud, hud_affect) / level.remove_cam_custom_position_direction() (CFPCamEffector).
+--   Углы задаются как H/P/B (heading, pitch, bank) в формате vector:getH()/getP(), поэтому
+--   никаких «угадываний знаков»: направление на лицо считается тем же getH/getP.
+--   Если этих функций в движке нет - сцена идёт на set_actor_direction (без падения камеры).
+--
+-- ЧЁРНЫЙ ЭКРАН
+--   Окно-перекрытие ms_ko_black_wnd (CUIScriptWnd + один CUIStatic с ванильной текстурой
+--   ui_inGame2_white_rect, как в ms_pleth_manual / ms_reader). Курсор отключён.
+--
+-- НАДЁЖНОСТЬ
+--   * Всё, что может упасть, - в pcall. Любая ошибка -> abort_scene(): камера, ввод, окно,
+--     NPC приводятся в порядок.
+--   * Состояние хранится в save_var (ms_ko_state / ms_ko_left): таймер переживает
+--     сохранение/загрузку; прерванная сцена после загрузки перезапускается с задержкой.
+--   * Файл держим в ASCII-строках: UTF-8 литералы в скриптах дают кракозябры.
+--
+-- ОТЛАДКА (консоль / другой скрипт):
+--   ms_knockout.debug_start()   - обнулить таймер (сцена пойдёт при первом безопасном моменте)
+--   ms_knockout.debug_arm()     - запустить 60-секундный таймер вручную
+--   ms_knockout.debug_reset()   - снять состояние "done" (для повторных тестов)
+-- ======================================================================
+
+local STATE_VAR      = "ms_ko_state"          -- nil | "armed" | "scene" | "done"
+local LEFT_VAR       = "ms_ko_left"           -- сколько мс осталось до нападения
+local INFO_ARMED     = "ms_knockout_armed"
+local INFO_DONE      = "ms_knockout_done"
+local INFO_ART_SHOWN = "ms_af_unknown_presented"
+
+local NPC_SECTION    = "ms_knockout_stalker"
+local RIFLES         = { "wpn_ak74", "wpn_ak74u", "wpn_abakan", "wpn_ak" }
+
+-- ---------------------------------------------------------------- настройки
+local TIMER_MS            = 60000    -- скрытый таймер: 1 реальная минута
+local ARM_ON_LOAD_IF_SHOWN = true    -- старые сейвы: артефакт уже показан, а таймера нет -> запустить
+local RETRY_MS            = 8000     -- повтор, если нет места для спавна / NPC не появился
+local SAFE_HIT_PAUSE_MS   = 6000     -- не нападать, пока игрока били недавно
+local ENEMY_RADIUS        = 40       -- враги ближе -> ждём
+local SPAWN_DIST_FAR      = 7.0      -- позади игрока (м), пробуем от дальней к ближней
+local SPAWN_DIST_MID      = 5.5
+local SPAWN_DIST_NEAR     = 4.2
+local SPAWN_MIN_DIST      = 3.4
+local STALK_MS            = 2400     -- «ещё пару секунд» между появлением NPC и блокировкой
+local STRIKE_DIST         = 1.25     -- на каком расстоянии от игрока стоит NPC при ударе
+local TURN_RATE           = 5.0      -- быстрота поворота камеры (1/с, экспонента)
+local TURN_MIN            = 2.6      -- минимальная угловая скорость (рад/с)
+local TURN_TIMEOUT_MS     = 2200
+local HIT_DELAY_MS        = 650      -- от начала клипа до момента касания
+local FALL_MS             = 2700     -- удар -> полностью чёрный экран
+local BLACK_FADE_FROM_MS  = 1150     -- когда начинает темнеть (от удара)
+local BLACK_FADE_MS       = 1100
+local BLACK_MS            = 5000     -- ЧЁРНЫЙ ЭКРАН: 5 секунд
+local WAKE_MS             = 2800     -- просыпается: светлеет и встаёт
+local EYE_LOW             = 0.16     -- высота камеры над землёй, когда игрок лежит
+local FALL_PITCH          = 1.05     -- взгляд в небо при падении на спину (рад)
+local FAILSAFE_MS         = 45000    -- сцена не может длиться дольше
+local HIT_POWER           = 0.04     -- лёгкий урон от удара (не смертельный)
+
+-- ---------------------------------------------------------------- состояние
+local mode        = "idle"    -- idle | timer | ready | spawn | stalk | turn | strike | fall | black | wake
+local ph          = {}
+local left_ms     = 0
+local last_tg     = nil
+local last_save   = 0
+local next_check  = 0
+local retry_at    = 0
+local last_hit_tg = -100000
+local npc_id      = nil
+local scene_t0    = nil
+local locked      = false
+local next_lock   = 0
+local prev_slot   = 0
+local cam         = nil
+local ui_black    = nil
+local fail_count  = 0
+local abort_after_lock = 0
+
+local abort_scene   -- forward declaration
+
+-- ---------------------------------------------------------------- утилиты
+local function pi() return math.pi end
+
+local function smooth01(x)
+    if x < 0 then x = 0 elseif x > 1 then x = 1 end
+    return x * x * (3 - 2 * x)
+end
+
+local function wrap_pi(a)
+    local two = math.pi * 2
+    while a > math.pi do a = a - two end
+    while a < -math.pi do a = a + two end
+    return a
+end
+
+local function set_mode(m, tg)
+    mode = m
+    ph = { t0 = tg }
+end
+
+local function artefact_busy()
+    local b = false
+    pcall(function() b = ms_unknown_artefact ~= nil and ms_unknown_artefact.is_busy ~= nil and ms_unknown_artefact.is_busy() end)
+    return b and true or false
+end
+
+local function pda_scene_busy()
+    local b = false
+    pcall(function() b = ms_pilipchuk_pda ~= nil and ms_pilipchuk_pda.is_busy ~= nil and ms_pilipchuk_pda.is_busy() end)
+    return b and true or false
+end
+
+local function pda_window_open()
+    local b = false
+    pcall(function() b = ms_pilipchuk_pda_ui ~= nil and ms_pilipchuk_pda_ui.is_shown ~= nil and ms_pilipchuk_pda_ui.is_shown() end)
+    return b and true or false
+end
+
+local function is_done()
+    if has_alife_info(INFO_DONE) then return true end
+    local s = nil
+    pcall(function() s = load_var(db.actor, STATE_VAR) end)
+    return s == "done"
+end
+
+-- ---------------------------------------------------------------- ЧЁРНЫЙ ЭКРАН (окно-перекрытие)
+class "ms_ko_black_wnd" (CUIScriptWnd)
+
+function ms_ko_black_wnd:__init() super()
+    self.alpha = 0
+    self:SetWndRect(Frect():set(0, 0, 1024, 768))
+    pcall(function() self:AllowCursor(false) end)
+    local s = CUIStatic()
+    s:SetAutoDelete(true)
+    self:AttachChild(s)
+    s:InitTexture("ui_inGame2_white_rect")
+    s:SetStretchTexture(true)
+    s:SetWndPos(vector2():set(-512, -384))
+    s:SetWndSize(vector2():set(2048, 1536))
+    s:SetTextureColor(GetARGB(0, 0, 0, 0))
+    self.back = s
+end
+
+function ms_ko_black_wnd:SetAlpha(a)
+    if a < 0 then a = 0 elseif a > 255 then a = 255 end
+    a = math.floor(a)
+    if a == self.alpha then return end
+    self.alpha = a
+    self.back:SetTextureColor(GetARGB(a, 0, 0, 0))
+end
+
+-- ни одна клавиша не должна закрыть окно
+function ms_ko_black_wnd:OnKeyboard(dik, keyboard_action)
+    return true
+end
+
+local function black_prepare()
+    if ui_black then return end
+    local ok, w = pcall(function() return ms_ko_black_wnd() end)
+    if ok then ui_black = w else printf("!ms_knockout: cannot create black window: %s", tostring(w)) end
+end
+
+local function black_show()
+    if not ui_black then black_prepare() end
+    if not ui_black then
+        -- запасной вариант: ванильный пост-эффект затемнения
+        if not ph.pp_fallback then
+            ph.pp_fallback = true
+            pcall(function() level.add_pp_effector("sleep_fade.ppe", 2503, false) end)
+        end
+        return
+    end
+    pcall(function()
+        if not ui_black:IsShown() then ui_black:ShowDialog(true) end
+    end)
+end
+
+local function black_alpha(a)
+    if ui_black then pcall(function() ui_black:SetAlpha(a) end) end
+end
+
+local function black_hide()
+    local w = ui_black
+    ui_black = nil
+    if not w then return end
+    pcall(function() w:SetAlpha(0) end)
+    pcall(function() if w:IsShown() then w:HideDialog() end end)
+end
+
+-- ---------------------------------------------------------------- КАМЕРА
+local function cam_api()
+    return level.set_cam_custom_position_direction ~= nil and level.remove_cam_custom_position_direction ~= nil
+end
+
+local function cam_push(hud)
+    if not cam then return end
+    if cam_api() then
+        pcall(function()
+            local a = db.actor:position()
+            local pos = vector():set(a.x + cam.ox + cam.sx, a.y + cam.ey, a.z + cam.oz + cam.sz)
+            local hpb = vector():set(cam.h, cam.p, cam.b)
+            level.set_cam_custom_position_direction(pos, hpb, 1, hud and true or false, false)
+        end)
+    else
+        -- запасной режим: только поворот (без падения камеры)
+        pcall(function() db.actor:set_actor_direction(-cam.h, -cam.p, 0) end)
+    end
+end
+
+local function cam_begin()
+    local cp = device().cam_pos
+    local cd = device().cam_dir
+    local ap = db.actor:position()
+    local ey = cp.y - ap.y
+    if ey < 0.9 or ey > 2.1 then ey = 1.55 end
+    cam = {
+        h = cd:getH(), p = cd:getP(), b = 0,
+        ox = cp.x - ap.x, oz = cp.z - ap.z, ey = ey, ey_stand = ey,
+        sx = 0, sz = 0,
+    }
+    cam_push(true)
+end
+
+local function cam_end()
+    if cam then
+        pcall(function() db.actor:set_actor_direction(-cam.h, 0, 0) end)
+    end
+    if cam_api() then
+        pcall(function() level.remove_cam_custom_position_direction() end)
+    end
+    cam = nil
+end
+
+local function npc_head(npc)
+    local ok, p = pcall(function() return npc:bone_position("bip01_head") end)
+    if ok and p then return p end
+    local q = npc:position()
+    return vector():set(q.x, q.y + 1.6, q.z)
+end
+
+-- плавный поворот камеры к точке; возвращает остаток угла (рад) по H и P
+local function turn_to_head(npc, dt)
+    local tgt = npc_head(npc)
+    local ap = db.actor:position()
+    local from = vector():set(ap.x + cam.ox, ap.y + cam.ey, ap.z + cam.oz)
+    local d = vector():set(tgt.x - from.x, tgt.y - from.y, tgt.z - from.z)
+    d:normalize()
+    local th, tp = d:getH(), d:getP()
+    local s = dt / 1000
+    local function step(diff)
+        local v = diff * math.min(1, s * TURN_RATE)
+        local mn = TURN_MIN * s
+        if math.abs(v) < mn then v = (diff >= 0) and mn or -mn end
+        if math.abs(v) > math.abs(diff) then v = diff end
+        return v
+    end
+    local dh = wrap_pi(th - cam.h)
+    local dp = tp - cam.p
+    cam.h = cam.h + step(dh)
+    cam.p = cam.p + step(dp)
+    return math.abs(dh), math.abs(dp)
+end
+
+-- ---------------------------------------------------------------- БЛОКИРОВКА УПРАВЛЕНИЯ
+local function lock_input(tg)
+    locked = true
+    next_lock = tg + 300
+    pcall(function() level.disable_input() end)
+end
+
+local function keep_locked(tg)
+    if tg >= next_lock then
+        next_lock = tg + 300
+        pcall(function() level.disable_input() end)
+    end
+end
+
+local function unlock_input()
+    locked = false
+    pcall(function() level.enable_input() end)
+end
+
+-- ---------------------------------------------------------------- NPC
+local function get_npc()
+    if not npc_id then return nil end
+    local o = level.object_by_id(npc_id)
+    return o
+end
+
+local function release_npc()
+    if not npc_id then return end
+    local id = npc_id
+    npc_id = nil
+    pcall(function()
+        local se = alife_object(id)
+        if se then alife():release(se, true) end
+    end)
+end
+
+local function release_stray_npcs()
+    pcall(function()
+        for id, data in pairs(db.storage) do
+            local o = data and data.object
+            if o and o:section() == NPC_SECTION then
+                local se = alife_object(id)
+                if se then alife():release(se, true) end
+            end
+        end
+    end)
+end
+
+local function ensure_rifle(npc)
+    pcall(function()
+        if npc:item_in_slot(3) then return end      -- слот 3 = основное оружие (2 = пистолет)
+        for _, sec in ipairs(RIFLES) do
+            if ini_sys:section_exist(sec) then
+                alife_create_item(sec, npc)
+                return
+            end
+        end
+    end)
+end
+
+local function npc_state(npc, st)
+    pcall(function()
+        state_mgr.set_state(npc, st, nil, nil, { look_object = db.actor }, { fast_set = true })
+    end)
+end
+
+local function npc_look_at_actor(npc)
+    pcall(function()
+        local d = vector():set(db.actor:position()):sub(npc:position())
+        npc:set_sight(look.direction, d, 0)
+    end)
+end
+
+-- клипы удара прикладом: те же, что у ванильного состояния "punch" (norm_facer_<слот оружия>_0/_1)
+local VALID_SLOTS = { [0] = true, [1] = true, [2] = true, [3] = true, [4] = true, [8] = true, [9] = true, [10] = true }
+
+local function butt_clips(npc)
+    local slot = 0
+    pcall(function()
+        local w = npc:active_item()
+        if w and not npc:weapon_strapped() then slot = w:animation_slot() end
+    end)
+    if not VALID_SLOTS[slot] then slot = 0 end
+    return "norm_facer_" .. tostring(slot) .. "_0", "norm_facer_" .. tostring(slot) .. "_1"
+end
+
+local function play_butt(npc)
+    local a0, a1 = butt_clips(npc)
+    pcall(function()
+        npc:clear_animations()
+        npc:add_animation(a0, true, false)
+        npc:add_animation(a1, true, false)
+    end)
+end
+
+-- ставим NPC строго перед лицом игрока (в сторону, где он уже стоит)
+local function place_npc_close(npc)
+    local ap = db.actor:position()
+    local np = npc:position()
+    local dx, dz = np.x - ap.x, np.z - ap.z
+    local len = math.sqrt(dx * dx + dz * dz)
+    if len <= STRIKE_DIST + 0.7 then return end
+    dx, dz = dx / len, dz / len
+    local lv = db.actor:level_vertex_id()
+    for _, deg in ipairs({ 0, 30, -30, 60, -60, 90, -90, 135, -135, 180 }) do
+        local a = math.rad(deg)
+        local c, s = math.cos(a), math.sin(a)
+        local dir = vector():set(dx * c - dz * s, 0, dx * s + dz * c)
+        local v = level.vertex_in_direction(lv, dir, STRIKE_DIST)
+        local good = v ~= nil and v ~= 4294967295
+        if good and level.valid_vertex_id then good = level.valid_vertex_id(v) end
+        if good then
+            local p = level.vertex_position(v)
+            local d = math.sqrt((p.x - ap.x) ^ 2 + (p.z - ap.z) ^ 2)
+            if d >= 0.8 then
+                pcall(function() npc:set_npc_position(p) end)
+                pcall(function() npc:set_dest_level_vertex_id(v) end)
+                return
+            end
+        end
+    end
+end
+
+-- точка позади игрока вне поля зрения
+local function pick_spawn_point()
+    local ap = db.actor:position()
+    local lv = db.actor:level_vertex_id()
+    local cd = device().cam_dir
+    local bx, bz = -cd.x, -cd.z
+    local len = math.sqrt(bx * bx + bz * bz)
+    if len < 0.05 then bx, bz, len = 0, -1, 1 end
+    bx, bz = bx / len, bz / len
+    for _, deg in ipairs({ 0, 20, -20, 40, -40, 65, -65 }) do
+        local a = math.rad(deg)
+        local c, s = math.cos(a), math.sin(a)
+        local dir = vector():set(bx * c - bz * s, 0, bx * s + bz * c)
+        for _, dist in ipairs({ SPAWN_DIST_FAR, SPAWN_DIST_MID, SPAWN_DIST_NEAR }) do
+            local v = level.vertex_in_direction(lv, dir, dist)
+            local good = v ~= nil and v ~= 4294967295
+            if good and level.valid_vertex_id then good = level.valid_vertex_id(v) end
+            if good then
+                local p = level.vertex_position(v)
+                local d = math.sqrt((p.x - ap.x) ^ 2 + (p.z - ap.z) ^ 2)
+                if d >= SPAWN_MIN_DIST and math.abs(p.y - ap.y) < 2.5 then
+                    return p, v
+                end
+            end
+        end
+    end
+    return nil, nil
+end
+
+-- ---------------------------------------------------------------- безопасный момент
+local function enemies_near()
+    local found = false
+    pcall(function()
+        local ap = db.actor:position()
+        local r2 = ENEMY_RADIUS * ENEMY_RADIUS
+        for id, data in pairs(db.storage) do
+            local o = data and data.object
+            if o and id ~= 0 and o:alive() and o:position():distance_to_sqr(ap) < r2 then
+                if IsMonster(o) then
+                    found = true
+                    return
+                elseif IsStalker(o) and o:section() ~= NPC_SECTION and o:relation(db.actor) == game_object.enemy then
+                    found = true
+                    return
+                end
+            end
+        end
+    end)
+    return found
+end
+
+local function is_safe(tg)
+    local a = db.actor
+    if not a or not a:alive() then return false end
+    local busy = false
+    pcall(function() busy = (level.main_input_receiver() ~= nil) end)
+    if busy then return false end
+    local talk = false
+    pcall(function() talk = a:is_talking() end)
+    if talk then return false end
+    local car = nil
+    pcall(function() car = a:get_attached_vehicle() end)
+    if car then return false end
+    if artefact_busy() or pda_scene_busy() or pda_window_open() then return false end
+    if tg - last_hit_tg < SAFE_HIT_PAUSE_MS then return false end
+    if enemies_near() then return false end
+    return true
+end
+
+-- ---------------------------------------------------------------- ТАЙМЕР
+local function start_timer(ms)
+    left_ms = ms
+    mode = "timer"
+    ph = {}
+    last_tg = nil
+    pcall(function()
+        save_var(db.actor, STATE_VAR, "armed")
+        save_var(db.actor, LEFT_VAR, math.floor(ms))
+        if not has_alife_info(INFO_ARMED) then db.actor:give_info_portion(INFO_ARMED) end
+    end)
+end
+
+-- вызывается из ms_unknown_artefact.finish_cine() - СЦЕНА АРТЕФАКТА ЗАКОНЧИЛАСЬ
+function on_artefact_scene_finished()
+    if not db.actor then return end
+    if is_done() then return end
+    if mode ~= "idle" then return end
+    local s = nil
+    pcall(function() s = load_var(db.actor, STATE_VAR) end)
+    if s ~= nil then return end
+    start_timer(TIMER_MS)
+end
+
+local function tick_timer(tg, dt)
+    -- ЗАМОРОЗКА: открыт квестовый КПК Пилипчука / идёт сцена его подъёма / идёт сцена артефакта
+    if pda_window_open() or pda_scene_busy() or artefact_busy() then return end
+    left_ms = left_ms - dt
+    if tg - last_save > 3000 then
+        last_save = tg
+        pcall(function() save_var(db.actor, LEFT_VAR, math.floor(left_ms)) end)
+    end
+    if left_ms <= 0 then
+        mode = "ready"
+        next_check = 0
+        retry_at = 0
+    end
+end
+
+local function begin_spawn(tg)
+    local pos, vid = pick_spawn_point()
+    if not pos then
+        retry_at = tg + RETRY_MS
+        return
+    end
+    local se = nil
+    pcall(function() se = alife():create(NPC_SECTION, pos, vid, db.actor:game_vertex_id()) end)
+    if not se then
+        retry_at = tg + RETRY_MS
+        return
+    end
+    npc_id = se.id
+    scene_t0 = tg
+    set_mode("spawn", tg)
+    pcall(function() save_var(db.actor, STATE_VAR, "scene") end)
+end
+
+local function tick_ready(tg)
+    if tg < next_check or tg < retry_at then return end
+    next_check = tg + 500
+    if not is_safe(tg) then return end
+    begin_spawn(tg)
+end
+
+-- ---------------------------------------------------------------- ФАЗЫ СЦЕНЫ
+local function cleanup_scene()
+    release_npc()
+    black_hide()
+    if cam then cam_end() end
+    unlock_input()
+    pcall(function() level.remove_cam_effector(2701) end)
+    scene_t0 = nil
+end
+
+local function finish_scene()
+    cam_end()
+    unlock_input()
+    black_hide()
+    release_npc()
+    release_stray_npcs()
+    scene_t0 = nil
+    if prev_slot and prev_slot > 0 and prev_slot <= 13 then
+        pcall(function() db.actor:activate_slot(prev_slot) end)
+    end
+    mode = "idle"
+    ph = {}
+    pcall(function()
+        save_var(db.actor, STATE_VAR, "done")
+        if not has_alife_info(INFO_DONE) then db.actor:give_info_portion(INFO_DONE) end
+    end)
+    pcall(function() SendScriptCallback("ms_knockout_finished") end)
+end
+
+abort_scene = function(why)
+    printf("!ms_knockout: scene aborted in mode [%s]: %s", tostring(mode), tostring(why))
+    local was_locked = locked
+    cleanup_scene()
+    if was_locked then
+        abort_after_lock = abort_after_lock + 1
+        if abort_after_lock >= 2 then
+            -- не мучаем игрока: сцена не получается - считаем её пройденной
+            mode = "idle"
+            pcall(function() save_var(db.actor, STATE_VAR, "done") end)
+            pcall(function() db.actor:give_info_portion(INFO_DONE) end)
+            return
+        end
+        start_timer(20000)
+    else
+        fail_count = fail_count + 1
+        mode = "ready"
+        retry_at = time_global() + RETRY_MS
+        pcall(function() save_var(db.actor, STATE_VAR, "armed") end)
+    end
+end
+
+local function upd_spawn(tg)
+    local npc = get_npc()
+    if not npc then
+        if tg - ph.t0 > 6000 then abort_scene("npc did not go online") end
+        return
+    end
+    pcall(function() npc:disable_talk() end)
+    ensure_rifle(npc)
+    npc_state(npc, "threat")
+    black_prepare()      -- окно создаём заранее, чтобы не было лага в момент затемнения
+    set_mode("stalk", tg)
+    ph.next_move = 0
+end
+
+local function begin_turn(tg, npc)
+    set_mode("turn", tg)
+    prev_slot = 0
+    pcall(function()
+        local s = db.actor:active_slot()
+        if s and s ~= 14 and s <= 13 then prev_slot = s end
+    end)
+    lock_input(tg)
+    cam_begin()
+    place_npc_close(npc)
+    npc_state(npc, "threat")
+    ph.aligned = nil
+end
+
+local function upd_stalk(tg)
+    local npc = get_npc()
+    if not npc or not npc:alive() then return abort_scene("npc lost") end
+    local d = npc:position():distance_to(db.actor:position())
+    if tg >= ph.next_move then
+        ph.next_move = tg + 400
+        if d > 2.8 then
+            pcall(function() npc:set_dest_level_vertex_id(db.actor:level_vertex_id()) end)
+            npc_state(npc, "assault")
+        else
+            npc_state(npc, "threat")
+        end
+    end
+    if tg - ph.t0 >= STALK_MS then
+        begin_turn(tg, npc)
+    end
+end
+
+local function begin_strike(tg, npc)
+    set_mode("strike", tg)
+    npc_state(npc, "threat")
+    npc_look_at_actor(npc)
+    play_butt(npc)
+end
+
+local function upd_turn(tg, dt)
+    local npc = get_npc()
+    if not npc or not npc:alive() then return abort_scene("npc lost") end
+    npc_look_at_actor(npc)
+    local dh, dp = turn_to_head(npc, dt)
+    cam_push(true)
+    if dh < 0.06 and dp < 0.06 then
+        if not ph.aligned then ph.aligned = tg end
+        if tg - ph.aligned >= 150 then return begin_strike(tg, npc) end
+    else
+        ph.aligned = nil
+    end
+    if tg - ph.t0 > TURN_TIMEOUT_MS then begin_strike(tg, npc) end
+end
+
+local function play_snd(path, vol)
+    pcall(function()
+        local snd = sound_object(path)
+        if snd then snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), vol or 1.0, 1.0) end
+    end)
+end
+
+local function do_impact(tg, npc)
+    local ap = db.actor:position()
+    local np = npc:position()
+    local dx, dz = ap.x - np.x, ap.z - np.z
+    local len = math.sqrt(dx * dx + dz * dz)
+    if len < 0.01 then dx, dz, len = 0, 1, 1 end
+    dx, dz = dx / len, dz / len
+
+    play_snd("material\\dead_body\\collide\\hit_02", 1.0)
+    pcall(function() level.add_cam_effector("camera_effects\\fusker.anm", 2701, false, "") end)
+    pcall(function() level.add_pp_effector("snd_shock.ppe", 2702, false) end)
+
+    -- лёгкий удар (красная вспышка, звук боли), не смертельный
+    pcall(function()
+        if db.actor.health > 0.35 then
+            local h = hit()
+            h.draftsman = npc
+            h.type = hit.strike
+            h.power = HIT_POWER
+            h.impulse = 0
+            h.direction = vector():set(dx, 0, dz)
+            db.actor:hit(h)
+        end
+    end)
+
+    set_mode("fall", tg)
+    ph.bh, ph.bp, ph.ey0 = cam.h, cam.p, cam.ey
+    ph.side = (math.random() < 0.5) and 1 or -1
+    ph.pdx, ph.pdz = dx, dz
+    ph.thud = false
+    -- оружие убираем: игрок падает
+    pcall(function() db.actor:activate_slot(0) end)
+end
+
+local function upd_strike(tg, dt)
+    local npc = get_npc()
+    if not npc or not npc:alive() then return abort_scene("npc lost") end
+    npc_look_at_actor(npc)
+    turn_to_head(npc, dt)
+    cam_push(true)
+    if tg - ph.t0 >= HIT_DELAY_MS then do_impact(tg, npc) end
+end
+
+local function upd_fall(tg, dt)
+    local t = (tg - ph.t0) / 1000
+    local f = smooth01((t - 0.45) / 1.7)
+    local fy = smooth01((t - 0.55) / 1.35)
+    local k = math.exp(-2.2 * t)
+
+    -- голова мотается в разные стороны: рывок вбок, потом обратно, кивок, крен
+    cam.h = ph.bh + ph.side * 0.95 * k * math.cos(10 * t) + ph.side * 0.5 * f
+    cam.p = ph.bp * (1 - f) + FALL_PITCH * f + 0.38 * math.exp(-1.8 * t) * math.sin(8.5 * t + 0.8)
+    cam.b = ph.side * 0.4 * f + 0.30 * math.exp(-1.6 * t) * math.sin(7 * t + 2.0)
+    cam.ey = ph.ey0 * (1 - fy) + EYE_LOW * fy
+    cam.sx = ph.pdx * 0.55 * f
+    cam.sz = ph.pdz * 0.55 * f
+    cam_push(t < 0.5)          -- оружие в кадре только первые полсекунды
+
+    if t >= 1.0 and not ph.thud then
+        ph.thud = true
+        play_snd("material\\dead_body\\collide\\hit_02", 0.6)
+    end
+
+    -- затемнение
+    local ms = tg - ph.t0
+    if ms >= BLACK_FADE_FROM_MS - 150 then black_show() end
+    black_alpha(255 * smooth01((ms - BLACK_FADE_FROM_MS) / BLACK_FADE_MS))
+
+    if ms >= FALL_MS then
+        black_alpha(255)
+        local fin = { h = cam.h, p = cam.p, b = cam.b, ey = cam.ey, sx = cam.sx, sz = cam.sz }
+        set_mode("black", tg)
+        ph.fin = fin
+        release_npc()
+        release_stray_npcs()
+    end
+end
+
+local function upd_black(tg, dt)
+    black_alpha(255)
+    cam_push(false)
+    if tg - ph.t0 >= BLACK_MS then
+        local fin = ph.fin
+        set_mode("wake", tg)
+        ph.fin = fin
+    end
+end
+
+local function upd_wake(tg, dt)
+    local t = tg - ph.t0
+    local g = smooth01(t / (WAKE_MS - 300))
+    local fin = ph.fin
+    cam.h = fin.h
+    cam.p = fin.p * (1 - g)
+    cam.b = fin.b * (1 - g)
+    cam.ey = fin.ey + (cam.ey_stand - fin.ey) * g
+    cam.sx = fin.sx * (1 - g)
+    cam.sz = fin.sz * (1 - g)
+    cam_push(false)
+    black_alpha(255 * (1 - smooth01(t / 1800)))
+    if t >= WAKE_MS then finish_scene() end
+end
+
+local function scene_update(tg, dt)
+    if mode == "spawn" then upd_spawn(tg)
+    elseif mode == "stalk" then upd_stalk(tg)
+    elseif mode == "turn" then upd_turn(tg, dt)
+    elseif mode == "strike" then upd_strike(tg, dt)
+    elseif mode == "fall" then upd_fall(tg, dt)
+    elseif mode == "black" then upd_black(tg, dt)
+    elseif mode == "wake" then upd_wake(tg, dt)
+    end
+    if locked then keep_locked(tg) end
+    if scene_t0 and mode ~= "idle" and tg - scene_t0 > FAILSAFE_MS then
+        abort_scene("failsafe")
+    end
+end
+
+-- ---------------------------------------------------------------- КОЛБЭКИ
+function actor_on_update()
+    if not db.actor then return end
+    local tg = time_global()
+    local dt = 0
+    if last_tg then dt = tg - last_tg end
+    last_tg = tg
+    if dt < 0 or dt > 1000 then dt = 0 end
+
+    if mode == "idle" then return end
+
+    if not db.actor:alive() then
+        if mode ~= "timer" and mode ~= "ready" then abort_scene("actor dead") end
+        return
+    end
+
+    if mode == "timer" then
+        tick_timer(tg, dt)
+    elseif mode == "ready" then
+        tick_ready(tg)
+    else
+        local ok, err = pcall(scene_update, tg, dt)
+        if not ok then abort_scene(err) end
+    end
+end
+
+function actor_on_hit_callback(obj, amount, local_direction, who, bone_index)
+    if amount and amount > 0.005 and mode ~= "fall" and mode ~= "strike" then
+        last_hit_tg = time_global()
+    end
+end
+
+local function reset_runtime()
+    mode, ph, last_tg, npc_id, scene_t0 = "idle", {}, nil, nil, nil
+    locked, cam, ui_black = false, nil, nil
+    retry_at, next_check, last_save = 0, 0, 0
+end
+
+function actor_on_first_update()
+    reset_runtime()
+    if not db.actor then return end
+    local s = nil
+    pcall(function() s = load_var(db.actor, STATE_VAR) end)
+
+    if s == "armed" then
+        local left = TIMER_MS
+        pcall(function() left = load_var(db.actor, LEFT_VAR, TIMER_MS) or TIMER_MS end)
+        left_ms = tonumber(left) or TIMER_MS
+        mode = "timer"
+    elseif s == "scene" then
+        -- сохранились посреди сцены: убираем «хвосты» и пробуем позже ещё раз
+        release_stray_npcs()
+        pcall(function() level.enable_input() end)
+        pcall(function() level.remove_cam_custom_position_direction() end)
+        start_timer(15000)
+    elseif s == nil and ARM_ON_LOAD_IF_SHOWN and has_alife_info(INFO_ART_SHOWN) and not has_alife_info(INFO_DONE) then
+        start_timer(TIMER_MS)
+    end
+end
+
+function actor_on_net_destroy()
+    -- NPC и окно принадлежат уходящему миру; состояние лежит в save_var
+    mode, ph, npc_id, cam, ui_black, locked, scene_t0 = "idle", {}, nil, nil, nil, false, nil
+    last_tg = nil
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    RegisterScriptCallback("actor_on_net_destroy", actor_on_net_destroy)
+    RegisterScriptCallback("actor_on_hit_callback", actor_on_hit_callback)
+    RegisterScriptCallback("main_menu_on_quit", actor_on_net_destroy)
+end
+
+-- ---------------------------------------------------------------- ОТЛАДКА
+function debug_arm()
+    if db.actor then start_timer(TIMER_MS) end
+end
+
+function debug_start()
+    if not db.actor then return end
+    start_timer(0)
+    mode = "ready"
+    retry_at = 0
+end
+
+function debug_reset()
+    if not db.actor then return end
+    pcall(function() save_var(db.actor, STATE_VAR, nil) end)
+    pcall(function() db.actor:disable_info_portion(INFO_DONE) end)
+    pcall(function() db.actor:disable_info_portion(INFO_ARMED) end)
+    abort_after_lock = 0
+    fail_count = 0
+    mode = "idle"
+end
+
+function get_mode()
+    return mode, left_ms
+end
