@@ -1,0 +1,620 @@
+-- ======================================================================
+-- VAsgen's Cozy Spots: дом у макового поля как укрытие от выброса и пси-шторма
+-- ======================================================================
+-- Как укрытия устроены в игре (разобрано по surge_manager.script мода 265,
+-- psi_storm_manager.script мода 19, surge_rush_scheme_common.script и
+-- actor_status.script мода 345):
+--
+--   * список укрытий — это секция [list] файла configs\misc\surge_manager.ltx,
+--     где каждая строка — ИМЯ объекта-рестриктора. Менеджер выброса читает её
+--     один раз (init_surge_covers) в таблицу self.covers;
+--   * проверка «в укрытии ли точка» — CSurgeManager:pos_in_cover(pos): перебирает
+--     self.covers и спрашивает db.zone_by_name[имя]:inside(pos). То есть нужен
+--     живой клиентский рестриктор, а связь с конфигом — только по имени;
+--   * НПС: pos_in_cover решает, убивать ли сталкера волной (мод 265 «НПС
+--     умирают при выбросе»), а бегут они к укрытию по схеме surge_rush из того
+--     же мода: surge_rush_scheme_common строит kd-дерево по всем укрытиям
+--     уровня и гонит НПС к ближайшему, выбирая внутри него свободный узел
+--     АИ-сетки (find_lvid_in_cover). Пси-шторм зовёт тот же pos_in_cover;
+--   * игрок: actor_status каждую секунду ищет ближайшее укрытие и кладёт его в
+--     события current_safe_cover и nearest_safe_cover. Первое защищает от урона
+--     и включает значок на HUD, второе — цель задания «укрыться», и именно оно
+--     рисует метку укрытия на карте.
+--
+-- Наш дом попадает во всю эту машину так:
+--   1. скрипт создаёт рестриктор poppy_shelter коробкой по внутренностям дома;
+--   2. его имя (секция плюс id, заранее неизвестно) добавляется в covers
+--      менеджера выброса и дерево НПС пересобирается;
+--   3. actor_status подменяется обёрткой, которая учитывает наш дом наравне с
+--      ванильными укрытиями.
+-- Ни game.graph, ни all.spawn при этом не нужны.
+--
+-- Коробка укрытия: дом по замеру геометрии в блендере стоит стенами по X от
+-- -122.5 до -105.5 и по Z от 529.5 до 539.0, пол на 6.5-6.9. Коробку берём по
+-- внутренностям, с запасом до стен: X -121.5..-106.5, Z 530.8..538.4, по высоте
+-- 6.0..9.6 (позиция игрока и НПС считается по ступням, поэтому низ коробки
+-- чуть ниже пола, а верх — под перекрытием, чтобы на крыше укрытия не было).
+-- ======================================================================
+
+-- Лог выключен: printf в этом файле молчит, пока LOG = false. Аварийные строки
+-- (начинаются с «!» или содержат «!!!») проходят всегда.
+local LOG = false
+local _printf = printf
+local function printf(fmt, ...)
+    if LOG or (type(fmt) == "string" and (string.sub(fmt, 1, 1) == "!" or string.find(fmt, "!!!", 1, true))) then
+        _printf(fmt, ...)
+    end
+end
+
+
+local LEVEL = "l01_escape"
+
+-- Сам объект ставим на пол дома, а коробку поднимаем над ним смещением. Так
+-- сделано не для красоты: схема бегства НПС выбирает место внутри укрытия,
+-- разбрасывая пробные точки вокруг ПОЗИЦИИ объекта (плюс 0..2 м по высоте) и
+-- спрашивая level.vertex_id. Стой объект в середине коробки, пробы шли бы в
+-- полутора метрах над полом и узлов могли не найти.
+local SHELTER = {
+    section = "poppy_shelter",
+    pos     = vector():set(-114.0, 6.6, 534.6),   -- позиция объекта: пол дома
+    box_off = vector():set(0.0, 1.2, 0.0),        -- сдвиг центра коробки от объекта
+    size    = vector():set(15.0, 3.6, 7.6),       -- ПОЛНЫЕ размеры коробки
+    node    = vector():set(-117.5, 6.6, 534.5),   -- точка с АИ-узлом внутри дома
+}
+
+local CHECK_MS = 500
+local SPOT     = "secondary_task_location"
+
+local function say(fmt, ...)
+    printf("[poppy_shelter] " .. string.format(fmt, ...))
+end
+
+local cur_level = nil
+local function here()
+    if cur_level == nil then cur_level = level.name() end
+    return cur_level == LEVEL
+end
+
+local sh_id      = nil
+local sh_name    = nil
+local scanned    = false
+local registered = false
+local probed     = false
+local spot_on    = false
+local was_in     = nil
+local last_check = 0
+
+-- Клиентский рестриктор: только через него работает inside(), и искать его
+-- менеджер выброса умеет только в db.zone_by_name. Обычно туда объект кладёт
+-- биндер рестриктора при выходе в онлайн; если по какой-то причине не положил,
+-- кладём сами — иначе укрытие не будет работать вообще.
+local self_bound = false
+local function zone_obj()
+    if not sh_name then return nil end
+    local z = db.zone_by_name and db.zone_by_name[sh_name]
+    if z then return z end
+    local o = sh_id and level.object_by_id(sh_id)
+    if o and db.zone_by_name then
+        db.zone_by_name[sh_name] = o
+        if not self_bound then
+            self_bound = true
+            say("рестриктор пришлось записать в db.zone_by_name самому")
+        end
+        return o
+    end
+    return nil
+end
+
+-- ----------------------------------------------------------------------
+-- 1. Ищем свой рестриктор: после первого создания он живёт в сейве.
+-- ----------------------------------------------------------------------
+-- id кладём в сейв: при загрузке находим без полного перебора alife.
+-- Безопасно спросить у серверного объекта секцию / имя: битый объект в alife (бывает в
+-- больших сборках) не должен ронять перебор -- его просто пропускаем (09.10.2026).
+local function sec_of(se) local ok, s = pcall(se.section_name, se) return ok and s or nil end
+local function name_of(se) local ok, s = pcall(se.name, se) return ok and s or nil end
+
+local SAVE_ID = "vasgen_poppy_shelter_id"
+local function scan_once(sim)
+    if scanned then return end
+    scanned = true
+    local id = load_var(db.actor, SAVE_ID, nil)
+    local se = id and sim:object(id)
+    if se and sec_of(se) == SHELTER.section then
+        sh_id, sh_name = se.id, name_of(se)
+    else
+        for i = 1, 65534 do
+            se = sim:object(i)
+            if se and sec_of(se) == SHELTER.section then
+                sh_id, sh_name = se.id, name_of(se)
+                break
+            end
+        end
+        if sh_id then save_var(db.actor, SAVE_ID, sh_id) end
+    end
+    say("поиск в alife: укрытие id=%s, имя %s", tostring(sh_id), tostring(sh_name))
+end
+
+-- ----------------------------------------------------------------------
+-- 2. Создаём рестриктор и ставим ему коробку.
+-- ----------------------------------------------------------------------
+local function ensure(sim, gvid)
+    if sh_id and sim:object(sh_id) then return end
+    sh_id, sh_name = nil, nil
+    local lvid = level.vertex_id(SHELTER.node)
+    if not (lvid and lvid < 4294967295) then return end   -- сетка ещё не отвечает
+    -- Гейм-вершину считаем по месту, а не берём у игрока: считалка живёт в
+    -- vasgen_poppy_smart.script, там же она нужна смартам.
+    local gv = nil
+    pcall(function() gv = vasgen_poppy_smart.nearest_gvid(SHELTER.pos) end)
+    gv = gv or gvid
+    local ok, se = pcall(function()
+        return sim:create(SHELTER.section, SHELTER.pos, lvid, gv)
+    end)
+    if not (ok and se) then
+        say("!!! рестриктор укрытия не создался: %s", tostring(se))
+        return
+    end
+    local shaped = false
+    pcall(function()
+        local data = utils_stpk.get_space_restrictor_data(se)
+        if data then
+            data.shapes = { { shtype = 1,
+                              v1 = vector():set(SHELTER.size.x, 0, 0),
+                              v2 = vector():set(0, SHELTER.size.y, 0),
+                              v3 = vector():set(0, 0, SHELTER.size.z),
+                              offset = vector():set(SHELTER.box_off) } }
+            utils_stpk.set_space_restrictor_data(data, se)
+            shaped = true
+        end
+    end)
+    -- Держим в онлайне: pos_in_cover спрашивает клиентский объект, а он есть
+    -- только пока рестриктор онлайн.
+    pcall(function() sim:set_switch_offline(se.id, false) end)
+    pcall(function() sim:set_switch_online(se.id, true) end)
+    sh_id = se.id
+    save_var(db.actor, SAVE_ID, sh_id)
+    pcall(function() sh_name = se:name() end)
+    say("укрытие создано: id=%s, имя %s, коробка %s x %s x %s м, форма встала: %s",
+        tostring(sh_id), tostring(sh_name),
+        string.format("%.1f", SHELTER.size.x), string.format("%.1f", SHELTER.size.y),
+        string.format("%.1f", SHELTER.size.z), tostring(shaped))
+end
+
+-- ----------------------------------------------------------------------
+-- 3. Записываем дом в укрытия менеджера выброса и собираем дерево для НПС.
+-- ----------------------------------------------------------------------
+-- Дерево укрытий (kd-дерево по всем укрытиям уровня) — это то, по чему схема
+-- бегства мода 265 решает, куда бежать. Её собственная сборка хрупкая: она
+-- зовёт is_on_actor_level(alife_object(zone:id())), а если серверного объекта у
+-- зоны нет, падает на m_game_vertex_id и обрывается целиком — в итоге дерева
+-- нет ни у кого и на выброс никто не реагирует. Делаем ту же работу сами, с
+-- проверкой на каждый элемент.
+local function build_covers(tag)
+    local srs = surge_rush_scheme_common
+    if not srs then
+        -- Мод 265 отключён в профиле: kd-дерева и бегства «к ближайшему
+        -- укрытию» в этой сборке нет вообще. Работает другой, ванильный путь —
+        -- смарт-укрытие внутри дома (vasgen_poppy_smart.script): пока идёт
+        -- выброс, отряды могут выбирать целью только смарты со свойством surge,
+        -- а менеджер выброса щадит НПС, чей смарт таким помечен.
+        say("схемы бегства НПС (мод 265) в сборке нет; НПС укрываются через смарт-укрытие в доме")
+        return
+    end
+    local sm = nil
+    pcall(function() sm = surge_manager.get_surge_manager() end)
+    if not (sm and sm.covers) then return end
+    local lvl = level.name()
+    local ids, skipped = {}, 0
+    for name in pairs(sm.covers) do
+        local id = nil
+        local zone = db.zone_by_name and db.zone_by_name[name]
+        if zone then
+            local ok, v = pcall(function() return zone:id() end)
+            if ok then id = v end
+        end
+        local here_too = false
+        if id then
+            local ok2, same = pcall(function()
+                local se = alife_object(id)
+                if not se then return false end
+                return alife():level_name(
+                    game_graph():vertex(se.m_game_vertex_id):level_id()) == lvl
+            end)
+            here_too = ok2 and same
+        end
+        if here_too then ids[#ids + 1] = id elseif zone then skipped = skipped + 1 end
+    end
+    -- координатные укрытия мода 125 идут в дерево на тех же правах
+    local tb = surge_manager_tb_covers and surge_manager_tb_covers.tb
+    if tb then for i = 1, #tb do ids[#ids + 1] = tb[i] end end
+    local ok, err = pcall(function()
+        srs.surge_covers = kd_tree.buildTreeSeObjectIds(ids)
+        srs.vanilla_covers = srs.surge_covers
+    end)
+    local ours = false
+    for i = 1, #ids do if ids[i] == sh_id then ours = true; break end end
+    say("дерево укрытий (%s): объектов %s, пропущено %s, собралось %s%s, наш дом в дереве: %s",
+        tostring(tag), tostring(#ids), tostring(skipped), tostring(ok),
+        (not ok) and (" — " .. tostring(err)) or "", tostring(ours))
+end
+local function register_cover()
+    if registered then return end
+    if not zone_obj() then return end          -- ждём, пока рестриктор оживёт
+    local sm = nil
+    pcall(function() sm = surge_manager.get_surge_manager() end)
+    if not sm then return end
+    pcall(function() sm:init_surge_covers() end)
+    if not sm.covers then return end
+    registered = true
+    sm.covers[sh_name] = xr_logic.parse_condlist(nil, "surge_manager", "covers", "true")
+    -- Дерево ближайших укрытий для НПС строится один раз, поэтому просим
+    -- пересобрать: иначе бежать к нашему дому НПС начнут только после
+    -- следующей перестройки.
+    local rebuilt, err = false, "функции нет"
+    if surge_rush_scheme_common and surge_rush_scheme_common.build_surge_covers then
+        rebuilt, err = pcall(function() surge_rush_scheme_common.build_surge_covers() end)
+    end
+    say("дом записан в укрытия: %s, всего укрытий на карте %s, штатная сборка дерева: %s%s",
+        tostring(sh_name), tostring(size_table(sm.covers)), tostring(rebuilt),
+        (not rebuilt) and (" (" .. tostring(err) .. ")") or "")
+    -- своя сборка нужна всегда: штатная либо падает, либо могла собрать дерево
+    -- до того, как мы добавили свой дом
+    build_covers("после записи дома")
+end
+
+-- ----------------------------------------------------------------------
+-- 4. HUD и метка на карте: обёртка вокруг actor_status.
+-- ----------------------------------------------------------------------
+-- actor_status собирает список укрытий один раз при первом апдейте и только по
+-- именам из [list] в конфиге — нашего динамического имени там быть не может.
+-- Поэтому оборачиваем его сканер: если игрок внутри нашего дома, возвращаем наш
+-- id как текущее укрытие; если снаружи и наш дом ближе найденного, подставляем
+-- его как ближайшее — тогда задание «укрыться» ставит метку на дом.
+local patched = false
+local function patch_actor_status()
+    if patched then return end
+    if not (actor_status and actor_status.scan_safe_zone_old) then return end
+    patched = true
+    local function wrap(orig)
+        return function(...)
+            local cur, near, num = orig(...)
+            local zone = zone_obj()
+            if not (zone and sh_id and db.actor) then return cur, near, num end
+            local pos = db.actor:position()
+            local ok, inside = pcall(function() return zone:inside(pos) end)
+            if ok and inside then return sh_id, false, num end
+            if cur then return cur, near, num end
+            local d = pos:distance_to_sqr(SHELTER.pos)
+            if near then
+                local se = alife_object(near)
+                if se and se.position and pos:distance_to_sqr(se.position) <= d then
+                    return cur, near, num
+                end
+            end
+            return cur, sh_id, num
+        end
+    end
+    actor_status.scan_safe_zone_old = wrap(actor_status.scan_safe_zone_old)
+    if actor_status.scan_safe_zone then
+        actor_status.scan_safe_zone = wrap(actor_status.scan_safe_zone)
+    end
+    say("HUD укрытий подменён (scan_safe_zone_old)")
+end
+
+-- Своя метка на карте нужна только если ванильное задание «укрыться» отключено
+-- в настройках: иначе метка будет двойной, задание само ставит её на ближайшее
+-- укрытие через nearest_safe_cover.
+local function task_marks()
+    local ok, v = pcall(function() return ui_options.get("alife/event/emission_task") end)
+    if not ok then return true end
+    return v and true or false
+end
+
+local function event_on()
+    local a, b = false, false
+    pcall(function() a = surge_manager.is_started() end)
+    pcall(function() b = psi_storm_manager and psi_storm_manager.is_started() end)
+    return (a or b) and true or false
+end
+
+local function update_spot()
+    local want = (sh_id ~= nil) and event_on() and (not task_marks())
+    if want == spot_on then return end
+    spot_on = want
+    local done = pcall(function()
+        if want then
+            if level.map_has_object_spot(sh_id, SPOT) == 0 then
+                level.map_add_object_spot(sh_id, SPOT,
+                                          game.translate_string("st_poppy_shelter"))
+            end
+        else
+            if level.map_has_object_spot(sh_id, SPOT) ~= 0 then
+                level.map_remove_object_spot(sh_id, SPOT)
+            end
+        end
+    end)
+    say("своя метка укрытия на карте: %s (получилось: %s)", tostring(want), tostring(done))
+end
+
+-- ----------------------------------------------------------------------
+-- 5. Разовый замер коробки и лог входа-выхода.
+-- ----------------------------------------------------------------------
+-- Замер нужен, чтобы убедиться в семантике коробки: в форме рестриктора лежат
+-- три вектора-оси, и от того, считает движок их полным размером или половиной,
+-- зависит, вдвое ли больше выйдет укрытие. Меряем шагом 0.25 м, где inside()
+-- перестаёт отвечать «да».
+local function probe(zone)
+    if probed then return end
+    probed = true
+    if not LOG then return end           -- замер нужен только для лога
+    local c = vector():set(SHELTER.pos):add(SHELTER.box_off)
+    local function ins(dx, dy, dz)
+        local ok, r = pcall(function()
+            return zone:inside(vector():set(c.x + dx, c.y + dy, c.z + dz))
+        end)
+        return ok and r
+    end
+    local function edge(ax)
+        local last = 0.0
+        for i = 1, 80 do
+            local d = i * 0.25
+            local hit
+            if ax == 1 then hit = ins(d, 0, 0)
+            elseif ax == 2 then hit = ins(0, d, 0)
+            else hit = ins(0, 0, d) end
+            if not hit then break end
+            last = d
+        end
+        return last
+    end
+    say("замер коробки: центр внутри %s; полуразмеры X %s, Y %s, Z %s (ждём %s / %s / %s)",
+        tostring(ins(0, 0, 0)),
+        string.format("%.2f", edge(1)), string.format("%.2f", edge(2)),
+        string.format("%.2f", edge(3)),
+        string.format("%.2f", SHELTER.size.x * 0.5),
+        string.format("%.2f", SHELTER.size.y * 0.5),
+        string.format("%.2f", SHELTER.size.z * 0.5))
+end
+
+local function log_inside(zone)
+    if not LOG then return end
+    local ok, inside = pcall(function() return zone:inside(db.actor:position()) end)
+    if not ok then return end
+    if inside ~= was_in then
+        was_in = inside
+        say("игрок %s укрытия", inside and "внутри" or "снаружи")
+    end
+end
+
+-- ----------------------------------------------------------------------
+-- 6. Проверялка (на время тестов, перед релизом TEST = false)
+-- ----------------------------------------------------------------------
+-- Numpad * — доклад по укрытию: идёт ли событие, сколько укрытий на уровне,
+--            наше ли ближайшее для НПС вокруг и есть ли внутри дома узел, до
+--            которого они дойдут.
+-- Numpad / — запустить выброс штатным вызовом surge_manager.start_surge().
+-- Тот же доклад печатается сам при начале выброса или пси-шторма и ещё раз
+-- через 25 секунд, когда НПС уже должны бежать.
+local TEST      = false     -- 08.10.2026: выключено к релизу (Numpad / запускал выброс)
+local KEY_CHECK = 55        -- DIK_MULTIPLY, звёздочка на цифровом блоке
+local KEY_SURGE = 181       -- DIK_DIVIDE, косая черта на цифровом блоке
+local REPORT_R  = 150.0
+local report_at = nil
+
+-- Ближайшее к НПС укрытие по тому же дереву, которым пользуется схема бегства.
+local function nearest_cover_id(npc)
+    local srs = surge_rush_scheme_common
+    if not srs then return nil end
+    pcall(function() srs.rebuild_covers_if_empty() end)
+    local tree = srs.surge_covers
+    if not (tree and tree.nearest) then return nil end
+    local ok, res = pcall(function() return tree:nearest(npc:position()) end)
+    if not (ok and res and res[1] and res[1][1]) then return nil end
+    return res[1][1].data
+end
+
+-- Есть ли внутри нашей коробки узел, доступный этому НПС. Только чтение, ничего
+-- не занимаем: настоящая find_lvid_in_cover помечает узлы занятыми.
+local function seat_in_shelter(npc)
+    local c = vector():set(SHELTER.pos):add(SHELTER.box_off)
+    local hx = math.floor((SHELTER.size.x * 0.5 - 1.0) * 100)
+    local hz = math.floor((SHELTER.size.z * 0.5 - 1.0) * 100)
+    for i = 1, 60 do
+        local p = vector():set(c.x + math.random(-hx, hx) / 100,
+                               SHELTER.pos.y,
+                               c.z + math.random(-hz, hz) / 100)
+        local v = level.vertex_id(p)
+        if v and v < 4294967295 then
+            local ok, acc = pcall(function() return npc:accessible(v) end)
+            if ok and acc then return v end
+        end
+    end
+    return nil
+end
+
+local function report(tag)
+    local sm = nil
+    pcall(function() sm = surge_manager.get_surge_manager() end)
+    local covers = 0
+    pcall(function() covers = size_table(sm.covers) end)
+    local started = false
+    pcall(function() started = surge_manager.is_started() end)
+    if not started then
+        pcall(function() started = psi_storm_manager and psi_storm_manager.is_started() end)
+    end
+    local apos = db.actor:position()
+    local zone = zone_obj()
+    local inside = nil
+    if zone then
+        local ok, r = pcall(function() return zone:inside(apos) end)
+        inside = ok and r or false
+    end
+    say("=== проверка укрытия (%s) ===", tostring(tag))
+    say("событие идёт: %s; укрытий на уровне: %s; наше: %s (id %s), до него %s м",
+        tostring(started), tostring(covers), tostring(sh_name), tostring(sh_id),
+        string.format("%.0f", apos:distance_to(SHELTER.pos)))
+    local near = GetEvent("nearest_safe_cover")
+    say("игрок: внутри нашего %s; current_safe_cover=%s; nearest_safe_cover=%s%s",
+        tostring(inside), tostring(GetEvent("current_safe_cover")), tostring(near),
+        (near ~= nil and near == sh_id) and " (наше)" or "")
+    -- Настройки выброса и его ход: без них непонятно, почему «никто не умер».
+    -- Убивает НПС мод 265 при проходе волны, а волна идёт не сразу и только по
+    -- тем, кто позади неё; сам режим задаётся в MCM.
+    local function opt(k)
+        local ok, v = pcall(function() return ui_options.get("alife/event/" .. k) end)
+        return ok and tostring(v) or "?"
+    end
+    local age, total = "?", "?"
+    pcall(function()
+        age = string.format("%.0f", game.get_game_time():diffSec(sm.inited_time)
+                                    / level.get_time_factor())
+        total = tostring(sm.surge_time)
+    end)
+    say("настройки: выбросы %s, судьба НПС %s, задание %s; с начала прошло %s с из %s, стадии: %s",
+        opt("emission_state"), opt("emission_fate"), opt("emission_task"),
+        tostring(age), tostring(total),
+        tostring(sm and sm.stages and size_table(sm.stages) or "?"))
+    local srs = surge_rush_scheme_common
+    local tree_ok = false
+    pcall(function() tree_ok = (srs.surge_covers and srs.surge_covers.nearest) and true or false end)
+    say("схема бегства НПС: %s; дерево укрытий готово: %s",
+        tostring(srs ~= nil), tostring(tree_ok))
+    if not tree_ok then build_covers("из проверялки") end
+    local n, mine_near, assigned, mine_assigned = 0, 0, 0, 0
+    for _, id in ipairs(db.OnlineStalkers or {}) do
+        local o = level.object_by_id(id)
+        if o and IsStalker(o) and o:alive() and o:position():distance_to(apos) < REPORT_R then
+            n = n + 1
+            local cid = nearest_cover_id(o)
+            local mine = (cid ~= nil and cid == sh_id)
+            if mine then mine_near = mine_near + 1 end
+            local st = db.storage[id]
+            local par = st and st.surge_cover_params
+            if par then
+                assigned = assigned + 1
+                if par.cover_id == sh_id then mine_assigned = mine_assigned + 1 end
+            end
+            if n <= 6 then
+                say("   %s в %s м: ближайшее укрытие id=%s%s; узел внутри нашего: %s; назначено: %s",
+                    tostring(o:name()),
+                    string.format("%.0f", o:position():distance_to(apos)),
+                    tostring(cid), mine and " (наше)" or "",
+                    mine and tostring(seat_in_shelter(o)) or "-",
+                    par and tostring(par.cover_id) or "нет")
+            end
+        end
+    end
+    say("НПС в %s м: %s; наше укрытие ближайшее для %s; уже назначено укрытие %s, из них наше у %s",
+        tostring(REPORT_R), tostring(n), tostring(mine_near), tostring(assigned),
+        tostring(mine_assigned))
+    -- сколько вообще сталкеров живёт вокруг, включая оффлайн: если их нет,
+    -- смотреть на реакцию попросту некому
+    local sim = alife()
+    local near_all, all_lvl = 0, 0
+    if sim then
+        local lvl = level.name()
+        for i = 1, 65534 do
+            local se = sim:object(i)
+            if se then
+                local ok, cls = pcall(function() return IsStalker(se) end)
+                if ok and cls then
+                    local ok2, p = pcall(function() return se.position end)
+                    local ok3, lv = pcall(function()
+                        return alife():level_name(
+                            game_graph():vertex(se.m_game_vertex_id):level_id())
+                    end)
+                    if ok3 and lv == lvl then
+                        all_lvl = all_lvl + 1
+                        if ok2 and p and p:distance_to(apos) < 300 then
+                            near_all = near_all + 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+    say("сталкеров на Кордоне всего %s, из них в 300 м от игрока %s (с оффлайном)",
+        tostring(all_lvl), tostring(near_all))
+end
+
+local function on_key(key)
+    if not (TEST and here() and db.actor) then return end
+    if key == KEY_CHECK then
+        report("по кнопке")
+    elseif key == KEY_SURGE then
+        local ok = pcall(function() surge_manager.start_surge() end)
+        local started = false
+        pcall(function() started = surge_manager.is_started() end)
+        say("запуск выброса по кнопке: вызов %s, менеджер считает выброс начатым: %s",
+            tostring(ok), tostring(started))
+    end
+end
+
+-- Мод 265 сам шлёт это событие в начале выброса и пси-шторма.
+local function on_interaction(a, b, c)
+    if not (TEST and here()) then return end
+    if a == "anomalies" and (c == "emission_start" or c == "psi_storm_start") then
+        report("началось: " .. tostring(c))
+        report_at = time_global() + 25000
+    end
+end
+
+-- ----------------------------------------------------------------------
+-- Отмечаем в логе, когда событие кончилось: по этой строке видно, сидели ли
+-- НПС в укрытии «просто так» или выброс всё ещё шёл.
+local was_event = false
+local function watch_event()
+    local ev = event_on()
+    if ev == was_event then return end
+    was_event = ev
+    if ev then
+        say("событие началось")
+    else
+        say("событие закончилось — НПС могут расходиться")
+        if TEST then report("событие закончилось") end
+    end
+end
+
+local function on_update()
+    if not here() then return end
+    if not (db.actor and db.actor:alive()) then return end
+    local tg = time_global()
+    if tg < last_check + CHECK_MS then return end
+    last_check = tg
+    local sim = alife()
+    if not sim then return end
+    scan_once(sim)
+    ensure(sim, db.actor:game_vertex_id())
+    patch_actor_status()
+    register_cover()
+    local zone = zone_obj()
+    if zone then
+        probe(zone)
+        log_inside(zone)
+    end
+    update_spot()
+    watch_event()
+    if report_at and tg > report_at then
+        report_at = nil
+        report("через 25 с после начала")
+    end
+end
+
+function on_game_start()
+    cur_level  = nil
+    sh_id      = nil
+    sh_name    = nil
+    scanned    = false
+    self_bound = false
+    registered = false
+    probed     = false
+    spot_on    = false
+    was_in     = nil
+    last_check = 0
+    report_at = nil
+    was_event = false
+    RegisterScriptCallback("actor_on_update", on_update)
+    RegisterScriptCallback("on_key_press", on_key)
+    RegisterScriptCallback("actor_on_interaction", on_interaction)
+end
