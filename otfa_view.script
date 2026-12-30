@@ -1,0 +1,423 @@
+-- On The Fly Attachments 0.6.6 - grid view and info panel
+
+-- Sizes in screen pixels at 1080p (scaled like the rest of the menu)
+local G = { cell = 68, cols = 4, rows = 4, pad = 6, bar = 12 }
+local P = { w = 300, head = 22, row = 22, stat = 20, gap = 6, mags_max = 8 }
+local STATS = {
+	{ id = "accuracy", text = "ui_inv_accuracy", icon = "ui_wp_prop_tochnost" },
+	{ id = "handling", text = "ui_inv_handling", icon = "ui_wp_prop_ergonomics" },
+	{ id = "damage", text = "ui_inv_damage", icon = "ui_wp_prop_damage" },
+	{ id = "fire_rate", text = "ui_inv_rate_of_fire", icon = "ui_wp_prop_skorostrelnost" },
+}
+local FAV_NAMES = { "ui_otfa_fav_alpha", "ui_otfa_fav_bravo", "ui_otfa_fav_charlie" }
+local VALUES = {}  -- [weapon id .. section] = { time, values }
+
+local function api() return otfa.API end
+
+------------------------------------------------------------
+-- Grid
+------------------------------------------------------------
+
+-- Fixed size: 4 cells wide, 1 to 4 rows (then it scrolls) - never wider or narrower with the
+-- name of the fitted attachment. Returns width, height, cols, cell size, rows shown, rows in all.
+function grid_size(s)
+	local A = api()
+	local u = A.D.u
+	local cell, pad, cols = G.cell * u, G.pad * u, G.cols
+	local rows = A.list_rows(s)
+	local total = math.ceil(#rows / cols)
+	local shown = math.min(total, G.rows)
+	-- room for the scroll bar beside the cells
+	local bar = total > shown and G.bar * u or 0
+	local head = A.L.row_h * u
+	return cols * cell + pad + bar, head + shown * cell + pad, cols, cell, shown, total
+end
+
+-- the entry shown in the header: pointed at, else marked, else fitted
+local function header_entry(s, rows, hover)
+	local S = api().S
+	if hover then return hover end
+	local key = (S.cycle and S.cycle.sec) or (S.fly and S.fly.key)
+	for _, o in ipairs(rows) do
+		if key ~= nil and (o.sec or false) == key then return o end
+	end
+	for _, o in ipairs(rows) do
+		if (o.sec or false) == (s.current or false) then return o end
+	end
+end
+
+function draw_grid(s, gx, ly, gw, cursor, top)
+	local A = api()
+	local S, C, L, D, CFG = A.S, A.C, A.L, A.D, A.CFG
+	local u = D.u
+	local rows = A.list_rows(s)
+	local _, h, cols, cell, shown, total = grid_size(s, gw)
+	local head = L.row_h * u
+	local pad = G.pad * u
+	local max_scroll = math.max(0, total - shown)
+	S.scroll = math.max(0, math.min(S.scroll, max_scroll))
+	S.grid_cols, S.grid_shown = cols, shown
+	-- down from the label, or up when there is no room below; kept while swaying (like the lists)
+	local room_down = D.H - L.margin * u - (ly + h)
+	local room_up = top and (top - h - L.margin * u) or -1e9
+	if S.list_up == nil then
+		S.list_up = room_down < 0 and room_up >= 0
+	elseif not S.list_up and room_down < -0.4 * h and room_up >= 0 then
+		S.list_up = true
+	elseif S.list_up and room_up < -0.4 * h and room_down >= 0 then
+		S.list_up = false
+	end
+	local up = S.list_up and top and true or false
+	local y0 = up and (top - h) or ly
+	if not up and room_down < -0.4 * h then y0 = D.H - L.margin * u - h end
+	-- the name header sits next to the label, the cells beyond it
+	local hy = up and (y0 + h - head) or y0
+	local cy0 = up and y0 or (y0 + head)
+	local open = A.ease((time_global() - S.list_at) / 120)
+	S.list_rect = { x = gx, y = y0, w = gw, h = h, max = max_scroll }
+	A.rect("white_hi", gx, cy0, gw, (h - head) * open, A.fade(C.list_bg, 0.4 + 0.6 * open))
+	A.rect("white_hi", gx, hy, gw, head, C.badge_bg)
+	A.hit(gx, y0, gw, h, function() end, true)
+	S.rowpos = {}
+	local hover_o
+	local inner = cell - 4 * u
+	for idx = S.scroll * cols + 1, math.min(#rows, (S.scroll + shown) * cols) do
+		local o = rows[idx]
+		local k = idx - S.scroll * cols - 1
+		local cx = gx + pad / 2 + (k % cols) * cell
+		local cyy = cy0 + pad / 2 + math.floor(k / cols) * cell
+		local is_cur = (o.sec or false) == (s.current or false)
+		local marked = (S.cycle and S.cycle.sec == (o.sec or false)) or (S.fly and S.fly.key == o.sec)
+		local can = o.have and (not is_cur or (s.def.typ == "ammo" and o.sec))
+		local hover = can and A.inside(cursor, cx, cyy, cell, cell)
+		S.rowpos[o.sec or false] = { x = gx, y = cyy, w = gw, h = cell }
+		if open >= 1 then
+			if hover then
+				A.ui_hover("r" .. tostring(o.sec))
+				hover_o = o
+				S.hover_opt = { typ = s.def.typ, sec = o.sec or false }
+			end
+			local bg = (marked and C.select) or (hover and C.hover) or (is_cur and C.select) or C.cell
+			A.rect("white_hi", cx + 2 * u, cyy + 2 * u, inner, inner, bg)
+			if is_cur then A.rect("white_hi", cx + 2 * u, cyy + cell - 4 * u, inner, 2 * u, C.accent) end
+			local box = inner - 10 * u
+			if not o.sec then
+				local dash = "-"
+				local tw = A.text_w(dash)
+				A.text("row", dash, cx + (cell - tw) / 2, cyy, tw + 2 * u, cell - 6 * u, C.missing)
+			elseif CFG.list_icons == "kind" then
+				local kind = o.kind or (o.sight and o.sight.kind) or s.def.icon
+				A.image("row_icon", "ui_otfa_icon_" .. kind, cx + (cell - box) / 2, cyy + (cell - box) / 2 - 3 * u, box, box,
+					o.have and ((hover or marked or is_cur) and C.text_hi or C.accent) or C.icon_empty)
+			else
+				local ic = A.item_icon(o.isec or o.sec)
+				if ic then
+					local kk = math.min(box / ic.w, box / ic.h)
+					local iw, ih = ic.w * kk, ic.h * kk
+					A.image("item", ic.tex, cx + (cell - iw) / 2, cyy + (cell - ih) / 2 - 3 * u, iw, ih,
+						o.have and C.item or C.item_missing, ic)
+				end
+			end
+			if o.tag and o.tag ~= "" then
+				-- too long ("FMJ | 59/60"): the count alone, else cut; the header has it all
+				local max_w = inner - 6 * u
+				local t = o.tag
+				if A.text_w(t, true) > max_w then t = t:match("| (.+)$") or t end
+				t = A.fit(t, max_w, true)
+				local tw = math.min(A.text_w(t, true) + 4 * u, inner - 2 * u)
+				A.text("tag", t, cx + cell - 4 * u - tw, cyy + cell - 16 * u, tw, 12 * u,
+					(hover or marked) and C.text_hi or C.tag)
+			end
+			if can then
+				A.hit(cx, cyy, cell, cell, function()
+					if s.def.typ == "ammo" then return A.AMMO.choose(s, o) end
+					S.open_slot = nil
+					A.apply_choice(s, o.sec)
+				end)
+			end
+		end
+	end
+	-- header: what is pointed at (else marked, else fitted)
+	local e = header_entry(s, rows, hover_o)
+	if e then
+		local tw = (e.tag and e.tag ~= "") and (A.text_w(e.tag, true) + 10 * u) or 0
+		if tw > 0 then A.text("tag", e.tag, gx + gw - 8 * u - tw, hy, tw, head, C.tag) end
+		local nx = gx + 10 * u
+		local nw = gx + gw - 8 * u - tw - nx
+		local fitted = e.sec and A.fit_name(e.isec or e.sec, e.name, s.def.typ, nw) or A.fit(e.name, nw)
+		A.text("row", fitted, nx, hy, nw, head, e.sec and (e.have and C.text_hi or C.missing) or C.missing)
+	end
+	if max_scroll > 0 and open >= 1 then A.X.scrollbar(gx + gw, cy0 + pad / 2, shown * cell, shown, total, cursor) end
+end
+
+------------------------------------------------------------
+-- Info panel: weapon, magazines (loadout), favorites
+------------------------------------------------------------
+
+-- A stat as the inventory shows it: { bar = 0..1, num = the number it prints }; nil without
+-- utils_ui. Bar: the tooltip's own bar, or - where a mod prints numbers instead (Detailed Weapon
+-- Stats: percent, rpm) - the game's measure behind it (utils_ui.prop_*, 0..1).
+local PROP = { accuracy = "prop_accuracry", handling = "prop_handling", damage = "prop_damage", fire_rate = "prop_rpm" }
+
+local function clamp01(v) return math.max(0, math.min(1, v)) end
+
+local function stat(obj, sec, id)
+	local U = utils_ui
+	if not U then return end
+	local bar, num
+	local f = U[PROP[id]]
+	if f then
+		local ok, v = pcall(f, obj, sec)
+		if ok and type(v) == "number" then bar = clamp01(v) end
+	end
+	if U.get_stats_value then
+		if U.prepare_stats_table then pcall(U.prepare_stats_table) end
+		local gr = U.stats_table and U.stats_table.weapon and U.stats_table.weapon[id]
+		local ok, v = false, nil
+		if gr then ok, v = pcall(U.get_stats_value, obj, sec, gr, id) end
+		if ok then
+			v = type(v) == "number" and v or 0
+			if gr.track then
+				bar = clamp01(math.abs(v) * (gr.magnitude or 1))
+			else
+				num = math.ceil(v * (gr.magnitude or 1))
+			end
+		end
+	end
+	if not bar then return end
+	return { bar = bar, num = num or math.floor(bar * 100 + 0.5) }
+end
+
+local function weapon_values(wpn)
+	local key = wpn:id() .. "|" .. wpn:section()
+	local c = VALUES[key]
+	local now = time_global()
+	if not c or now > c.t then
+		c = { t = now + 1000, v = {} }
+		for _, st in ipairs(STATS) do c.v[st.id] = stat(wpn, wpn:section(), st.id) end
+		VALUES[key] = c
+	end
+	return c.v
+end
+
+-- change while an option is pointed at: only where the game's numbers show it, i.e. sight
+-- variants of a weapon (their own section); suppressors and the like change hidden values
+local function deltas(wpn)
+	local A = api()
+	local h = A.S.hover_opt
+	if not (h and h.typ == "scope") then return end
+	local sec = wpn:section()
+	if ini_sys:r_bool_ex(sec, "modular_attachments", false) then return end
+	local base = A.base_section(sec)
+	local target = h.sec and (base .. "_" .. h.sec) or base
+	if target == sec or not ini_sys:section_exist(target) then return end
+	local d = {}
+	for _, st in ipairs(STATS) do
+		local a, b = stat(nil, sec, st.id), stat(nil, target, st.id)
+		if a and b then d[st.id] = { bar = b.bar - a.bar, num = b.num - a.num } end
+	end
+	return d
+end
+
+local function section_head(A, x, y, w, title, active)
+	local C, u = A.C, A.D.pu
+	A.rect("p_bg", x, y, w, P.head * u, C.badge_bg)
+	if active then A.rect("p_bg", x, y + P.head * u - 2 * u, w, 2 * u, C.accent) end
+	A.text("p_small", title, x + 10 * u, y, w - 20 * u, P.head * u, active and C.accent or C.slot)
+	return y + P.head * u
+end
+
+local function draw_weapon(A, wpn, x, y, w)
+	local C, u = A.C, A.D.pu
+	local vals = weapon_values(wpn)
+	local d = deltas(wpn)
+	local n = 0
+	for _, st in ipairs(STATS) do if vals[st.id] then n = n + 1 end end
+	y = section_head(A, x, y, w, game.translate_string("ui_otfa_panel_weapon"))
+	local body = P.row * u + n * P.stat * u + 8 * u
+	A.rect("p_bg", x, y, w, body, C.list_bg)
+	A.text("p_text", A.fit(A.sec_name(wpn:section()), w - 20 * u, false, true), x + 10 * u, y + 2 * u, w - 20 * u, P.row * u, C.text_hi)
+	local ry = y + P.row * u + 4 * u
+	local name_w = 92 * u
+	local num_w = 30 * u
+	local bx = x + 10 * u + name_w
+	local bw = w - 20 * u - name_w - num_w - 26 * u
+	for _, st in ipairs(STATS) do
+		local v = vals[st.id]
+		if v then
+			local dd = d and d[st.id]
+			local dv = dd and dd.bar or 0
+			if math.abs(dv) < 0.005 then dv = 0 end
+			local dn = dd and dd.num or 0
+			A.text("p_small", A.fit(game.translate_string(st.text), name_w - 4 * u, true, true), x + 10 * u, ry, name_w, P.stat * u, C.tag)
+			local bh, by = 6 * u, ry + (P.stat * u - 6 * u) / 2
+			A.rect("p_bg", bx, by, bw, bh, C.bar_bg)
+			local cur = v
+			v = cur.bar
+			local nv = clamp01(v + dv)
+			A.rect("p_bg", bx, by, bw * math.min(v, nv), bh, C.bar)
+			if dv > 0 then A.rect("p_bg", bx + bw * v, by, bw * (nv - v), bh, C.better) end
+			if dv < 0 then A.rect("p_bg", bx + bw * nv, by, bw * (v - nv), bh, C.worse) end
+			A.text("p_tag", tostring(cur.num), bx + bw, ry, num_w, P.stat * u, C.text)
+			if dn ~= 0 then
+				local dt = (dn > 0 and "+" or "-") .. tostring(math.abs(dn))
+				A.text("p_tag", dt, x + w - 34 * u, ry, 26 * u, P.stat * u, dn > 0 and C.better or C.worse)
+			end
+			ry = ry + P.stat * u
+		end
+	end
+	return y + body
+end
+
+-- tags in the panel follow the ammo counter option of the labels
+local function count_tag(A, tag)
+	if A.CFG.mag_count or not tag then return tag end
+	return tag:match("^(.-) | ") or ""
+end
+
+-- every magazine in the loadout (not only the weapon's), the one in the weapon first
+local MAGS = { t = 0 }
+
+local function loadout_mags(A, wpn)
+	local AM = A.AMMO
+	if not AM.mags_api() then return end
+	-- read again with the menu's refresh (300 ms), not every frame
+	local now = time_global()
+	if MAGS.list and now < MAGS.t and MAGS.wpn == wpn:id() and not (A.S.fast_until and now < A.S.fast_until) then return MAGS.list end
+	local list = {}
+	MAGS.list, MAGS.t, MAGS.wpn = list, now + 300, wpn:id()
+	local inside = wpn and magazine_binder.get_data(wpn:id())
+	if type(inside) == "table" and inside.section and inside.section ~= "no_mag" and ini_sys:section_exist(inside.section) then
+		list[#list + 1] = { sec = inside.section, data = inside, inside = true }
+	end
+	local carried = {}
+	pcall(magazine_binder.get_carried_mags, carried)
+	local ids = {}
+	for id in pairs(carried) do ids[#ids + 1] = id end
+	table.sort(ids)
+	for _, id in ipairs(ids) do
+		local obj = level.object_by_id(id)
+		if obj then list[#list + 1] = { sec = obj:section(), data = magazine_binder.get_data(id) } end
+	end
+	return list
+end
+
+local function draw_mags(A, wpn, x, y, w)
+	local C, u = A.C, A.D.pu
+	local list = loadout_mags(A, wpn)
+	if not list then return y, false end
+	y = section_head(A, x, y, w, game.translate_string("ui_otfa_panel_mags"))
+	local n = math.min(#list, P.mags_max)
+	local more = #list - n
+	local body = math.max(1, n + (more > 0 and 1 or 0)) * P.row * u + 6 * u
+	A.rect("p_bg", x, y, w, body, C.list_bg)
+	local ry = y + 3 * u
+	if #list == 0 then
+		A.text("p_text", game.translate_string("ui_otfa_panel_no_mags"), x + 10 * u, ry, w - 20 * u, P.row * u, C.missing)
+	end
+	for i = 1, n do
+		local m = list[i]
+		local data = m.data or {}
+		local fill, cnt = A.AMMO.fill_text(data, m.sec)
+		local tag = count_tag(A, A.AMMO.mag_tag(data, m.sec))
+		if m.inside then A.rect("p_bg", x + 2 * u, ry + 2 * u, 2 * u, P.row * u - 4 * u, C.accent) end
+		local icon = A.AMMO.mag_icon(data, m.sec)
+		local ih = P.row * u
+		A.image("p_icon", "ui_otfa_icon_" .. icon, x + 8 * u, ry, ih, ih,
+			cnt > 0 and (m.inside and C.accent or C.text) or C.icon_empty)
+		local tw = A.text_w(tag, true, true) + 8 * u
+		A.text("p_tag", tag, x + w - 10 * u - tw, ry, tw, P.row * u, C.tag)
+		local nx = x + 12 * u + ih
+		A.text("p_text", A.fit(A.AMMO.short(A.sec_name(m.sec)), x + w - 14 * u - tw - nx, false, true), nx, ry, x + w - 14 * u - tw - nx,
+			P.row * u, cnt > 0 and C.text or C.missing)
+		ry = ry + P.row * u
+	end
+	if more > 0 then
+		A.text("p_small", "+" .. more, x + 10 * u, ry, w - 20 * u, P.row * u, C.tag)
+	end
+	return y + body, true
+end
+
+local function fav_summary(A, set)
+	local parts = {}
+	for _, typ in ipairs({ "scope", "sil", "gl", "laser" }) do
+		local v = set and set[typ]
+		if v then parts[#parts + 1] = A.sec_name(v) end
+	end
+	if #parts == 0 then return game.translate_string("ui_otfa_fav_empty"), true end
+	return table.concat(parts, "  |  "), false
+end
+
+local function draw_favs(A, wpn, x, y, w, cursor)
+	local S, C, u = A.S, A.C, A.D.pu
+	local e = otfa_fav and otfa_fav.entry(wpn)
+	y = section_head(A, x, y, w, game.translate_string("ui_otfa_panel_fav"), S.fav_sel)
+	local body = 3 * (P.row + 4) * u + 4 * u
+	A.rect("p_bg", x, y, w, body, C.list_bg)
+	A.hit(x, y, w, body, function() end, true)
+	local ry = y + 2 * u
+	local rh = (P.row + 4) * u
+	for n = 1, 3 do
+		local act = e and e.act == n
+		local marked = S.fav_cycle and S.fav_cycle.n == n
+		local hover = A.inside(cursor, x, ry, w, rh)
+		if hover then A.ui_hover("f" .. n) end
+		if act then
+			A.rect("p_bg", x + 4 * u, ry, w - 8 * u, rh, C.select)
+			A.rect("p_bg", x + 4 * u, ry + rh - 2 * u, w - 8 * u, 2 * u, C.accent)
+		elseif marked then A.rect("p_bg", x + 4 * u, ry, w - 8 * u, rh, C.select)
+		elseif hover then A.rect("p_bg", x + 4 * u, ry, w - 8 * u, rh, C.hover) end
+		local key = A.CFG.fav_keys[n] and (A.X.key_name(A.CFG.fav_keys[n]) .. ".") or ""
+		local kx = x + 12 * u
+		local kw = key ~= "" and (A.text_w(key, false, true) + 6 * u) or 0
+		if kw > 0 then A.text("p_text", key, kx, ry, kw, rh, (act or hover) and C.accent or C.text) end
+		local name = game.translate_string(FAV_NAMES[n])
+		local nw = A.text_w(name, false, true) + 10 * u
+		A.text("p_text", name, kx + kw, ry, nw, rh, (act or hover or marked) and C.text_hi or C.text)
+		local sum, empty = fav_summary(A, e and e.sets[n])
+		local sx = kx + kw + nw
+		local sw = x + w - 12 * u - sx
+		local fitted = A.fit(sum, sw, true, true)
+		local fw = math.min(sw, A.text_w(fitted, true, true) + 4 * u)
+		A.text("p_tag", fitted, x + w - 12 * u - fw, ry, fw, rh, empty and C.missing or C.tag)
+		A.hit(x, ry, w, rh, function() A.X.fav_pick(n) end)
+		ry = ry + rh
+	end
+	return y + body
+end
+
+-- where the panel is (height of the last frame), nil when nothing of it is shown
+function panel_rect()
+	local A = api()
+	local CFG, D, S = A.CFG, A.D, A.S
+	local pc = CFG.panel
+	if not (pc.weapon or pc.mags or pc.fav) then return end
+	local u = D.pu
+	local w = P.w * u
+	local h = S.panel_h or 0
+	local x = pc.side == "right" and (D.W - pc.x * u - w) or pc.x * u
+	local y = pc.y * u
+	-- kept on screen
+	if y + h > D.H - A.L.margin * u then y = math.max(A.L.margin * u, D.H - A.L.margin * u - h) end
+	return { x = x, y = y, w = w, h = h, side = pc.side }
+end
+
+-- drawn from the top; sections switched off leave no gap
+function draw_panel(wpn, cursor)
+	local A = api()
+	local CFG, D, S = A.CFG, A.D, A.S
+	local pc = CFG.panel
+	local pr = panel_rect()
+	if not (pr and wpn) then return end
+	local u = D.pu
+	local x, y, w = pr.x, pr.y, pr.w
+	local top = y
+	local gap = P.gap * u
+	if pc.weapon then y = draw_weapon(A, wpn, x, y, w) + gap end
+	if pc.mags then
+		local ny, shown = draw_mags(A, wpn, x, y, w)
+		if shown then y = ny + gap end
+	end
+	if pc.fav and otfa_fav then y = draw_favs(A, wpn, x, y, w, cursor) + gap end
+	S.panel_h = y - top
+end

@@ -1,0 +1,429 @@
+-- Extended Debug Tools v1.9.0-RC7 - full NPC Voice Manager.
+-- Browses every available voice prefix and every npc_prefix sound-theme phrase,
+-- previews individual OGG variants without changing the NPC, applies/replaces
+-- the primary NPC voice including native reactions, restores the original and persists it.
+
+edt_voice_manager = edt_voice_manager or {}
+local M = edt_voice_manager
+
+local wnd_ref = nil
+local preview_obj = nil
+
+local function tr(id, fallback)
+    if game and game.translate_string then
+        local ok, v = pcall(game.translate_string, id)
+        if ok and v and v ~= "" and v ~= id then return v end
+    end
+    return fallback or id
+end
+
+local function log(fmt, ...)
+    local ok, msg = pcall(string.format, tostring(fmt), ...)
+    printf("[EDT][VOICE-MGR] %s", ok and msg or tostring(fmt))
+end
+
+local function selected_target()
+    if edt_npc_extended and edt_npc_extended.get_selected_npc then
+        local ok, npc = pcall(edt_npc_extended.get_selected_npc)
+        if ok then return npc end
+    end
+    return nil
+end
+
+local function obj_id(npc)
+    local ok, id = pcall(function() return npc:id() end)
+    return ok and id or nil
+end
+
+local function normalize(v)
+    return tostring(v or ""):gsub("/", "\\"):lower()
+end
+
+local function short_voice(v)
+    if edt_npc_voice and edt_npc_voice.short_voice then return edt_npc_voice.short_voice(v) end
+    v = tostring(v or "-"):gsub("/", "\\"):gsub("\\+$", "")
+    return v:match("([^\\]+)$") or v
+end
+
+local function npc_name(npc)
+    if edt_npc_voice and edt_npc_voice.get_npc_name then return edt_npc_voice.get_npc_name(npc) end
+    local ok, n = pcall(function() return npc:character_name() end)
+    return ok and tostring(n or "NPC") or "NPC"
+end
+
+local function community(npc)
+    if edt_npc_voice and edt_npc_voice.get_community then return edt_npc_voice.get_community(npc) end
+    local ok, c = pcall(character_community, npc)
+    return ok and tostring(c or "-") or "-"
+end
+
+local function current_prefix(npc)
+    if edt_npc_voice and edt_npc_voice.get_current_prefix then return edt_npc_voice.get_current_prefix(npc) end
+    local ok, p = pcall(function() return npc:sound_prefix() end)
+    return ok and tostring(p or "") or ""
+end
+
+local function voice_catalog(npc)
+    local rows = {}
+    local seen = {}
+    if edt_npc_voice and edt_npc_voice.get_all_voice_catalog then
+        local ok, list = pcall(edt_npc_voice.get_all_voice_catalog)
+        if ok and type(list) == "table" then
+            for _, row in ipairs(list) do
+                if row and row.prefix then
+                    local key = normalize(row.prefix)
+                    seen[key] = true
+                    rows[#rows + 1] = {prefix=tostring(row.prefix), communities=row.communities or {}}
+                end
+            end
+        end
+    end
+    local cur = current_prefix(npc)
+    if cur and cur ~= "" and not seen[normalize(cur)] then
+        table.insert(rows, 1, {prefix=cur, communities={"current/custom"}, custom=true})
+    end
+    table.sort(rows, function(a,b)
+        if a.custom ~= b.custom then return a.custom == true end
+        return tostring(a.prefix) < tostring(b.prefix)
+    end)
+    return rows
+end
+
+local function compatible_for(npc, prefix)
+    if not (edt_npc_voice and edt_npc_voice.get_voice_catalog) then return false end
+    local ok, list = pcall(edt_npc_voice.get_voice_catalog, community(npc))
+    if not ok then return false end
+    local n = normalize(prefix)
+    for _, p in ipairs(list or {}) do if normalize(p) == n then return true end end
+    return false
+end
+
+local function phrase_catalog(prefix,npc)
+    local out = {}
+    local native=edt_npc_voice_native
+    if not (native and native.variants and prefix and prefix~="") then return out end
+    for section,theme in pairs(sound_theme and sound_theme.theme or {}) do
+        if theme and theme.class_id=="npc_sound" and theme.prefix==true and theme.path and theme.path~="" then
+            local variants=native.variants(prefix,theme.path)
+            if #variants>0 then
+                out[#out+1]={section=tostring(section),path=tostring(theme.path),variants=variants,
+                    combat=theme.is_combat_sound==true,group=theme.group_snd==true,
+                    shuffle=tostring(theme.shuffle or "rnd"),message=tostring(theme.msg or "")}
+            end
+        end
+    end
+    if npc then
+        local plan=native.plan(npc,prefix,true)
+        for _,row in ipairs(plan and plan.rows or {}) do
+            local variants=native.variants(prefix,row.path)
+            if #variants>0 then out[#out+1]={section=row.key,path=row.path,variants=variants,
+                combat=row.combat,group=false,shuffle="rnd",native=true,mapped=row.mapped} end
+        end
+    else
+        for _,row in ipairs(native.reaction_catalog()) do
+            local variants=native.variants(prefix,row.path)
+            if #variants>0 then row.variants=variants;row.shuffle="rnd";out[#out+1]=row end
+        end
+    end
+    table.sort(out,function(a,b) return a.section<b.section end)
+    return out
+end
+
+local function caption_for(path)
+    local key = tostring(path or ""):gsub("\\", "_")
+    if key == "" then return "" end
+    local text = tr(key, key)
+    if text == key then return "" end
+    return tostring(text)
+end
+
+local function stop_preview()
+    if preview_obj then
+        pcall(function() if preview_obj:playing() then preview_obj:stop() end end)
+    end
+    preview_obj = nil
+end
+
+local function play_path(path)
+    stop_preview()
+    if not (path and path ~= "" and db and db.actor) then return false, "bad_path" end
+    local ok, snd = pcall(sound_object, path)
+    if not ok or not snd then return false, "sound_object_failed" end
+    preview_obj = snd
+    local mode = sound_object and sound_object.s2d or 0
+    local ok_p, err = pcall(function()
+        preview_obj:play_at_pos(db.actor, VEC_ZERO, 0, mode)
+        preview_obj.volume = 0.9
+    end)
+    if not ok_p then preview_obj = nil; return false, tostring(err) end
+    log("preview path=%s", tostring(path))
+    return true
+end
+
+class "EDTVoiceListItem" (CUIListBoxItem)
+function EDTVoiceListItem:__init(index, width, height, row, current, compatible) super(index, width, height, 0, "", nil, false)
+    self.row = row
+    local t = self:GetTextItem()
+    t:SetWndRect(Frect():set(0,0,width,height)); t:SetWndSize(vector2():set(width-8,height)); t:SetWndPos(vector2():set(4,0))
+    t:SetFont(GetFontLetterica16Russian()); t:SetEllipsis(true)
+    local tags = ""
+    if current then tags = tags .. "[*]" end
+    if compatible then tags = tags .. "[F]" end
+    local comms = (#(row.communities or {}) > 0) and ("  {" .. table.concat(row.communities, ",") .. "}") or ""
+    t:SetText(tags .. " " .. short_voice(row.prefix) .. comms)
+    t:SetTextColor(current and GetARGB(255,150,225,155) or (compatible and GetARGB(255,190,215,245) or GetARGB(255,220,220,220)))
+end
+
+class "EDTVoicePhraseItem" (CUIListBoxItem)
+function EDTVoicePhraseItem:__init(index, width, height, row) super(index, width, height, 0, "", nil, false)
+    self.row = row
+    local t = self:GetTextItem()
+    t:SetWndRect(Frect():set(0,0,width,height)); t:SetWndSize(vector2():set(width-8,height)); t:SetWndPos(vector2():set(4,0))
+    t:SetFont(GetFontLetterica16Russian()); t:SetEllipsis(true)
+    local flags = (row.native and " [AI]" or "") .. (row.mapped and " [~]" or "") .. (row.combat and " [combat]" or "") .. (row.group and " [group]" or "")
+    t:SetText(tostring(row.section) .. "  [" .. tostring(#row.variants) .. "]" .. flags)
+    t:SetTextColor(GetARGB(255,220,220,220))
+end
+
+class "EDTVoiceVariantItem" (CUIListBoxItem)
+function EDTVoiceVariantItem:__init(index, width, height, path) super(index, width, height, 0, "", nil, false)
+    self.path = path
+    local t = self:GetTextItem()
+    t:SetWndRect(Frect():set(0,0,width,height)); t:SetWndSize(vector2():set(width-8,height)); t:SetWndPos(vector2():set(4,0))
+    t:SetFont(GetFontLetterica16Russian()); t:SetEllipsis(true)
+    local leaf = tostring(path):match("([^\\]+)$") or tostring(path)
+    t:SetText(string.format("%02d  %s", tonumber(index) or 0, leaf))
+    t:SetTextColor(GetARGB(255,215,215,215))
+end
+
+class "EDTVoiceManagerWnd" (CUIScriptWnd)
+function EDTVoiceManagerWnd:__init(npc) super()
+    self.name = "EDTVoiceManagerWnd"
+    self.npc = npc
+    self.npc_id = obj_id(npc)
+    self.voices = {}
+    self.phrases = {}
+    self.selected_prefix = current_prefix(npc)
+    self:SetWndRect(Frect():set(0,0,1024,768)); self:Enable(true)
+
+    self.xml = CScriptXmlInit(); self.xml:ParseFile("ui_edt_voice_manager.xml")
+    local x = self.xml
+    self.dialog = x:InitStatic("voice_main", self)
+    x:InitStatic("voice_main:frame", self.dialog)
+    x:InitStatic("voice_main:title", self.dialog)
+    self.npc_text = x:InitTextWnd("voice_main:npc", self.dialog)
+    self.current_text = x:InitTextWnd("voice_main:current", self.dialog)
+    x:InitStatic("voice_main:voices_cap", self.dialog); x:InitStatic("voice_main:phrases_cap", self.dialog); x:InitStatic("voice_main:variants_cap", self.dialog)
+    x:InitStatic("voice_main:voices_frame", self.dialog); x:InitStatic("voice_main:phrases_frame", self.dialog); x:InitStatic("voice_main:variants_frame", self.dialog)
+    self.voice_list = x:InitListBox("voice_main:voices", self.dialog); self:Register(self.voice_list,"voice_voices"); self.voice_list:ShowSelectedItem(true)
+    self.phrase_list = x:InitListBox("voice_main:phrases", self.dialog); self:Register(self.phrase_list,"voice_phrases"); self.phrase_list:ShowSelectedItem(true)
+    self.variant_list = x:InitListBox("voice_main:variants", self.dialog); self:Register(self.variant_list,"voice_variants"); self.variant_list:ShowSelectedItem(true)
+    self.detail = x:InitTextWnd("voice_main:detail", self.dialog)
+    self.status = x:InitTextWnd("voice_main:status", self.dialog)
+    self.btn_apply = x:Init3tButton("voice_main:btn_apply",self.dialog); self:Register(self.btn_apply,"voice_apply")
+    self.btn_preview = x:Init3tButton("voice_main:btn_preview",self.dialog); self:Register(self.btn_preview,"voice_preview")
+    self.btn_random = x:Init3tButton("voice_main:btn_random",self.dialog); self:Register(self.btn_random,"voice_random")
+    self.btn_reset = x:Init3tButton("voice_main:btn_reset",self.dialog); self:Register(self.btn_reset,"voice_reset")
+    self.btn_rebuild = x:Init3tButton("voice_main:btn_rebuild",self.dialog); self:Register(self.btn_rebuild,"voice_rebuild")
+    self.btn_stop = x:Init3tButton("voice_main:btn_stop",self.dialog); self:Register(self.btn_stop,"voice_stop")
+    self.btn_close = x:Init3tButton("voice_main:btn_close",self.dialog); self:Register(self.btn_close,"voice_close")
+
+    self:AddCallback("voice_voices",ui_events.LIST_ITEM_SELECT,self.OnVoice,self)
+    self:AddCallback("voice_phrases",ui_events.LIST_ITEM_SELECT,self.OnPhrase,self)
+    self:AddCallback("voice_variants",ui_events.LIST_ITEM_SELECT,self.OnVariant,self)
+    self:AddCallback("voice_voices",ui_events.WINDOW_LBUTTON_DB_CLICK,self.OnApply,self)
+    self:AddCallback("voice_phrases",ui_events.WINDOW_LBUTTON_DB_CLICK,self.OnRandom,self)
+    self:AddCallback("voice_variants",ui_events.WINDOW_LBUTTON_DB_CLICK,self.OnPreview,self)
+    self:AddCallback("voice_apply",ui_events.BUTTON_CLICKED,self.OnApply,self)
+    self:AddCallback("voice_preview",ui_events.BUTTON_CLICKED,self.OnPreview,self)
+    self:AddCallback("voice_random",ui_events.BUTTON_CLICKED,self.OnRandom,self)
+    self:AddCallback("voice_reset",ui_events.BUTTON_CLICKED,self.OnReset,self)
+    self:AddCallback("voice_rebuild",ui_events.BUTTON_CLICKED,self.OnRebuild,self)
+    self:AddCallback("voice_stop",ui_events.BUTTON_CLICKED,self.OnStop,self)
+    self:AddCallback("voice_close",ui_events.BUTTON_CLICKED,self.OnClose,self)
+    self:RefreshAll()
+end
+
+function EDTVoiceManagerWnd:SetStatus(s) if self.status then self.status:SetText(tostring(s or "")) end end
+
+function EDTVoiceManagerWnd:CheckNPC()
+    -- X-Ray game_object userdata does not implement Lua __eq, so never compare
+    -- two game_object values with == or ~=. Validate the live object by ID instead.
+    if not self.npc_id then return false end
+    local live = level and level.object_by_id and level.object_by_id(self.npc_id) or nil
+    if not live then return false end
+
+    local ok_id, live_id = pcall(function() return live:id() end)
+    if not ok_id or tonumber(live_id) ~= tonumber(self.npc_id) then return false end
+
+    local ok_alive, alive = pcall(function() return live:alive() end)
+    if not (ok_alive and alive == true) then return false end
+
+    -- Refresh the stored userdata handle in case the engine rebound the same ID.
+    self.npc = live
+    return true
+end
+
+function EDTVoiceManagerWnd:RefreshHeader()
+    self.npc_text:SetText(string.format("%s: %s  (#%s)  |  %s: %s", tr("edt_voice_mgr_npc","NPC"), npc_name(self.npc), tostring(self.npc_id or "-"), tr("edt_voice_mgr_faction","Faction"), community(self.npc)))
+    self.current_text:SetText(string.format("%s: %s", tr("edt_voice_mgr_current","Current voice"), tostring(current_prefix(self.npc) or "-")))
+end
+
+function EDTVoiceManagerWnd:RefreshVoices()
+    self.voices = voice_catalog(self.npc)
+    self.voice_list:RemoveAll()
+    local cur = current_prefix(self.npc)
+    local sel = 0
+    for i,row in ipairs(self.voices) do
+        local is_cur = normalize(row.prefix) == normalize(cur)
+        if normalize(row.prefix) == normalize(self.selected_prefix) then sel = i-1 end
+        self.voice_list:AddExistingItem(EDTVoiceListItem(i,self.voice_list:GetWidth(),22,row,is_cur,compatible_for(self.npc,row.prefix)))
+    end
+    if #self.voices > 0 then self.voice_list:SetSelectedIndex(sel) end
+end
+
+function EDTVoiceManagerWnd:SelectedVoice()
+    local item = self.voice_list:GetSelectedItem()
+    return item and item.row or nil
+end
+
+function EDTVoiceManagerWnd:SelectedPhrase()
+    local item = self.phrase_list:GetSelectedItem()
+    return item and item.row or nil
+end
+
+function EDTVoiceManagerWnd:SelectedVariant()
+    local item = self.variant_list:GetSelectedItem()
+    return item and item.path or nil
+end
+
+function EDTVoiceManagerWnd:RefreshPhrases()
+    local row = self:SelectedVoice()
+    if row then self.selected_prefix = row.prefix end
+    self.phrases = phrase_catalog(self.selected_prefix,self.npc)
+    self.phrase_list:RemoveAll(); self.variant_list:RemoveAll()
+    for i,p in ipairs(self.phrases) do self.phrase_list:AddExistingItem(EDTVoicePhraseItem(i,self.phrase_list:GetWidth(),22,p)) end
+    if #self.phrases > 0 then self.phrase_list:SetSelectedIndex(0); self:RefreshVariants() else self.detail:SetText(tr("edt_voice_mgr_no_phrases","No phrases were found for this voice package.")) end
+    self:SetStatus(string.format(tr("edt_voice_mgr_phrase_count","Voice %s: %d themes / phrases found."), short_voice(self.selected_prefix), #self.phrases))
+end
+
+function EDTVoiceManagerWnd:RefreshVariants()
+    local p = self:SelectedPhrase()
+    self.variant_list:RemoveAll()
+    if not p then self.detail:SetText(""); return end
+    for i,path in ipairs(p.variants) do self.variant_list:AddExistingItem(EDTVoiceVariantItem(i,self.variant_list:GetWidth(),22,path)) end
+    if #p.variants > 0 then self.variant_list:SetSelectedIndex(0) end
+    self:RefreshDetail()
+end
+
+function EDTVoiceManagerWnd:RefreshDetail()
+    local voice, phrase, path = self:SelectedVoice(), self:SelectedPhrase(), self:SelectedVariant()
+    if not voice then self.detail:SetText(""); return end
+    local parts = {tr("edt_voice_mgr_selected","Selected") .. ": " .. tostring(voice.prefix)}
+    if phrase then
+        parts[#parts+1] = tr("edt_voice_mgr_theme","Theme") .. ": " .. phrase.section .. " | path=" .. phrase.path .. " | shuffle=" .. phrase.shuffle
+    end
+    if path then
+        parts[#parts+1] = tr("edt_voice_mgr_file","File") .. ": " .. tostring(path) .. ".ogg"
+        local cap = caption_for(path)
+        if cap ~= "" then parts[#parts+1] = tr("edt_voice_mgr_subtitle","Subtitle") .. ": " .. cap end
+    end
+    self.detail:SetText(table.concat(parts,"\n"))
+end
+
+function EDTVoiceManagerWnd:RefreshAll()
+    self:RefreshHeader(); self:RefreshVoices(); self:RefreshPhrases()
+    self:SetStatus(tr("edt_voice_mgr_ready","Choose a voice, browse its phrases, preview any line, then Apply to replace the NPC voice."))
+    log("opened id=%s voices=%s phrases=%s", tostring(self.npc_id), tostring(#self.voices), tostring(#self.phrases))
+end
+
+function EDTVoiceManagerWnd:OnVoice() self:RefreshPhrases(); self:RefreshDetail() end
+function EDTVoiceManagerWnd:OnPhrase() self:RefreshVariants() end
+function EDTVoiceManagerWnd:OnVariant() self:RefreshDetail() end
+
+function EDTVoiceManagerWnd:OnPreview()
+    local path = self:SelectedVariant()
+    if not path then self:SetStatus(tr("edt_voice_mgr_select_line","Select a phrase and a line first.")); return end
+    local ok, why = play_path(path)
+    if ok then self:SetStatus(string.format(tr("edt_voice_mgr_playing","Playing: %s"), tostring(path))) else self:SetStatus(string.format(tr("edt_voice_mgr_preview_failed","Preview failed: %s"), tostring(why))) end
+end
+
+function EDTVoiceManagerWnd:OnRandom()
+    local p = self:SelectedPhrase()
+    if not (p and #p.variants > 0) then self:SetStatus(tr("edt_voice_mgr_select_line","Select a phrase first.")); return end
+    local path = p.variants[math.random(1,#p.variants)]
+    local ok, why = play_path(path)
+    if ok then self:SetStatus(string.format(tr("edt_voice_mgr_playing","Playing: %s"), tostring(path))) else self:SetStatus(string.format(tr("edt_voice_mgr_preview_failed","Preview failed: %s"), tostring(why))) end
+end
+
+function EDTVoiceManagerWnd:OnApply()
+    if not self:CheckNPC() then log("apply blocked id=%s reason=target_lost", tostring(self.npc_id)); self:SetStatus(tr("edt_voice_mgr_target_lost","NPC is no longer available.")); return end
+    local v = self:SelectedVoice()
+    if not v then log("apply blocked id=%s reason=no_voice_selected", tostring(self.npc_id)); self:SetStatus(tr("edt_voice_mgr_select_voice","Select a voice first.")); return end
+    if not (edt_npc_voice and edt_npc_voice.apply_prefix) then log("apply blocked id=%s reason=backend_missing", tostring(self.npc_id)); self:SetStatus(tr("edt_voice_mgr_backend_missing","Voice backend is unavailable.")); return end
+    local ok, why = edt_npc_voice.apply_prefix(self.npc,v.prefix,true)
+    log("apply id=%s prefix=%s ok=%s why=%s", tostring(self.npc_id), tostring(v.prefix), tostring(ok), tostring(why))
+    if not ok then self:SetStatus(string.format(tr("edt_voice_apply_failed","Voice change failed: %s"),tostring(why))); return end
+    self.selected_prefix = v.prefix
+    self:RefreshHeader(); self:RefreshVoices()
+    self:SetStatus(string.format(tr("edt_voice_mgr_applied","Primary voice replaced: %s. Speech and native NPC reactions updated."),short_voice(v.prefix)))
+end
+
+function EDTVoiceManagerWnd:OnReset()
+    if not self:CheckNPC() then self:SetStatus(tr("edt_voice_mgr_target_lost","NPC is no longer available.")); return end
+    if not (edt_npc_voice and edt_npc_voice.reset_npc) then self:SetStatus(tr("edt_voice_mgr_backend_missing","Voice backend is unavailable.")); return end
+    local ok, why = edt_npc_voice.reset_npc(self.npc)
+    if not ok then self:SetStatus(string.format(tr("edt_voice_mgr_reset_failed","Restore failed: %s"),tostring(why))); return end
+    self.selected_prefix = current_prefix(self.npc)
+    self:RefreshHeader(); self:RefreshVoices(); self:RefreshPhrases()
+    self:SetStatus(tr("edt_voice_mgr_reset_done","Original NPC voice restored."))
+end
+
+function EDTVoiceManagerWnd:OnRebuild()
+    if not self:CheckNPC() then self:SetStatus(tr("edt_voice_mgr_target_lost","NPC is no longer available.")); return end
+    local ok, why = edt_npc_voice and edt_npc_voice.rebuild_sound_cache and edt_npc_voice.rebuild_sound_cache(self.npc)
+    if ok then self:SetStatus(tr("edt_voice_mgr_cache_safe","Primary voice and native reactions refreshed.")) else self:SetStatus(string.format(tr("edt_voice_mgr_cache_failed","Cache refresh failed: %s"),tostring(why))) end
+end
+
+function EDTVoiceManagerWnd:OnStop()
+    stop_preview()
+    if self:CheckNPC() and edt_npc_voice and edt_npc_voice.stop_npc_sound then pcall(edt_npc_voice.stop_npc_sound,self.npc) end
+    self:SetStatus(tr("edt_voice_mgr_stopped","Voice playback stopped."))
+end
+
+function EDTVoiceManagerWnd:OnClose()
+    stop_preview(); self:HideDialog(); self:Show(false); wnd_ref=nil
+end
+
+function EDTVoiceManagerWnd:OnKeyboard(dik, keyboard_action)
+    local res = CUIScriptWnd.OnKeyboard(self,dik,keyboard_action)
+    if res == false and keyboard_action == ui_events.WINDOW_KEY_PRESSED then
+        if DIK_keys and dik == DIK_keys.DIK_ESCAPE then self:OnClose(); return true end
+        if DIK_keys and dik == DIK_keys.DIK_F5 then self:RefreshAll(); return true end
+    end
+    return res
+end
+
+function M.open()
+    local npc = selected_target()
+    if not npc then
+        if ui_debug_launcher and ui_debug_launcher.send_output then pcall(ui_debug_launcher.send_output,"~[EDT] "..tr("edt_voice_need_target","Aim at a living stalker or remember one first.")) end
+        return
+    end
+    if edt_npc_voice and edt_npc_voice.is_editable then
+        local ok, can, why = pcall(edt_npc_voice.is_editable,npc)
+        if not ok or not can then
+            local msg = ok and why or "voice_backend_error"
+            log("open blocked id=%s reason=%s",tostring(obj_id(npc)),tostring(msg))
+            if ui_debug_launcher and ui_debug_launcher.send_output then pcall(ui_debug_launcher.send_output,"~[EDT] "..tostring(msg)) end
+            return
+        end
+    end
+    if edt_npc_voice and edt_npc_voice.ensure_router then edt_npc_voice.ensure_router() end
+    if wnd_ref and wnd_ref:IsShown() then wnd_ref:HideDialog(); wnd_ref:Show(false) end
+    wnd_ref = EDTVoiceManagerWnd(npc); wnd_ref:ShowDialog(true)
+end
+
+function M.scan(prefix) return phrase_catalog(prefix) end
+function M.play_path(path) return play_path(path) end
+function on_game_start() log("initialized phrase_browser=true all_voice_sets=true direct_ogg_preview=true cache_mode=primary_native_voice native_reactions=27 late_theme_load_hook=true") end
