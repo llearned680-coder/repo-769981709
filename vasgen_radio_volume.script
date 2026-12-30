@@ -1,0 +1,152 @@
+-- ======================================================================
+-- vasgen_radio_volume.script -- громкость радио (01.10.2026)
+-- ======================================================================
+-- ОБЩИЙ для трёх аддонов VAsgen's Cozy Spots (S2 Wormhole, Scary Fairy Tales, Red Flowers):
+-- в каждом лежит ОДИНАКОВЫЙ файл, поэтому при любом приоритете в MO2 конфликта нет.
+-- Исходник: E:\Anomaly GAMMA\_dev\radio_volume\ -- правки делать там и раскладывать копии.
+--
+-- Короткое нажатие «использовать» на радио -- вкл/выкл, как раньше. Удержание дольше
+-- HOLD_MS -- окно громкости с ползунком: мышь или стрелки, Esc или «использовать» -- закрыть.
+-- Переключение откладывается до момента, когда ясно, нажатие это или удержание.
+--
+-- Скрипт радио в своём use-колбэке зовёт вместо прямого переключения:
+--     vasgen_radio_volume.on_use(tap_fn, get_volume_fn, set_volume_fn)
+-- tap_fn -- переключить радио; get/set -- громкость 0..1 (set применяет её к звуку).
+-- Тексты окна: st_vasgen_radio_volume, st_vasgen_radio_volume_hint (в каждом аддоне).
+-- ======================================================================
+
+local HOLD_MS  = 450          -- дольше -- это удержание, окно громкости
+local STEP     = 0.05
+
+local pending   = nil         -- отложенное нажатие: { t0, tap, get, set }
+local use_held  = false
+local press_t   = 0
+local release_t = 0
+local GUI       = nil
+local last_act  = 0           -- время последнего переключения/открытия окна
+local DEDUP_MS  = 600         -- повторные «использовать» за это время -- дубли, игнорируем
+
+class "UIVasgenRadioVolume" (CUIScriptWnd)
+
+function UIVasgenRadioVolume:__init() super()
+    self:SetWndRect(Frect():set(0, 0, 1024, 768))
+    local xml = CScriptXmlInit()
+    xml:ParseFile("ui_vasgen_radio_volume.xml")
+    self.bg      = xml:InitStatic("radio_vol_bg", self)
+    self.caption = xml:InitTextWnd("radio_vol_bg:caption", self.bg)
+    self.track   = xml:InitTrackBar("radio_vol_bg:track", self.bg)
+    self.value   = xml:InitTextWnd("radio_vol_bg:value", self.bg)
+    self.hint    = xml:InitTextWnd("radio_vol_bg:hint", self.bg)
+    self.track:SetStep(STEP)
+    self:Register(self.track, "vasgen_radio_track")
+    self:AddCallback("vasgen_radio_track", ui_events.BUTTON_CLICKED, self.Apply, self)
+    self.caption:SetText(game.translate_string("st_vasgen_radio_volume"))
+    self.hint:SetText(game.translate_string("st_vasgen_radio_volume_hint"))
+end
+
+function UIVasgenRadioVolume:ShowValue(v)
+    self.value:SetText(string.format("%d%%", math.floor(v * 100 + 0.5)))
+end
+
+function UIVasgenRadioVolume:Open(get_vol, set_vol)
+    self.get_vol, self.set_vol = get_vol, set_vol
+    local v = math.max(0, math.min(1, (get_vol and get_vol()) or 1))
+    self.track:SetFValue(v)
+    self.last = v
+    self:ShowValue(v)
+    if not self:IsShown() then self:ShowDialog(true) end
+end
+
+-- ползунок тянут мышью -- применяем на лету, без ожидания отпускания
+function UIVasgenRadioVolume:Apply()
+    local v = self.track:GetFValue()
+    if self.last and math.abs(v - self.last) < 0.001 then return end
+    self.last = v
+    if self.set_vol then pcall(self.set_vol, v) end
+    self:ShowValue(v)
+end
+
+function UIVasgenRadioVolume:Update()
+    CUIScriptWnd.Update(self)
+    self:Apply()
+end
+
+function UIVasgenRadioVolume:Close()
+    if self:IsShown() then self:HideDialog() end
+end
+
+function UIVasgenRadioVolume:OnKeyboard(dik, keyboard_action)
+    local res = CUIScriptWnd.OnKeyboard(self, dik, keyboard_action)
+    if res == false and keyboard_action == ui_events.WINDOW_KEY_PRESSED then
+        if dik == DIK_keys.DIK_ESCAPE or dik_to_bind(dik) == key_bindings.kUSE then
+            self:Close()
+        elseif dik == DIK_keys.DIK_LEFT or dik == DIK_keys.DIK_RIGHT then
+            local v = self.track:GetFValue() + (dik == DIK_keys.DIK_RIGHT and STEP or -STEP)
+            self.track:SetFValue(math.max(0, math.min(1, v)))
+            self:Apply()
+        end
+    end
+    return res
+end
+
+local function open(get_vol, set_vol)
+    if not GUI then GUI = UIVasgenRadioVolume() end
+    GUI:Open(get_vol, set_vol)
+end
+
+-- зовёт скрипт радио из своего use-колбэка вместо прямого переключения
+function on_use(tap_fn, get_vol, set_vol)
+    local now = time_global()
+    -- DotMarks может прислать «использовать» дважды (движок -- по нажатию, DotMarks -- по
+    -- отпусканию): раньше радио переключалось сразу и второй вызов гасила защита в самих
+    -- скриптах, а с отложенным решением дубль включал-выключал радио обратно (01.10.2026)
+    if pending or now - last_act < DEDUP_MS then return end
+    -- use пришёл уже после отпускания (бывает с DotMarks): решаем по длительности нажатия
+    if not use_held and now - release_t < 250 and release_t >= press_t and release_t - press_t >= HOLD_MS then
+        last_act = now
+        open(get_vol, set_vol)
+        return
+    end
+    pending = { t0 = now, tap = tap_fn, get = get_vol, set = set_vol }
+end
+
+local function tick()
+    if not pending then return end
+    local dt = time_global() - pending.t0
+    if dt > 3000 then pending = nil return end      -- предохранитель
+    if use_held then
+        if dt >= HOLD_MS then
+            local p = pending; pending = nil
+            last_act = time_global()
+            open(p.get, p.set)
+        end
+    else
+        local p = pending; pending = nil
+        last_act = time_global()
+        if release_t - math.max(press_t, p.t0 - 50) >= HOLD_MS then
+            open(p.get, p.set)                       -- держали долго, отпустили между кадрами
+        else
+            pcall(p.tap)
+        end
+    end
+end
+
+local function on_key_press(dik)
+    if dik_to_bind(dik) == key_bindings.kUSE then
+        use_held = true
+        press_t  = time_global()
+    end
+end
+
+local function on_key_release(dik)
+    if dik_to_bind(dik) == key_bindings.kUSE then
+        use_held  = false
+        release_t = time_global()
+    end
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", tick)
+    RegisterScriptCallback("on_key_press", on_key_press)
+    RegisterScriptCallback("on_key_release", on_key_release)
+end
