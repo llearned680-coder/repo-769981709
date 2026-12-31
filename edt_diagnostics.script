@@ -1,0 +1,163 @@
+edt_diagnostics = edt_diagnostics or {}
+local ext = edt_diagnostics
+local rows, registered, retry_at = {}, false, 0
+local sample = nil
+
+local function tr(id, fallback)
+    if game and game.translate_string then
+        local ok, value = pcall(game.translate_string, id)
+        if ok and value and value ~= "" and value ~= id then return value end
+    end
+    return fallback
+end
+local function report(tag, line)
+    printf("[EDT][DIAG][%s] %s", tag, tostring(line))
+end
+local function say(message)
+    if ui_debug_launcher and ui_debug_launcher.send_output then
+        pcall(ui_debug_launcher.send_output, "~[EDT] " .. tostring(message))
+    end
+end
+local function record(action, result)
+    if edt_loot_extended and edt_loot_extended.record then
+        pcall(edt_loot_extended.record, "diagnostics", action, result)
+    end
+end
+local function safe(obj, method)
+    if not obj then return "-" end
+    local ok, value = pcall(function()
+        local field=obj[method]
+        if type(field)=="function" then return field(obj) end
+        return field
+    end)
+    return ok and value ~= nil and tostring(value) or "-"
+end
+
+local function inspect_target()
+    local ok, obj = pcall(function() return level.get_target_obj() end)
+    if not ok or not obj then say(tr("edt_diag_no_target", "Aim at an object first.")); return end
+    local id, sec = safe(obj, "id"), safe(obj, "section")
+    report("OBJECT", string.format("id=%s section=%s name=%s condition=%s", id, sec, safe(obj,"name"), safe(obj,"condition")))
+    report("OBJECT", string.format("visual=%s alive=%s health=%s parent=%s", safe(obj,"get_visual_name"), safe(obj,"alive"), safe(obj,"health"), safe(obj,"parent")))
+    local p_ok, pos = pcall(function() return obj:position() end)
+    if p_ok and pos then report("OBJECT", string.format("position=%.2f,%.2f,%.2f", tonumber(pos.x) or 0, tonumber(pos.y) or 0, tonumber(pos.z) or 0)) end
+    local se = nil
+    if tonumber(id) and alife_object then pcall(function() se = alife_object(tonumber(id)) end) end
+    if se then report("OBJECT", string.format("server_section=%s server_name=%s smart=%s squad=%s", safe(se,"section_name"), safe(se,"name"), tostring(se.m_smart_terrain_id or "-"), tostring(se.group_id or "-"))) end
+    local st = db and db.storage and db.storage[tonumber(id)] or nil
+    if st then report("OBJECT", string.format("logic=%s scheme=%s active=%s", tostring(st.ini_filename or "-"), tostring(st.active_scheme or "-"), tostring(st.active_section or "-"))) end
+    say(tr("edt_diag_object_done", "Object report written to xray log."))
+    record("object", "id=" .. id .. " section=" .. sec)
+end
+
+local function gamma_status()
+    local modules = {
+        {"item_parts", "get_parts_con"}, {"arti_jamming", ""},
+        {"zz_item_artefact", ""}, {"utils_xml", "set_icon"},
+        {"edt_npc_appearance", "get_catalog_entries"},
+    }
+    for _, spec in ipairs(modules) do
+        local ok, mod = pcall(function() return _G[spec[1]] end)
+        local available = ok and mod ~= nil and (spec[2] == "" or type(mod[spec[2]]) == "function")
+        report("GAMMA", spec[1] .. "." .. spec[2] .. "=" .. tostring(available))
+    end
+    local slots = {7, 12, 13}
+    for _, slot in ipairs(slots) do
+        local ok, item = pcall(function() return db.actor:item_in_slot(slot) end)
+        report("GAMMA", string.format("slot=%d section=%s condition=%s", slot, ok and safe(item,"section") or "-", ok and safe(item,"condition") or "-"))
+    end
+    say(tr("edt_diag_gamma_done", "GAMMA backend report written to xray log."))
+    record("gamma", "backend_report")
+end
+
+local function audit_menu()
+    local content = ui_debug_launcher and ui_debug_launcher.content
+    if not content then say(tr("edt_diag_menu_unavailable", "F7 menu is unavailable.")); return end
+    local found, duplicates, total = {}, {}, 0
+    for _, pane in ipairs({"target", "action", "toggle", "editor"}) do
+        local section, n, pane_total = "(unsectioned)", 0, 0
+        for _, entry in ipairs(content[pane] or {}) do
+            if entry._edt_header then
+                report("F7", string.format("%s / %s count=%d", pane, section, n))
+                section, n = tostring(entry.name or "?"), 0
+            else
+                n, pane_total, total = n+1, pane_total+1, total+1
+                if entry._edt_ext_id then
+                    local key = tostring(entry._edt_ext_id)
+                    if found[key] then duplicates[#duplicates+1] = key end
+                    found[key] = true
+                end
+            end
+        end
+        report("F7", string.format("%s / %s count=%d; pane_total=%d", pane, section, n, pane_total))
+    end
+    local expected = {"money_custom", "npc_visual_picker", "lootx_journal", "adv_task_diagnostics", "diag_object", "diag_gamma", "diag_menu", "diag_perf"}
+    local missing = {}
+    for _, key in ipairs(expected) do if not found[key] then missing[#missing+1] = key end end
+    report("F7", string.format("total=%d missing=%s duplicate_extensions=%s", total, #missing>0 and table.concat(missing,",") or "none", #duplicates>0 and table.concat(duplicates,",") or "none"))
+    say(string.format(tr("edt_diag_menu_done", "F7 audit: %d actions, %d missing, %d duplicate IDs. Details in xray log."), total, #missing, #duplicates))
+    record("menu", string.format("total=%d missing=%d duplicate=%d", total, #missing, #duplicates))
+end
+
+local function performance()
+    local now = time_global and time_global() or 0
+    sample = {start=now, previous=now, frames=0, sum=0, maximum=0, over33=0}
+    say(tr("edt_diag_perf_start", "Measuring frame intervals for five seconds; keep playing normally."))
+    record("performance", "started")
+end
+local function update_sample()
+    if not sample then return end
+    local now = time_global and time_global() or 0
+    local dt = now - sample.previous
+    sample.previous = now
+    if dt >= 0 and dt < 1000 then
+        sample.frames = sample.frames + 1
+        sample.sum = sample.sum + dt
+        sample.maximum = math.max(sample.maximum, dt)
+        if dt > 33 then sample.over33 = sample.over33 + 1 end
+    end
+    if now - sample.start < 5000 then return end
+    local n = math.max(sample.frames, 1)
+    report("PERF", string.format("duration_ms=%d frames=%d avg_ms=%.2f max_ms=%d over_33ms=%d approx_fps=%.1f", now-sample.start, sample.frames, sample.sum/n, sample.maximum, sample.over33, sample.sum>0 and 1000*n/sample.sum or 0))
+    record("performance", string.format("frames=%d avg_ms=%.2f max_ms=%d", sample.frames, sample.sum/n, sample.maximum))
+    say(tr("edt_diag_perf_done", "Frame interval report written to xray log."))
+    sample = nil
+end
+
+local definitions = {
+    {"diag_object", "edt_diag_object", inspect_target, "target"},
+    {"diag_gamma", "edt_diag_gamma", gamma_status, "action"},
+    {"diag_menu", "edt_diag_menu", audit_menu, "action"},
+    {"diag_perf", "edt_diag_perf", performance, "action"},
+}
+local function register_rows()
+    if registered then return end
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return end
+    if not ui_debug_launcher.content.target and ui_debug_launcher.prepare then pcall(ui_debug_launcher.prepare) end
+    for _, def in ipairs(definitions) do
+        local list = ui_debug_launcher.content[def[4]]
+        if not list then return end
+        local row = nil
+        for _, e in ipairs(list) do if e._edt_ext_id == def[1] then row = e; break end end
+        if not row then row = {_edt_ext_id=def[1]}; table.insert(list,row) end
+        row.name = tr(def[2], def[1]); row.functor = {def[3]}; row.func = nil; row.hide_ui = def[1] == "diag_perf" and 2 or 0
+        rows[def[1]] = row
+    end
+    registered = true
+    if edt_debug_tools and edt_debug_tools.rebuild_unified_menu then pcall(edt_debug_tools.rebuild_unified_menu) end
+    report("F7", "diagnostic commands registered")
+end
+function on_game_start()
+    registered, retry_at, sample = false, 0, nil
+    RegisterScriptCallback("actor_on_update", function()
+        update_sample()
+        if registered then return end
+        local now = time_global and time_global() or 0
+        if now >= retry_at then retry_at = now + 1000; register_rows() end
+    end)
+    RegisterScriptCallback("on_localization_change", function()
+        for _, def in ipairs(definitions) do if rows[def[1]] then rows[def[1]].name = tr(def[2], def[1]) end end
+    end)
+    RegisterScriptCallback("on_before_load_input",function() sample=nil end)
+    RegisterScriptCallback("on_before_level_changing",function() sample=nil end)
+end

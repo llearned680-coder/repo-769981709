@@ -1,0 +1,330 @@
+-- EDT 1.9 complete stock weapon/outfit/helmet schema; explicit staged apply.
+local B=edt_item_editor_backend.api
+local wnd=nil
+local installed=false
+local next_try=0
+local function tr(k,f) return B.tr(k,f) end
+local function msg(s)
+    printf("[EDT][ITEM-EDITOR] %s",tostring(s))
+    if actor_menu and actor_menu.set_msg then actor_menu.set_msg(1,tostring(s),5) end
+end
+local function matches(obj,kind)
+    if not obj then return false end
+    if kind=="weapon" then return IsWeapon(obj) end
+    if kind=="helmet" then return IsHeadgear(obj) end
+    return IsOutfit(obj)
+end
+local function equipped(kind)
+    if not (db and db.actor) then return nil end
+    if kind=="weapon" then return db.actor:active_item() end
+    if kind=="helmet" then return db.actor:item_in_slot(12) end
+    return db.actor:get_current_outfit()
+end
+local function inventory_items(kind)
+    local items,seen={},{}
+    if not (db and db.actor) then return items end
+    local function add(obj)
+        if matches(obj,kind) and not seen[obj:id()] then
+            seen[obj:id()]=true;items[#items+1]=obj
+        end
+    end
+    add(equipped(kind))
+    if kind~="weapon" and db.actor.iterate_inventory then db.actor:iterate_inventory(function(_,obj) add(obj) end,db.actor) end
+    table.sort(items,function(a,b) return a:id()<b:id() end)
+    return items
+end
+local function target(kind)
+    local obj=equipped(kind)
+    if matches(obj,kind) then return obj end
+    return inventory_items(kind)[1]
+end
+local GROUPS={weapon={"firepower","accuracy","reliability","wear","recoil","ai","properties","explosion"},outfit={"environment","combat","immunities","equipment","properties"}}
+local function group_name(kind,p)
+    local idx=math.floor(tonumber(p.index) or 1)
+    return tr("edt_ie_group_"..((GROUPS[kind] or GROUPS.outfit)[idx] or "properties"))
+end
+local function name(key,p)
+    return tr("edt_ie_param_"..(p and p.field or key),p and p.field or key)..(p and p.target_section and " ["..p.target_section.."]" or "")
+end
+class "EDTItemEditorRow" (CUIListBoxItem)
+function EDTItemEditorRow:__init(i,width,p,key,value,kind,dirty) super(i,width,24,0,"",nil,false)
+    self.key=key; self.prop=p
+    local txt=self:GetTextItem()
+    txt:SetWndRect(Frect():set(0,0,width,24)); txt:SetWndPos(vector2():set(4,0))
+    txt:SetWndSize(vector2():set(width-8,24)); txt:SetFont(GetFontLetterica16Russian()); txt:SetEllipsis(true)
+    txt:SetText((dirty and "* " or "")..group_name(kind,p).." | "..name(key,p).." ["..tostring(value).."]")
+    txt:SetTextColor(GetARGB(255,dirty and 175 or 200,dirty and 187 or 204,dirty and 129 or 187))
+end
+class "EDTItemEditorWnd" (CUIScriptWnd)
+function EDTItemEditorWnd:__init(kind) super()
+    self.kind=kind; self.name="EDTItemEditorWnd"; self.selected=nil
+    self:SetWndRect(Frect():set(0,0,1024,768)); self:Enable(true)
+    local x=CScriptXmlInit(); x:ParseFile("ui_edt_item_editor.xml"); self.xml=x
+    self.dialog=x:InitStatic("wpn_main",self)
+    for _,n in ipairs({"frame","title","help","list_frame","detail_frame","input_cap","footer"}) do x:InitStatic("wpn_main:"..n,self.dialog) end
+    for _,n in ipairs({"weapon","param","current","original","desc","profile","status"}) do self[n]=x:InitTextWnd("wpn_main:"..n,self.dialog) end
+    self.item_choice=x:InitComboBox("wpn_main:item_choice",self.dialog);self:Register(self.item_choice,"ie_item_choice")
+    self.item_choice:Show(kind~="weapon");self.weapon:Show(kind=="weapon")
+    self:AddCallback("ie_item_choice",ui_events.LIST_ITEM_SELECT,self.OnItem,self)
+    self.list=x:InitListBox("wpn_main:list",self.dialog); self:Register(self.list,"ie_list"); self.list:ShowSelectedItem(true)
+    self.group=0; self.categories=x:InitComboBox("wpn_main:categories",self.dialog); self:Register(self.categories,"ie_categories")
+    self.categories:AddItem(tr("edt_ie_all","All categories"),0)
+    local groups=GROUPS[kind=="weapon" and "weapon" or "outfit"]
+    for i,g in ipairs(groups) do self.categories:AddItem(tr("edt_ie_group_"..g),i) end
+    -- X-Ray exports SetCurrentIdx (list index), not SetCurrentID.
+    self.categories:SetCurrentIdx(0)
+    self.categories:SetText(tr("edt_ie_all","All categories"))
+    self.input=x:InitEditBox("wpn_main:input",self.dialog); self:Register(self.input,"ie_input")
+    for _,n in ipairs({"apply","reset","reset_all","save","clear","refresh","close"}) do
+        self["btn_"..n]=x:Init3tButton("wpn_main:btn_"..n,self.dialog); self:Register(self["btn_"..n],"ie_"..n)
+    end
+    self:AddCallback("ie_list",ui_events.LIST_ITEM_SELECT,self.OnSelect,self)
+    self:AddCallback("ie_list",ui_events.WINDOW_LBUTTON_DB_CLICK,self.StageInput,self)
+    self:AddCallback("ie_input",ui_events.EDIT_TEXT_COMMIT,self.StageInput,self)
+    self:AddCallback("ie_categories",ui_events.LIST_ITEM_SELECT,self.OnCategory,self)
+    local methods={apply="StageInput",reset="Reset",reset_all="ResetAll",save="Commit",clear="ClearProfile",refresh="Refresh",close="Close"}
+    for key,method in pairs(methods) do self:AddCallback("ie_"..key,ui_events.BUTTON_CLICKED,self[method],self) end
+    self:Refresh()
+end
+function EDTItemEditorWnd:Status(s) self.status:SetText(tostring(s)) end
+function EDTItemEditorWnd:Selected()
+    local row=self.list:GetSelectedItem(); return row and row.key or self.selected
+end
+function EDTItemEditorWnd:DrawList()
+    self.drawing=true
+    self.list:RemoveAll()
+    local keys={}
+    for key,p in pairs(self.schema or {}) do
+        if p.type and not p.line and (self.group==0 or math.floor(p.index or 1)==self.group) then keys[#keys+1]=key end
+    end
+    table.sort(keys,function(a,b)
+        local x=self.schema[a].index or 999; local y=self.schema[b].index or 999
+        if x==y then return a<b end; return x<y
+    end)
+    local selected=0; local dirty=0
+    for _ in pairs(self.changes) do dirty=dirty+1 end
+    self.visible_keys=keys
+    for i,key in ipairs(keys) do
+        if key==self.selected then selected=i-1 end
+        self.list:AddExistingItem(EDTItemEditorRow(i,self.list:GetWidth(),self.schema[key],key,self.changes[key] or self.values[key],self.schema_kind,self.changes[key]~=nil))
+    end
+    if #keys>0 then self.list:SetSelectedIndex(selected) end
+    self.profile:SetText(string.format(tr("edt_ie_pending","Staged: %d"),dirty));self.drawing=false;self:OnSelect()
+end
+function EDTItemEditorWnd:CaptureInput()
+    if self.drawing or self.applying or not self.input_key or not self.schema or not self.values then return true end
+    local key=self.input_key;local raw=self.input:GetText()
+    if raw==self.input_shown then return true end
+    local value,why=B.parse_value(raw,self.schema[key])
+    if not value then self:Status(tr("edt_ie_invalid","Invalid value")..": "..tr("edt_ie_err_"..why,why));return false end
+    local original=B.parse_value(self.values[key],self.schema[key])
+    self.changes[key]=value~=original and value or nil
+    self.input_shown=raw
+    return true
+end
+function EDTItemEditorWnd:OnCategory()
+    if self.choosing then return end
+    if not self:CaptureInput() then self.choosing=true;self.categories:SetCurrentIdx(self.group or 0);self.choosing=false;return end
+    self.group=self.categories:CurrentID();self.selected=nil;self.input_key=nil;self:DrawList()
+end
+function EDTItemEditorWnd:OnItem()
+    if self.choosing or self.applying then return end
+    local item=self.item_rows and self.item_rows[self.item_choice:GetCurrentIdx()+1]
+    if not item then return end
+    local chosen=level.object_by_id(item.id)
+    if not chosen or chosen:name()~=item.identity or chosen:section()~=item.section then self:Status(tr("edt_ie_item_changed","Item changed; reopen the editor."));return end
+    if not self:CaptureInput() then self:RefreshChoice();return end
+    if self.id then self.item_drafts=self.item_drafts or {};self.item_drafts[self.id]={identity=self.obj:name(),values=self.changes} end
+    self.id=item.id;self.section=item.section;self:Refresh()
+end
+function EDTItemEditorWnd:RefreshChoice()
+    if not self.item_choice then return end
+    self.choosing=true;self.item_choice:ClearList();self.item_rows={}
+    local index=0;local worn=equipped(self.kind)
+    for _,obj in ipairs(inventory_items(self.kind)) do
+        self.item_rows[#self.item_rows+1]={id=obj:id(),section=obj:section(),identity=obj:name()}
+        local label=tr(B.read(obj:section(),"inv_name",obj:section()),obj:section()).." #"..obj:id()
+        if worn and worn:id()==obj:id() then label=label.." "..tr("edt_ie_equipped","[equipped]") end
+        self.item_choice:AddItem(label,#self.item_rows-1)
+        if obj:id()==self.id then index=#self.item_rows-1 end
+    end
+    self.item_choice:SetCurrentIdx(index);self.choosing=false
+end
+function EDTItemEditorWnd:Refresh()
+    self.input_key=nil;self.input_shown=nil
+    local chosen=self.id and level.object_by_id(self.id)
+    local owner=chosen and chosen:parent()
+    self.obj=matches(chosen,self.kind) and owner and owner:id()==db.actor:id() and chosen or target(self.kind);self.schema_kind=self.kind
+    self.changes={}; self.schema=B.schema(self.schema_kind,self.obj)
+    if not self.obj then
+        self.values={}; self.list:RemoveAll(); self.weapon:SetText(tr("edt_ie_no_"..self.kind,"Equip the item first"))
+        self:Status(tr("edt_ie_no_"..self.kind,"Equip the item first")); return
+    end
+    self.id=self.obj:id();self.identity=self.obj:name();self.section=self.obj:section()
+    local draft=self.item_drafts and self.item_drafts[self.id]
+    if draft and draft.identity==self.obj:name() then self.changes=draft.values end
+    self:RefreshChoice()
+    self.values=B.current_values(self.section,self.schema,self.obj)
+    self.weapon:SetText(tr("edt_ie_kind_"..self.kind,self.kind)..": "..tr(B.read(self.section,"inv_name",self.section),self.section).." ["..self.section.."]")
+    self:DrawList()
+    self:Status(#B.projectile_sections(self.obj)>0 and tr("edt_ie_explosive_ready","Explosion values affect the shown projectile section for all weapons using it. Reset model resets these projectiles too.") or tr("edt_ie_ready","Edit values, then apply the staged changes."))
+end
+function EDTItemEditorWnd:OnSelect()
+    if self.drawing then return end
+    if not self:CaptureInput() then
+        if self.input_index then self.drawing=true;self.list:SetSelectedIndex(self.input_index);self.drawing=false end
+        return
+    end
+    local key=self:Selected(); if not key or not self.values or not self.values[key] then return end
+    self.selected=key; local p=self.schema[key]; local val=self.changes[key] or self.values[key]
+    self.param:SetText(tr("edt_ie_param_"..(p.field or key),p.field or key)); self.current:SetText(tr("edt_ie_staged","New")..": "..val)
+    self.original:SetText(tr("edt_ie_original","Current")..": "..self.values[key])
+    local hint=tr("st_desc_"..(p.field or key),"")
+    hint=hint:gsub("%%?{range}",tostring(p.min or "-").." - "..tostring(p.max or "-"))
+    self.desc:SetText((p.type==2 or p.type==3) and tr("edt_ie_vector","Enter comma-separated components, or one value for all.") or (hint~="" and hint or key.."\n"..tostring(p.min or "-").." - "..tostring(p.max or "-")))
+    if self.kind=="weapon" and (key=="ammo_mag_size" or key=="ammo_elapsed") and edt_weapon_safety.api.is_rg6(self.obj,B.read) then
+        self.desc:SetText(tr("edt_rg6_editor_hint","RG-6: six chambers. Loaded grenades: 0-6. Use normal reload; Lua live refill is disabled for this launcher."))
+    elseif p.target_section then
+        self.desc:SetText(tr("edt_ie_projectile_scope","Projectile section; applies to all weapons using this projectile.").."\n"..p.target_section.."\n"..p.field..": "..tostring(p.min).." - "..tostring(p.max))
+    elseif key=="ammo_mag_size" then
+        self.desc:SetText(tr("edt_ie_magazine_hint","Base magazine capacity (1-255). Upgrade bonuses remain. Reducing capacity unloads excess ammo into inventory."))
+    end
+    self.input:SetText(val);self.input_key=key;self.input_shown=val
+    for _,binding in ipairs(self.sliders or {}) do binding.slider:Show(false) end
+    self.sliders={}
+    self.slider_controls=self.slider_controls or {}
+    self.slider_labels=self.slider_labels or {}
+    for _,label in pairs(self.slider_labels) do label:Show(false) end
+    if edt_ui_controls and p.type~=0 and tonumber(p.min) and tonumber(p.max) then
+        local count=p.type==2 and 3 or p.type==3 and 4 or 1
+        for i=1,count do
+            local binding=edt_ui_controls.api.bind(self.xml,"wpn_main:slider"..i,self.dialog,self.input,
+                {min=p.min,max=p.max,step=p.step,integer=p.integer,count=count,component=i,control=self.slider_controls[i]})
+            if binding then self.slider_controls[i]=binding.slider end
+            if binding then
+                self.sliders[#self.sliders+1]=binding
+                if not self.slider_labels[i] then self.slider_labels[i]=self.xml:InitTextWnd("wpn_main:slider_label"..i,self.dialog) end
+                self.slider_labels[i]:SetText((count>1 and (tostring(i)..": ") or "")..tostring(p.min)..".."..tostring(p.max))
+                self.slider_labels[i]:Show(true)
+            end
+        end
+    end
+    for i,k in ipairs(self.visible_keys or {}) do if k==key then self.input_index=i-1 end end
+end
+function EDTItemEditorWnd:Stage(v)
+    local key=self:Selected(); if not key then return end
+    local value,err=B.parse_value(v,self.schema[key])
+    if not value then self:Status(tr("edt_ie_invalid","Invalid value")..": "..tr("edt_ie_err_"..err,err)); return end
+    self.selected=key;self.input_key=nil; local old=B.parse_value(self.values[key],self.schema[key])
+    self.changes[key]=value~=old and value or nil
+    self:DrawList(); self:Status(tr("edt_ie_value_staged","Value staged; use Apply changes to update the item."))
+end
+function EDTItemEditorWnd:StageInput() self:Stage(self.input:GetText()) end
+function EDTItemEditorWnd:Step(sign)
+    if not self:CaptureInput() then return end
+    local key=self:Selected(); if not key then return end
+    local p=self.schema[key]; local raw=self.changes[key] or self.values[key]
+    if p.type==0 then self:Stage(raw=="true" and "false" or "true"); return end
+    local t={}; for v in tostring(raw):gmatch("[^,]+") do
+        local n=tonumber(v); if not B.finite(n) then return end
+        n=n+sign*(p.step or 1); n=math.max(p.min or -math.huge,math.min(p.max or math.huge,n))
+        if p.integer then n=math.floor(n+0.5) end; t[#t+1]=string.format("%.10g",n)
+    end
+    self:Stage(table.concat(t,", "))
+end
+function EDTItemEditorWnd:Minus() self:Step(-1) end
+function EDTItemEditorWnd:Plus() self:Step(1) end
+function EDTItemEditorWnd:Reset()
+    self.input_key=nil
+    local key=self:Selected(); if key then self.selected=key; self.changes[key]=nil; self:DrawList() end
+end
+function EDTItemEditorWnd:ResetAll() self.input_key=nil;self.item_drafts={};self.changes={}; self:DrawList() end
+function EDTItemEditorWnd:Apply(remove)
+    if self.applying then return end
+    if not remove and not self:CaptureInput() then return end
+    local obj=level.object_by_id(self.id)
+    if not obj or obj:section()~=self.section or self.identity and obj:name()~=self.identity then self:Status(tr("edt_ie_item_changed","Item changed; reopen the editor.")); return end
+    local count=0;for _ in pairs(self.changes) do count=count+1 end
+    printf("%s",string.format("[EDT][ITEM-EDITOR] apply requested kind=%s section=%s id=%s fields=%d reset=%s",tostring(self.kind),tostring(self.section),tostring(self.id),count,tostring(remove==true)))
+    local ok,err=B.apply(obj,self.schema_kind,self.changes,remove)
+    if not ok then printf("%s",string.format("[EDT][ITEM-EDITOR] apply rejected kind=%s section=%s reason=%s",tostring(self.kind),tostring(self.section),tostring(err)));self:Status(tr("edt_ie_failed","Could not apply")..": "..tr("edt_ie_err_"..tostring(err),tostring(err))); return end
+    self.applying=true
+    self.list:Enable(false); self.input:Enable(false); self.categories:Enable(false);self.item_choice:Enable(false)
+    for _,key in ipairs({"apply","reset","reset_all","save","clear","refresh","close"}) do self["btn_"..key]:Enable(false) end
+    self:Status(tr("edt_ie_updating","Updating the item..."))
+end
+function EDTItemEditorWnd:Update()
+    CUIScriptWnd.Update(self)
+    if not self.applying and edt_ui_controls then edt_ui_controls.api.update(self.sliders) end
+    if not self.applying or B.is_busy() then return end
+    self.applying=false
+    local result=B.result()
+    if result and result.ok then self:Close(); return end
+    self.list:Enable(true); self.input:Enable(true); self.categories:Enable(true);self.item_choice:Enable(true)
+    for _,key in ipairs({"apply","reset","reset_all","save","clear","refresh","close"}) do self["btn_"..key]:Enable(true) end
+    self.item_drafts={}
+    self:Refresh()
+    local reason=result and result.reason or "update_failed"
+    self:Status(tr("edt_ie_failed","Could not apply")..": "..tr("edt_ie_err_"..reason,reason))
+end
+function EDTItemEditorWnd:Commit() self:Apply(false) end
+function EDTItemEditorWnd:ClearProfile() self:Apply(true) end
+function EDTItemEditorWnd:Close()
+    if self.applying then B.cancel("editor_closed"); self.applying=false end
+    if Unregister_UI then Unregister_UI("EDTItemEditor") end
+    self:HideDialog(); self:Show(false); wnd=nil; GUI=nil
+end
+function EDTItemEditorWnd:OnKeyboard(dik,action)
+    if self.applying then return true end
+    local res=CUIScriptWnd.OnKeyboard(self,dik,action)
+    if not res and action==ui_events.WINDOW_KEY_PRESSED and dik==DIK_keys.DIK_ESCAPE then self:Close(); return true end
+    return res
+end
+function open(kind)
+    kind=kind or "weapon"
+    if B.is_busy() then msg(tr("edt_ie_busy","Wait for the current item update.")); return end
+    if not target(kind) then msg(tr("edt_ie_no_"..kind,"Equip the item first.")); return end
+    if wnd then wnd:Close() end; wnd=EDTItemEditorWnd(kind); wnd:ShowDialog(true); GUI=wnd
+    if Register_UI then Register_UI("EDTItemEditor","edt_item_editor","GUI") end
+end
+local function open_weapon() open("weapon") end
+local function open_outfit() open("outfit") end
+local function open_helmet() open("helmet") end
+function ensure_menu()
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return false end
+    if type(ui_debug_launcher.content.editor)~="table" then return false end
+    local weapon,outfit=false,false
+    for _,list in pairs(ui_debug_launcher.content) do
+        if type(list)=="table" then for _,e in ipairs(list) do
+            local n=type(e)=="table" and tostring(e._edt_original_name or e.name or "") or ""
+            if type(e)=="table" and (e._edt_ext_id=="weapon_tuner" or n=="Weapon stats editor") then
+                e.name=tr("edt_ie_menu_weapon","Weapon editor..."); e.functor={open_weapon}; e.func=nil; e.hide_ui=2; e._edt_ext_id="weapon_tuner"; weapon=true
+            elseif type(e)=="table" and (e._edt_ext_id=="outfit_tuner" or n=="Outfit stats editor") then
+                e.name=tr("edt_ie_menu_outfit","Outfit editor..."); e.functor={open_outfit}; e.func=nil; e.hide_ui=2; e._edt_ext_id="outfit_tuner"; outfit=true
+            end
+        end end
+    end
+    local list=ui_debug_launcher.content.editor; if type(list)~="table" then return false end
+    if not weapon then list[#list+1]={name=tr("edt_ie_menu_weapon"),functor={open_weapon},hide_ui=2,_edt_ext_id="weapon_tuner"} end
+    if not outfit then list[#list+1]={name=tr("edt_ie_menu_outfit"),functor={open_outfit},hide_ui=2,_edt_ext_id="outfit_tuner"} end
+    local helmet=false; for _,e in ipairs(list) do if e._edt_ext_id=="helmet_tuner" then helmet=true end end
+    if not helmet then list[#list+1]={name=tr("edt_ie_menu_helmet","Helmet editor..."),functor={open_helmet},hide_ui=2,_edt_ext_id="helmet_tuner"} end
+    return true
+end
+local function install()
+    if installed then return true end
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return false end
+    if not ui_debug_launcher.content.editor and ui_debug_launcher.prepare then pcall(ui_debug_launcher.prepare) end
+    if not ensure_menu() then return false end
+    installed=true
+    if edt_debug_tools and edt_debug_tools.rebuild_unified_menu then pcall(edt_debug_tools.rebuild_unified_menu) end
+    return true
+end
+function on_game_start()
+    installed=false; next_try=0
+    RegisterScriptCallback("actor_on_update",function()
+        if installed or time_global()<next_try then return end
+        if not install() then next_try=time_global()+1000 end
+    end)
+    install()
+end
