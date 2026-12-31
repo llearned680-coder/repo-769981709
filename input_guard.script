@@ -1,0 +1,100 @@
+-- =======================================================================================
+-- input_guard.script   (auto-executed by axr_main: it has on_game_start)
+-- Self-healing watchdog for "dead keys":
+--   * engine flag level.only_allow_movekeys() stuck at true   (F / torch / inventory dead)
+--   * scripted GUI registry (KEYS_UNLOCK) stuck at false       (every scripted hotkey dead)
+--   * actor_effects animation machines left half-way after load / level change
+-- Panic button (works even when KEYS_UNLOCK is stuck):  Ctrl + Alt + Shift + Backspace
+-- =======================================================================================
+
+local MOVEKEYS_TIMEOUT = 10000 -- ms, the longest legit animation is ~4 s
+local CHECK_PERIOD     = 500   -- ms
+
+local DIK_BACK = 14
+local DIK_LCTRL, DIK_RCTRL   = 29, 157
+local DIK_LSHIFT, DIK_RSHIFT = 42, 54
+local DIK_LALT, DIK_RALT     = 56, 184
+
+local movekeys_since = nil
+local next_check     = 0
+local last_tg        = 0
+
+-- key_state() returns a C++ BOOL: it may arrive as number 0/1, and 0 is truthy in Lua
+local function down(dik)
+	local v = key_state(dik)
+	return v == true or (type(v) == "number" and v ~= 0)
+end
+
+local function msg(text)
+	pcall(function() actor_menu.set_msg(1, text, 3) end)
+end
+
+-- hard = true : panic button (also resets the engine keyboard state)
+function recover(reason, hard)
+	printf("[input_guard] recover (%s) hard=%s", tostring(reason), tostring(hard))
+	movekeys_since = nil
+
+	if (actor_effects and actor_effects.reset_state) then
+		actor_effects.reset_state(reason)
+	else
+		game.only_allow_movekeys(false)
+	end
+
+	if (hard) then
+		for name,_ in pairs(_GUIs) do
+			_GUIs[name] = nil
+		end
+		KEYS_UNLOCK = true
+
+		if (level.present()) then
+			-- CInput::DeactivateSoft(): un-presses every key, clears KBState/KBDown
+			level.disable_input()
+			level.enable_input()
+		end
+	else
+		UI_Stale_Check()
+	end
+end
+
+local function on_before_key_press(dik, bind, dis, flags)
+	if (dik == DIK_BACK
+		and (down(DIK_LCTRL) or down(DIK_RCTRL))
+		and (down(DIK_LSHIFT) or down(DIK_RSHIFT))
+		and (down(DIK_LALT) or down(DIK_RALT))) then
+		recover("hotkey", true)
+		msg("Input state reset")
+		flags.ret_value = false -- consume the key
+	end
+end
+
+local function actor_on_update()
+	local tg = time_global()
+	if (tg < last_tg) then
+		-- time_global() restarted (load / level change): drop stale timestamps
+		next_check = 0
+		movekeys_since = nil
+	end
+	last_tg = tg
+
+	if (tg < next_check) then
+		return
+	end
+	next_check = tg + CHECK_PERIOD
+
+	UI_Stale_Check()
+
+	if (game.only_movekeys_allowed()) then
+		if (not movekeys_since) then
+			movekeys_since = tg
+		elseif (tg - movekeys_since > MOVEKEYS_TIMEOUT) then
+			recover("only_allow_movekeys timeout", false)
+		end
+	else
+		movekeys_since = nil
+	end
+end
+
+function on_game_start()
+	RegisterScriptCallback("on_before_key_press", on_before_key_press)
+	RegisterScriptCallback("actor_on_update", actor_on_update)
+end
