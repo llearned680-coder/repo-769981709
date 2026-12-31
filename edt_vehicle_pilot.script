@@ -1,0 +1,394 @@
+-- RC10 CCar governor: wheel physics, dt smoothing and detached mouse camera.
+local C=edt_world_common.api
+local B=edt_vehicle_backend.api
+local P={};api=P
+local T=edt_vehicle_dynamics and edt_vehicle_dynamics.api
+local TRANSPORT=edt_release_config and edt_release_config.transport_enabled()==true or false
+local pilot=nil
+local keys={}
+local RESTORE_KEY="edt_vehicle_pilot_protection"
+local recover_pending=true
+local function key(name,fallback) return DIK_keys and DIK_keys[name] or fallback end
+local W,S,A,D=key('DIK_W',17),key('DIK_S',31),key('DIK_A',30),key('DIK_D',32)
+local F,ESC,V,CENTER=key('DIK_F',33),key('DIK_ESCAPE',1),key('DIK_V',47),key('DIK_C',46)
+local E=key('DIK_E',18)
+local SPORT=key('DIK_J',36)
+local TURBO=key('DIK_LSHIFT',42)
+local FIRE=key('MOUSE_1',337)
+local GUN_ACTIVATE,GUN_FIRE,GUN_AUTO,GUN_POS=3,4,5,2
+local pending_entry=nil
+local use_held=false
+local outside_key_hook=nil
+local function is_use(k)
+    return dik_to_bind and key_bindings and dik_to_bind(k)==key_bindings.kUSE or not dik_to_bind and k==F
+end
+local function attached()
+    return db.actor and db.actor.get_attached_vehicle and db.actor:get_attached_vehicle() or nil
+end
+local SPACE,SHIFT=key('DIK_SPACE',57),key('DIK_LSHIFT',42)
+local function clamp(n,a,b) return math.max(a,math.min(b,n)) end
+local function angle(dir) return math.atan2(dir.x,dir.z) end
+local function lerp(a,b,k) if not a then return vector():set(b) end;return vector():set(a.x+(b.x-a.x)*k,a.y+(b.y-a.y)*k,a.z+(b.z-a.z)*k) end
+function P.active() return pilot~=nil end
+function P.vehicle_id() return pilot and pilot.id end
+local function matched(state)
+    local obj=state and C.resolve(state.id)
+    return B.managed(obj) and obj:name()==state.identity and obj or nil
+end
+local function object() return matched(pilot) end
+local function movement(obj,flags,duration)
+    -- Stock action() calls command(...,false): it APPENDS, it does not replace.
+    -- An infinite parked action would otherwise keep every drive/exit behind it.
+    obj:reset_action_queue()
+    action(obj,move(flags,0),cond(cond.time_end,duration or time_infinite))
+end
+function P.exit(force)
+    local state=pilot;if not state then return end;pilot=nil;keys={}
+    pcall(edt_vehicle_input.close)
+    pcall(level.remove_cam_custom_position_direction)
+    local obj=matched(state)
+    if obj then
+        pcall(function()
+            local car=B.interface(obj);if not car then return end
+            if state.armed then car:Action(GUN_FIRE,0);car:Action(GUN_AUTO,0);car:Action(GUN_ACTIVATE,0) end
+            if state.friction and car.SetWheelFriction then car:SetWheelFriction(state.friction) end
+            -- Replace infinite forward action before clearing the governor.
+            movement(obj,move.off+move.handbrake,500)
+            car:SetTargetSpeed(0);car:SetThrottle(0);car:SetSteer(0);car:HandBreak();car:StopEngine();car:ClearTargetSpeed()
+            B.persist(obj)
+        end)
+        if not state.seated and not force and db.actor and db.actor:alive() and state.level==level.name() then
+            local p=obj:position();local dir=obj:direction();local candidates={{dir.z,0,-dir.x},{-dir.z,0,dir.x},{-dir.x,0,-dir.z}}
+            for _,side in ipairs(candidates) do
+                local wanted=vector():set(p.x+side[1]*7,p.y,p.z+side[3]*7);local id=level.vertex_id(wanted)
+                if id and id~=4294967295 then local ground=level.vertex_position(id)
+                    if ground and wanted:distance_to_sqr(ground)<9 then db.actor:set_actor_position(vector():set(ground.x,ground.y+0.2,ground.z));break end
+                end
+            end
+        end
+    end
+    if state.seated and db.actor then pcall(function() if attached() then db.actor:detach_vehicle(true) end end) end
+    pcall(B.recover_pin,state.id,state.identity,{identity=state.identity,online=state.switch_online,offline=state.switch_offline})
+    if xrs_debug_tools then xrs_debug_tools.debug_god=state.god;xrs_debug_tools.debug_invis=state.invis end
+    if db.actor then pcall(function()
+        if state.weapon_mode=='slot' then edt_actor_tools.api.restore_slot(state.weapon_slot) end
+        save_var(db.actor,RESTORE_KEY,nil)
+    end) end
+    pcall(function() level.show_weapon(true) end)
+end
+function P.mouse(dx,dy)
+    if not pilot or not C.finite(dx) or not C.finite(dy) then return end
+    pilot.yaw=(pilot.yaw+dx*0.0025+math.pi)%(2*math.pi)-math.pi
+    pilot.pitch=clamp(pilot.pitch-dy*0.0025,-0.75,0.55)
+end
+function P.press(k)
+    if not pilot then return end
+    if (is_use(k) and not pilot.entry_held) or k==ESC then P.exit(false);return end
+    if k==E and not keys[k] then B.refuel_held(object()) end
+    if k==V and not keys[k] then pilot.cockpit=not pilot.cockpit;pilot.cam=nil end
+    if k==SPORT and not keys[k] then P.sport() end
+    if k==TURBO and not keys[k] and T then
+        local obj=object();local car=obj and B.interface(obj)
+        if car then local ok,err=T.turbo(pilot,obj,car);if not ok then C.say(C.tr('edt_car_'..tostring(err),tostring(err))) end end
+    end
+    if k==CENTER and not keys[k] then local obj=object();if obj then pilot.yaw=angle(obj:direction())+((pilot.profile.view_forward or 1)<0 and math.pi or 0);pilot.pitch=-0.12 end end
+    keys[k]=true
+end
+function P.release(k) keys[k]=nil;if pilot and is_use(k) then pilot.entry_held=false end end
+function P.enter(obj,entry_held,seated)
+    if not TRANSPORT then return false,'transport_archived' end
+    if pilot then P.exit(false);return true end
+    if edt_helicopter_input.active() then return false,'another_pilot_active' end
+    -- Native CCar skips ProcessScripts while it has an actor owner. Let the
+    -- normal seat trigger hand off to the same protected remote scheme as
+    -- the helicopter; otherwise held movement never engages the clutch.
+    obj=obj or B.nearest(6)
+    if not obj then return false,'fuel_no_vehicle' end
+    local ok,err=B.initialize(obj);if not ok then return false,err end
+    local car=B.interface(obj)
+    if car:GetfHealth()<=0 then return false,'vehicle_destroyed' end
+    if car:GetfFuel()<=0.001 then return false,'vehicle_needs_fuel' end
+    if not obj.reset_action_queue then return false,'car_action_queue_unavailable' end
+    if not level.set_cam_custom_position_direction then return false,'car_camera_unavailable' end
+    local se=alife_object(obj:id())
+    if not se then return false,"vehicle_unavailable" end
+    local flags_ok,switch_online,switch_offline=pcall(function() return se:can_switch_online(),se:can_switch_offline() end)
+    if not flags_ok or type(switch_online)~="boolean" or type(switch_offline)~="boolean" then return false,"car_switch_unavailable" end
+    local state={id=obj:id(),identity=obj:name(),level=level.name(),switch_online=switch_online,switch_offline=switch_offline,entry_held=entry_held==true,
+        seated=seated==true,speed=0,steer=0,last=time_global(),heading=angle(obj:direction()),yaw=angle(obj:direction()),pitch=-0.12,next_hud=0,next_trace=0,trace_until=time_global()+15000}
+    if xrs_debug_tools then state.god=xrs_debug_tools.debug_god;state.invis=xrs_debug_tools.debug_invis end
+    -- Validate the interface, fuel, server identity and flags before seat handoff.
+    if seated and attached() then db.actor:detach_vehicle(true);state.seated=false end
+    state.profile=B.profile and B.profile(obj) or {forward=1,camera={-0.35,1.6,0.5},chase=8}
+    if T then state.settings=T.settings(obj,state.profile) end
+    state.cockpit=false
+    state.heading=angle(obj:direction())+((state.profile.view_forward or 1)<0 and math.pi or 0)
+    state.yaw=state.heading;state.throttle=0;state.action_flags=nil
+    state.armed=car.HasWeapon and car.Action and car.SetParam and car:HasWeapon() or false
+    if car.GetWheelFriction and car.SetWheelFriction then
+        local ok,value=pcall(car.GetWheelFriction,car)
+        if ok and C.finite(value) and value>0 then state.friction=value end
+    end
+    pilot=state;keys={}
+    local installed,reason=pcall(function()
+        state.weapon_mode='slot';state.weapon_slot=edt_actor_tools.api.stow();edt_actor_tools.api.cancel_restore()
+        -- Opt in only the actively driven shell. Heavy/contact-rich vehicles
+        -- otherwise fall back to the light solver despite valid wheel torque.
+        state.solver='native'
+        if obj.get_physics_shell then
+            local shell=obj:get_physics_shell()
+            if shell and shell.set_force_exact_integration then shell:set_force_exact_integration();state.solver='exact' end
+        end
+        -- Transmission(size_t) fails through this engine's Lua binding even in pcall.
+        -- Native held forward action engages the drive/gear internally.
+        car:SetTargetSpeed(0);car:SetThrottle(0);car:SetSteer(0);car:StartEngine();car:HandBreak()
+        state.action_flags=move.on+move.fwd+move.handbrake
+        movement(obj,state.action_flags)
+        if state.armed then car:Action(GUN_AUTO,0);car:Action(GUN_FIRE,0);car:Action(GUN_ACTIVATE,1) end
+        B.pin(obj,switch_online,switch_offline)
+        save_var(db.actor,RESTORE_KEY,{god=state.god,invis=state.invis,vehicle_id=state.id,identity=state.identity,
+            switch_online=state.switch_online,switch_offline=state.switch_offline,friction=state.friction,weapon_mode=state.weapon_mode,weapon_slot=state.weapon_slot})
+        if xrs_debug_tools then xrs_debug_tools.debug_god=true;xrs_debug_tools.debug_invis=true end
+        if state.friction and state.settings then car:SetWheelFriction(state.friction*state.settings.grip) end
+        if state.settings then car:SetfFuelConsumption(.00002*state.settings.fuel_factor) end
+        level.show_weapon(false)
+        assert(edt_vehicle_input.open({press=P.press,release=P.release,hold=function() end,mouse=P.mouse,cancel=function() P.exit(true) end}),'car_input_unavailable')
+    end)
+    if not installed then P.exit(true);printf("[EDT][CAR] enter rejected: %s",tostring(reason));return false,tostring(reason):match("car_[%w_]+") or reason end
+    printf("%s",string.format("[EDT][CAR] v1.10 enter ready id=%d native_gear_action=true queue=replace weapon=stowed solver=%s limit_kmh=%.2f",state.id,state.solver,state.settings and state.settings.max*3.6 or 86.4))
+    return true
+end
+function P.toggle()
+    local ok,err=P.enter();if not ok then C.say(C.tr('edt_world_err_'..tostring(err),tostring(err))) end
+    return ok
+end
+function P.sport()
+    local state=pilot;local obj=object();if not state or not obj then return false end
+    if not state.profile.sport then C.say(C.tr('edt_car_sport_only','Sport mode is available on Moskvich.'));return false end
+    local car=B.interface(obj)
+    if not state.friction or not car.SetWheelFriction then C.say(C.tr('edt_car_sport_api','Wheel friction API is unavailable.'));return false end
+    local enable=not state.sport
+    local base=state.friction*(state.settings and state.settings.grip or 1)
+    local friction=enable and math.max(0.1,base*0.58) or base
+    car:SetWheelFriction(friction)
+    if math.abs(car:GetWheelFriction()-friction)>0.001 then car:SetWheelFriction(state.friction);return false end
+    state.sport=enable;state.grip=enable and friction or nil
+    C.say(C.tr(enable and 'edt_car_sport_on' or 'edt_car_sport_off',enable and 'Sport mode on' or 'Sport mode off'))
+    return true
+end
+function P.motion(car,dt)
+    local state=pilot;if not state or not C.finite(dt) or dt<=0 then return end
+    dt=math.min(dt,0.08)
+    local input=(keys[W] and 1 or 0)-(keys[S] and 1 or 0)
+    local profile=state.profile or {forward=1}
+    local boost=state.settings and state.turbo_until and time_global()<state.turbo_until and car:GetfFuel()>.001
+    local desired=input*(input<0 and 7 or state.sport and (keys[SHIFT] and 40 or 28) or keys[SHIFT] and 24 or 16)*profile.forward
+    if state.settings then desired=input*(input<0 and state.settings.reverse or state.settings.max*(boost and 1.2 or 1))*profile.forward end
+    local actual=car:GetSpeed();if not C.finite(actual) then error('car_speed_invalid') end
+    -- The governor owns signed wheel speed. Native forward must stay held to
+    -- keep the clutch engaged even at a negative target; governed kBACK is ignored.
+    local reversing=desired*actual<0 and math.abs(actual)>0.6
+    local braking=keys[SPACE] or car:GetfFuel()<=0.001 or reversing
+    if braking then desired=0;state.speed=0 end
+    state.drive_input=input
+    local rate=(input==0 or braking or math.abs(desired)<math.abs(state.speed)) and 7 or state.sport and 6 or 3.5
+    if state.settings then
+        rate=(input==0 or braking or math.abs(desired)<math.abs(state.speed)) and state.settings.brake or state.settings.accel*(boost and 2 or state.sport and 1.25 or 1)
+    end
+    state.speed=state.speed+clamp(desired-state.speed,-rate*dt,rate*dt)
+    local steer=((keys[D] and 1 or 0)-(keys[A] and 1 or 0))*profile.forward
+    steer=steer/(1+math.abs(actual)*(state.sport and 0.018 or 0.045))
+    state.steer=state.steer+(steer-state.steer)*(1-math.exp(-5*dt))
+    local target_throttle=(input==0 or braking or math.abs(state.speed)<0.005) and 0 or 1
+    state.throttle=(state.throttle or 0)+(target_throttle-(state.throttle or 0))*(1-math.exp(-6*dt))
+    if braking then state.throttle=0 end
+    if state.throttle<0.001 then state.throttle=0 end
+    car:SetTargetSpeed(state.speed);car:SetSteer(state.steer);car:SetThrottle(state.throttle)
+    if state.sport and state.friction then
+        -- Keep traction on straights; release lateral grip progressively in
+        -- a fast turn or while handbraking. Wheel physics produces the slide.
+        local turn_factor=math.abs(state.steer)*clamp(math.abs(actual)/8,0,1)
+        local grip=state.friction*(state.settings and state.settings.grip or 1)*(keys[SPACE] and 0.42 or 0.85-0.35*turn_factor)
+        state.grip=(state.grip or state.friction)+(grip-(state.grip or state.friction))*(1-math.exp(-6*dt))
+        car:SetWheelFriction(math.max(0.1,state.grip))
+    end
+    local brake_on=braking or input==0 and math.abs(actual)<0.25 and math.abs(state.speed)<0.15
+    state.braking=brake_on and true or false
+    if brake_on then car:HandBreak() else car:ReleaseHandBreak() end
+    local flags=move.on+move.fwd+(brake_on and move.handbrake or 0)
+    if flags~=state.action_flags then
+        movement(object(),flags)
+        state.action_flags=flags
+    end
+    if T then
+        local obj=object()
+        if state.settings then
+            car:SetfFuelConsumption(.00002*state.settings.fuel_factor*(boost and 3 or 1))
+            T.assist(state,obj,car,dt,boost)
+        end
+    end
+end
+local function world_point(obj,offset)
+    if obj.xform then
+        local m=obj:xform(false)
+        if m and m.i and m.j and m.k and m.c then
+            return vector():set(m.c.x+m.i.x*offset[1]+m.j.x*offset[2]+m.k.x*offset[3],
+                m.c.y+m.i.y*offset[1]+m.j.y*offset[2]+m.k.y*offset[3],
+                m.c.z+m.i.z*offset[1]+m.j.z*offset[2]+m.k.z*offset[3])
+        end
+    end
+    local pos,dir=obj:position(),obj:direction()
+    return vector():set(pos.x+dir.z*offset[1]+dir.x*offset[3],pos.y+offset[2]+dir.y*offset[3],pos.z-dir.x*offset[1]+dir.z*offset[3])
+end
+function P.camera(obj,dt)
+    local state=pilot;local profile=state.profile
+    local heading=angle(obj:direction())+((profile.view_forward or 1)<0 and math.pi or 0)
+    local raw_turn=(heading-state.heading+math.pi)%(2*math.pi)-math.pi
+    local turn=raw_turn*(1-math.exp(-10*dt))
+    state.heading=state.heading+turn
+    state.yaw=(state.yaw+turn+math.pi)%(2*math.pi)-math.pi
+    local yaw,pitch=state.yaw,state.pitch
+    local look=vector():set(math.sin(yaw)*math.cos(pitch),math.sin(pitch),math.cos(yaw)*math.cos(pitch))
+    local anchor=world_point(obj,profile.camera)
+    local target
+    if state.cockpit then target=anchor
+    else
+        state.anchor=lerp(state.anchor,anchor,1-math.exp(-12*dt))
+        local distance=profile.chase or 8
+        target=vector():set(state.anchor.x-look.x*distance,state.anchor.y+1.5-look.y*distance,state.anchor.z-look.z*distance)
+        -- Keep the chase camera on this side of walls; ignore the driven shell.
+        if T and ray_pick then
+            local dx,dy,dz=target.x-state.anchor.x,target.y-state.anchor.y,target.z-state.anchor.z
+            local length=math.sqrt(dx*dx+dy*dy+dz*dz)
+            local hit=T.ray(state,state.anchor,vector():set(dx/length,dy/length,dz/length),length)
+            if hit then
+                local safe=math.max(.1,hit-.3)/length
+                target=vector():set(state.anchor.x+dx*safe,state.anchor.y+dy*safe,state.anchor.z+dz*safe)
+                state.cam=target
+            end
+        end
+    end
+    state.cam=lerp(state.cam,target,1-math.exp(-(state.cockpit and 18 or 10)*dt));state.look=look
+    level.set_cam_custom_position_direction(state.cam,vector():set(-math.atan2(look.x,look.z),math.asin(look.y),0),0,state.cockpit==true,false)
+end
+function P.weapon(car)
+    if not pilot or not pilot.armed or not pilot.look or not pilot.cam then return end
+    local p,d=pilot.cam,pilot.look
+    car:SetParam(GUN_POS,vector():set(p.x+d.x*350,p.y+d.y*350,p.z+d.z*350))
+    local firing=keys[FIRE]==true
+    if firing~=pilot.firing then car:Action(GUN_FIRE,firing and 1 or 0);pilot.firing=firing end
+end
+function P.update()
+    if not pilot then return end
+    local obj=object()
+    if not obj or not db.actor or not db.actor:alive() or pilot.level~=level.name() or not edt_vehicle_input.active() or pilot.seated and not attached() then P.exit(true);return end
+    local now=time_global();local dt=clamp((now-pilot.last)/1000,0,0.08);pilot.last=now
+    if dt<=0 then return end
+    local ok,err=pcall(function()
+        local car=B.interface(obj)
+        if not car or car:GetfHealth()<=0 then P.exit(true);return end
+        if T and T.check_anomalies(obj) then return end
+        P.motion(car,dt);P.camera(obj,dt);P.weapon(car)
+        if now<=pilot.trace_until and now>=pilot.next_trace then
+            pilot.next_trace=now+2000
+            printf('%s',string.format('[EDT][CAR] v1.10 drive id=%d input=%d target=%.3f actual=%.3f throttle=%.3f brake=%s flags=%d fuel=%.2f',pilot.id,pilot.drive_input,pilot.speed,car:GetSpeed(),pilot.throttle,tostring(pilot.braking),pilot.action_flags,car:GetfFuel()))
+        end
+        if now>=pilot.next_hud then
+            pilot.next_hud=now+500
+            if edt_vehicle_input.set_status then
+                local extra=''
+                if T then local mode,seconds=T.turbo_status(pilot,obj);extra=' | '..C.tr('edt_car_turbo_'..mode,mode)..(seconds>0 and (' '..seconds..' '..C.tr('edt_car_seconds','s')) or '') end
+                edt_vehicle_input.set_status(string.format(C.tr('edt_world_car_status','Fuel %.1f / %.1f L; HP %.0f%%; speed %.0f km/h'),car:GetfFuel(),car:GetfFuelTank(),car:GetfHealth()*100,math.abs(car:GetSpeed())*3.6).." | "..C.tr(pilot.cockpit and "edt_car_camera_driver" or "edt_car_camera_chase","Camera")..(pilot.sport and " | "..C.tr("edt_car_sport_label","Sport") or "")..extra)
+            end
+        end
+        if car:GetfFuel()<=0.001 and math.abs(car:GetSpeed())<0.2 then P.exit(false);C.say(C.tr('edt_world_err_vehicle_needs_fuel','The fuel tank is empty.')) end
+    end)
+    if not ok then printf('[EDT][CAR] pilot stopped: %s',tostring(err));P.exit(true) end
+end
+function on_game_start()
+    if pilot then P.exit(true) end
+    recover_pending=true;pending_entry=nil;use_held=false
+    RegisterScriptCallback('actor_on_update',function()
+        if recover_pending and not pilot and db.actor then
+            recover_pending=false
+            local protection=load_var(db.actor,RESTORE_KEY,nil)
+            if type(protection)=="table" then
+                if type(protection.vehicle_id)=="number" and type(protection.identity)=="string" then
+                    B.recover_pin(protection.vehicle_id,protection.identity,{identity=protection.identity,
+                        online=protection.switch_online,offline=protection.switch_offline})
+                else B.recover_legacy_pins() end
+                if C.finite(protection.friction) then
+                    local obj=C.resolve(protection.vehicle_id)
+                    if obj and obj:name()==protection.identity then local car=B.interface(obj);if car and car.SetWheelFriction then car:SetWheelFriction(protection.friction) end end
+                end
+                if not TRANSPORT then
+                    local obj=C.resolve(protection.vehicle_id)
+                    if obj and obj:name()==protection.identity then pcall(function()
+                        local car=B.interface(obj);if not car then return end
+                        movement(obj,move.off+move.handbrake,500)
+                        car:SetTargetSpeed(0);car:SetThrottle(0);car:SetSteer(0)
+                        car:HandBreak();car:StopEngine();car:ClearTargetSpeed()
+                    end) end
+                end
+                if xrs_debug_tools then xrs_debug_tools.debug_god=protection.god;xrs_debug_tools.debug_invis=protection.invis end
+                -- Native slot block counters belong to the actor instance and
+                -- are rebuilt on load. An old saved EDT record is not a live hide
+                -- to decrement: restore_weapon() here can underflow the counters.
+                edt_actor_tools.api.restore_slot(protection.weapon_slot)
+                level.show_weapon(true);save_var(db.actor,RESTORE_KEY,nil)
+            end
+        end
+        if not TRANSPORT then return end
+        if not pilot and db.actor and (not actor_menu or not actor_menu.is_hud_free or actor_menu.is_hud_free()) then
+            local seat=attached()
+            if seat and B.managed(seat) then
+                local ok,err=P.enter(seat,use_held,true)
+                if not ok then C.say(C.tr('edt_world_err_'..tostring(err),tostring(err)));db.actor:detach_vehicle(true) end
+                pending_entry=nil
+            elseif pending_entry and time_global()>=pending_entry.at then
+                local request=pending_entry;pending_entry=nil
+                local obj=C.resolve(request.id)
+                if request.level==level.name() and B.managed(obj) and obj:name()==request.identity and db.actor:position():distance_to_sqr(obj:position())<36 then
+                    -- Only force a seat if the normal use path did not attach.
+                    -- Direct protected pilot fallback avoids a second forced native
+                    -- attachment when the normal seating path did not accept Use.
+                    local ok,err=P.enter(obj,use_held,false)
+                    if not ok then C.say(C.tr('edt_world_err_'..tostring(err),tostring(err))) end
+                end
+            end
+        end
+        P.update()
+    end)
+    RegisterScriptCallback('on_before_load_input',function() pending_entry=nil;use_held=false;P.exit(true) end)
+    RegisterScriptCallback('on_before_level_changing',function() pending_entry=nil;use_held=false;P.exit(true) end)
+    RegisterScriptCallback('actor_on_net_destroy',function() pending_entry=nil;use_held=false;P.exit(true) end)
+    local function outside_press(k)
+        if not TRANSPORT then return false end
+        if pilot or (edt_helicopter_input and edt_helicopter_input.active()) then return false end
+        if actor_menu and actor_menu.is_hud_free and not actor_menu.is_hud_free() then return false end
+        if k==E and B.nearest(6) then return B.refuel_held() end
+        if is_use(k) then use_held=true end
+        if is_use(k) and not attached() then
+            local obj=C.target()
+            if B.managed(obj) and db.actor:position():distance_to_sqr(obj:position())<36 then
+                pending_entry={id=obj:id(),identity=obj:name(),level=level.name(),at=time_global()+350}
+            end
+        end
+        return false
+    end
+    -- Raw E consumption prevents it from also activating a native use binding.
+    RegisterScriptCallback('actor_on_first_update',function()
+        recover_pending=true;pending_entry=nil;use_held=false
+        if TRANSPORT and level_input and level_input.on_key_press~=outside_key_hook then
+            local previous=level_input.on_key_press
+            outside_key_hook=function(k,b,disabled,...)
+                if not disabled and outside_press(k) then return true end
+                if previous then return previous(k,b,disabled,...) end
+                return false
+            end
+            level_input.on_key_press=outside_key_hook
+        end
+    end)
+    RegisterScriptCallback('on_key_press',outside_press)
+    RegisterScriptCallback('on_key_release',function(k) if is_use(k) then use_held=false;if pilot then pilot.entry_held=false end end end)
+end
