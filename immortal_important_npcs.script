@@ -1,0 +1,547 @@
+-- ============================================================================
+--  immortal_important_npcs.script            v2.0
+--  S.T.A.L.K.E.R. Anomaly 1.5.x  (X-Ray 1.6, LuaJIT 2.x)
+--
+--  Бессмертие важных NPC от ИГРОВЫХ причин (не от действий игрока).
+--
+--  Эшелоны защиты:
+--    L1  npc_on_before_hit   - отмена смертельных/опасных попаданий не от игрока
+--    L2  npc_on_hit_callback - аварийный подъём здоровья после любого попадания
+--    L3  npc_on_update       - страж: кровотечение, радиация, пси, пол здоровья, реген
+--    L4  выброс / пси-шторм  - убирает важных NPC из db.OnlineStalkers на время
+--                              CSurgeManager/CPsiStormManager:kill_objects_at_pos
+--                              (иначе вызывается npc:kill(npc), мимо любых hit-колбэков)
+--    L5  офлайн-симуляция    - sim_offline_combat не воюет с отрядами, где есть важный NPC
+--
+--  Идентификация NPC: по character_name() (с нормализацией кодировки/регистра/
+--  пунктуации/ё) и по story_id. Результат кэшируется по id.
+-- ============================================================================
+
+local unpack = unpack or table.unpack
+
+-- ----------------------------------------------------------------------------
+-- НАСТРОЙКИ
+-- ----------------------------------------------------------------------------
+local CFG = {
+    -- "ignore" - урон от игрока и его компаньонов игнорируется (как было в v1)
+    -- "allow"  - игрок/компаньоны могут убить NPC; защита действует только от игры
+    player_hits     = "allow",
+
+    hit_power_mult  = 3,       -- запас прочности оценки урона (голова/пробитие)
+    lethal_margin   = 0.05,  -- если health - power <= этого: попадание отменяется, NPC "ранен"
+    block_floor     = 0.12,    -- если health - power*mult <= этого: попадание отменяется
+    wound_health    = 0.08,   -- здоровье раненого NPC после отменённого смертельного попадания
+    min_health      = 0.06,     -- страж не даёт здоровью упасть ниже
+    bleed_cut       = 0.4,      -- ниже этого здоровья кровотечение останавливается
+    guard_period    = 250,   -- период стража, мс
+
+    regen           = true,          -- медленно лечить вне боя
+    regen_step      = 0.03,
+    regen_delay     = 20000,    -- мс без попаданий до начала регена
+    regen_below     = 0.7,
+
+    wounded_state   = true,  -- принудительно ставить анимацию "wounded"
+    guard_vitals    = true,   -- радиация и пси-здоровье
+    guard_surge     = true,    -- защита от выброса
+    guard_psi_storm = true,      -- защита от пси-шторма
+    guard_offline   = true,  -- защита от офлайн-боёв
+    debug           = false,
+}
+
+-- ----------------------------------------------------------------------------
+-- СПИСКИ
+-- ----------------------------------------------------------------------------
+local importantNPCs = {
+    ["Стрелок"] = true,
+    ["Шов"] = true,
+    ["Бродяга"] = true,
+    ["Профессор Сахаров"] = true,
+    ["Дух"] = true,
+    ["Мослина"] = true,
+    ["Кассир"] = true,
+    ["Дядька Яр"] = true,
+    ["Турист"] = true,
+    ["Грифон"] = true,
+    ["Тихий"] = true,
+    ["Чемодан"] = true,
+    ["Сплин"] = true,
+    ["Сыч"] = true,
+    ["Айдар"] = true,
+    ["Шустрый"] = true,
+    ["Борода"] = true,
+    ["Лоцман"] = true,
+    ["Спартак"] = true,
+    ["Ной"] = true,
+    ["Вектор"] = true,
+    ["Колин"] = true,
+    ["Гаваец"] = true,
+    ["Ашот"] = true,
+    ["Азот"] = true,
+    ["Кардан"] = true,
+    ["Гарин"] = true,
+    ["Профессор Герман"] = true,
+    ["Профессор Озёрский"] = true,
+    ["Клён"] = true,
+    ["Лесник"] = true,
+    ["Хог"] = true,
+    ["Хирург"] = true,
+    ["Душман"] = true,
+    ["Аслан"] = true,
+    ["Леопард"] = true,
+    ["Леший"] = true,
+    ["Твёрдый"] = true,
+    ["Шуруп"] = true,
+    ["Скряга"] = true,
+    ["Цербер"] = true,
+    ["Ст. сержант Громов-Потрыко"] = true,
+    ["Арни"] = true,
+    ["Осведомитель"] = true,
+    ["Гарик"] = true,
+    ["Навигатор"] = true,
+    ["Бармен"] = true,
+    ["Лейтенант <<Аспирин>> Сострадов"] = true,
+    ["Полковник Петренко"] = true,
+    ["Маслина"] = true,
+    ["Мопс"] = true,
+    ["Мясник"] = true,
+    ["Комбат"] = true,
+    ["Сержант Ложкин"] = true,
+    ["Лейтенант Роговец"] = true,
+    ["Ст. лейтенант Кириллов"] = true,
+    ["Спора"] = true,
+    ["Новиков"] = true,
+    ["Библиотекарь"] = true,
+    ["Иван Тропник"] = true,
+    ["Профессор Каланча"] = true,
+    ["Холод"] = true,
+    ["Доктор"] = true,
+    ["Лемур"] = true,
+    ["Фургон"] = true,
+    ["Сидорович"] = true,
+    ["Серёга"] = true,
+    ["Майор Журов"] = true,
+    ["Дровосек"] = true,
+    ["Полимер"] = true,
+    ["Проповедник"] = true,
+    ["Кролик"] = true,
+    ["Скрепа"] = true,
+    ["Скупец"] = true,
+    ["Ассистент Ковалев"] = true,
+    ["Хип"] = true,
+    ["Фанат"] = true,
+    ["Волк"] = true,
+}
+
+-- Не зависят от языка игры (story_id из story_objects)
+local importantStoryIds = {
+    ["esc_m_trader"] = true,
+    ["zat_b30_owl_stalker_trader"] = true,
+    ["zat_b18_noah"] = true,
+    ["jup_b6_scientist_nuclear_physicist"] = true,
+    ["zat_a2_stalker_barmen"] = true,
+    ["zat_a2_stalker_nimble"] = true,
+    ["esc_2_12_stalker_wolf"] = true,
+}
+
+local function log(fmt, ...)
+    if CFG.debug then
+        printf("[immortal_npcs] " .. fmt, ...)
+    end
+end
+
+-- ----------------------------------------------------------------------------
+-- ИМЕНА: независимое от кодировки/регистра/пунктуации сравнение
+-- Anomaly (RU) хранит локализацию в Windows-1251, а .script часто сохраняют в UTF-8.
+-- ----------------------------------------------------------------------------
+local function utf8_to_cp1251(s)
+    if not s or not s:find("[\208\209]") then return s end
+    local out, i, n = {}, 1, #s
+    while i <= n do
+        local b1, b2 = s:byte(i), s:byte(i + 1)
+        if b1 == 208 and b2 and b2 >= 144 and b2 <= 191 then
+            out[#out + 1] = string.char(b2 + 48)      -- А..п
+            i = i + 2
+        elseif b1 == 208 and b2 == 129 then
+            out[#out + 1] = string.char(168)          -- Ё
+            i = i + 2
+        elseif b1 == 209 and b2 and b2 >= 128 and b2 <= 143 then
+            out[#out + 1] = string.char(b2 + 112)     -- р..я
+            i = i + 2
+        elseif b1 == 209 and b2 == 145 then
+            out[#out + 1] = string.char(184)          -- ё
+            i = i + 2
+        else
+            out[#out + 1] = string.char(b1)
+            i = i + 1
+        end
+    end
+    return table.concat(out)
+end
+
+-- нижний регистр, без пробелов/пунктуации/кавычек, ё -> е (всё в cp1251)
+local function normalize(s)
+    s = utf8_to_cp1251(s)
+    local out = {}
+    for i = 1, #s do
+        local b = s:byte(i)
+        if b >= 65 and b <= 90 then
+            b = b + 32                      -- A-Z
+        elseif (b >= 97 and b <= 122) or (b >= 48 and b <= 57) then
+            -- a-z 0-9 как есть
+        elseif b >= 192 and b <= 223 then
+            b = b + 32                      -- А-Я -> а-я
+        elseif b == 168 or b == 184 then
+            b = 229                         -- Ё/ё -> е
+        elseif b >= 224 then
+            -- а-я как есть
+        else
+            b = nil                         -- пробелы, знаки, кавычки
+        end
+        if b then out[#out + 1] = string.char(b) end
+    end
+    return table.concat(out)
+end
+
+local importantSet = {}
+for name, enabled in pairs(importantNPCs) do
+    if enabled then
+        local key = normalize(name)
+        if key ~= "" then importantSet[key] = true end
+    end
+end
+
+-- ----------------------------------------------------------------------------
+-- ОПРЕДЕЛЕНИЕ "ВАЖНОСТИ" (кэш по id)
+-- ----------------------------------------------------------------------------
+local cache = {}        -- id -> true/false
+local state = {}        -- id -> { next, last_hit, player_until, regen, wound_cd }
+local squad_cache = {}  -- squad id -> { t, v }
+
+local function resolve_name(id, npc)
+    if npc and npc.character_name then
+        local ok, n = pcall(npc.character_name, npc)
+        if ok and n and n ~= "" then return n end
+    end
+    local se = alife_object and alife_object(id)
+    if se and se.character_name then
+        local ok, n = pcall(se.character_name, se)
+        if ok and n and n ~= "" then return n end
+    end
+    return nil, (npc ~= nil or se ~= nil)
+end
+
+local function is_important_id(id, npc)
+    if id == nil then return false end
+    local c = cache[id]
+    if c ~= nil then return c end
+
+    local sid = get_object_story_id and get_object_story_id(id)
+    if sid and importantStoryIds[sid] then
+        cache[id] = true
+        return true
+    end
+
+    local name, exists = resolve_name(id, npc)
+    if not name then
+        if exists then cache[id] = false end
+        return false
+    end
+
+    local res = importantSet[normalize(name)] == true
+    cache[id] = res
+    if res then log("важный NPC: id=%s name=%s", tostring(id), tostring(name)) end
+    return res
+end
+
+local function get_state(id)
+    local s = state[id]
+    if not s then
+        s = { next = 0, last_hit = 0, player_until = 0, regen = 0, wound_cd = 0 }
+        state[id] = s
+    end
+    return s
+end
+
+local function squad_has_important(squad)
+    if not squad then return false end
+    local sid = squad.id
+    local now = time_global()
+    local c = squad_cache[sid]
+    if c and now < c.t then return c.v end
+    local found = false
+    if squad.squad_members then
+        for k in squad:squad_members() do
+            if is_important_id(k.id) then
+                found = true
+                break
+            end
+        end
+    end
+    squad_cache[sid] = { t = now + 15000, v = found }
+    return found
+end
+
+-- ----------------------------------------------------------------------------
+-- ИСТОЧНИК УРОНА
+-- ----------------------------------------------------------------------------
+local function is_player_side(obj)
+    if not obj then return false end
+    local ok, id = pcall(obj.id, obj)
+    if ok and id == 0 then return true end
+    local ok2, res = pcall(obj.has_info, obj, "npcx_is_companion")
+    return (ok2 and res) and true or false
+end
+
+-- ----------------------------------------------------------------------------
+-- ЛЕЧЕНИЕ / РАНЕНИЕ
+-- (ВАЖНО: свойство bleeding в Anomaly "лечит на N", а не "устанавливает N";
+--  в v1 `npc.bleeding = 0` ничего не делало и NPC истекали кровью)
+-- ----------------------------------------------------------------------------
+local WOUNDED_STATES = { "wounded", "wounded_heavy", "wounded_heavy_2", "wounded_heavy_3" }
+
+local function stop_bleeding(npc)
+    local b = npc.bleeding
+    if b and b > 0 then npc.bleeding = 1 end
+end
+
+local function set_wounded(npc, s, now)
+    if not CFG.wounded_state then return end
+    if now < s.wound_cd then return end
+    s.wound_cd = now + 3000
+    local ok, err = pcall(state_mgr.set_state, npc, WOUNDED_STATES[math.random(1, #WOUNDED_STATES)])
+    if not ok then log("set_state failed: %s", tostring(err)) end
+end
+
+local function emergency_heal(npc)
+    local h = npc.health
+    if h and h < CFG.min_health then
+        npc.health = CFG.min_health + 0.02
+        stop_bleeding(npc)
+        return true
+    end
+    return false
+end
+
+local function guard_vitals(npc)
+    local r = npc.radiation
+    if r and r > 0.01 then npc:change_radiation(-r) end
+    local p = npc.psy_health
+    if p and p < 0.5 then npc:change_psy_health(1 - p) end
+end
+
+-- ----------------------------------------------------------------------------
+-- L1: ПЕРЕД ПОПАДАНИЕМ
+-- ----------------------------------------------------------------------------
+function CB_important_on_before_hit(npc, shit, bone_id, flags)
+    if not (npc and shit and flags) then return end
+    local id = npc:id()
+    if cache[id] == false then return end
+    if not npc:alive() then return end
+    if not is_important_id(id, npc) then return end
+
+    local now = time_global()
+    local s = get_state(id)
+    s.last_hit = now
+
+    -- урон от игрока и его компаньонов
+    if is_player_side(shit.draftsman) then
+        if CFG.player_hits == "ignore" then
+            flags.ret_value = false
+        else
+            s.player_until = now + 15000
+        end
+        return
+    end
+
+    -- урон от игры: аномалии, мутанты, NPC, взрывы, падение, радиация и т.д.
+    local h = npc.health
+    if not h then return end
+    local power = shit.power or 0
+
+    if h - power <= CFG.lethal_margin then
+        flags.ret_value = false
+        stop_bleeding(npc)
+        if h > CFG.wound_health then npc.health = CFG.wound_health end
+        set_wounded(npc, s, now)
+        log("смертельное попадание отменено: %s power=%s hp=%s", tostring(npc:name()), tostring(power), tostring(h))
+    elseif h - power * CFG.hit_power_mult <= CFG.block_floor then
+        flags.ret_value = false
+        log("опасное попадание отменено: %s power=%s hp=%s", tostring(npc:name()), tostring(power), tostring(h))
+    end
+end
+
+-- ----------------------------------------------------------------------------
+-- L2: ПОСЛЕ ПОПАДАНИЯ (аварийный подъём)
+-- ----------------------------------------------------------------------------
+function CB_important_on_hit(npc, amount, local_dir, who, bone_index)
+    if not npc then return end
+    local id = npc:id()
+    if cache[id] == false then return end
+    if not is_important_id(id, npc) then return end
+    local s = get_state(id)
+    s.last_hit = time_global()
+    if not npc:alive() then return end
+    if CFG.player_hits == "allow" and is_player_side(who) then
+        s.player_until = s.last_hit + 15000
+        return
+    end
+    emergency_heal(npc)
+end
+
+-- ----------------------------------------------------------------------------
+-- L3: СТРАЖ (кровотечение, радиация, пси, пол здоровья, реген)
+-- ----------------------------------------------------------------------------
+function CB_important_on_update(npc, st)
+    local id = npc:id()
+    local imp = cache[id]
+    if imp == false then return end
+    if imp == nil then
+        if not is_important_id(id, npc) then return end
+    end
+
+    local now = time_global()
+    local s = get_state(id)
+    if now < s.next then return end
+    s.next = now + CFG.guard_period
+
+    if not npc:alive() then return end
+    if CFG.player_hits == "allow" and now < s.player_until then return end
+
+    local h = npc.health
+    if not h then return end
+
+    if h < CFG.bleed_cut then stop_bleeding(npc) end
+    if CFG.guard_vitals then guard_vitals(npc) end
+
+    if h < CFG.min_health then
+        npc.health = CFG.min_health + 0.02
+        stop_bleeding(npc)
+        h = CFG.min_health + 0.02
+        log("страж: %s поднят до %s", tostring(npc:name()), tostring(h))
+    end
+
+    if CFG.regen and h < CFG.regen_below and (now - s.last_hit) > CFG.regen_delay and now >= s.regen then
+        if not npc:best_enemy() then
+            s.regen = now + 5000
+            local nh = h + CFG.regen_step
+            if nh > 1 then nh = 1 end
+            npc.health = nh
+        end
+    end
+end
+
+function CB_important_on_destroy(npc)
+    if not npc then return end
+    local id = npc:id()
+    state[id] = nil
+end
+
+function CB_important_on_death(victim, who)
+    if not victim then return end
+    if is_important_id(victim:id(), victim) then
+        printf("[immortal_npcs] !!! важный NPC погиб: %s, убийца: %s", tostring(victim:name()), who and tostring(who:name()) or "нет")
+    end
+end
+
+-- ----------------------------------------------------------------------------
+-- L4/L5: ПЕРЕХВАТ ПРЯМЫХ npc:kill() И ОФЛАЙН-БОЁВ
+-- ----------------------------------------------------------------------------
+local patched = false
+
+local function safe_patch(label, fn)
+    local ok, err = pcall(fn)
+    if ok then
+        log("патч '%s' установлен", label)
+    else
+        printf("[immortal_npcs] патч '%s' не установлен: %s", label, tostring(err))
+    end
+end
+
+-- вызывает orig, временно убрав важных NPC из db.OnlineStalkers
+-- (менеджеры выброса/пси-шторма перебирают именно этот список)
+local function call_without_important(orig, ...)
+    local list = db.OnlineStalkers
+    local removed = {}
+    if list then
+        for i = #list, 1, -1 do
+            if is_important_id(list[i]) then
+                removed[#removed + 1] = list[i]
+                table.remove(list, i)
+            end
+        end
+    end
+    local res = { pcall(orig, ...) }
+    if list then
+        for i = 1, #removed do list[#list + 1] = removed[i] end
+    end
+    if not res[1] then
+        printf("[immortal_npcs] обёрнутый вызов завершился ошибкой: %s", tostring(res[2]))
+        return
+    end
+    return unpack(res, 2)
+end
+
+function CB_important_install_patches()
+    if patched then return end
+    patched = true
+
+    if CFG.guard_surge then
+        safe_patch("surge_manager", function()
+            local cls = surge_manager.CSurgeManager
+            local orig = cls.kill_objects_at_pos
+            if type(orig) ~= "function" then error("CSurgeManager.kill_objects_at_pos не найден") end
+            cls.kill_objects_at_pos = function(...) return call_without_important(orig, ...) end
+
+            local orig_dead = surge_manager.make_dead
+            if type(orig_dead) == "function" then
+                surge_manager.make_dead = function(id, ...)
+                    if is_important_id(id) then return true end
+                    return orig_dead(id, ...)
+                end
+            end
+        end)
+    end
+
+    if CFG.guard_psi_storm then
+        safe_patch("psi_storm_manager", function()
+            local cls = psi_storm_manager.CPsiStormManager
+            local orig = cls.kill_objects_at_pos
+            if type(orig) ~= "function" then error("CPsiStormManager.kill_objects_at_pos не найден") end
+            cls.kill_objects_at_pos = function(...) return call_without_important(orig, ...) end
+        end)
+    end
+
+    if CFG.guard_offline then
+        safe_patch("sim_offline_combat", function()
+            local ocs = sim_offline_combat
+            local orig_validate = ocs.validate_enemy
+            if type(orig_validate) ~= "function" then error("validate_enemy не найден") end
+            ocs.validate_enemy = function(sim, lid, squad_1, id_1, id_2, community_1)
+                if squad_has_important(squad_1) then return false end
+                local squad_2 = id_2 and alife_object(id_2)
+                if squad_has_important(squad_2) then return false end
+                return orig_validate(sim, lid, squad_1, id_1, id_2, community_1)
+            end
+
+            local orig_battle = ocs.simulate_battle
+            if type(orig_battle) == "function" then
+                ocs.simulate_battle = function(id_1, id_2, squad_1, squad_2, ...)
+                    if squad_has_important(squad_1) or squad_has_important(squad_2) then return end
+                    return orig_battle(id_1, id_2, squad_1, squad_2, ...)
+                end
+            end
+        end)
+    end
+end
+
+-- ----------------------------------------------------------------------------
+-- РЕГИСТРАЦИЯ
+-- ----------------------------------------------------------------------------
+function on_game_start()
+    RegisterScriptCallback("npc_on_before_hit", CB_important_on_before_hit)
+    RegisterScriptCallback("npc_on_hit_callback", CB_important_on_hit)
+    RegisterScriptCallback("npc_on_update", CB_important_on_update)
+    RegisterScriptCallback("npc_on_net_destroy", CB_important_on_destroy)
+    RegisterScriptCallback("npc_on_death_callback", CB_important_on_death)
+    RegisterScriptCallback("actor_on_first_update", CB_important_install_patches)
+end
