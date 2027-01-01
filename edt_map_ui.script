@@ -1,0 +1,220 @@
+-- Catalog / scene list + precise inspector; the world tool keeps movement and look free.
+local A=edt_map_editor.api
+local K=edt_map_catalog.api
+local S=edt_map_storage.api
+local P=edt_map_preview.api
+local C=edt_world_common.api
+local active=nil
+local hud=nil
+local hud_parent=nil
+local hud_text=nil
+local hud_marker=nil
+local next_hud=0
+local function tr(k) return C.tr('edt_map_'..k,k) end
+local function caption(w,text) w:TextControl():SetText(text) end
+local keys={'x','y','z','h','p','b'}
+local categories={'all','boxes','furniture','fences','camp','electronics','kitchen','medical','industry','tools','props'}
+class 'EDTMapUI' (CUIScriptWnd)
+function EDTMapUI:__init() super()
+ self.loading=true;self.level_name=level.name();self.items={};self.inputs={};self.buttons={};self.pose=nil;self.uid=nil;self.asset=nil
+ self:SetWndRect(Frect():set(0,0,1024,768));self:AllowMovement(false)
+ local x=CScriptXmlInit();x:ParseFile('ui_edt_map_editor.xml');self.xml=x
+ self.panel=x:InitStatic('panel',self);x:InitStatic('panel:frame',self.panel)
+ for _,k in ipairs({'title','intro','step_label','rotation_label','search_label'}) do x:InitTextWnd('panel:'..k,self.panel):SetText(tr(k)) end
+ self.info=x:InitTextWnd('panel:info',self.panel);self.status=x:InitTextWnd('panel:status',self.panel)
+ self.compat=x:InitTextWnd('panel:compat',self.panel);self.compat:SetText(tr(not S.available() and 'compat_marshal' or A.status().preview3d and 'compat_full' or 'compat_basic'))
+ self.name=x:InitEditBox('panel:name',self.panel);self.name:SetText(tr('default_name'))
+ self.saved=x:InitComboBox('panel:saved',self.panel)
+ self.view=x:InitComboBox('panel:view',self.panel);self.view:AddItem(tr('catalog'),0);self.view:AddItem(tr('scene'),1)
+ self.view:SetCurrentIdx(A.status().selected and 1 or 0)
+ self.category=x:InitComboBox('panel:category',self.panel)
+ for i,k in ipairs(categories) do self.category:AddItem(tr('cat_'..k),i-1) end;self.category:SetCurrentIdx(0)
+ self.search=x:InitEditBox('panel:search',self.panel);self.search:SetText('')
+ self.list=x:InitListBox('panel:list',self.panel)
+ self.step=x:InitComboBox('panel:step',self.panel);for i,n in ipairs({.05,.25,1,5}) do self.step:AddItem(tostring(n)..' m',i-1) end;self.step:SetCurrentIdx(1)
+ self.rotation=x:InitComboBox('panel:rotation',self.panel);for i,n in ipairs({1,5,15,45}) do self.rotation:AddItem(tostring(n),i-1) end;self.rotation:SetCurrentIdx(2)
+ for _,k in ipairs(keys) do
+  x:InitTextWnd('panel:'..k..'_label',self.panel):SetText(tr(k..'_label'))
+  self.inputs[k]=x:InitEditBox('panel:'..k,self.panel)
+  for _,sign in ipairs({'minus','plus'}) do
+   local id=k..'_'..sign;local w=x:Init3tButton('panel:'..id,self.panel);caption(w,sign=='plus' and '+' or '-')
+   self:Register(w,id);self:AddCallback(id,ui_events.BUTTON_CLICKED,function() self:Nudge(k,sign=='plus' and 1 or -1) end,self)
+   self.buttons[id]=w
+  end
+ end
+ for _,k in ipairs({'flight','save','load','forget','export','import','place','pick','apply','move','duplicate','delete','restore','clear','undo','redo','cancel_job','close','help'}) do
+  local w=x:Init3tButton('panel:'..k,self.panel);self.buttons[k]=w;caption(w,tr(k))
+  self:Register(w,k);self:AddCallback(k,ui_events.BUTTON_CLICKED,function() self:Action(k) end,self)
+ end
+ for _,entry in ipairs({{self.view,'view'},{self.category,'category'}}) do self:Register(entry[1],entry[2]);self:AddCallback(entry[2],ui_events.LIST_ITEM_SELECT,function() self:Refresh() end,self) end
+ self:Register(self.list,'list');self:AddCallback('list',ui_events.LIST_ITEM_SELECT,self.Select,self)
+ self.help_frame=x:InitStatic('panel:help_frame',self.panel);self.help=x:InitScrollView('panel:help_scroll',self.panel)
+ local text={};for i=1,7 do text[#text+1]=tr('guide_'..i) end
+ local content=x:InitTextWnd('help_text',nil);content:SetText(table.concat(text,'\n\n'));content:AdjustHeightToText();self.help:AddWindow(content,true)
+ self.help_frame:Show(false);self.help:Show(false)
+ self.loading=false;self:Saved();self:Refresh()
+end
+function EDTMapUI:Saved()
+ self.saved:ClearList();local book=S.book()
+ if #book==0 then self.saved:AddItem(tr('no_presets'),0) else for i,r in ipairs(book) do self.saved:AddItem(r.name,i-1) end end
+ self.saved:SetCurrentIdx(0)
+end
+function EDTMapUI:Refresh()
+ if self.loading then return end
+ self.loading=true;self.list:RemoveAll();self.items={}
+ local scene=self.view:GetCurrentIdx()==1
+ local cat=categories[self.category:GetCurrentIdx()+1];local search=self.search:GetText():lower()
+ local selected=0;local wanted=A.status().selected
+ for _,r in ipairs(scene and A.records() or K.all()) do
+  local asset=scene and K.find(r.asset) or r
+  local label=asset and asset.label or r.asset or r.key
+  if asset and (scene or cat=='all' or asset.category==cat) and (search=='' or label:lower():find(search,1,true) or (scene and r.name or r.key):lower():find(search,1,true)) then
+   self.items[#self.items+1]=r
+   self.list:AddTextItem(label..(scene and (r.owned and ' [EDT]' or ' [MAP]') or ''))
+   if scene and r.uid==wanted then selected=#self.items-1 end
+  end
+ end
+ self.list:SetSelectedIndex(selected);self.loading=false;self:Select();self.revision=A.status().revision;self.last_search=self.search:GetText();self:Lock()
+end
+function EDTMapUI:ShowPose(p)
+ self.pose=S.copy(p)
+ for _,k in ipairs(keys) do self.inputs[k]:SetText(p and string.format('%.3f',p[k]) or '') end
+end
+function EDTMapUI:Select()
+ if self.loading then return end
+ local r=self.items[self.list:GetSelectedIndex()+1]
+ if not r then self.uid=nil;self.asset=nil;self:ShowPose(nil);self.info:SetText(tr('empty'));self:Lock();return end
+ if self.view:GetCurrentIdx()==1 then
+  self.uid=r.uid;A.select(r.uid);self.asset=r.asset;self:ShowPose(r.pose)
+  self.info:SetText((K.find(r.asset) and K.find(r.asset).label or r.asset)..' | '..tr(r.owned and 'owned' or 'external'))
+ else
+  self.uid=nil;self.asset=r.key
+  local p=A.aim() or {x=db.actor:position().x+2,y=db.actor:position().y,z=db.actor:position().z,h=0,p=0,b=0}
+  self:ShowPose(p);self.info:SetText(r.label..' | '..tr('preview_hint'))
+ end
+ self:Lock()
+end
+function EDTMapUI:ReadPose()
+ local p={};for _,k in ipairs(keys) do p[k]=tonumber(self.inputs[k]:GetText()) end
+ if not S.pose(p) then return nil,'bad_pose' end
+ return p
+end
+function EDTMapUI:Nudge(k,sign)
+ if A.status().busy then return end
+ local p,why=self:ReadPose();if not p then self:Result(false,why);return end
+ local rotation=k=='h' or k=='p' or k=='b'
+ local amount=rotation and ({1,5,15,45})[self.rotation:GetCurrentIdx()+1] or ({.05,.25,1,5})[self.step:GetCurrentIdx()+1]
+ p[k]=p[k]+sign*amount;if rotation then p[k]=(p[k]+180)%360-180 end
+ self:ShowPose(p)
+end
+function EDTMapUI:Result(ok,why) self.status:SetText(tr(why or (ok and 'done' or 'operation_failed'))) end
+function EDTMapUI:Lock()
+ local st=A.status();local editable=not st.busy and not self.guiding and S.available()
+ for _,w in pairs(self.buttons) do w:Enable(editable) end
+ self.buttons.close:Enable(true);self.buttons.help:Enable(not st.busy);self.buttons.cancel_job:Enable(st.phase=='spawn' and not self.guiding)
+ local chosen=self.asset~=nil
+ for _,k in ipairs({'place','apply','move'}) do self.buttons[k]:Enable(editable and chosen) end
+ for _,k in ipairs({'duplicate','restore','delete'}) do self.buttons[k]:Enable(editable and self.uid~=nil) end
+ if self.uid then
+  local current;for _,r in ipairs(A.records()) do if r.uid==self.uid then current=r end end
+  self.buttons.delete:Enable(editable and current and current.owned or false)
+  self.buttons.restore:Enable(editable and current and not current.owned or false)
+ end
+ self.buttons.undo:Enable(editable and st.undo>0);self.buttons.redo:Enable(editable and st.redo>0)
+ self.list:Enable(editable);self.view:Enable(editable);self.category:Enable(editable);self.search:Enable(editable)
+ self.name:Enable(editable);self.saved:Enable(editable);self.step:Enable(editable);self.rotation:Enable(editable)
+ for _,w in pairs(self.inputs) do w:Enable(editable and chosen) end
+ self.locked_busy=st.busy
+end
+function EDTMapUI:Action(k)
+ if k=='close' then self:Close();return end
+ if k=='help' then self.guiding=not self.guiding;self.help:Show(self.guiding);self.help_frame:Show(self.guiding);caption(self.buttons.help,tr(self.guiding and 'back' or 'help'));self:Lock();return end
+ if k=='cancel_job' then local ok,why=A.cancel_job();self:Result(ok,why);return end
+ if A.status().busy or self.guiding then return end
+ local ok,why=true,nil
+ if k=='flight' then
+  if not (edt_actor_tools and edt_actor_tools.api.noclip and edt_actor_tools.api.active) then self:Result(false,'api_missing');return end
+  local enable=not edt_actor_tools.api.active();ok,why=edt_actor_tools.api.noclip(enable)
+  if ok then C.say(tr(enable and 'flight_on' or 'flight_off'));if enable then self:Close();return end end
+ elseif k=='pick' then
+  ok,why=P.start(nil,nil,nil,true);if ok then self:Close();return end
+ elseif k=='place' or k=='move' then
+  local pose;pose,why=self:ReadPose();if not pose then ok=false else
+   ok,why=P.start(self.asset,pose,self.uid,false,k=='move');if ok then self:Close();return end
+  end
+ elseif k=='apply' then
+  local pose;pose,why=self:ReadPose();if not pose then ok=false
+  elseif self.uid then ok,why=A.set_pose(self.uid,pose,true) else ok,why=A.spawn({{asset=self.asset,pose=pose}}) end
+ elseif k=='save' then ok,why=A.save_preset(self.name:GetText());self:Saved()
+ elseif k=='load' then ok,why=A.load_preset(self.saved:GetCurrentIdx()+1)
+ elseif k=='forget' then ok,why=S.forget(self.saved:GetCurrentIdx()+1);self:Saved()
+ elseif k=='export' then ok,why=A.export(self.name:GetText())
+ elseif k=='import' then ok,why=S.import();self:Saved();if ok then why='imported' end
+ elseif k=='duplicate' then ok,why=A.duplicate(self.uid)
+ elseif k=='delete' then ok,why=A.remove(self.uid)
+ elseif k=='restore' then ok,why=A.restore_original(self.uid)
+ elseif k=='clear' then ok,why=A.clear()
+ elseif k=='undo' then ok,why=A.undo()
+ elseif k=='redo' then ok,why=A.redo() end
+ if ok and (k=='apply' and not self.uid or k=='load' or k=='duplicate') then self.loading=true;self.view:SetCurrentIdx(1);self.loading=false end
+ self:Result(ok,why);self:Refresh()
+end
+function EDTMapUI:Update()
+ CUIScriptWnd.Update(self)
+ if not db.actor or not db.actor:alive() or level.name()~=self.level_name then self:Close();return end
+ local st=A.status()
+ if st.revision~=self.revision or self.search:GetText()~=self.last_search then self:Refresh() end
+ if st.busy~=self.locked_busy then self:Lock() end
+ if st.busy then self.status:SetText(tr('working')..' '..st.progress..'/'..st.total..' | '..tr('objects')..' '..st.count..'/96') end
+end
+function EDTMapUI:Close()
+ self:HideDialog();self:Show(false);if Unregister_UI then Unregister_UI('EDTMapUI') end;active=nil;GUI=nil
+end
+function EDTMapUI:OnKeyboard(key,event)
+ if event==ui_events.WINDOW_KEY_PRESSED and key==DIK_keys.DIK_ESCAPE then self:Close();return true end
+ return CUIScriptWnd.OnKeyboard(self,key,event)
+end
+function open()
+ if active then return true end
+ if not db.actor then return false end
+ P.clear(false)
+ local ok,why=pcall(function()
+  active=EDTMapUI();GUI=active;active:ShowDialog(true)
+  if Register_UI then Register_UI('EDTMapUI','edt_map_ui','GUI') end
+ end)
+ if not ok then active=nil;GUI=nil;printf('[EDT][MAP-UI] %s',tostring(why));C.say(tr('ui_failed'));return false end
+ return true
+end
+local function clear_hud()
+ if hud then local old=hud;hud=nil;pcall(function() if hud_parent then hud_parent:DetachChild(old) else get_hud():RemoveDialogToRender(old) end end);pcall(old.Show,old,false) end
+ hud_parent=nil;hud_text=nil;hud_marker=nil
+end
+local function update_hud()
+ if not P.active() then if hud then clear_hud() end;return end
+ if time_global()<next_hud then return end;next_hud=time_global()+100
+ if not hud then
+  if not get_hud or not get_hud() then return end
+  hud=CUIScriptWnd();hud:SetWndRect(Frect():set(0,0,1024,768));hud:Show(true)
+  if hud.SetAutoDelete then hud:SetAutoDelete(false) end
+  local parent=get_hud();hud_parent=parent.GetWindow and parent:GetWindow()
+  if hud_parent then hud_parent:AttachChild(hud) else parent:AddDialogToRender(hud) end
+  local x=CScriptXmlInit();x:ParseFile('ui_edt_map_editor.xml');hud_text=x:InitTextWnd('hud',hud);hud_marker=x:InitTextWnd('marker',hud);hud_marker:SetText('+');hud_marker:Show(false)
+ end
+ local info=P.info();if not info then return end
+ hud_marker:Show(false)
+ if not info.model and not info.select and info.pose then
+  local point=vector():set(info.pose.x,info.pose.y,info.pose.z)
+  local screen=edt_npc_markers and edt_npc_markers.api.project(point)
+  if screen and screen.x>=0 and screen.x<=1024 and screen.y>=0 and screen.y<=768 then
+   hud_marker:SetWndPos(vector2():set(screen.x-8,screen.y-12));hud_marker:Show(true)
+  end
+ end
+ local text=tr(info.select and 'pick_help' or 'world_help')
+ if not info.select then text=text..'\n'..tr(info.valid and 'valid' or 'ground')..' | '..tr('grid')..' '..info.grid..' | Y '..info.height..' | '..tr('h_label')..' '..info.yaw end
+ hud_text:SetText(text)
+end
+function on_game_start()
+ local function clear() P.clear(false);clear_hud();if active then pcall(active.Close,active) end;active=nil;GUI=nil;next_hud=0 end
+ for _,k in ipairs({'actor_on_first_update','on_before_load_input','on_before_level_changing','actor_on_net_destroy'}) do RegisterScriptCallback(k,clear) end
+ RegisterScriptCallback('actor_on_update',function() local ok,why=pcall(update_hud);if not ok then clear_hud();printf('[EDT][MAP-HUD] %s',tostring(why)) end end)
+end

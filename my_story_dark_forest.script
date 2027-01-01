@@ -1,0 +1,721 @@
+-- ======================================================================
+-- СЮЖЕТНЫЙ МОД: ТЕМНАЯ ЛОЩИНА (НОВИКОВ + ЗАСАДА + FIX ЛУТА И МУЗЫКИ)   [PATCH v11]
+-- [v11] ЗАСАДА: ОРУЖИЕ ДОСТАТЬ НЕЛЬЗЯ, пока игрок не выбрал в диалоге последнюю фразу «(Достать оружие)».
+--       * on_before_key_press/hold глушат клавиши выбора оружия (kWPN_1..4, kNEXT_SLOT, kPREV_SLOT);
+--       * ds_guard_weapons() каждые 100 мс убирает оружие, если оно оказалось в руках иным путём
+--         (колесо быстрых действий, чужие хоткеи, анимации) - activate_slot(0);
+--       * блокировка снимается ТОЛЬКО в action_start_shooting() (последняя фраза диалога);
+--       * ds_restore_ambush_after_load(): после загрузки сохранения посреди засады она восстанавливается.
+-- ======================================================================
+-- [v9] ЗАСАДА БОЛЬШЕ НЕ «ЗАСТЫВАЕТ». Раньше двое чистонебовцев после спавна просто стояли на
+--      месте: логика remark@ambush (ds_csky_ambush_logic.ltx) только включает состояние "rush"
+--      (бег), но НЕ задаёт точку назначения, а скрипт, который должен был вести их к игроку
+--      (ds_amb_*), в файле отсутствовал. Диалог стартует при дистанции до лидера < 6 м, то есть
+--      никогда. Теперь ds_amb_update() ведёт лидера и охранника к точкам перед игроком
+--      (уровневый путь + состояние "rush"), по прибытии переводит в "threat", запускает диалог,
+--      а если путь заблокирован - страхует телепортом (см. AMB_FAILSAFE_MS).
+-- [v9] ds_on_npc_death: при смерти лидера (Иосиф Пилипчук) в труп кладутся КПК и артефакт
+--      «Лакуна» (ms_pilipchuk_pda, ms_af_unknown). Для старых сохранений - ds_loot_backfill().
+-- ======================================================================
+
+local ambush_active = false 
+local dialog_preparing = false
+local last_dialog_time = 0 
+
+local NOVIKOV_POS = vector():set(429.0, -2.1, -371.2)
+local REACTION_POS = vector():set(427.3688, -1.8094, -364.1724)
+local reaction_done = false
+local ambush_lock_pos = nil
+local ambush_weapons_free = false     -- [v11] true только после фразы «Достать оружие» (action_start_shooting)
+
+-- [v9] ведение засады к игроку
+local AMB_LEADER_SID   = "my_story_csky_ambush_1"
+local AMB_GUARD_SID    = "my_story_csky_ambush_2"
+local AMB_STOP_DIST    = 4.3        -- на каком расстоянии от игрока останавливается лидер
+local AMB_TICK_MS      = 250        -- период управления
+local AMB_FAILSAFE_MS = 14000      -- если за это время лидер не дошёл - телепорт к точке остановки
+local AMB_INFO_LOOT    = "ms_pilipchuk_loot_given"
+-- [v10] засада ведётся по AI-сетке ОТ вершины игрока (а не «ближайшая вершина к точке в воздухе»),
+--       поэтому обе цели гарантированно лежат ВНУТРИ здания, где стоит игрок.
+local AMB_STUCK_MS     = 4500       -- нет прогресса к цели столько мс -> телепорт на точку
+local amb = { t_start = 0, t_next = 0, lead_pos = nil, guard_pos = nil,
+              lead_vid = nil, guard_vid = nil, lead_ok = false, guard_ok = false, ready = false, prog = {} }
+
+-- Звуковые переменные
+local ambient_snd = nil
+local is_music_playing = false
+local music_stopped_forever = false
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_first_update", check_and_spawn_ds_scene)
+    RegisterScriptCallback("actor_on_item_take", actor_on_item_take)
+    RegisterScriptCallback("physic_object_on_net_spawn", on_object_load)
+    RegisterScriptCallback("npc_on_net_spawn", on_object_load)
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("on_before_key_press", on_before_key_press)
+    RegisterScriptCallback("on_before_key_hold", on_before_key_hold)
+    RegisterScriptCallback("npc_on_death_callback", ds_on_npc_death)
+    RegisterScriptCallback("actor_on_first_update", ds_loot_backfill)
+    RegisterScriptCallback("actor_on_first_update", ds_restore_ambush_after_load)
+end
+
+-- ======================================================================
+-- [v11] БЛОКИРОВКА ДОСТАВАНИЯ ОРУЖИЯ ВО ВРЕМЯ ЗАСАДЫ
+-- ======================================================================
+local WEAPON_DRAW_BINDS = { "kWPN_1", "kWPN_2", "kWPN_3", "kWPN_4", "kNEXT_SLOT", "kPREV_SLOT" }
+local WEAPON_SLOTS      = { [1] = true, [2] = true, [3] = true, [4] = true }   -- нож, пистолет, основное, граната
+local weapon_bind_ids   = nil
+local next_weapon_guard = 0
+
+-- true: засада идёт, и игрок ещё не выбрал фразу «Достать оружие»
+local function ambush_weapons_locked()
+    if not ambush_active or ambush_weapons_free then return false end
+    if has_alife_info("my_story_ds_csky_attack") then return false end
+    return true
+end
+
+local function is_weapon_draw_bind(bind)
+    if not weapon_bind_ids then
+        weapon_bind_ids = {}
+        for _, name in ipairs(WEAPON_DRAW_BINDS) do
+            local ok, v = pcall(function() return key_bindings[name] end)
+            if ok and v ~= nil then weapon_bind_ids[v] = true end
+        end
+    end
+    return bind ~= nil and weapon_bind_ids[bind] == true
+end
+
+local function block_weapon_keys(bind, flags)
+    if ambush_weapons_locked() and is_weapon_draw_bind(bind) then
+        flags.ret_value = false
+        return true
+    end
+    return false
+end
+
+-- страховка: оружие в руках (колесо быстрых действий, чужие хоткеи, оружие уже было в руках) -> убрать
+local function ds_guard_weapons(tg)
+    if not ambush_weapons_locked() then return end
+    if tg < next_weapon_guard then return end
+    next_weapon_guard = tg + 100
+
+    -- лидер засады погиб (не по вине игрока - стрелять он не может): блокировку оружия снимаем
+    local leader = get_story_object(AMB_LEADER_SID)
+    if leader and not leader:alive() then
+        ambush_weapons_free = true
+        return
+    end
+
+    local a = db.actor
+    if not (a and a:alive()) then return end
+    local slot = nil
+    pcall(function() slot = a:active_slot() end)
+    if slot and WEAPON_SLOTS[slot] then
+        pcall(function() a:activate_slot(0) end)
+    end
+end
+
+local function block_movement_keys(dik, bind, dis, flags)
+    if ambush_active and ambush_lock_pos and not has_alife_info("my_story_ds_csky_attack") then
+        if bind == key_bindings.kFWD 
+           or bind == key_bindings.kBACK 
+           or bind == key_bindings.kL_STRAFE 
+           or bind == key_bindings.kR_STRAFE 
+           or bind == key_bindings.kJUMP 
+           or bind == key_bindings.kSPRINT_TOGGLE then
+            flags.ret_value = false
+            return true
+        end
+    end
+end
+
+function on_before_key_press(dik, bind, dis, flags)
+    if block_weapon_keys(bind, flags) then return true end   -- [v11]
+    return block_movement_keys(dik, bind, dis, flags)
+end
+
+function on_before_key_hold(dik, bind, dis, flags)
+    if block_weapon_keys(bind, flags) then return true end   -- [v11]
+    return block_movement_keys(dik, bind, dis, flags)
+end
+
+function actor_on_update()
+    if not db.actor then return end
+    local tg = time_global()
+    local is_ds = (level.name() == "k01_darkscape")
+
+    -- 1. ЭМБИЕНТ
+    if is_ds and not music_stopped_forever then
+        local dist_to_novikov = db.actor:position():distance_to(NOVIKOV_POS)
+        
+        if dist_to_novikov <= 150 and not is_music_playing then
+            start_horror_ambient()
+        elseif dist_to_novikov > 160 and is_music_playing then
+            stop_horror_ambient()
+        end
+    end
+
+    -- 2. ЖЕСТКАЯ ФИКСАЦИЯ НОСИЛОК И НОВИКОВА
+    if is_ds and tg >= (ms_next_freeze or 0) and has_alife_info("my_story_ds_scene_spawned") then
+        ms_next_freeze = tg + 250 -- [MS-PATCH FPS]
+        local dist_prop = db.actor:position():distance_to(NOVIKOV_POS)
+        if dist_prop < 25 then
+            local str_id = load_var(db.actor, "ms_ds_stretcher_id")
+            local str_obj = str_id and level.object_by_id(str_id)
+            if str_obj then
+                local ps = str_obj:get_physics_shell()
+                if ps then ps:freeze() end
+            end
+
+            local nov_id = load_var(db.actor, "ms_ds_novikov_prop_id")
+            local nov_obj = nov_id and level.object_by_id(nov_id)
+            if nov_obj then
+                local ps = nov_obj:get_physics_shell()
+                if ps then ps:freeze() end
+            end
+        end
+    end
+
+    -- 3. РЕАКЦИЯ ГГ НА УЖАС
+    if not reaction_done and is_ds and has_alife_info("my_story_ds_scene_spawned") then
+        if db.actor:position():distance_to(REACTION_POS) < 3 then
+            reaction_done = true
+            play_short_horror_reaction()
+        end
+    end
+
+    -- 4. РЕЗЕРВНЫЙ БАРЬЕР (БЕЗ ДЕРГАНИЯ КАМЕРЫ)
+    -- Клавиши шага уже заблокированы коллбеком, эта проверка страхует от инерции
+    if ambush_active and ambush_lock_pos and not has_alife_info("my_story_ds_csky_attack") then
+        local cur_pos = db.actor:position()
+        if cur_pos:distance_to_xz(ambush_lock_pos) > 0.4 then
+            db.actor:set_actor_position(vector():set(ambush_lock_pos.x, cur_pos.y, ambush_lock_pos.z))
+        end
+    end
+
+    -- 4b. [v11] ОРУЖИЕ ЗАБЛОКИРОВАНО, пока игрок не выберет в диалоге «Достать оружие»
+    ds_guard_weapons(tg)
+
+    -- 5. ЛОГИКА ЗАСАДЫ (С ЗАЩИТОЙ ОТ АНИМАЦИИ ОБЫСКА РЮКЗАКА)
+    if not ambush_active or has_alife_info("my_story_ds_csky_attack") then
+        return
+    end
+
+    -- [v9] ведём засаду к игроку (до диалога)
+    local ok_amb, err_amb = pcall(ds_amb_update, tg)
+    if not ok_amb then printf("!my_story_dark_forest: ds_amb_update: %s", tostring(err_amb)) end
+
+    if tg < last_dialog_time then return end
+    local leader = get_story_object("my_story_csky_ambush_1")
+
+    if leader and leader:alive() and leader:relation(db.actor) ~= game_object.enemy then
+        local dist = db.actor:position():distance_to(leader:position())
+        
+        -- Срабатывает только если лидер подошел и игрок НЕ занят анимацией/меню
+        if dist < 6.0 and not leader:is_talking() and (amb.ready or (tg - (amb.t_start or 0)) > AMB_FAILSAFE_MS + 7000) then
+            local hud_free = (actor_menu == nil or actor_menu.is_hud_free == nil) or actor_menu.is_hud_free()
+            
+            if hud_free then
+                last_dialog_time = tg + 4000
+                
+                -- Закрываем любые случайные окна инвентаря
+                if get_hud() then get_hud():HideActorMenu() end
+                
+                -- Наведение лидера на игрока
+                local act_head = db.actor:position():add(vector():set(0, 1.6, 0))
+                leader:set_sight(look.fire_point, act_head)
+                state_mgr.set_state(leader, "threat", nil, nil, {look_object = db.actor}, {fast_set = true})
+                
+                -- Плавный поворот камеры на лидера только один раз при старте диалога
+                local dir_to_leader = leader:position():sub(db.actor:position()):getH()
+                db.actor:set_actor_direction(-dir_to_leader)
+                
+                leader:enable_talk()
+                leader:set_start_dialog("my_story_ds_ambush_dialog")
+                db.actor:run_talk_dialog(leader, false)
+            end
+        end
+    end
+end
+
+function start_horror_ambient()
+    if not ambient_snd then
+        ambient_snd = sound_object([[music\ms_ds_horror_ambient]])
+    end
+    
+    if ambient_snd and not ambient_snd:playing() then
+        ambient_snd:play(db.actor, 0, sound_object.s2d + sound_object.looped)
+        ambient_snd.volume = 0.7
+        is_music_playing = true
+    end
+end
+
+function stop_horror_ambient()
+    if ambient_snd and ambient_snd:playing() then
+        ambient_snd:stop()
+        is_music_playing = false
+    end
+end
+
+-- ======================================================================
+-- СПАВН И ФИКС ЛУТА
+-- ======================================================================
+
+function spawn_final_ds_scene()
+    local gvid, table_lvid = 1404, 916665
+    local table_pos = vector():set(429.0, -2.1, -371.2)
+    clear_nearby_entities(table_pos, 35)
+    
+    local stretcher = alife():create("my_story_stretcher_fixed", table_pos, table_lvid, gvid)
+    if stretcher then 
+        stretcher.angle = vector():set(0, 3.14, 0) 
+        save_var(db.actor, "ms_ds_stretcher_id", stretcher.id)
+    end
+
+    local nov_pos = vector():set(table_pos.x - 0.04, -2.1 + 1.06, table_pos.z - 0.45)
+    local novikov = alife():create("my_story_novikov_dead_prop", nov_pos, table_lvid, gvid)
+    if novikov then
+        save_var(db.actor, "ms_ds_novikov_prop_id", novikov.id)
+    end
+    
+    local mil1 = alife():create("my_story_dead_military_1", vector():set(427.5956, -1.5, -368.6521), 915557, gvid)
+    if mil1 then
+        story_objects.register(mil1.id, "my_story_dead_mil_1")
+        save_var(db.actor, "ms_ds_mil1_id", mil1.id)
+    end
+
+    local mil2 = alife():create("my_story_dead_military_2", vector():set(430.0010, -1.5, -366.9874), 918937, gvid)
+    if mil2 then
+        story_objects.register(mil2.id, "my_story_dead_mil_2")
+        save_var(db.actor, "ms_ds_mil2_id", mil2.id)
+    end
+
+    alife():create("novikov_pda_ds", vector():set(427.5106, -1.8126, -371.7164), 915553, gvid)
+end
+
+-- ======================================================================
+-- ОСТАЛЬНАЯ ЛОГИКА
+-- ======================================================================
+
+function actor_on_item_take(item)
+    if item:section() == "novikov_pda_ds" then
+        stop_horror_ambient()
+        music_stopped_forever = true
+
+        if not has_alife_info("my_story_ds_ambush_triggered") then
+            db.actor:give_info_portion("my_story_ds_ambush_triggered")
+            
+            -- Блокируем движение игрока сразу при подборе
+            ambush_lock_pos = vector():set(db.actor:position())
+            
+            start_csky_ambush() 
+        end
+    end
+end
+
+function play_short_horror_reaction()
+    local snd = sound_object("scripts\\my_story\\actor_short_shock")
+    if snd then snd:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 0.8, 1.0) end
+    if my_story_after_td_logic then
+        my_story_after_td_logic.update_subtitle("st_ms_ds_short_reaction")
+        CreateTimeEvent("ms_ds_short_text", "clear", 4, function()
+            my_story_after_td_logic.clear_subtitle()
+            return true
+        end)
+    end
+end
+
+function on_object_load(obj)
+    if not obj then return end
+    local sec = obj:section()
+
+    if sec == "my_story_stretcher_fixed" or sec == "my_story_novikov_dead_prop" then
+        local shell = obj:get_physics_shell()
+        if shell then 
+            shell:freeze() 
+        end
+    end
+
+    if sec == "my_story_dead_military_1" or sec == "my_story_dead_military_2" then
+        if obj:alive() then
+            obj:kill(obj)
+        end
+        obj:set_nonscript_usable(true)
+    end
+end
+
+function check_and_spawn_ds_scene()
+    if level.name() ~= "k01_darkscape" then return end
+    if has_alife_info("my_story_blueprint_viewed") and not has_alife_info("my_story_ds_scene_spawned") then
+        spawn_final_ds_scene()
+        db.actor:give_info_portion("my_story_ds_scene_spawned")
+    end
+end
+
+function start_csky_ambush()
+    if db.actor then
+        ambush_lock_pos = vector():set(db.actor:position())
+    end
+
+    local gvid = 1404
+    local pos_leader = vector():set(423.5, -1.8, -362.5) 
+    local lvid_leader = level.vertex_id(pos_leader)
+    if lvid_leader == -1 or lvid_leader == 4294967295 then lvid_leader = 916674 end
+
+    local se_leader = alife():create("my_story_csky_ambush_1", pos_leader, lvid_leader, gvid)
+
+    local pos_guard = vector():set(421.5, -1.8, -360.5)
+    local lvid_guard = level.vertex_id(pos_guard)
+    if lvid_guard == -1 or lvid_guard == 4294967295 then lvid_guard = 916674 end
+
+    local se_guard = alife():create("my_story_csky_ambush_2", pos_guard, lvid_guard, gvid)
+
+    ambush_active = true
+    ambush_weapons_free = false      -- [v11] оружие заблокировано до последней фразы диалога
+    dialog_preparing = false
+    amb.t_start = time_global()
+    amb.t_next = 0
+    amb.lead_pos, amb.guard_pos, amb.lead_vid, amb.guard_vid = nil, nil, nil, nil
+    amb.lead_ok, amb.guard_ok, amb.ready, amb.prog = false, false, false, {}      -- точки считаются в ds_amb_update по факту спавна
+
+    CreateTimeEvent("ds_ambush_boost", 555, 0.2, function()
+        local l_obj = level.object_by_id(se_leader.id)
+        local g_obj = level.object_by_id(se_guard.id)
+        if l_obj then
+            l_obj:set_relation(game_object.neutral, db.actor)
+            l_obj:set_start_dialog("my_story_ds_ambush_dialog")
+        end
+        if g_obj then
+            g_obj:set_relation(game_object.neutral, db.actor)
+        end
+        return true
+    end)
+end
+
+-- [v11] ambush_active - обычная локальная переменная и после загрузки сохранения сбрасывается: засада «замирала»,
+-- а игрок мог свободно доставать оружие. Если засада уже была запущена, а нападения ещё не было - восстанавливаем её.
+function ds_restore_ambush_after_load()
+    if not db.actor or ambush_active then return end
+    if level.name() ~= "k01_darkscape" then return end
+    if not has_alife_info("my_story_ds_ambush_triggered") then return end
+    if has_alife_info("my_story_ds_csky_attack") then return end
+
+    local sid = get_story_object_id(AMB_LEADER_SID)
+    local se = sid and alife_object(sid)
+    local alive = false
+    if se then pcall(function() alive = se:alive() end) end
+    if not alive then return end
+
+    ambush_lock_pos = vector():set(db.actor:position())
+    ambush_active = true
+    ambush_weapons_free = false
+    dialog_preparing = false
+    last_dialog_time = 0
+    amb.t_start = time_global()
+    amb.t_next = 0
+    amb.lead_pos, amb.guard_pos, amb.lead_vid, amb.guard_vid = nil, nil, nil, nil
+    amb.lead_ok, amb.guard_ok, amb.ready, amb.prog = false, false, false, {}
+end
+
+function action_start_shooting()
+    ambush_weapons_free = true       -- [v11] игрок выбрал «(Достать оружие)» - теперь можно
+    ambush_active = false
+    dialog_preparing = false
+    ambush_lock_pos = nil
+    reaction_done = true
+    
+    -- Снимаем блокировку управления с игрока
+    level.enable_input()
+    
+    db.actor:give_info_portion("my_story_ds_csky_attack")
+
+    -- Достаем оружие игроку
+    CreateTimeEvent("ms_ds_draw_weapon", "equip", 0.1, function()
+        if db.actor then
+            for _, slot in ipairs({3, 2, 1}) do
+                local itm = db.actor:item_in_slot(slot)
+                if itm then
+                    db.actor:activate_slot(slot)
+                    break
+                end
+            end
+        end
+        return true
+    end)
+
+    -- Принудительное включение мгновенной агрессии и стрельбы
+    local function set_hostile(sid)
+        local npc = get_story_object(sid)
+        if not (npc and npc:alive()) then return end
+
+        npc:movement_enabled(true)
+        npc:disable_talk()
+        if npc:is_talking() then 
+            npc:stop_talk() 
+        end
+
+        local st = db.storage[npc:id()]
+        if st then
+            st.ms_amb_state = nil
+            st.meet = nil
+            st.combat_ignore = nil
+            st.overrides = nil
+        end
+
+        -- Устанавливаем движковую вражду и сбрасываем нейтралитет
+        npc:set_relation(game_object.enemy, db.actor)
+        npc:force_set_goodwill(-5000, db.actor)
+        
+        -- Регистрация игрока как непосредственного противника в движке
+        if npc.make_object_as_enemy then
+            npc:make_object_as_enemy(db.actor)
+        end
+
+        -- Взгляд и моментальный переход в стрельбу
+        local act_head = db.actor:position():add(vector():set(0, 1.4, 0))
+        npc:set_sight(look.fire_point, act_head)
+        state_mgr.set_state(npc, "threat_fire", nil, nil, {look_object = db.actor}, {fast_set = true})
+    end
+
+    set_hostile("my_story_csky_ambush_1")
+    set_hostile("my_story_csky_ambush_2")
+end
+
+-- ======================================================================
+-- [v9] ВЕДЕНИЕ ЗАСАДЫ: бег к игроку -> остановка -> прицеливание -> диалог
+-- ======================================================================
+local function ds_bad_vertex(v)
+    return v == nil or v == -1 or v == 4294967295
+end
+
+-- ближайшая проходимая вершина к точке (если нет - вершина игрока)
+local function ds_vertex_for(npc, pos)
+    local v = level.vertex_id(pos)
+    if ds_bad_vertex(v) then return db.actor:level_vertex_id() end
+    local ok, acc = pcall(function() return npc:accessible(v) end)
+    if ok and acc == false then return db.actor:level_vertex_id() end
+    return v
+end
+
+-- [v10] ТОЧКИ ОСТАНОВКИ СЧИТАЮТСЯ ПО AI-СЕТКЕ ОТ ВЕРШИНЫ ИГРОКА.
+-- Причина бага «Кваша стоит на улице»: раньше цель = level.vertex_id(точка в пространстве), а это
+-- ближайшая вершина ПО ПРЯМОЙ - часто она оказывалась за стеной, на улице. Кроме того, «охранник
+-- прибыл» считалось по 3D-расстоянию до игрока (<= 6.8 м) - сквозь стену. Теперь:
+--   * вершины берутся level.vertex_in_direction() от вершины игрока (связаны с игроком без стен);
+--   * «прибыл» = близко к СВОЕЙ точке по XZ и по высоте (|dy| < 1.6);
+--   * нет прогресса AMB_STUCK_MS -> NPC ставится на свою точку (set_npc_position);
+--   * диалог стартует только когда лидер И охранник на местах (amb.ready).
+local function ds_vpos(v)
+    local ok, p = pcall(level.vertex_position, v)
+    if ok then return p end
+    return nil
+end
+
+local function ds_rot_xz(dx, dz, deg)
+    local a = math.rad(deg)
+    local c, s = math.cos(a), math.sin(a)
+    return dx * c - dz * s, dx * s + dz * c
+end
+
+local function ds_can_walk(npc, v)
+    if ds_bad_vertex(v) then return false end
+    if npc then
+        local ok, acc = pcall(function() return npc:accessible(v) end)
+        if ok and acc == false then return false end
+    end
+    return true
+end
+
+-- шаг по AI-сетке от вершины from_vid в направлении (dx,dz) на dist метров (с уменьшением дистанции)
+local function ds_walk(npc, from_vid, dx, dz, dist)
+    local d = dist
+    while d >= 1.0 do
+        local ok, v = pcall(level.vertex_in_direction, from_vid, vector():set(dx, 0, dz), d)
+        if ok and ds_can_walk(npc, v) then return v end
+        d = d - 0.5
+    end
+    return nil
+end
+
+-- возвращает: lead_vid, lead_pos, guard_vid, guard_pos
+local function ds_calc_points(leader, guard)
+    local ap   = db.actor:position()
+    local avid = db.actor:level_vertex_id()
+    local lp   = leader:position()
+    local dx, dz = lp.x - ap.x, lp.z - ap.z
+    local len = math.sqrt(dx * dx + dz * dz)
+    if len < 0.01 then dx, dz, len = 1, 0, 1 end
+    dx, dz = dx / len, dz / len
+
+    -- лидер: сначала по линии «игрок -> лидер», потом веером вокруг игрока
+    local lvid = nil
+    for _, a in ipairs({ 0, 30, -30, 60, -60, 90, -90, 135, -135, 180 }) do
+        local rx, rz = ds_rot_xz(dx, dz, a)
+        lvid = ds_walk(leader, avid, rx, rz, AMB_STOP_DIST)
+        if lvid then break end
+    end
+    if not lvid then lvid = avid end
+    local lpos = ds_vpos(lvid) or ap
+
+    -- охранник: сбоку/позади лидера, тоже ТОЛЬКО по сетке от игрока (внутри здания)
+    local gvid = nil
+    local angs = { 70, -70, 110, -110, 40, -40, 150, -150, 180, 0 }
+    for _, dist in ipairs({ AMB_STOP_DIST + 0.8, 3.0, 2.2 }) do
+        for _, a in ipairs(angs) do
+            local rx, rz = ds_rot_xz(dx, dz, a)
+            local v = ds_walk(guard, avid, rx, rz, dist)
+            if v and v ~= lvid then
+                local vp = ds_vpos(v)
+                if vp and vp:distance_to(lpos) >= 1.3 then gvid = v break end
+            end
+        end
+        if gvid then break end
+    end
+    if not gvid then gvid = lvid end
+    return lvid, lpos, gvid, (ds_vpos(gvid) or lpos)
+end
+
+-- «прибыл»: по XZ рядом со своей точкой и на той же высоте (сквозь стену/этаж не считается)
+local function ds_reached(npc, vpos, r)
+    local p = npc:position()
+    local dx, dz = p.x - vpos.x, p.z - vpos.z
+    return (dx * dx + dz * dz) <= r * r and math.abs(p.y - vpos.y) < 1.6
+end
+
+-- нет прогресса к цели дольше AMB_STUCK_MS?
+local function ds_stuck(key, npc, vpos, tg)
+    local p = amb.prog[key]
+    local d = npc:position():distance_to(vpos)
+    if not p then amb.prog[key] = { best = d, t = tg } return false end
+    if d < p.best - 0.4 then p.best = d p.t = tg return false end
+    return (tg - p.t) > AMB_STUCK_MS
+end
+
+-- одно управляющее воздействие на NPC. mode: "run" | "aim"
+local function ds_drive(npc, mode, dest_vid, dest_pos, tg)
+    local st = db.storage[npc:id()]
+    if not st then return end
+    npc:movement_enabled(true)
+
+    if mode == "run" then
+        npc:set_path_type(game_object.level_path)
+        npc:set_dest_level_vertex_id(dest_vid)
+        npc:set_movement_type(move.run)
+        npc:set_sight(look.path_dir, nil, 0)
+        -- состояние повторяем раз в 2 с (на случай, если его сбил чужой скрипт)
+        if st.ms_amb_state ~= "run" or (st.ms_amb_t or 0) < tg then
+            st.ms_amb_state = "run"
+            st.ms_amb_t = tg + 2000
+            state_mgr.set_state(npc, "rush", nil, nil, {look_position = dest_pos}, {fast_set = true})
+        end
+    else
+        npc:set_movement_type(move.stand)
+        if st.ms_amb_state ~= "aim" or (st.ms_amb_t or 0) < tg then
+            st.ms_amb_state = "aim"
+            st.ms_amb_t = tg + 3000
+            local head = db.actor:position():add(vector():set(0, 1.5, 0))
+            npc:set_sight(look.fire_point, head)
+            state_mgr.set_state(npc, "threat", nil, nil, {look_object = db.actor}, {fast_set = true})
+        end
+    end
+end
+
+function ds_amb_update(tg)
+    if not ambush_active or has_alife_info("my_story_ds_csky_attack") then return end
+    if tg < amb.t_next then return end
+    amb.t_next = tg + AMB_TICK_MS
+
+    local leader = get_story_object(AMB_LEADER_SID)
+    local guard  = get_story_object(AMB_GUARD_SID)
+    if not (leader and leader:alive()) then return end
+    if guard and not guard:alive() then guard = nil end
+
+    -- диалог уже идёт: лидер стоит, охранник держит игрока на прицеле
+    local talking = false
+    pcall(function() talking = leader:is_talking() end)
+
+    if not amb.lead_vid then
+        amb.lead_vid, amb.lead_pos, amb.guard_vid, amb.guard_pos = ds_calc_points(leader, guard or leader)
+        amb.t_start = tg
+        amb.prog = {}
+        amb.lead_ok, amb.guard_ok, amb.ready = false, false, false
+    end
+
+    -- ---- лидер
+    if not amb.lead_ok then
+        if talking or ds_reached(leader, amb.lead_pos, 1.3) then
+            amb.lead_ok = true
+        elseif ds_stuck("l", leader, amb.lead_pos, tg) or (tg - amb.t_start) > AMB_FAILSAFE_MS then
+            pcall(function() leader:set_npc_position(amb.lead_pos) end)
+            amb.lead_ok = true
+        end
+    end
+    ds_drive(leader, amb.lead_ok and "aim" or "run", amb.lead_vid, amb.lead_pos, tg)
+
+    -- ---- охранник (Кваша): идёт ВНУТРЬ здания к своей точке
+    if guard then
+        if not amb.guard_ok then
+            if ds_reached(guard, amb.guard_pos, 1.4) then
+                amb.guard_ok = true
+            elseif ds_stuck("g", guard, amb.guard_pos, tg) or (tg - amb.t_start) > AMB_FAILSAFE_MS + 3000 then
+                pcall(function() guard:set_npc_position(amb.guard_pos) end)
+                amb.guard_ok = true
+            end
+        end
+        ds_drive(guard, amb.guard_ok and "aim" or "run", amb.guard_vid, amb.guard_pos, tg)
+    else
+        amb.guard_ok = true
+    end
+
+    amb.ready = (amb.lead_ok and amb.guard_ok) and true or false
+end
+
+-- ======================================================================
+-- [v9] ЛУТ ПИЛИПЧУКА: КПК + артефакт «Лакуна» кладутся в труп лидера засады
+-- ======================================================================
+local function ds_give_loot(npc)
+    if has_alife_info(AMB_INFO_LOOT) then return end
+    db.actor:give_info_portion(AMB_INFO_LOOT)
+    local nid = npc:id()
+    CreateTimeEvent("ms_pilipchuk_loot", tostring(nid), 0.4, function()
+        local o = level.object_by_id(nid) or npc
+        local ok, err = pcall(function()
+            alife_create_item("ms_pilipchuk_pda", o)
+            alife_create_item("ms_af_unknown", o)
+        end)
+        if not ok then
+            printf("!my_story_dark_forest: pilipchuk loot failed: %s", tostring(err))
+            -- дадим повторить: снимаем отметку, чтобы backfill сработал при следующей загрузке
+            pcall(function() db.actor:disable_info_portion(AMB_INFO_LOOT) end)
+        end
+        return true
+    end)
+end
+
+function ds_on_npc_death(npc, who)
+    if not npc then return end
+    local ok, sec = pcall(function() return npc:section() end)
+    if not ok or sec ~= AMB_LEADER_SID then return end
+    ds_give_loot(npc)
+end
+
+-- старые сохранения: лидер уже мёртв, а лут ему не положили
+function ds_loot_backfill()
+    if not db.actor or has_alife_info(AMB_INFO_LOOT) then return end
+    if not has_alife_info("my_story_ds_csky_attack") then return end
+    local leader = get_story_object(AMB_LEADER_SID)
+    if leader and not leader:alive() then ds_give_loot(leader) end
+end
+
+function clear_nearby_entities(pos, radius)
+    local r2 = radius * radius
+    for id, _ in pairs(db.storage) do
+        local obj = level.object_by_id(id)
+        if obj and (IsStalker(obj) or IsMonster(obj)) and obj:alive() and (id ~= db.actor:id()) then
+            if obj:position():distance_to_sqr(pos) <= r2 then
+                local se_obj = alife_object(id)
+                if se_obj then alife():release(se_obj, true) end
+            end
+        end
+    end
+end
