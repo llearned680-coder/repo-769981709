@@ -1,0 +1,328 @@
+-- ======================================================================
+-- VAsgen's Cozy Spots Red Flowers -- памятные вещи семьи у Макового поля (02.10.2026)
+-- ======================================================================
+-- Предметы лежат в домах вокруг Макового поля (точки юзера): дневник девочки Маши, записка
+-- солдата, старая фотография, детский рисунок и семейное древо Нины Берловны Астафьевой.
+--  * появляются один раз, когда игрок на Кордоне и дальше SPAWN_MIN_DIST от точки
+--    (чтобы не возникли на глазах); взятый предмет больше не появляется;
+--  * взял -- запись открывается в справочнике, раздел «Заметки»;
+--  * у фото, рисунка и древа картинка видна в подсказке предмета (обёртка над
+--    utils_ui.UIInfoItem.Update: под описанием, окно подсказки растягивается на неё)
+--    и целиком -- действием «Рассмотреть» (своё окно, Esc / «использовать» / клик -- закрыть).
+-- Картинки, предметы и тексты собирает _dev\poppy_notes\build_notes.py.
+-- ======================================================================
+
+local LOG = false
+local _printf = printf
+local function printf(fmt, ...)
+    if LOG or (type(fmt) == "string" and (string.sub(fmt, 1, 1) == "!" or string.find(fmt, "!!!", 1, true))) then
+        _printf(fmt, ...)
+    end
+end
+
+local LEVEL          = "l01_escape"
+local SPAWN_MIN_DIST = 30
+local CHECK_MS       = 5000
+
+-- pos -- точка прицела юзера над полом; pic -- полная картинка (w x h в пикселях текстуры)
+local ITEMS = {
+    { key = "diary",   sec = "vasgen_note_diary",   pos = vector():set(-174.45, 6.86, 498.43),  lvid = 74060,  gvid = 364 },
+    { key = "photo",   sec = "vasgen_note_photo",   pos = vector():set(-106.78, 10.43, 477.04), lvid = 103382, gvid = 604,
+      pic = [[ui\ui_vasgen_note_photo]],   w = 1216, h = 768 },
+    -- рисунок: у песка в песочнице нет коллизии, он проваливался на землю под песок -- перенесён
+    -- юзером на скамейку (02.10.2026, координата из SDK); old_pos -- где он лежит в старом сейве
+    { key = "drawing", sec = "vasgen_note_drawing", pos = vector():set(-136.9331, 7.10, 465.1315), lvid = 91726, gvid = 433,
+      old_pos = vector():set(-124.88, 6.67, 469.87),
+      pic = [[ui\ui_vasgen_note_drawing]], w = 764,  h = 1024 },
+    -- записка солдата -- там, где сначала лежало древо (точка #11, чердак)
+    { key = "soldier", sec = "vasgen_note_soldier", pos = vector():set(-144.06, 9.96, 530.49),  lvid = 120368, gvid = 366 },
+    -- древо перенесено юзером на новую точку (02.10.2026); old_pos -- где оно могло уже лечь в сейве
+    { key = "tree",    sec = "vasgen_note_tree",    pos = vector():set(-219.34, 7.32, 506.30),  lvid = 141213, gvid = 578,
+      old_pos = vector():set(-144.06, 9.96, 530.49),
+      pic = [[ui\ui_vasgen_note_tree]],    w = 1492, h = 2000 },
+}
+local BY_SEC = {}
+for _, it in ipairs(ITEMS) do
+    it.note = "encyclopedia__notes_vasgen_" .. it.key
+    it.info = "vasgen_note_" .. it.key .. "_spawned"
+    BY_SEC[it.sec] = it
+end
+
+local function has(info) return db.actor and db.actor:has_info(info) end
+
+local last_check = 0
+local moved_checked = false
+
+-- Предмет перенесён на новую точку: если в сейве он уже лежит на старой и не поднят -- убираем,
+-- чтобы появился на новой. Полный перебор -- один раз за сессию и только пока не проверено
+-- (инфопоршень <info>_moved).
+-- Безопасно спросить у серверного объекта секцию / имя: битый объект в alife (бывает в
+-- больших сборках) не должен ронять перебор -- его просто пропускаем (09.10.2026).
+local function sec_of(se) local ok, s = pcall(se.section_name, se) return ok and s or nil end
+local function name_of(se) local ok, s = pcall(se.name, se) return ok and s or nil end
+
+local function relocate(sim)
+    if moved_checked then return end
+    moved_checked = true
+    local want = {}                          -- секция -> вещь, которую надо искать на старом месте
+    for _, it in ipairs(ITEMS) do
+        local done = it.info .. "_moved"
+        if it.old_pos and not has(done) then
+            if has(it.info) then want[it.sec] = it end
+            db.actor:give_info_portion(done)
+        end
+    end
+    if next(want) == nil then return end
+    for i = 1, 65534 do
+        local se = sim:object(i)
+        local s = se and sec_of(se)
+        local it = s and want[s]
+        if it and se.parent_id == 65535 and se.position:distance_to(it.old_pos) < 3 then
+            pcall(function() sim:release(se, true) end)
+            db.actor:disable_info_portion(it.info)
+            printf("[poppy_notes] %s убран со старого места -- появится на новом", it.sec)
+            want[it.sec] = nil
+            if next(want) == nil then break end
+        end
+    end
+end
+
+
+-- ------------------------------------------------------------------ спавн
+local function vertices(sim, it)
+    local lvid = it.lvid
+    pcall(function()
+        local v = level.vertex_id(it.pos)
+        if v and v < 4294967295 then lvid = v end
+    end)
+    local gvid = it.gvid
+    local ok = pcall(function()
+        local gg = game_graph()
+        if not (gg:valid_vertex_id(gvid) and sim:level_name(gg:vertex(gvid):level_id()) == LEVEL) then
+            gvid = db.actor:game_vertex_id()
+        end
+    end)
+    if not ok then gvid = db.actor:game_vertex_id() end
+    return lvid, gvid
+end
+
+local function update()
+    if not db.actor then return end
+    local tg = time_global()
+    if tg < last_check + CHECK_MS then return end
+    last_check = tg
+    if level.name() ~= LEVEL then return end
+    local sim = alife()
+    if not sim then return end
+    relocate(sim)
+    local ap = db.actor:position()
+    for _, it in ipairs(ITEMS) do
+        if not has(it.info) and ap:distance_to(it.pos) >= SPAWN_MIN_DIST then
+            local lvid, gvid = vertices(sim, it)
+            local ok, se = pcall(function() return sim:create(it.sec, it.pos, lvid, gvid) end)
+            if ok and se then
+                db.actor:give_info_portion(it.info)
+                printf("[poppy_notes] %s на месте (id %s)", it.sec, tostring(se.id))
+            else
+                printf("! [poppy_notes] %s не создался: %s", it.sec, tostring(se))
+            end
+        end
+    end
+end
+
+-- взял -- запись в «Заметки»
+local function on_item_take(obj)
+    local it = obj and BY_SEC[obj:section()]
+    if it then pcall(function() ui_pda_encyclopedia_tab.unlock_note(it.note) end) end
+end
+
+-- ------------------------------------------------------------------ окно «Рассмотреть»
+local function screen_kx()
+    -- интерфейс живёт в 1024x768 и растягивается на экран: поправка, чтобы картинка не сплющилась
+    local kx = 1
+    pcall(function() kx = (device().height / device().width) / (768 / 1024) end)
+    return kx
+end
+
+class "UIVasgenNoteView" (CUIScriptWnd)
+
+function UIVasgenNoteView:__init() super()
+    self:SetWndRect(Frect():set(0, 0, 1024, 768))
+    self.bg = CUIStatic()
+    self.bg:SetAutoDelete(true)
+    self:AttachChild(self.bg)
+    self.bg:InitTexture("ui_inGame2_white_rect")
+    self.bg:SetStretchTexture(true)
+    self.bg:SetTextureColor(GetARGB(215, 0, 0, 0))
+    self.bg:SetWndRect(Frect():set(0, 0, 1024, 768))
+    self.pic = CUIStatic()
+    self.pic:SetAutoDelete(true)
+    self:AttachChild(self.pic)
+    self.pic:SetStretchTexture(true)
+end
+
+function UIVasgenNoteView:Open(it)
+    self.pic:InitTexture(it.pic)
+    local kx = screen_kx()
+    local maxw, maxh = 980, 720
+    local h = maxh
+    local w = h * it.w / it.h * kx
+    if w > maxw then w = maxw; h = w / (it.w / it.h * kx) end
+    local x, y = (1024 - w) / 2, (768 - h) / 2
+    self.pic:SetWndRect(Frect():set(x, y, x + w, y + h))
+    if not self:IsShown() then self:ShowDialog(true) end
+end
+
+function UIVasgenNoteView:Close()
+    if self:IsShown() then self:HideDialog() end
+end
+
+function UIVasgenNoteView:OnKeyboard(dik, keyboard_action)
+    local res = CUIScriptWnd.OnKeyboard(self, dik, keyboard_action)
+    if res == false and keyboard_action == ui_events.WINDOW_KEY_PRESSED then
+        if dik == DIK_keys.DIK_ESCAPE or dik == DIK_keys.MOUSE_1 or dik_to_bind(dik) == key_bindings.kUSE then
+            self:Close()
+            return true
+        end
+    end
+    return res
+end
+
+local GUI = nil
+
+-- пункт меню предмета (use1_functor): только у вещей с картинкой и только в своём инвентаре
+function menu_view(obj)
+    local it = obj and BY_SEC[obj:section()]
+    if not (it and it.pic) then return end
+    local p = obj:parent()
+    if not (p and p:id() == AC_ID) then return end
+    return game.translate_string("st_vasgen_note_view")
+end
+
+function func_view(obj)
+    local it = obj and BY_SEC[obj:section()]
+    if not (it and it.pic) then return end
+    pcall(function() ui_pda_encyclopedia_tab.unlock_note(it.note) end)
+    if not GUI then GUI = UIVasgenNoteView() end
+    GUI:Open(it)
+end
+
+-- ------------------------------------------------------------------ картинка в подсказке
+local TIP_MAX_H = 240
+
+local function tip_pic(self, sec)
+    local it = sec and BY_SEC[sec]
+    if not self.vasgen_pic then
+        if not (it and it.pic) then return end
+        local st = CUIStatic()
+        st:SetAutoDelete(true)
+        self.dialog:AttachChild(st)
+        st:SetStretchTexture(true)
+        self.vasgen_pic = st
+    end
+    local st = self.vasgen_pic
+    if not (it and it.pic) then
+        st:Show(false)
+        return
+    end
+    st:InitTexture(it.pic)
+    local kx = screen_kx()
+    local dw = self.desc:GetWidth()
+    local w = dw
+    local h = w / (it.w / it.h * kx)
+    if h > TIP_MAX_H then h = TIP_MAX_H; w = h * it.w / it.h * kx end
+    local dp = self.desc:GetWndPos()
+    local x = dp.x + (dw - w) / 2
+    local y = dp.y + self.desc:GetHeight() + 8
+    st:SetWndRect(Frect():set(x, y, x + w, y + h))
+    st:Show(true)
+    self:Sync_H(st, self.frame, 10)
+end
+
+local function patch_tooltip()
+    local cls = utils_ui and utils_ui.UIInfoItem
+    if not (cls and cls.Update) then return end
+    local orig = cls.Update
+    cls.Update = function(self, obj, sec, flags, ...)
+        local pid, psec = self.id, self.section
+        local r = orig(self, obj, sec, flags, ...)
+        -- Update зовётся каждый кадр, пока курсор над ячейкой. Штатный код сам пропускает
+        -- тот же предмет -- и мы раскладываем картинку только при смене предмета.
+        if self.vasgen_seen and self.id == pid and self.section == psec then return r end
+        self.vasgen_seen = true
+        local s = sec
+        if not s and obj then pcall(function() s = obj:section() end) end
+        local ok, err = pcall(tip_pic, self, s)
+        if not ok then printf("! [poppy_notes] картинка в подсказке: %s", tostring(err)) end
+        return r
+    end
+end
+
+-- ------------------------------------------------------------------ картинка в КПК («Заметки»)
+-- КПК (pda_encyclopedia_tab:SelectArticle) берёт размер окна картинки из прямоугольника текстуры:
+-- ванильные 512x256 растягиваются на экране в 2-2.5 раза и мылятся, а большая текстура уезжает за
+-- край. У наших записей прямоугольник -- вся полная картинка, а здесь после штатной раскладки окну
+-- ставится нормальный размер (вписать в ENC_BOX с пропорциями картинки) и окно статьи
+-- раскладывается заново в том же порядке, что у КПК.
+local ENC_BOX = { photo = { 600, 400 }, drawing = { 600, 460 }, tree = { 600, 620 } }
+local BY_NOTE = {}
+for _, it in ipairs(ITEMS) do BY_NOTE[it.note] = it end
+
+local function encyc_fix(self, section)
+    local it = section and BY_NOTE[section]
+    if not (it and it.pic and ENC_BOX[it.key]) then return end
+    if not ui_pda_encyclopedia_tab.is_unlocked_note(section) then return end
+    local box = ENC_BOX[it.key]
+    local kx = screen_kx()
+    local h = box[2]
+    local w = h * it.w / it.h
+    if w > box[1] then w = box[1]; h = w * it.h / it.w end
+    local above = self.image_checkbox:GetCheck()
+    local offset = above and 7 or 15
+    self.image_container:SetWndSize(vector2():set(w, h + offset))
+    self.image:SetWndSize(vector2():set(w * kx, h))
+    self.image:SetStretchTexture(true)
+    self.image:InitTexture(section .. "_image")
+    -- окно статьи -- заново, как в SelectArticle
+    self.scrollbar:Clear()
+    if above then
+        self.scrollbar:AddWindow(self.image_container, true)
+        self.image_container:SetAutoDelete(false)
+        self.image:SetAutoDelete(false)
+    end
+    self.scrollbar:AddWindow(self.information, true)
+    self.information:SetAutoDelete(false)
+    self.scrollbar:AddWindow(self.information2, true)
+    self.information2:SetAutoDelete(false)
+    if not above then
+        self.scrollbar:AddWindow(self.image_container, true)
+        self.image_container:SetAutoDelete(false)
+        self.image:SetAutoDelete(false)
+    end
+end
+
+local function patch_encyclopedia()
+    local cls = ui_pda_encyclopedia_tab and ui_pda_encyclopedia_tab.pda_encyclopedia_tab
+    if not (cls and cls.SelectArticle) then return end
+    local orig = cls.SelectArticle
+    cls.SelectArticle = function(self, section_a, ...)
+        local r = orig(self, section_a, ...)
+        local sec = section_a
+        if not sec then
+            pcall(function()
+                local item = self.article_list:GetSelectedItem()
+                sec = item and item.sec
+            end)
+        end
+        local ok, err = pcall(encyc_fix, self, sec)
+        if not ok then printf("! [poppy_notes] картинка в КПК: %s", tostring(err)) end
+        return r
+    end
+end
+
+function on_game_start()
+    pcall(patch_tooltip)
+    pcall(patch_encyclopedia)
+    RegisterScriptCallback("actor_on_update", update)
+    RegisterScriptCallback("actor_on_item_take", on_item_take)
+end

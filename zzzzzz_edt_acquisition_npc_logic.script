@@ -1,0 +1,1472 @@
+local VERSION = "1.7.0"
+local VERBOSE_LOG = false
+
+-- ==========================================================================
+-- Common helpers
+-- ==========================================================================
+local function tr(id, fallback)
+    if game and game.translate_string then
+        local ok, value = pcall(game.translate_string, id)
+        if ok and value and value ~= "" and value ~= id then return value end
+    end
+    return fallback or id
+end
+
+local function fmt(id, fallback, ...)
+    local text = tr(id, fallback)
+    local ok, value = pcall(string.format, text, ...)
+    return ok and value or text
+end
+
+local function log(msg, ...)
+    if select('#', ...) > 0 then
+        local ok, out = pcall(string.format, msg, ...)
+        msg = ok and out or msg
+    end
+    printf("~ [EDT-ACQ] %s", tostring(msg))
+end
+
+local function feedback(text)
+    text = tostring(text or "")
+    if actor_menu and actor_menu.set_msg then
+        pcall(actor_menu.set_msg, 1, text, 5)
+    end
+    log(text)
+end
+
+local function trim(s)
+    s = tostring(s or "")
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function contains_token_csv(raw, wanted)
+    raw = tostring(raw or "")
+    wanted = tostring(wanted or "")
+    for token in raw:gmatch("[^,]+") do
+        if trim(token) == wanted then return true end
+    end
+    return false
+end
+
+-- ==========================================================================
+-- Item acquisition multiplier
+-- ==========================================================================
+local MULT_PRESETS = {1, 2, 3, 5, 10}
+local MULT_SAVE_KEY = "edt_v126_item_multiplier_index"
+local mult_index = 1
+local mult_entry = nil
+local mult_injected = false
+local generated_ids = {}
+local generated_expire_ms = 15000
+local multiplying = false
+local known_inventory_ids = {}
+local processed_ids = {}
+local processed_expire_ms = 5000
+local next_inventory_scan_ms = 0
+local inventory_scan_interval_ms = 200
+local inventory_snapshot_ready = false
+
+local function mult_value()
+    return MULT_PRESETS[mult_index] or 1
+end
+
+local function update_mult_name()
+    if mult_entry then
+        mult_entry.name = fmt("edt_acq_multiplier_row", "Item acquisition multiplier: x%d", mult_value())
+    end
+end
+
+local function persist_mult()
+    if db and db.actor and save_var then
+        pcall(save_var, db.actor, MULT_SAVE_KEY, mult_index)
+    end
+end
+
+local function cycle_multiplier()
+    mult_index = mult_index + 1
+    if mult_index > #MULT_PRESETS then mult_index = 1 end
+    update_mult_name()
+    persist_mult()
+    feedback(fmt("edt_acq_multiplier_set", "Item acquisition multiplier set to x%d.", mult_value()))
+end
+
+function edt_acquisition_reset()
+    mult_index = 1
+    update_mult_name()
+    persist_mult()
+end
+
+local function item_is_protected(obj, sec)
+    if not (obj and sec) then return true end
+    if IsItem then
+        local ok_q, is_q = pcall(IsItem, "quest", sec)
+        if ok_q and is_q then return true end
+        local ok_m, is_m = pcall(IsItem, "money", sec)
+        if ok_m and is_m then return true end
+        local ok_r, is_r = pcall(IsItem, "release", sec)
+        if ok_r and is_r then return true end
+    end
+    if ini_sys then
+        local ok_story, story = pcall(function() return ini_sys:r_string_ex(sec, "story_id") end)
+        if ok_story and story and story ~= "" then return true end
+        local ok_quest, quest = pcall(function() return ini_sys:r_bool_ex(sec, "quest_item", false) end)
+        if ok_quest and quest == true then return true end
+    end
+    return false
+end
+
+local function clone_props(obj, sec)
+    local t = {}
+    if IsItem then
+        local ok_a, is_ammo = pcall(IsItem, "ammo", sec)
+        if ok_a and is_ammo and obj.ammo_get_count then
+            local ok, n = pcall(function() return obj:ammo_get_count() end)
+            if ok and tonumber(n) and tonumber(n) > 0 then t.ammo = tonumber(n) end
+            return t
+        end
+        local ok_u, is_multi = pcall(IsItem, "multiuse", sec)
+        if ok_u and is_multi and obj.get_remaining_uses then
+            local ok, n = pcall(function() return obj:get_remaining_uses() end)
+            if ok and tonumber(n) and tonumber(n) > 0 then t.uses = tonumber(n) end
+            return t
+        end
+    end
+    if obj.condition then
+        local ok, c = pcall(function() return obj:condition() end)
+        if ok and tonumber(c) then t.cond = tonumber(c) end
+    end
+    return t
+end
+
+local function server_entity_id(se)
+    if not se then return nil end
+    local ok, id = pcall(function() return se.id end)
+    return ok and tonumber(id) or nil
+end
+
+local function mark_generated(result)
+    local now = time_global and time_global() or 0
+    local expiry = now + generated_expire_ms
+    local count = 0
+    local function mark_one(se)
+        local id = server_entity_id(se)
+        if id then
+            generated_ids[id] = expiry
+            count = count + 1
+        end
+    end
+
+    if type(result) == "table" and server_entity_id(result) == nil then
+        for _, se in ipairs(result) do mark_one(se) end
+    else
+        mark_one(result)
+    end
+    return count
+end
+
+local function object_id(obj)
+    if not obj then return nil end
+    local ok, id = pcall(function() return obj:id() end)
+    return ok and tonumber(id) or nil
+end
+
+local function mark_processed(id)
+    id = tonumber(id)
+    if not id then return end
+    local now = time_global and time_global() or 0
+    processed_ids[id] = now + processed_expire_ms
+end
+
+local function was_recently_processed(id)
+    id = tonumber(id)
+    if not id then return false end
+    local expiry = processed_ids[id]
+    if not expiry then return false end
+    local now = time_global and time_global() or 0
+    if now >= (tonumber(expiry) or 0) then
+        processed_ids[id] = nil
+        return false
+    end
+    return true
+end
+
+local function multiply_acquired_item(obj, source)
+    if multiplying then return false end
+    if not (obj and db and db.actor) then return false end
+
+    local id = object_id(obj)
+    if id then
+        known_inventory_ids[id] = true
+        if generated_ids[id] then
+            generated_ids[id] = nil
+            mark_processed(id)
+            return false
+        end
+        if was_recently_processed(id) then return false end
+        mark_processed(id)
+    end
+
+    local mult = mult_value()
+    if mult <= 1 then return false end
+
+    local sec = nil
+    local ok_sec = pcall(function() sec = obj:section() end)
+    if not ok_sec or not sec or item_is_protected(obj, sec) then return false end
+
+    local props = clone_props(obj, sec)
+    local created = 0
+    multiplying = true
+    local ok_batch, batch_err = pcall(function()
+        for _ = 2, mult do
+            local ok, spawned = pcall(alife_create_item, sec, db.actor, props)
+            if ok and spawned then
+                local marked = mark_generated(spawned)
+                created = created + marked
+                -- alife_create_item returns server IDs immediately.  Seed the
+                -- inventory snapshot as well so the polling fallback can never
+                -- reprocess EDT's own copies even if their client objects appear
+                -- after the callback window.
+                if type(spawned) == "table" and server_entity_id(spawned) == nil then
+                    for _, se in ipairs(spawned) do
+                        local sid = server_entity_id(se)
+                        if sid then known_inventory_ids[sid] = true; mark_processed(sid) end
+                    end
+                else
+                    local sid = server_entity_id(spawned)
+                    if sid then known_inventory_ids[sid] = true; mark_processed(sid) end
+                end
+            end
+        end
+    end)
+    multiplying = false
+    if not ok_batch then
+        log("item multiplier spawn failed for %s source=%s: %s", tostring(sec), tostring(source or "?"), tostring(batch_err))
+        return false
+    end
+
+    log("[ITEM-MULT] section=%s multiplier=x%d extra_objects=%d source=%s original_id=%s",
+        tostring(sec), mult, created, tostring(source or "?"), tostring(id or "?"))
+    return created > 0
+end
+
+local function actor_on_item_take(obj)
+    multiply_acquired_item(obj, "actor_on_item_take")
+end
+
+local function actor_on_item_take_from_box(box, obj)
+    multiply_acquired_item(obj, "actor_on_item_take_from_box")
+end
+
+local function actor_on_item_drop(obj)
+    local id = object_id(obj)
+    if id then
+        known_inventory_ids[id] = nil
+        processed_ids[id] = nil
+    end
+end
+
+local function scan_actor_inventory(allow_multiply)
+    if not (db and db.actor and db.actor.iterate_inventory) then return end
+    local current = {}
+    local acquired = {}
+    db.actor:iterate_inventory(function(_, obj)
+        local id = object_id(obj)
+        if id then
+            current[id] = true
+            if allow_multiply and inventory_snapshot_ready and not known_inventory_ids[id] then
+                acquired[#acquired + 1] = obj
+            end
+        end
+    end, db.actor)
+
+    -- Replace the snapshot, rather than only adding IDs.  If an item leaves the
+    -- actor and later returns with the same object ID, it is a new acquisition
+    -- and must be eligible for multiplication again.
+    known_inventory_ids = current
+    inventory_snapshot_ready = true
+
+    if allow_multiply and #acquired > 0 then
+        for _, obj in ipairs(acquired) do
+            multiply_acquired_item(obj, "inventory_scan")
+        end
+    end
+end
+
+local function cleanup_multiplier_tracking()
+    local now = time_global and time_global() or 0
+    for id, expiry in pairs(generated_ids) do
+        if now >= (tonumber(expiry) or 0) then generated_ids[id] = nil end
+    end
+    for id, expiry in pairs(processed_ids) do
+        if now >= (tonumber(expiry) or 0) then processed_ids[id] = nil end
+    end
+end
+
+local function entry_exists(id)
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return false end
+    for _, list in pairs(ui_debug_launcher.content) do
+        if type(list) == "table" then
+            for _, e in ipairs(list) do
+                if e and e._edt_ext_id == id then return true end
+            end
+        end
+    end
+    return false
+end
+
+local function inject_multiplier_entry()
+    if mult_injected then return true end
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return false end
+    if is_empty and is_empty(ui_debug_launcher.content) and ui_debug_launcher.prepare then pcall(ui_debug_launcher.prepare) end
+    local action = ui_debug_launcher.content.action
+    if not action then return false end
+
+    mult_entry = {
+        name = "",
+        functor = {cycle_multiplier},
+        hide_ui = 0,
+        _edt_ext_id = "item_acquisition_multiplier",
+    }
+    update_mult_name()
+
+    if not entry_exists("item_acquisition_multiplier") then
+        local inserted = false
+        for i, e in ipairs(action) do
+            if e and e._edt_header_id == "edt_header_loot" then
+                table.insert(action, i + 1, mult_entry)
+                inserted = true
+                break
+            end
+        end
+        if not inserted then table.insert(action, mult_entry) end
+        if edt_debug_tools and edt_debug_tools.edt_hotkey_catalog_dirty ~= nil then
+            edt_debug_tools.edt_hotkey_catalog_dirty = true
+        elseif edt_hotkey_catalog_dirty ~= nil then
+            edt_hotkey_catalog_dirty = true
+        end
+    end
+    mult_injected = true
+    if VERBOSE_LOG then log("item acquisition multiplier injected (x1/x2/x3/x5/x10; quest/story/money safe)") end
+    return true
+end
+
+-- ==========================================================================
+-- Canonical quest/story NPC recovery
+-- ==========================================================================
+edt_quest_recovery = edt_quest_recovery or {}
+local pending_logic = {}
+local recovery_blueprints = {}
+local RECOVERY_BP_PREFIX = "edt_v127_npc_recovery_bp_"
+
+local function dead_stalker(obj)
+    if not obj then return false end
+    local ok_s, stalker = pcall(IsStalker, obj)
+    if not ok_s or not stalker then return false end
+    local ok_a, alive = pcall(function() return obj:alive() end)
+    return ok_a and alive ~= true
+end
+
+local function recovery_is_stalker(se_npc, obj)
+    if obj and IsStalker then
+        local ok, yes = pcall(IsStalker, obj)
+        if ok then return yes == true end
+    end
+    if se_npc and IsStalker then
+        local cls = nil
+        local ok_cls = pcall(function() cls = se_npc:clsid() end)
+        if ok_cls and cls ~= nil then
+            local ok, yes = pcall(IsStalker, nil, cls)
+            if ok then return yes == true end
+        end
+    end
+    return false
+end
+
+local function vec_copy(v)
+    if not v then return nil end
+    local out = vector()
+    out:set(v.x, v.y, v.z)
+    return out
+end
+
+local function npc_task_related(id)
+    if not (id and db and db.actor and task_manager and task_manager.get_task_manager) then return false end
+    local ok_tm, tm = pcall(task_manager.get_task_manager)
+    if not ok_tm or not (tm and tm.task_info) then return false end
+    for task_id, tsk in pairs(tm.task_info) do
+        if tsk then
+            if tonumber(tsk.task_giver_id) == tonumber(id) or tonumber(tsk.current_target) == tonumber(id) then return true end
+            if load_var then
+                local ok, stored = pcall(load_var, db.actor, tostring(task_id) .. "_target_id")
+                if ok and tonumber(stored) == tonumber(id) then return true end
+            end
+        end
+    end
+    return false
+end
+
+local function npc_has_quest_item(obj)
+    if not obj or not (utils_item and utils_item.has_quest_item) then return false end
+    local ok, yes = pcall(utils_item.has_quest_item, obj)
+    return ok and yes == true
+end
+
+local function story_of_object(id)
+    if not id or not get_object_story_id then return nil end
+    local ok, sid = pcall(get_object_story_id, id)
+    return ok and sid or nil
+end
+
+local function smart_name_by_id(id)
+    if not id or id == 65535 then return nil end
+    local smart = alife_object and alife_object(id) or nil
+    if smart and smart.name then
+        local ok, name = pcall(function() return smart:name() end)
+        if ok then return name end
+    end
+    return nil
+end
+
+local function section_story_id(section)
+    if not (section and ini_sys) then return nil end
+    local ok, sid = pcall(function() return ini_sys:r_string_ex(section, "story_id") end)
+    if ok and sid and sid ~= "" then return tostring(sid) end
+    return nil
+end
+
+local RECOVERY_BP_FIELDS = {
+    "section","story_id","group_id","smart_id","smart_name","squad_section","squad_story_id",
+    "single_story_squad","task_related","quest_item","special_role","x","y","z","lvid","gvid",
+    "logic_ini","logic_section","logic_active","logic_scheme","logic_gulag"
+}
+
+local function blueprint_key(id, field)
+    return RECOVERY_BP_PREFIX .. tostring(id) .. "_" .. tostring(field)
+end
+
+local function blueprint_save(id, field, value)
+    if not (id and db and db.actor and save_var) then return end
+    pcall(save_var, db.actor, blueprint_key(id, field), value)
+end
+
+local function squad_story_identifies_npc(squad_section, npc_section)
+    if not (ini_sys and squad_section and npc_section and ini_sys:section_exist(squad_section)) then return false end
+    local npc_line = trim(ini_sys:r_string_ex(squad_section, "npc") or "")
+    if npc_line ~= tostring(npc_section) then return false end
+    local count = 0
+    for token in npc_line:gmatch("[^,]+") do
+        if trim(token) ~= "" then count = count + 1 end
+    end
+    if count ~= 1 then return false end
+    local range = trim(ini_sys:r_string_ex(squad_section, "npc_in_squad") or "")
+    if range == "" then return true end
+    local saw_number = false
+    for n in range:gmatch("%d+") do
+        saw_number = true
+        if tonumber(n) and tonumber(n) > 1 then return false end
+    end
+    return true
+end
+
+local function persist_recovery_blueprint(bp)
+    if not (bp and bp.id and db and db.actor and save_var) then return end
+    blueprint_save(bp.id, "valid", true)
+    for _, field in ipairs(RECOVERY_BP_FIELDS) do
+        if bp[field] ~= nil then blueprint_save(bp.id, field, bp[field]) end
+    end
+end
+
+local function clear_recovery_blueprint(id, reason)
+    id = tonumber(id) or id
+    recovery_blueprints[id] = nil
+    if not (id and db and db.actor and save_var) then return end
+    -- save_var(..., nil) removes the stored variable in Anomaly.  Clear the
+    -- whole record, not only the valid bit, so recovered/stale NPCs do not
+    -- leave dozens of dead fields in long-running saves.
+    blueprint_save(id, "valid", nil)
+    for _, field in ipairs(RECOVERY_BP_FIELDS) do blueprint_save(id, field, nil) end
+    if VERBOSE_LOG and reason then log("[NPC-BLUEPRINT] cleared id=%s reason=%s", tostring(id), tostring(reason)) end
+end
+
+local function load_recovery_blueprint(id, expected_section)
+    id = tonumber(id)
+    if not id then return nil end
+    local cached = recovery_blueprints[id]
+    if cached then
+        if expected_section and cached.section and tostring(cached.section) ~= tostring(expected_section) then
+            clear_recovery_blueprint(id, "cached_section_mismatch")
+            return nil
+        end
+        return cached
+    end
+    if not (db and db.actor and load_var) then return nil end
+    local ok_valid, valid = pcall(load_var, db.actor, blueprint_key(id, "valid"), false)
+    if not ok_valid or valid ~= true then return nil end
+    local function rv(field, default)
+        local ok, value = pcall(load_var, db.actor, blueprint_key(id, field), default)
+        return ok and value or default
+    end
+    local bp = {
+        id=id,
+        section=rv("section",nil), story_id=rv("story_id",nil),
+        group_id=tonumber(rv("group_id",nil)), smart_id=tonumber(rv("smart_id",nil)), smart_name=rv("smart_name",nil),
+        squad_section=rv("squad_section",nil), squad_story_id=rv("squad_story_id",nil),
+        single_story_squad=rv("single_story_squad",false)==true,
+        task_related=rv("task_related",false)==true, quest_item=rv("quest_item",false)==true,
+        special_role=rv("special_role",nil),
+        lvid=tonumber(rv("lvid",nil)), gvid=tonumber(rv("gvid",nil)),
+        logic={
+            ini_filename=rv("logic_ini",nil), section_logic=rv("logic_section",nil),
+            active_section=rv("logic_active",nil), active_scheme=rv("logic_scheme",nil), gulag_name=rv("logic_gulag",nil),
+        },
+        source="persisted_death_blueprint",
+    }
+    if expected_section and bp.section and tostring(bp.section) ~= tostring(expected_section) then
+        clear_recovery_blueprint(id, "persisted_section_mismatch")
+        return nil
+    end
+    -- Backward compatibility with v1.27.0 records, which did not persist this
+    -- discriminator.  A story squad is identity-bearing only when its descriptor
+    -- contains exactly this one NPC.
+    if not bp.single_story_squad and bp.squad_story_id then
+        bp.single_story_squad = squad_story_identifies_npc(bp.squad_section, bp.section)
+    end
+    local x,y,z=tonumber(rv("x",nil)),tonumber(rv("y",nil)),tonumber(rv("z",nil))
+    if x and y and z then bp.pos=vector():set(x,y,z) end
+    recovery_blueprints[id]=bp
+    return bp
+end
+
+local IMPORTANT_LEVEL_SPOTS = {
+    trader=true, mechanic=true, medic=true, barman=true, guider=true,
+    quest_npc=true, special=true, companion=true,
+}
+
+-- Important NPC detection is deliberately source-driven rather than a list of
+-- character names. Story/task identities remain the strongest signal, while
+-- Anomaly's own smart-logic level_spot roles cover named service NPCs that do
+-- not carry story_id (barmen, mechanics, medics, guides, etc.).
+local function detect_special_role(obj, id, section, logic)
+    local st = db and db.storage and id and db.storage[id] or nil
+    local cini = st and st.ini or nil
+    local logic_section = (logic and logic.section_logic) or (st and st.section_logic) or nil
+    if cini and logic_section and cini.section_exist and cini:section_exist(logic_section) then
+        local ok_spot, spot = pcall(function() return cini:r_string_ex(logic_section, "level_spot") end)
+        if ok_spot and spot then
+            spot = trim(spot):lower()
+            if IMPORTANT_LEVEL_SPOTS[spot] then return spot end
+        end
+        local ok_trade, trade = pcall(function() return cini:r_string_ex(logic_section, "trade") end)
+        if ok_trade and trade and trim(trade) ~= "" then return "trader" end
+    end
+    if obj and recovery_is_stalker(nil, obj) then
+        local ok_comm, comm = pcall(character_community, obj)
+        if ok_comm and comm == "trader" then return "trader" end
+        if utils_obj and utils_obj.is_trader then
+            local ok_trader, yes = pcall(utils_obj.is_trader, obj)
+            if ok_trader and yes then return "trader" end
+        end
+    end
+    -- Last-resort section-role fallback for named service NPCs whose logic
+    -- storage has already been torn down by another death callback.
+    local sec = tostring(section or ""):lower()
+    for _, token in ipairs({"trader","mechanic","medic","barman","leader","guide"}) do
+        if sec:find(token, 1, true) then return token end
+    end
+    return nil
+end
+
+local function blueprint_is_important(bp)
+    if not bp then return false end
+    return bp.story_id ~= nil or bp.task_related == true or bp.single_story_squad == true or
+        section_story_id(bp.section) ~= nil or bp.special_role ~= nil
+end
+
+local function capture_recovery_blueprint(squad, se_npc, obj, source)
+    if not se_npc then return nil end
+    local id = tonumber(se_npc.id)
+    if not id or not recovery_is_stalker(se_npc, obj) then return nil end
+    -- Both Anomaly death callbacks may fire for the same stalker.  Once a valid
+    -- blueprint exists, do not repeat role checks/persistent writes for it.
+    if recovery_blueprints[id] then return recovery_blueprints[id] end
+    local previous = {}
+    local bp = {
+        id=id,
+        section=previous.section,
+        story_id=previous.story_id,
+        group_id=previous.group_id,
+        smart_id=previous.smart_id,
+        smart_name=previous.smart_name,
+        squad_section=previous.squad_section,
+        squad_story_id=previous.squad_story_id,
+        single_story_squad=previous.single_story_squad == true,
+        task_related=previous.task_related == true,
+        quest_item=previous.quest_item == true,
+        special_role=previous.special_role,
+        pos=previous.pos,
+        lvid=previous.lvid,
+        gvid=previous.gvid,
+        logic=previous.logic or {},
+        source=source or previous.source or "death_callback",
+    }
+    pcall(function() bp.section = se_npc:section_name() or bp.section end)
+    bp.story_id = story_of_object(id) or bp.story_id or section_story_id(bp.section)
+    bp.task_related = npc_task_related(id) or bp.task_related
+    if obj then
+        bp.quest_item = npc_has_quest_item(obj) or bp.quest_item
+        pcall(function() bp.pos=vec_copy(obj:position()); bp.lvid=obj:level_vertex_id(); bp.gvid=obj:game_vertex_id() end)
+    end
+    if not bp.pos and se_npc.position then bp.pos=vec_copy(se_npc.position) end
+    bp.lvid = bp.lvid or se_npc.m_level_vertex_id
+    bp.gvid = bp.gvid or se_npc.m_game_vertex_id
+
+    if squad then
+        bp.group_id = squad.id or bp.group_id
+        pcall(function() bp.squad_section = squad:section_name() or bp.squad_section end)
+        bp.squad_story_id = story_of_object(squad.id) or bp.squad_story_id or section_story_id(bp.squad_section)
+        bp.single_story_squad = bp.squad_story_id ~= nil and squad_story_identifies_npc(bp.squad_section, bp.section) or false
+        bp.smart_id = squad.smart_id or bp.smart_id
+    else
+        bp.group_id = (se_npc.group_id and se_npc.group_id ~= 65535) and se_npc.group_id or bp.group_id
+        bp.smart_id = (se_npc.m_smart_terrain_id and se_npc.m_smart_terrain_id ~= 65535) and se_npc.m_smart_terrain_id or bp.smart_id
+    end
+    if (not squad) and bp.group_id and bp.group_id ~= 65535 then
+        local server_squad = alife_object and alife_object(bp.group_id) or nil
+        if server_squad then
+            pcall(function() bp.squad_section = server_squad:section_name() or bp.squad_section end)
+            bp.squad_story_id = story_of_object(bp.group_id) or bp.squad_story_id or section_story_id(bp.squad_section)
+            bp.single_story_squad = bp.squad_story_id ~= nil and squad_story_identifies_npc(bp.squad_section, bp.section) or false
+            bp.smart_id = server_squad.smart_id or bp.smart_id
+        end
+    end
+    bp.smart_name = smart_name_by_id(bp.smart_id) or bp.smart_name
+
+    local st = db and db.storage and db.storage[id] or nil
+    if st then
+        bp.logic.ini_filename = st.ini_filename or bp.logic.ini_filename
+        bp.logic.section_logic = st.section_logic or bp.logic.section_logic
+        bp.logic.active_section = st.active_section or bp.logic.active_section
+        bp.logic.active_scheme = st.active_scheme or bp.logic.active_scheme
+        bp.logic.gulag_name = st.gulag_name or bp.logic.gulag_name
+    end
+    if not bp.smart_name and bp.logic.gulag_name and bp.logic.gulag_name ~= "" then bp.smart_name = bp.logic.gulag_name end
+    bp.special_role = bp.special_role or detect_special_role(obj, id, bp.section, bp.logic)
+
+    -- flatten persistent fields
+    bp.x = bp.pos and bp.pos.x or nil; bp.y = bp.pos and bp.pos.y or nil; bp.z = bp.pos and bp.pos.z or nil
+    bp.logic_ini=bp.logic.ini_filename; bp.logic_section=bp.logic.section_logic; bp.logic_active=bp.logic.active_section
+    bp.logic_scheme=bp.logic.active_scheme; bp.logic_gulag=bp.logic.gulag_name
+    local important = blueprint_is_important(bp)
+    if not important then return nil end
+    recovery_blueprints[id] = bp
+    persist_recovery_blueprint(bp)
+    if VERBOSE_LOG then
+        log("[NPC-BLUEPRINT] captured source=%s id=%s section=%s story=%s squad=%s squad_story=%s single_story_squad=%s smart=%s logic=%s active=%s task=%s important=true",
+            tostring(bp.source), tostring(id), tostring(bp.section), tostring(bp.story_id), tostring(bp.squad_section), tostring(bp.squad_story_id),
+            tostring(bp.single_story_squad), tostring(bp.smart_name), tostring(bp.logic.section_logic), tostring(bp.logic.active_section), tostring(bp.task_related))
+        if bp.special_role then log("[NPC-BLUEPRINT] important role id=%s role=%s", tostring(id), tostring(bp.special_role)) end
+    end
+    return bp
+end
+
+local function merge_recovery_blueprint(snap, bp)
+    if not (snap and bp) then return snap end
+    if not snap.section then snap.section=bp.section end
+    if not snap.story_id then snap.story_id=bp.story_id or section_story_id(snap.section) end
+    if not snap.group_id or snap.group_id == 65535 then snap.group_id=bp.group_id end
+    if not snap.smart_id or snap.smart_id == 65535 then snap.smart_id=bp.smart_id end
+    if not snap.smart_name then snap.smart_name=bp.smart_name end
+    if not snap.squad_section then snap.squad_section=bp.squad_section end
+    if not snap.squad_story_id then snap.squad_story_id=bp.squad_story_id end
+    snap.single_story_squad = snap.single_story_squad or bp.single_story_squad == true
+    snap.task_related = snap.task_related or bp.task_related == true
+    snap.quest_item = snap.quest_item or bp.quest_item == true
+    snap.special_role = snap.special_role or bp.special_role
+    snap.logic = snap.logic or {}
+    for _, f in ipairs({"ini_filename","section_logic","active_section","active_scheme","gulag_name"}) do
+        if not snap.logic[f] and bp.logic then snap.logic[f]=bp.logic[f] end
+    end
+    snap.blueprint_source = bp.source or "death_blueprint"
+    snap.important = blueprint_is_important(snap)
+    return snap
+end
+
+local function npc_snapshot(obj)
+    if not dead_stalker(obj) then return nil, "not_dead_stalker" end
+    local id = obj:id()
+    local se = alife_object and alife_object(id) or nil
+    if not se then return nil, "no_server_object" end
+
+    local snap = {
+        id = id,
+        section = nil,
+        pos = nil,
+        lvid = nil,
+        gvid = nil,
+        story_id = story_of_object(id),
+        group_id = se.group_id,
+        smart_id = nil,
+        smart_name = nil,
+        squad_section = nil,
+        squad_story_id = nil,
+        single_story_squad = false,
+        task_related = npc_task_related(id),
+        quest_item = npc_has_quest_item(obj),
+        special_role = nil,
+        logic = {},
+    }
+
+    local ok = pcall(function()
+        snap.section = se:section_name()
+        snap.pos = vec_copy(obj:position())
+        snap.lvid = obj:level_vertex_id()
+        snap.gvid = obj:game_vertex_id()
+    end)
+    if not ok or not snap.section or not snap.pos then return nil, "snapshot_failed" end
+
+    local st = db and db.storage and db.storage[id] or nil
+    if st then
+        snap.logic.ini_filename = st.ini_filename
+        snap.logic.section_logic = st.section_logic
+        snap.logic.active_section = st.active_section
+        snap.logic.active_scheme = st.active_scheme
+        snap.logic.gulag_name = st.gulag_name
+    end
+    if (not snap.logic.active_section) and db and db.offline_objects and db.offline_objects[id] then
+        snap.logic.active_section = db.offline_objects[id].active_section
+    end
+
+    local squad = snap.group_id and snap.group_id ~= 65535 and alife_object(snap.group_id) or nil
+    if squad then
+        pcall(function() snap.squad_section = squad:section_name() end)
+        snap.squad_story_id = story_of_object(snap.group_id) or section_story_id(snap.squad_section)
+        snap.single_story_squad = snap.squad_story_id ~= nil and squad_story_identifies_npc(snap.squad_section, snap.section) or false
+        snap.smart_id = squad.smart_id
+        snap.smart_name = smart_name_by_id(snap.smart_id)
+    end
+
+    if not snap.smart_name and snap.logic.gulag_name and snap.logic.gulag_name ~= "" then
+        snap.smart_name = snap.logic.gulag_name
+    end
+    if not snap.smart_id and se.m_smart_terrain_id and se.m_smart_terrain_id ~= 65535 then
+        snap.smart_id = se.m_smart_terrain_id
+        snap.smart_name = snap.smart_name or smart_name_by_id(snap.smart_id)
+    end
+
+    if not snap.story_id then snap.story_id = section_story_id(snap.section) end
+    snap.special_role = detect_special_role(obj, id, snap.section, snap.logic)
+    local bp = load_recovery_blueprint(id, snap.section)
+    if bp then
+        merge_recovery_blueprint(snap, bp)
+        if not blueprint_is_important(snap) then
+            clear_recovery_blueprint(id, "not_important_under_v1271_rules")
+            snap.blueprint_source = nil
+        end
+    end
+    snap.important = blueprint_is_important(snap)
+    return snap, "ok"
+end
+
+local function remap_tasks(old_id, new_id)
+    local changed = 0
+    if not (db and db.actor and task_manager and task_manager.get_task_manager) then return changed end
+    local ok_tm, tm = pcall(task_manager.get_task_manager)
+    if not ok_tm or not (tm and tm.task_info) then return changed end
+    for task_id, tsk in pairs(tm.task_info) do
+        if tsk then
+            if tonumber(tsk.task_giver_id) == tonumber(old_id) then tsk.task_giver_id = new_id; changed = changed + 1 end
+            if tonumber(tsk.current_target) == tonumber(old_id) then tsk.current_target = new_id; changed = changed + 1 end
+            if load_var and save_var then
+                local key = tostring(task_id) .. "_target_id"
+                local ok, stored = pcall(load_var, db.actor, key)
+                if ok and tonumber(stored) == tonumber(old_id) then
+                    pcall(save_var, db.actor, key, new_id)
+                    changed = changed + 1
+                end
+            end
+        end
+    end
+    return changed
+end
+
+local function count_csv_tokens(raw)
+    local n = 0
+    for token in tostring(raw or ""):gmatch("[^,]+") do
+        if trim(token) ~= "" then n = n + 1 end
+    end
+    return n
+end
+
+local function squad_is_single_npc(section, npc_line, npc_section)
+    if trim(npc_line) ~= tostring(npc_section or "") or count_csv_tokens(npc_line) ~= 1 then return false end
+    if not (ini_sys and section) then return false end
+    local range = trim(ini_sys:r_string_ex(section, "npc_in_squad") or "")
+    if range == "" then return true end
+    local nums = {}
+    for n in range:gmatch("%d+") do nums[#nums + 1] = tonumber(n) end
+    if #nums == 0 then return true end
+    for _, n in ipairs(nums) do if n and n > 1 then return false end end
+    return true
+end
+
+local function find_squad_blueprint(snap)
+    if snap.squad_section and ini_sys and ini_sys:section_exist(snap.squad_section) then
+        local npc_line = ini_sys:r_string_ex(snap.squad_section, "npc") or ""
+        return snap.squad_section,
+               ini_sys:r_string_ex(snap.squad_section, "story_id"),
+               ini_sys:r_string_ex(snap.squad_section, "target_smart"),
+               squad_is_single_npc(snap.squad_section, npc_line, snap.section)
+    end
+    if not (ini_sys and snap and snap.section) then return nil end
+
+    -- Unique/important NPCs in Anomaly commonly use <npc_section>_squad.
+    -- Prefer that exact descriptor before doing a global scan so a similarly
+    -- named custom squad cannot win the heuristic score.
+    local exact_candidates = { tostring(snap.section) .. "_squad" }
+    if snap.story_id and snap.story_id ~= snap.section then
+        exact_candidates[#exact_candidates + 1] = tostring(snap.story_id) .. "_squad"
+    end
+    for _, section in ipairs(exact_candidates) do
+        if ini_sys:section_exist(section) then
+            local npc_line = ini_sys:r_string_ex(section, "npc") or ""
+            if contains_token_csv(npc_line, snap.section) then
+                return section,
+                       ini_sys:r_string_ex(section, "story_id"),
+                       ini_sys:r_string_ex(section, "target_smart"),
+                       squad_is_single_npc(section, npc_line, snap.section)
+            end
+        end
+    end
+
+    local best, best_score, best_story, best_target, best_single = nil, -1, nil, nil, false
+    ini_sys:section_for_each(function(section)
+        local npc_line = ini_sys:r_string_ex(section, "npc")
+        if not npc_line or not contains_token_csv(npc_line, snap.section) then return end
+
+        -- Only squad descriptors are valid blueprints.  r_string_ex resolves
+        -- inherited values, so normal :online_offline_group sections report ON_OFF_S.
+        local class = ini_sys:r_string_ex(section, "class")
+        if class and class ~= "ON_OFF_S" then return end
+
+        local single = squad_is_single_npc(section, npc_line, snap.section)
+        local score = 100
+        local story = ini_sys:r_string_ex(section, "story_id")
+        local target = ini_sys:r_string_ex(section, "target_smart")
+        if trim(npc_line) == snap.section then score = score + 30 end
+        if single then score = score + 30 end
+        if story and story ~= "" then score = score + 20 end
+        if tostring(section):find(snap.section, 1, true) then score = score + 15 end
+        if snap.smart_name and target and tostring(target):find(snap.smart_name, 1, true) then score = score + 40 end
+        if snap.squad_story_id and story == snap.squad_story_id then score = score + 100 end
+
+        if score > best_score then
+            best, best_score, best_story, best_target, best_single = section, score, story, target, single
+        end
+    end)
+    return best, best_story, best_target, best_single
+end
+
+local function resolve_smart(snap, target_raw)
+    if not SIMBOARD then return nil, nil end
+    local smarts = SIMBOARD.smarts_by_names or {}
+    if snap.smart_name and smarts[snap.smart_name] then
+        return smarts[snap.smart_name], snap.smart_name
+    end
+
+    -- The saved smart job is the strongest clue for a dead unique NPC.  The
+    -- one-member squad may already have been destroyed, but its job remains in
+    -- the smart terrain configuration.
+    local expected_job = snap.logic and snap.logic.section_logic or nil
+    if expected_job and expected_job ~= "" then
+        for name, smart in pairs(smarts) do
+            if smart and smart.find_job_by_section then
+                local ok, job = pcall(function() return smart:find_job_by_section(expected_job) end)
+                if ok and job then return smart, name end
+            end
+        end
+    end
+
+    local target = trim(target_raw)
+    if target ~= "" and smarts[target] then return smarts[target], target end
+
+    -- target_smart may be a simple condlist.  We do not execute arbitrary
+    -- effects here; we only accept a token that is an actual registered smart.
+    for token in tostring(target_raw or ""):gmatch("[%w_]+") do
+        if smarts[token] then return smarts[token], token end
+    end
+    return nil, nil
+end
+
+local function find_existing_squad(squad_section, smart, squad_story)
+    if not squad_section then return nil end
+
+    -- Story mapping can outlive SIMBOARD registration for a short time. Prefer
+    -- a genuinely live squad referenced by its own story_id before scanning.
+    if squad_story and get_story_object_id then
+        local sid = get_story_object_id(squad_story)
+        local squad = sid and alife_object and alife_object(sid) or nil
+        if squad then
+            local sec, count = nil, 0
+            pcall(function() sec = squad:section_name() end)
+            pcall(function() count = squad:npc_count() end)
+            if sec == squad_section and tonumber(count) and tonumber(count) > 0 then
+                if not smart or not squad.smart_id or squad.smart_id == smart.id then return squad end
+            end
+        end
+    end
+
+    if not (SIMBOARD and SIMBOARD.squads) then return nil end
+    for id, _ in pairs(SIMBOARD.squads) do
+        local squad = alife_object and alife_object(id) or nil
+        if squad then
+            local sec, count = nil, 0
+            pcall(function() sec = squad:section_name() end)
+            pcall(function() count = squad:npc_count() end)
+            -- Empty unique squads are stale recovery debris, not a valid squad to
+            -- attach the restored character to. They are cleaned before canonical
+            -- recreation below.
+            if sec == squad_section and tonumber(count) and tonumber(count) > 0 then
+                if not smart or not squad.smart_id or squad.smart_id == smart.id then return squad end
+            end
+        end
+    end
+    return nil
+end
+
+local function remove_stale_empty_squads(squad_section, smart)
+    if not (squad_section and SIMBOARD and SIMBOARD.squads) then return 0 end
+    local stale = {}
+    for id, _ in pairs(SIMBOARD.squads) do
+        local squad = alife_object and alife_object(id) or nil
+        if squad then
+            local sec, count = nil, 0
+            pcall(function() sec = squad:section_name() end)
+            pcall(function() count = squad:npc_count() end)
+            local same_smart = (not smart) or (not squad.smart_id) or squad.smart_id == smart.id
+            if sec == squad_section and same_smart and tonumber(count) == 0 then stale[#stale + 1] = squad end
+        end
+    end
+    local removed = 0
+    for _, squad in ipairs(stale) do
+        local id = squad.id
+        local sid = get_object_story_id and get_object_story_id(id) or nil
+        if sid and story_objects and story_objects.unregister then pcall(story_objects.unregister, id) end
+        local ok = false
+        if SIMBOARD.remove_squad then ok = pcall(function() SIMBOARD:remove_squad(squad) end) end
+        if not ok and squad.remove_squad then ok = pcall(function() squad:remove_squad() end) end
+        if not ok then
+            local sim = alife and alife() or nil
+            if sim then ok = pcall(function() sim:release(squad, true) end) end
+        end
+        if ok then removed = removed + 1 end
+        log("[NPC-RECOVERY2] stale empty squad cleanup section=%s id=%s story=%s removed=%s", tostring(squad_section), tostring(id), tostring(sid), tostring(ok))
+    end
+    return removed
+end
+
+local function prepare_squad_story_for_recreation(squad_section, squad_story)
+    if not (squad_section and squad_story and get_story_object_id and story_objects and story_objects.unregister) then return true end
+    local id = get_story_object_id(squad_story)
+    if not id then return true end
+    local old = alife_object and alife_object(id) or nil
+    if not old then
+        pcall(story_objects.unregister, id)
+        return true
+    end
+
+    local sec, count = nil, 0
+    pcall(function() sec = old:section_name() end)
+    pcall(function() count = old:npc_count() end)
+    if sec ~= squad_section then return false end
+    if tonumber(count) and tonumber(count) > 0 then return false end
+
+    -- A dead unique NPC can leave an empty online_offline_group behind.  Merely
+    -- unregistering its story_id is not enough: SIMBOARD:create_squad may then
+    -- coexist with the stale empty group and the unique smart job never settles.
+    -- Remove only the verified-empty squad before canonical recreation.
+    pcall(story_objects.unregister, id)
+    local removed = false
+    if SIMBOARD and SIMBOARD.remove_squad then
+        local ok = pcall(function() SIMBOARD:remove_squad(old) end)
+        removed = ok
+    end
+    if (not removed) and old.remove_squad then
+        local ok = pcall(function() old:remove_squad() end)
+        removed = ok
+    end
+    if not removed then
+        local sim = alife and alife() or nil
+        if sim then
+            local ok = pcall(function() sim:release(old, true) end)
+            removed = ok
+        end
+    end
+    log("quest recovery cleared stale empty squad: %s (id=%s removed=%s)", tostring(squad_story), tostring(id), tostring(removed))
+    if not removed then
+        -- Do not leave the old group without its story mapping when cleanup
+        -- failed.  Treat this as a hard conflict instead of spawning a second
+        -- squad with the same identity.
+        if story_objects and story_objects.register then pcall(story_objects.register, id, squad_story) end
+        return false
+    end
+    return true
+end
+
+local function spawn_into_existing_squad(squad, snap, smart)
+    if not (squad and snap and alife_create) then return nil, "missing_existing_squad_context" end
+    local ok, se = pcall(alife_create, snap.section, snap.pos, snap.lvid, snap.gvid)
+    if not ok or not se then return nil, "spawn_failed" end
+
+    local attached, err = pcall(function()
+        squad:register_member(se.id)
+        local job_smart = smart
+        if not job_smart and squad.smart_id and squad.smart_id ~= 65535 and db and db.smart_terrain_by_id then
+            job_smart = db.smart_terrain_by_id[squad.smart_id]
+        end
+        if job_smart and job_smart.register_npc then job_smart:register_npc(se) end
+        if SIMBOARD and SIMBOARD.setup_squad_and_group then SIMBOARD:setup_squad_and_group(se) end
+    end)
+    if not attached then
+        local sim = alife and alife() or nil
+        if sim then pcall(function() sim:release(se, true) end) end
+        return nil, tostring(err)
+    end
+    return se, "attached_existing_squad"
+end
+
+local function squad_member_matching(squad, section)
+    if not squad then return nil end
+    local sim = alife and alife() or nil
+    if not sim then return nil end
+    for k in squad:squad_members() do
+        local se = k.object or (k.id and sim:object(k.id))
+        if se then
+            local sec = nil
+            pcall(function() sec = se:section_name() end)
+            if sec == section then return se end
+        end
+    end
+    return nil
+end
+
+local function release_old_corpse(snap)
+    local se = snap and alife_object(snap.id) or nil
+    local sim = alife and alife() or nil
+    if not (se and sim) then return false, "no_old_server_object" end
+    local ok, err = pcall(function() sim:release(se, true) end)
+    return ok, ok and "ok" or tostring(err)
+end
+
+local function rollback_created_squad(squad)
+    if not squad then return end
+    if SIMBOARD and SIMBOARD.remove_squad then
+        pcall(function() SIMBOARD:remove_squad(squad) end)
+    elseif squad.remove_squad then
+        pcall(function() squad:remove_squad() end)
+    else
+        local sim = alife and alife() or nil
+        if sim then pcall(function() sim:release(squad, true) end) end
+    end
+end
+
+local function create_recovery_squad_shell(squad_section, snap, smart, squad_story)
+    if not (squad_section and snap and ini_sys and ini_sys:section_exist(squad_section) and alife_create) then
+        return nil, nil, "missing_shell_context"
+    end
+    if squad_story and not prepare_squad_story_for_recreation(squad_section, squad_story) then
+        return nil, nil, "squad_story_conflict"
+    end
+    local ok, squad = pcall(alife_create, squad_section, snap.pos, snap.lvid, snap.gvid)
+    if not ok or not squad then return nil, nil, "shell_squad_spawn_failed" end
+
+    if smart and SIMBOARD and SIMBOARD.assign_squad_to_smart then
+        local assigned = pcall(function() SIMBOARD:assign_squad_to_smart(squad, smart.id) end)
+        if not assigned then rollback_created_squad(squad); return nil, nil, "shell_smart_assign_failed" end
+    end
+
+    local new_id = nil
+    if squad.add_squad_member then
+        local ok_add, result = pcall(function() return squad:add_squad_member(snap.section, snap.pos, snap.lvid, snap.gvid) end)
+        if ok_add then new_id = tonumber(result) end
+    end
+    if not new_id then
+        local ok_spawn, se = pcall(alife_create, snap.section, snap.pos, snap.lvid, snap.gvid)
+        if ok_spawn and se then
+            new_id = se.id
+            local ok_reg = pcall(function() squad:register_member(new_id) end)
+            if not ok_reg then
+                local sim=alife and alife() or nil; if sim then pcall(function() sim:release(se,true) end) end
+                rollback_created_squad(squad)
+                return nil, nil, "shell_member_register_failed"
+            end
+        end
+    end
+    local new_se = new_id and alife_object and alife_object(new_id) or nil
+    if not new_se then rollback_created_squad(squad); return nil, nil, "shell_member_spawn_failed" end
+    if smart and smart.register_npc then pcall(function() smart:register_npc(new_se) end) end
+    if SIMBOARD and SIMBOARD.setup_squad_and_group then pcall(function() SIMBOARD:setup_squad_and_group(new_se) end) end
+    return squad, new_se, "shell_squad"
+end
+
+local function restore_story_mapping(old_id, story_id)
+    if story_id and story_objects and story_objects.register then
+        pcall(story_objects.register, old_id, story_id)
+    end
+end
+
+local function ensure_story_mapping(new_id, story_id)
+    if not (new_id and story_id and story_objects and story_objects.register) then return end
+    local current = story_of_object(new_id)
+    if current ~= story_id then pcall(story_objects.register, new_id, story_id) end
+end
+
+local function declared_death_markers(squad_section)
+    local out = {}
+    if not (squad_section and ini_sys) then return out end
+    local raw = ini_sys:r_string_ex(squad_section, "on_death")
+    if not raw or raw == "" then return out end
+    local seen = {}
+    for info in tostring(raw):gmatch("%+([%w_%.%-]+)") do
+        if not seen[info] then seen[info] = true; out[#out + 1] = info end
+    end
+    return out
+end
+
+local function clear_declared_death_markers(squad_section)
+    local cleared = {}
+    if not (db and db.actor and db.actor.disable_info_portion) then return cleared end
+    for _, info in ipairs(declared_death_markers(squad_section)) do
+        local has = false
+        pcall(function() has = db.actor:has_info(info) end)
+        if has then
+            pcall(function() db.actor:disable_info_portion(info) end)
+            cleared[#cleared + 1] = info
+            log("quest recovery cleared squad death marker: %s", tostring(info))
+        end
+    end
+    return cleared
+end
+
+local function restore_declared_death_markers(cleared)
+    if not (cleared and db and db.actor and db.actor.give_info_portion) then return end
+    for _, info in ipairs(cleared) do
+        pcall(function() db.actor:give_info_portion(info) end)
+    end
+end
+
+local function schedule_logic_restore(new_id, snap, smart_name, squad_section)
+    pending_logic[new_id] = {
+        snap = snap,
+        smart_name = smart_name,
+        squad_section = squad_section,
+        next_try = 0,
+        expires = (time_global and time_global() or 0) + 12000,
+        tries = 0,
+    }
+end
+
+local function force_smart_job(obj, se, job_smart, expected_job)
+    if not (obj and se and job_smart) then return false, "missing_smart_context" end
+    if not job_smart.npc_info then return false, "smart_npc_info_unavailable" end
+    if not job_smart.npc_info[se.id] then pcall(function() job_smart:register_npc(se) end) end
+    local info = job_smart.npc_info[se.id]
+    if not info then return false, "smart_registration_pending" end
+
+    if expected_job and expected_job ~= "" and job_smart.find_job_by_section then
+        local job = nil
+        pcall(function() job = job_smart:find_job_by_section(expected_job) end)
+        if job then
+            for sec, owner in pairs(job_smart.npc_by_job_section or {}) do
+                if owner == se.id then job_smart.npc_by_job_section[sec] = nil end
+            end
+            local occupied = job_smart.npc_by_job_section and job_smart.npc_by_job_section[job.section]
+            if occupied and occupied ~= se.id and job_smart.npc_info[occupied] then
+                return false, "expected_job_occupied"
+            end
+            job_smart.npc_by_job_section[job.section] = se.id
+            info.job = job
+            info.begin_job = true
+            info.need_job = "nil"
+            local ok, err = pcall(function() job_smart:setup_logic(obj) end)
+            if not ok then return false, tostring(err) end
+            return true, "restored_exact_smart_job"
+        end
+    end
+
+    local ok = pcall(function() job_smart:select_npc_job(info, true) end)
+    if info.job then
+        pcall(function() job_smart:setup_logic(obj) end)
+        return true, "selected_smart_job"
+    end
+    return ok and false or false, "no_smart_job"
+end
+
+local function restore_logic_fallback(obj, snap)
+    if not (obj and snap and xr_logic and db and db.storage and db.storage[obj:id()]) then return false, "no_logic_context" end
+    local logic = snap.logic or {}
+    local ini_name = logic.ini_filename
+    local logic_section = logic.section_logic
+    if ini_name and ini_name ~= "" and ini_name ~= "<customdata>" and ini_name:sub(1,1) ~= "*" and logic_section and xr_logic.set_new_scheme_and_logic then
+        local ok, err = pcall(xr_logic.set_new_scheme_and_logic, obj, nil, nil, logic_section, logic.gulag_name or "", ini_name)
+        if ok then return true, "restored_saved_logic" end
+        return false, tostring(err)
+    end
+    if xr_logic.initialize_obj then
+        local st = db.storage[obj:id()]
+        local ok, err = pcall(xr_logic.initialize_obj, obj, st, false, db.actor, modules and modules.stype_stalker or 0)
+        if ok then return true, "reinitialized_custom_logic" end
+        return false, tostring(err)
+    end
+    return false, "logic_api_unavailable"
+end
+
+local function process_pending_logic()
+    if not next(pending_logic) then return end
+    local now = time_global and time_global() or 0
+    for id, p in pairs(pending_logic) do
+        if now >= (p.expires or 0) then
+            log("[NPC-LOGIC] timeout id=%s section=%s expected_job=%s smart=%s", tostring(id), tostring(p.snap and p.snap.section), tostring(p.snap and p.snap.logic and p.snap.logic.section_logic), tostring(p.smart_name))
+            pending_logic[id] = nil
+        elseif now >= (p.next_try or 0) then
+            p.next_try = now + 250
+            p.tries = (p.tries or 0) + 1
+            local obj = level and level.object_by_id and level.object_by_id(id) or nil
+            local se = alife_object and alife_object(id) or nil
+            if obj and se and db and db.storage and db.storage[id] then
+                local expected_job = p.snap and p.snap.logic and p.snap.logic.section_logic or nil
+                local smart = p.smart_name and SIMBOARD and SIMBOARD.smarts_by_names and SIMBOARD.smarts_by_names[p.smart_name] or nil
+                local ok, why = false, ""
+                if smart then ok, why = force_smart_job(obj, se, smart, expected_job) end
+                if not ok then ok, why = restore_logic_fallback(obj, p.snap) end
+                if ok then
+                    local st = db.storage[id]
+                    log("[NPC-LOGIC] restored id=%s section=%s mode=%s smart=%s section_logic=%s active=%s tries=%d",
+                        tostring(id), tostring(p.snap and p.snap.section), tostring(why), tostring(p.smart_name), tostring(st and st.section_logic), tostring(st and st.active_section), tonumber(p.tries) or 0)
+                    pending_logic[id] = nil
+                end
+            end
+        end
+    end
+end
+
+function edt_quest_recovery.inspect(obj)
+    local snap, reason = npc_snapshot(obj)
+    if not snap then
+        log("[NPC-BLUEPRINT] unavailable reason=%s", tostring(reason))
+        return nil, reason
+    end
+    local squad_section, squad_story, target_raw, single_blueprint = find_squad_blueprint(snap)
+    local smart, smart_name = resolve_smart(snap, target_raw)
+    local existing_squad = squad_section and find_existing_squad(squad_section, smart, squad_story) or nil
+    log("[NPC-BLUEPRINT] id=%s section=%s story=%s important=%s role=%s source=%s task=%s quest_item=%s group=%s saved_squad=%s blueprint=%s single=%s squad_story=%s target_smart=%s resolved_smart=%s existing_squad=%s logic_ini=%s logic_section=%s active=%s",
+        tostring(snap.id), tostring(snap.section), tostring(snap.story_id), tostring(snap.important), tostring(snap.special_role), tostring(snap.blueprint_source), tostring(snap.task_related), tostring(snap.quest_item),
+        tostring(snap.group_id), tostring(snap.squad_section), tostring(squad_section), tostring(single_blueprint), tostring(squad_story),
+        tostring(target_raw), tostring(smart_name), tostring(existing_squad and existing_squad.id), tostring(snap.logic.ini_filename),
+        tostring(snap.logic.section_logic), tostring(snap.logic.active_section))
+    return {snap=snap, squad_section=squad_section, squad_story=squad_story, target_raw=target_raw, single=single_blueprint, smart=smart, smart_name=smart_name, existing_squad=existing_squad}, "ok"
+end
+
+function edt_quest_recovery.recover(obj, opts)
+    local force = (opts == true) or (type(opts) == "table" and opts.force == true)
+    local snap, reason = npc_snapshot(obj)
+    if not snap then
+        feedback(fmt("edt_acq_npc_recover_failed", "Important NPC recovery failed: %s.", tostring(reason)))
+        return false
+    end
+    if not snap.important then
+        feedback(tr("edt_acq_npc_not_quest", "Target has no important/story/task identity; use normal recovery."))
+        return false
+    end
+    if snap.quest_item and not force then
+        feedback(tr("edt_acq_npc_quest_item_block", "Important NPC recovery blocked: corpse contains a quest item. Loot it first or use Experimental FORCE recovery."))
+        return false
+    elseif snap.quest_item and force then
+        log("[NPC-RECOVERY2] FORCE bypass: corpse contains quest item(s); corpse inventory is not preserved")
+    end
+    if snap.story_id and not (story_objects and story_objects.unregister and story_objects.register) then
+        feedback(fmt("edt_acq_npc_recover_failed", "Important NPC recovery failed: %s.", "story_api_unavailable"))
+        return false
+    end
+
+    local squad_section, squad_story, target_raw, single_blueprint = find_squad_blueprint(snap)
+    local smart, smart_name = resolve_smart(snap, target_raw)
+    local existing_squad = squad_section and find_existing_squad(squad_section, smart, squad_story) or nil
+    local stale_removed = 0
+    if squad_section and not existing_squad then stale_removed = remove_stale_empty_squads(squad_section, smart) end
+
+    if VERBOSE_LOG then
+        log("[NPC-RECOVERY2] old_id=%s section=%s story_id=%s role=%s force=%s logic_ini=%s logic_section=%s active=%s gulag=%s squad_blueprint=%s single=%s squad_story=%s smart=%s existing_squad=%s stale_removed=%s",
+            tostring(snap.id), tostring(snap.section), tostring(snap.story_id), tostring(snap.special_role), tostring(force), tostring(snap.logic.ini_filename), tostring(snap.logic.section_logic), tostring(snap.logic.active_section), tostring(snap.logic.gulag_name), tostring(squad_section), tostring(single_blueprint), tostring(squad_story), tostring(smart_name), tostring(existing_squad and existing_squad.id), tostring(stale_removed))
+    end
+
+    if snap.story_id and story_objects and story_objects.unregister then pcall(story_objects.unregister, snap.id) end
+
+    -- A one-member scripted squad can set an on_death info portion before the
+    -- corpse is recoverable.  Clear only markers declared by that exact squad
+    -- and restore them if the transaction fails.
+    local cleared_markers = {}
+    if squad_section and not existing_squad then
+        cleared_markers = clear_declared_death_markers(squad_section)
+    end
+
+    local created_squad, new_se = nil, nil
+    local recovery_mode = "manual"
+
+    -- If a multi-member/original squad still exists, restore the NPC into it
+    -- instead of creating a duplicate squad.
+    if existing_squad then
+        local se, why = spawn_into_existing_squad(existing_squad, snap, smart)
+        if se then
+            new_se = se
+            recovery_mode = "existing_squad"
+        else
+            log("[NPC-RECOVERY2] existing squad attach failed: %s", tostring(why))
+        end
+    end
+
+    -- Canonical recreation is safe only for a blueprint that represents this
+    -- one unique NPC.  This avoids duplicating unrelated members of mixed squads.
+    local squad_story_ready = (not squad_story) or prepare_squad_story_for_recreation(squad_section, squad_story)
+    if (not new_se) and single_blueprint and squad_story_ready and squad_section and smart and SIMBOARD and SIMBOARD.create_squad then
+        local ok, squad = pcall(function() return SIMBOARD:create_squad(smart, squad_section) end)
+        if ok and squad then
+            created_squad = squad
+            new_se = squad_member_matching(squad, snap.section)
+            if new_se then recovery_mode = "canonical_squad" end
+        end
+        if created_squad and not new_se then
+            rollback_created_squad(created_squad)
+            created_squad = nil
+        end
+    end
+
+    -- For important NPCs that belonged to a mixed/custom squad, recreate the
+    -- original squad container but spawn ONLY the dead character. This keeps
+    -- the original squad section/story/smart identity without duplicating the
+    -- other members declared in the squad descriptor.
+    if (not new_se) and squad_section then
+        local shell, member, why = create_recovery_squad_shell(squad_section, snap, smart, squad_story)
+        if shell and member then
+            created_squad = shell
+            new_se = member
+            recovery_mode = "squad_shell"
+        elseif why and why ~= "missing_shell_context" then
+            log("[NPC-RECOVERY2] squad shell fallback failed: %s", tostring(why))
+        end
+    end
+
+    -- Fallback for uncommon/custom story NPCs: recreate the character itself,
+    -- register it to the resolved smart, then restore the saved logic/job online.
+    if not new_se then
+        local ok, se = pcall(alife_create, snap.section, snap.pos, snap.lvid, snap.gvid)
+        if ok then new_se = se end
+        if new_se and smart and smart.register_npc then
+            pcall(function() smart:register_npc(new_se) end)
+            recovery_mode = "smart_fallback"
+        end
+    end
+
+    if not new_se then
+        restore_declared_death_markers(cleared_markers)
+        restore_story_mapping(snap.id, snap.story_id)
+        feedback(fmt("edt_acq_npc_recover_failed", "Important NPC recovery failed: %s.", "replacement_spawn_failed"))
+        return false
+    end
+
+    local released, rel_reason = release_old_corpse(snap)
+    if not released then
+        if created_squad then
+            rollback_created_squad(created_squad)
+        else
+            -- alife_release handles squad membership when present; fall back to
+            -- direct server release for a standalone replacement.
+            local done = false
+            if alife_release then
+                local ok, result = pcall(alife_release, new_se)
+                done = ok and result == true
+            end
+            if not done then
+                local sim = alife and alife() or nil
+                if sim then pcall(function() sim:release(new_se, true) end) end
+            end
+        end
+        restore_declared_death_markers(cleared_markers)
+        restore_story_mapping(snap.id, snap.story_id)
+        feedback(fmt("edt_acq_npc_recover_failed", "Important NPC recovery failed: %s.", tostring(rel_reason)))
+        return false
+    end
+
+    ensure_story_mapping(new_se.id, snap.story_id)
+    local remapped = remap_tasks(snap.id, new_se.id)
+    schedule_logic_restore(new_se.id, snap, smart_name, squad_section)
+    clear_recovery_blueprint(snap.id, "recovered")
+
+    log("[NPC-RECOVERY2] recovered old_id=%s new_id=%s section=%s mode=%s squad=%s smart=%s task_refs=%d death_markers_cleared=%d",
+        tostring(snap.id), tostring(new_se.id), tostring(snap.section), tostring(recovery_mode), tostring(squad_section), tostring(smart_name), remapped, #cleared_markers)
+    feedback(fmt("edt_acq_npc_recover_done", "Important NPC recovered with logic restoration queued: %s (%s -> %s).", tostring(snap.section), tostring(snap.id), tostring(new_se.id)))
+    return true
+end
+
+function edt_quest_recovery.recover_force(obj)
+    return edt_quest_recovery.recover(obj, {force=true})
+end
+
+local function recovery_squad_on_npc_death(squad, se_npc, killer)
+    if not (se_npc and se_npc.id) then return end
+    local obj = db and db.storage and db.storage[se_npc.id] and db.storage[se_npc.id].object or nil
+    capture_recovery_blueprint(squad, se_npc, obj, "squad_on_npc_death")
+end
+
+local function recovery_npc_on_death(victim, killer)
+    if not victim then return end
+    local id=nil; pcall(function() id=victim:id() end)
+    if not id then return end
+    local se=alife_object and alife_object(id) or nil
+    if not se then return end
+    local squad=nil
+    pcall(function() squad=get_object_squad(victim) end)
+    capture_recovery_blueprint(squad, se, victim, "npc_on_death_callback")
+end
+
+-- ==========================================================================
+-- Callbacks
+-- ==========================================================================
+local retry_at = 0
+local function actor_on_first_update()
+    if db and db.actor and load_var then
+        local ok, saved = pcall(load_var, db.actor, MULT_SAVE_KEY, 1)
+        if ok then mult_index = tonumber(saved) or 1 end
+    end
+    if mult_index < 1 or mult_index > #MULT_PRESETS then mult_index = 1 end
+    inject_multiplier_entry()
+    inventory_snapshot_ready = false
+    scan_actor_inventory(false)
+    if VERBOSE_LOG then log("item multiplier inventory fallback armed; current=x%d", mult_value()) end
+end
+
+local function actor_on_update()
+    cleanup_multiplier_tracking()
+    local now = time_global and time_global() or 0
+    if now >= next_inventory_scan_ms then
+        next_inventory_scan_ms = now + inventory_scan_interval_ms
+        scan_actor_inventory(true)
+    end
+    process_pending_logic()
+    if not mult_injected then
+        if now >= retry_at then
+            retry_at = now + 1000
+            inject_multiplier_entry()
+        end
+    end
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("actor_on_item_take", actor_on_item_take)
+    RegisterScriptCallback("actor_on_item_take_from_box", actor_on_item_take_from_box)
+    RegisterScriptCallback("actor_on_item_drop", actor_on_item_drop)
+    RegisterScriptCallback("squad_on_npc_death", recovery_squad_on_npc_death)
+    RegisterScriptCallback("npc_on_death_callback", recovery_npc_on_death)
+    if VERBOSE_LOG then printf("[EDT] Extended Debug Tools v%s acquisition module initialized", VERSION) end
+end

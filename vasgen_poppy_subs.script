@@ -1,0 +1,124 @@
+-- ======================================================================
+-- VAsgen's Cozy Spots Red Flowers -- субтитры «голосов из прошлого» (03.10.2026)
+-- ======================================================================
+-- vasgen_poppy_voices зовёт start(имя звука) при запуске реплики и stop() при обрыве.
+-- Тайминги -- из расшифровки faster-whisper (_dev\poppy_voices\words.txt), текст --
+-- строки st_vasgen_sub_<звук>_<N>. Они есть только в английском тексте: на русском строка
+-- не переводится (translate_string возвращает id) -- и субтитров нет, как просил юзер.
+-- Голоса могут звучать одновременно (смех и «Мама! Смотри!» поверх реплик), поэтому
+-- дорожек несколько, их строки показываются вместе.
+-- Окно -- своё, поверх HUD (AddDialogToRender), разметка ui\vasgen_poppy_subs.xml.
+-- ======================================================================
+
+-- { начало, конец } каждой строки, секунды от старта звука
+local SUBS = {
+    v_home   = { { 0.0, 2.9 }, { 3.4, 4.9 } },
+    v_heal   = { { 0.0, 3.5 }, { 5.2, 9.0 } },
+    v_sorry  = { { 0.0, 4.0 }, { 4.2, 6.2 } },
+    v_stop   = { { 0.0, 3.9 } },
+    v_crash  = { { 0.0, 4.1 }, { 4.2, 7.9 }, { 7.9, 11.3 }, { 11.4, 13.1 }, { 13.2, 16.3 }, { 16.4, 19.5 } },
+    v_shoot  = { { 0.0, 3.9 }, { 4.4, 8.4 }, { 8.8, 10.6 }, { 11.4, 15.5 }, { 16.0, 20.5 },
+                 { 21.4, 24.1 }, { 24.6, 28.0 }, { 28.0, 31.0 }, { 31.3, 36.6 }, { 37.3, 41.0 } },
+    v_weapon = { { 0.0, 1.3 }, { 2.6, 6.5 } },
+    haunt_5  = { { 0.0, 1.1 }, { 1.2, 3.3 } },
+}
+local HOLD = 0.3            -- строка держится чуть дольше конца фразы
+
+local HUD
+local tracks = {}           -- активные дорожки: { name, t0 }
+local shown = nil
+
+-- перевод строки -- один раз, дальше из кэша (update идёт каждые UPD_MS, пока звучит голос)
+local line_cache = {}
+local function line(name, i)
+    local id = "st_vasgen_sub_" .. name .. "_" .. i
+    local s = line_cache[id]
+    if s == nil then
+        s = game.translate_string(id)
+        if s == nil or s == "" or s == id then s = false end
+        line_cache[id] = s
+    end
+    return s or nil
+end
+
+class "UIVasgenSubs" (CUIScriptWnd)
+
+function UIVasgenSubs:__init() super()
+    self:SetWndRect(Frect():set(0, 0, 1024, 768))
+    local xml = CScriptXmlInit()
+    xml:ParseFile("vasgen_poppy_subs.xml")
+    self.shadow = xml:InitTextWnd("subs_shadow", self)
+    self.text   = xml:InitTextWnd("subs", self)
+end
+
+function UIVasgenSubs:Set(s)
+    self.shadow:SetText(s)
+    self.text:SetText(s)
+end
+
+local function hud_hide()
+    if HUD then
+        pcall(function() get_hud():RemoveDialogToRender(HUD) end)
+        HUD = nil
+    end
+    shown = nil
+end
+
+local function set_text(s)
+    if s == "" then hud_hide() return end
+    if not HUD then
+        local ok, w = pcall(UIVasgenSubs)
+        if not ok then return end
+        HUD = w
+        pcall(function() get_hud():AddDialogToRender(HUD) end)
+    end
+    HUD:Set(s)
+    shown = s
+end
+
+-- Язык игры. Строки, которой нет в тексте языка, Anomaly берёт из английского -- поэтому «нет
+-- перевода -- нет субтитров» не работает (на русском шли английские, 03.10.2026). Метка
+-- st_vasgen_subs_lang: «rus» в русском тексте, «eng» в английском (и в любом языке без своего файла).
+local function russian()
+    return game.translate_string("st_vasgen_subs_lang") == "rus"
+end
+
+function start(name)
+    if not SUBS[name] or russian() or not line(name, 1) then return end
+    tracks[#tracks + 1] = { name = name, t0 = time_global() }
+end
+
+function stop()
+    tracks = {}
+    hud_hide()
+end
+
+-- тайминги в файле с шагом 0.1 с: опрашивать каждый кадр незачем
+local UPD_MS, next_upd = 100, 0
+local function update()
+    if #tracks == 0 then return end
+    local now = time_global()
+    if now < next_upd then return end
+    next_upd = now + UPD_MS
+    local parts, alive = {}, {}
+    for _, tr in ipairs(tracks) do
+        local t = (now - tr.t0) / 1000
+        local list = SUBS[tr.name]
+        if t < list[#list][2] + HOLD then alive[#alive + 1] = tr end
+        for i, seg in ipairs(list) do
+            if t >= seg[1] and t < seg[2] + HOLD then
+                local s = line(tr.name, i)
+                if s then parts[#parts + 1] = s end
+            end
+        end
+    end
+    tracks = alive
+    local s = table.concat(parts, "\\n")
+    if s ~= shown then set_text(s) end
+    if #tracks == 0 then hud_hide() end
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", update)
+    RegisterScriptCallback("actor_on_net_destroy", stop)
+end

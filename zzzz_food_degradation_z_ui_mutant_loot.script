@@ -1,0 +1,135 @@
+------------------------------------------------------------
+-- Food Degradation Mod
+-- Monkey patch for registering food when skinning mutants.
+------------------------------------------------------------
+
+-- checking mutant meat when skinning to ensure they are always created in 100% condition
+local raw_mutant_meat = {
+	["mutant_part_flesh_meat"]			= true,
+	["mutant_part_boar_chop"]			= true,
+	["mutant_part_dog_meat"]			= true,
+	["mutant_part_psevdodog_meat"]		= true,
+	["mutant_part_krovosos_meat"]		= true,
+	["mutant_part_psysucker_meat"]		= true,
+	["mutant_part_snork_hand"]			= true,
+	["mutant_part_chimera_meat"]		= true,
+	["mutant_part_lurker_meat"]			= true,
+	["mutant_part_tushkano_meat"]		= true,
+}
+local reg_new_food = food_degradation.reg_food_new_condition
+local reg_old_food = food_degradation.reg_food_random_condition
+local sec_kit_hunt = ui_mutant_loot.sec_kit_hunt or "kit_hunt"
+local bonus_part_chance = ini_sys:r_float_ex("kit_hunt","bonus_mutant_part_chance") or 0
+local item_prop_table = { cond_r = {30,70} , cond_ct = "part" , cond_cr = {0.5,0.75,1} }
+
+ui_mutant_loot.UIMutantLoot.Loot = function(self, loot_all)
+	local obj_mutant = level.object_by_id(self.id)
+	if (not obj_mutant) then
+		self:Close()
+		return
+	end
+	
+	local is_looted
+	local sim = alife()
+	local actor = db.actor
+	local backpack = actor:item_in_slot(13)
+	local is_huntkit
+	local needs_equipped_hk = ui_options.get("gameplay/general/need_equipped_hkit")
+	local new_loot
+	
+	if (needs_equipped_hk and (backpack and (backpack:section() == sec_kit_hunt))) or (not needs_equipped_hk and db.actor:object(sec_kit_hunt)) then
+		is_huntkit = true
+	end
+	
+	-- Spawn selected items, clean from loot table
+	if loot_all then
+		local tbl = self.loot -- temp
+		for sec,t in pairs(tbl) do
+			for i=1,t.count do
+				is_looted = true
+				item_knife.degradate()
+				
+				new_loot = alife_create_item(sec, db.actor, item_prop_table)
+				if raw_mutant_meat[sec] then
+					reg_new_food(new_loot.id, sec)
+				else
+					reg_old_food(new_loot.id, sec)
+				end
+
+				if is_huntkit and (math.random(100) < bonus_part_chance) then
+					new_loot = alife_create_item(sec, db.actor, item_prop_table)
+					if raw_mutant_meat[sec] then
+						reg_new_food(new_loot.id, sec)
+					else
+						reg_old_food(new_loot.id, sec)
+					end
+				end
+				self.loot[sec].count = self.loot[sec].count - 1
+				if (self.loot[sec].count == 0) then
+					self.loot[sec] = nil
+				end
+			end
+		end
+	else
+		for idx,ci in pairs(self.CC.cell) do
+			if ci.flags.selected then
+				local sec = ci.section
+				is_looted = true
+				item_knife.degradate()
+				
+				new_loot = alife_create_item(sec, db.actor, item_prop_table)
+				if raw_mutant_meat[sec] then
+					reg_new_food(new_loot.id, sec)
+				else
+					reg_old_food(new_loot.id, sec)
+				end
+				
+				if is_huntkit and (math.random(100) < bonus_part_chance) then
+					new_loot = alife_create_item(sec, db.actor, item_prop_table)
+					if raw_mutant_meat[sec] then
+						reg_new_food(new_loot.id, sec)
+					else
+						reg_old_food(new_loot.id, sec)
+					end
+				end
+				
+				self.loot[sec].count = self.loot[sec].count - 1
+				if self.loot[sec].count == 0 then
+					self.loot[sec] = nil
+				end
+			end
+		end
+	end
+	
+	-- If no item is looted, don't proceed
+	if (not is_looted) then
+		return
+	end
+	
+	-- Animation boost if player has Hunter Kit or Well Dressed Achievement
+	if (actor_effects) then
+		local boost = (game_achievements.has_achievement("well_dressed") and 1 or 0) + (is_huntkit and 1 or 0)
+		if (boost == 2) then
+			actor_effects.play_item_fx("mutant_looting_boost_2")
+		elseif (boost == 1) then
+			actor_effects.play_item_fx("mutant_looting_boost_1")
+		else
+			actor_effects.play_item_fx("mutant_looting")
+		end
+	end
+	xr_sound.set_sound_play(AC_ID,"inv_mutant_loot_animal")
+	
+	-- Increat field dressings stat
+	game_statistics.increment_statistic("field_dressings")
+	
+	-- Mutant post-state
+	save_var(obj_mutant,"loot",self.loot)
+	local is_more_loot = not is_empty(self.loot)
+	
+	-- Refill loot list if there's loot left
+	if ((not (actor_effects and actor_effects.is_animations_on())) and is_more_loot) then
+		self:FillList()
+	else
+		self:Close()
+	end
+end
