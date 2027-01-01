@@ -1,0 +1,292 @@
+-- homestead_hologram.script
+-- A translucent copy of the real model while placing anything with Hideout Furniture (Homestead
+-- pieces and every HF furniture mod). HF itself only draws a wireframe box; this adds the model
+-- as a world script attachment (the engine's level.add_attachment, as used by R1 Online), shows it
+-- at the preview's final position and rotation, and tints it green or red from bbox.is_colliding.
+--
+-- It never touches HF's placement logic, so it works with homestead_snap whichever loads first:
+-- the transform is read from the collider HF is already drawing, after snapping has changed it.
+-- If the engine has no script attachments, or anything below fails, the wireframe is left alone.
+
+local MCM         = "stalker_base_building/building/"
+local ATT_NAME    = "homestead_hologram"
+local SHADER      = "homestead\\hologram"
+local TEX_OK      = "homestead\\homestead_holo_ok"
+local TEX_BAD     = "homestead\\homestead_holo_bad"
+
+local enabled = true
+local held = nil              -- world section being placed
+local holo = nil              -- { section =, name =, att =, tex =, x, y, z, h, p, b = last pushed transform }
+local failed = {}             -- sections whose model could not be attached
+local retired = {}            -- { name =, due = } attachments hidden and waiting to be destroyed
+local serial = 0              -- every attachment gets its own name
+
+-- [HS-FIX] crash hardening ---------------------------------------------------------------------
+-- A script attachment is a native object: the engine gives it a live physics shell (any model with
+-- collision shapes), registers it in the spatial db and draws it from a render pass that can run
+-- beside this script. pcall cannot catch a fault in there, so this layer
+--   * never destroys the attachment in the frame of the place key (hide now, destroy later),
+--   * never reuses a name (add_attachment destroys an attachment of the same name on the spot),
+--   * never touches an attachment the engine may already have freed (level change / save load),
+--   * only talks to the engine when the preview really moved, and never with NaN / far values.
+local FORCE_OFF = true   -- kill switch: true = no hologram, HF keeps its wireframe box
+local DIAG      = true
+local RETIRE_MS = 750         -- hidden for this long before the engine object is destroyed
+local MAX_RANGE = 12           -- m from the camera; HF places within 5 m (the advanced controls reach a bit further)
+local POS_EPS   = 0.002        -- m
+local ROT_EPS   = 0.05         -- degrees
+local MAX_COORD = 100000
+
+local function crumb(what, extra)
+    if DIAG then
+        printf("homestead_hologram: %s %s", tostring(what), tostring(extra or ""))
+    end
+end
+
+local function finite(v)
+    return type(v) == "number" and v == v and v > -MAX_COORD and v < MAX_COORD
+end
+
+local function mcm_get(key, def)
+    if not (ui_mcm and ui_mcm.get) then return def end
+    local v = ui_mcm.get(MCM .. key)
+    if v == nil then return def end
+    return v
+end
+
+local function load_settings()
+    enabled = (not FORCE_OFF) and (mcm_get("hologram", true) and true or false)
+    if not enabled then
+        remove_hologram()
+    end
+end
+
+---------------------
+-- Attachment handling
+---------------------
+local function model_path(section)
+    local visual = ini_sys:r_string_ex(section, "visual")
+    if not visual or visual == "" then return nil end
+    return (string.gsub(visual, "%.ogf$", ""))
+end
+
+local function get_att(name)
+    if level.get_attachment then
+        local ok, att = pcall(level.get_attachment, name)
+        if ok then return att end
+    end
+    return nil
+end
+
+local function tint(tex)
+    if holo.tex == tex then return end
+    local shaders = holo.att:get_shaders()
+    if type(shaders) == "table" and not shaders.error then
+        for id in pairs(shaders) do
+            if type(id) == "number" then
+                holo.att:set_shader(id, SHADER, tex)
+            end
+        end
+    else
+        holo.att:set_shader(-1, SHADER, tex)
+    end
+    holo.tex = tex
+end
+
+-- Takes the hologram out of the world WITHOUT destroying anything now: it is hidden (the render pass
+-- stops picking it up) and its name goes on a list; reap() destroys it RETIRE_MS later, from
+-- actor_on_update, long after the place key / HF's create_object / the item release are done.
+function remove_hologram()
+    if not holo then return end
+    local name = holo.name
+    holo = nil
+    local att = get_att(name)
+    if att then
+        pcall(function() att:set_visible(false) end)
+    end
+    retired[#retired + 1] = { name = name, due = time_global() + RETIRE_MS }
+    crumb("retired", name)
+end
+
+-- destroys retired attachments whose delay is over (the name is looked up again, no stale userdata)
+local function reap(force)
+    if #retired == 0 then return end
+    local now = time_global()
+    local i = 1
+    while i <= #retired do
+        local r = retired[i]
+        if force or now >= r.due then
+            table.remove(retired, i)
+            crumb("destroy", r.name)
+            pcall(level.remove_attachment, r.name)
+        else
+            i = i + 1
+        end
+    end
+end
+
+-- The engine frees every level attachment when the level goes (level change, save load, exit).
+-- Touching one afterwards is a use-after-free, so this only forgets them.
+function forget_holograms()
+    holo = nil
+    held = nil
+    retired = {}
+end
+
+local function ensure_hologram(section)
+    if holo and holo.section == section then return true end
+    remove_hologram()
+    if failed[section] then return false end
+
+    local path = model_path(section)
+    if not path then
+        failed[section] = true
+        return false
+    end
+
+    serial = serial + 1
+    local name = ATT_NAME .. "_" .. serial
+    crumb("add", name .. " " .. tostring(section))
+    local ok, att = pcall(level.add_attachment, name, path)
+    if not (ok and att) then
+        failed[section] = true
+        printf("homestead_hologram: no model attachment for %s", tostring(section))
+        if get_att(name) then pcall(level.remove_attachment, name) end
+        return false
+    end
+
+    -- a preview must not be hit by rays or seen by the AI
+    pcall(function() att:set_collidable(false) end)
+    pcall(function() att:set_obstacle(false) end)
+    -- fix the physics shell the engine builds for the model: it then stays where it is put and
+    -- does not fall or get pushed, so the position only has to be sent when it changes
+    local frozen = pcall(function() att:ph_freeze(true) end)
+
+    holo = { section = section, name = name, att = att, tex = nil, shown = true, always = not frozen }
+    crumb("added", name)
+    return true
+end
+
+local function hide_holo()
+    if holo and holo.shown then
+        holo.shown = false
+        pcall(function() holo.att:set_visible(false) end)
+    end
+end
+
+local function update(collider)
+    if not (enabled and held and collider and collider.world_origin) then return end
+
+    local o = collider.world_origin
+
+    -- aiming at the sky puts the preview hundreds of metres away: nothing to show, nothing to send
+    if not finite(o.x) or not finite(o.y) or not finite(o.z) or device().cam_pos:distance_to(o) > MAX_RANGE then
+        hide_holo()
+        return
+    end
+
+    local yaw, pitch, roll = 0, 0, 0
+    if collider.rotation then
+        local a = collider.rotation:to_euler_angles()
+        yaw, pitch, roll = a.y, a.x, a.z
+    end
+    if not (finite(o.x) and finite(o.y) and finite(o.z) and finite(yaw) and finite(pitch) and finite(roll)) then
+        hide_holo()
+        return
+    end
+
+    if not ensure_hologram(held) then return end
+
+    local h, p, r = math.deg(yaw), math.deg(pitch), math.deg(roll)
+    if holo.always or holo.x == nil or math.abs(o.x - holo.x) > POS_EPS
+        or math.abs(o.y - holo.y) > POS_EPS or math.abs(o.z - holo.z) > POS_EPS then
+        holo.att:set_position(o.x, o.y, o.z)
+        holo.x, holo.y, holo.z = o.x, o.y, o.z
+    end
+    if holo.always or holo.h == nil or math.abs(h - holo.h) > ROT_EPS
+        or math.abs(p - holo.p) > ROT_EPS or math.abs(r - holo.b) > ROT_EPS then
+        holo.att:set_rotation(h, p, r)
+        holo.h, holo.p, holo.b = h, p, r
+    end
+    if not holo.shown then
+        holo.shown = true
+        holo.att:set_visible(true)
+    end
+    tint(collider.is_colliding and TEX_BAD or TEX_OK)
+end
+
+local function safe_update(collider)
+    local ok, err = pcall(update, collider)
+    if not ok then
+        printf("homestead_hologram: %s", tostring(err))
+        if held then failed[held] = true end
+        remove_hologram()
+    end
+end
+
+---------------------
+-- HF hooks
+---------------------
+local function install_hooks()
+    local hf_start_placing_item = placeable_furniture.start_placing_item
+    function placeable_furniture.start_placing_item(section)
+        local was_idle = placeable_furniture.is_state(placeable_furniture.states.IDLE)
+        hf_start_placing_item(section)
+        if was_idle and placeable_furniture.in_placing_state() then
+            held = section
+        end
+    end
+
+    local renderer = hf_bshape.bshape_renderer
+    local base_draw = renderer.DrawBShapeCollider
+    local base_stop = renderer.Stop
+
+    -- runs every frame after HF (and the snap hooks) have set the preview's final transform
+    function renderer:DrawBShapeCollider(collider)
+        base_draw(self, collider)
+        safe_update(collider)
+    end
+
+    function renderer:Stop()
+        base_stop(self)
+        held = nil
+        remove_hologram()
+    end
+end
+
+-- placement can end without the renderer being stopped (e.g. a save is loaded)
+local function on_update()
+    if holo and not (placeable_furniture and placeable_furniture.in_placing_state()) then
+        held = nil
+        remove_hologram()
+    end
+    reap(false)
+end
+
+local function hf_present()
+    local fs = getFS()
+    return fs:exist("$game_scripts$", "placeable_furniture.script")
+        and fs:exist("$game_scripts$", "hf_bshape.script")
+        and fs:exist("$game_scripts$", "aol_bshape.script")
+end
+
+function on_game_start()
+    if FORCE_OFF then
+        printf("homestead_hologram: disabled (FORCE_OFF), HF keeps its wireframe box")
+        return
+    end
+    if not hf_present() then return end
+    -- the shader ships for DX10/DX11 only (shaders\r3); on DX8/DX9 a missing shader is a fatal
+    -- error, so those keep HF's wireframe
+    local renderer = get_console_cmd(0, "renderer")
+    if renderer ~= "renderer_r3" and renderer ~= "renderer_r4" then return end
+    if not (level and level.add_attachment and level.remove_attachment) then return end
+    if not (placeable_furniture and placeable_furniture.start_placing_item and hf_bshape and hf_bshape.bshape_renderer) then
+        return
+    end
+    load_settings()
+    install_hooks()
+    RegisterScriptCallback("on_option_change", load_settings)
+    RegisterScriptCallback("actor_on_update", on_update)
+    RegisterScriptCallback("actor_on_net_destroy", forget_holograms)
+end
