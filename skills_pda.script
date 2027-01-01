@@ -1,0 +1,415 @@
+-- =============================================================================================
+-- skills_pda.script                                                              v1.1.0
+-- PDA tab "Skills & Perks" for S.T.A.L.K.E.R. Anomaly 1.5.x
+--
+-- What it does
+--   * adds a real tab button to the PDA tab strip (DXML hook, never twice, never over another tab)
+--   * answers pda.set_active_subdialog("eptSkillsPda") with its own window (skills_pda_ui.script)
+--   * is the data layer between the window and the skill / perk mods:
+--         skills: haru_skills.skills_levels          (Haruka + Utjan skill system)
+--         perks : utjan_traits.traits_list/_stats    (Utjan traits)
+--   * the old hotkeys (K = skills, J = traits) are detached by patched ui_haru_skills.script and
+--     ui_utjan_traits.script; nothing in this file listens to the keyboard.
+--
+-- Public API (usable from the console / other mods)
+--   skills_pda.open_tab()          -> opens the PDA directly on the tab
+--   skills_pda.get_skills()        -> sorted array of skill records
+--   skills_pda.get_traits()        -> sorted array of perk records
+--   skills_pda.get_points()        -> perk point statistics
+--   skills_pda.learn_trait(id)     -> ok, error_string_id
+-- =============================================================================================
+VERSION = "1.1.0"
+
+TAB_ID = "eptSkillsPda"
+local FIRST_TAB = "eptTasks"
+local T = game.translate_string
+
+WND = nil
+local HOOKED = false
+local XML_HOOKED = false
+local DEBUG = false
+
+local function log(fmt, ...)
+	local ok, s = pcall(string.format, fmt, ...)
+	printf("[SKILLS-PDA] %s", ok and s or tostring(fmt))
+end
+
+local function dbg(fmt, ...)
+	if DEBUG then log(fmt, ...) end
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- layout
+-- ---------------------------------------------------------------------------------------------
+-- The window has one fixed layout: "Dossier" (tabs Overview / Skills / Perks, list + details).
+-- The MCM page that offered three layouts was removed (skills_pda_mcm.script no longer exists).
+local LAYOUT = 2
+
+local function get_variant()
+	return LAYOUT
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- perk icons
+-- ---------------------------------------------------------------------------------------------
+-- Some perks ship without a texture (e.g. "Thick Skull" of Skills Expansion 2.1): the icon slot stayed
+-- empty. Those perks get an icon from ui_traits_icon_extra.dds (see textures_descr\ui_skills_pda.xml).
+-- To add another one: draw it into that atlas, register it in the textures_descr and add it here.
+local ICON_OVERRIDES = {
+	thick_skull = "ui_traits_icon_sp_thick_skull",
+	thickskull  = "ui_traits_icon_sp_thick_skull",
+}
+
+function get_trait_icon(id)
+	local sid = tostring(id)
+	if ICON_OVERRIDES[sid] then return ICON_OVERRIDES[sid] end
+	local flat = string.lower(sid):gsub("[^%w]", "")
+	if flat:find("skull", 1, true) then return "ui_traits_icon_sp_thick_skull" end
+	return "ui_traits_icon_" .. sid
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- DXML: put the tab button into the PDA tab strip
+-- ---------------------------------------------------------------------------------------------
+local BTN_XML = [[
+<button x="%d" y="0" width="%d" height="%d" id="]] .. TAB_ID .. [[" frame_mode="0">
+	<text align="c" vert_align="c" x="0" y="0" font="%s">st_sp_tab</text>
+	<texture>ui_inGame2_pda_button</texture>
+	<text_color>
+		<t r="255" g="255" b="255"/>
+		<d r="255" g="255" b="255"/>
+		<e r="200" g="200" b="200"/>
+		<h r="170" g="170" b="170"/>
+	</text_color>
+</button>
+]]
+
+-- Tab strip: every button keeps its own look and proportions. When the strip is full (many PDA mods)
+-- the whole strip - old buttons and ours - is scaled uniformly so that it fits exactly and the slanted
+-- borders of neighbouring tabs never cross; a smaller font keeps the captions readable.
+local TAB_FONT_SMALL = "arial_14"
+local TAB_SCALE_MIN = 0.45
+local TAB_SCALE_FONT = 0.92
+
+local function round(v)
+	return math.floor(v + 0.5)
+end
+
+function xml_patch(file_name, xml_obj)
+	if type(file_name) ~= "string" then return end
+	if not file_name:match("^ui\\pda[%w_]*%.xml$") then return end
+	local tabs = xml_obj:query("tab")
+	if not (tabs and tabs[1]) then return end
+	local strip = tabs[1]
+	local list, has_tasks, has_ours = {}, false, false
+	for _, b in ipairs(xml_obj:query("tab > button")) do
+		local a = xml_obj:getElementAttr(b) or {}
+		if a.id == TAB_ID then has_ours = true end
+		if a.id == FIRST_TAB then has_tasks = true end
+		local w, h = tonumber(a.width) or 0, tonumber(a.height) or 0
+		-- tabs that other mods switched off stay in the XML with a zero size: they are not real tabs
+		if w > 0 and h > 0 then list[#list + 1] = { el = b, x = tonumber(a.x) or 0, w = w, h = h } end
+	end
+	-- only the real PDA tab strip (it always has the "Tasks" button); never twice
+	if not has_tasks or has_ours then return end
+	local n = #list
+	if n == 0 then return end
+	table.sort(list, function(a, b) return a.x < b.x end)
+	local first, last = list[1], list[n]
+	local W = tonumber((xml_obj:getElementAttr(strip) or {}).width)
+	if not W or W <= 0 then W = last.x + last.w end
+
+	-- pitch of the existing buttons
+	local step = (n >= 2) and ((last.x - first.x) / (n - 1)) or last.w
+	if step <= 0 then step = last.w end
+	local nx, nw = last.x + step, last.w
+
+	local avail = W - first.x
+	local extent = (nx + nw) - first.x
+	local k = 1
+	if extent > avail + 0.5 and avail > 0 then
+		k = avail / extent
+		if k < TAB_SCALE_MIN then k = TAB_SCALE_MIN end
+		for _, b in ipairs(list) do
+			xml_obj:setElementAttr(b.el, { x = round(first.x + (b.x - first.x) * k), width = round(b.w * k) })
+		end
+		nx = first.x + (nx - first.x) * k
+		nw = nw * k
+	end
+
+	local font = "letterica16"
+	if k < TAB_SCALE_FONT then
+		font = TAB_FONT_SMALL
+		for _, b in ipairs(list) do
+			for _, kid in ipairs(b.el.kids or {}) do
+				if kid.el == "<text" then xml_obj:setElementAttr(kid, { font = font }) end
+			end
+		end
+	end
+
+	xml_obj:insertFromXMLString(string.format(BTN_XML, round(nx), round(nw), round(last.h), font), strip, #strip.kids)
+	dbg("tab button injected into %s at x=%d (scale %.2f, font %s)", file_name, round(nx), k, font)
+end
+
+local function hook_xml()
+	if XML_HOOKED then return end
+	XML_HOOKED = true
+	RegisterScriptCallback("on_xml_read", xml_patch)
+end
+
+-- called by DXML (modxml_skills_pda.script) before the first xml is parsed
+function register_xml_hook()
+	hook_xml()
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- data layer: skills
+-- ---------------------------------------------------------------------------------------------
+local function clamp01(v)
+	if v < 0 then return 0 end
+	if v > 1 then return 1 end
+	return v
+end
+
+function has_skills()
+	return haru_skills ~= nil and haru_skills.skills_levels ~= nil and haru_skills.skills_ini ~= nil
+end
+
+function get_skills()
+	local list = {}
+	if not has_skills() then return list end
+	for id, st in pairs(haru_skills.skills_levels) do
+		if haru_skills.skills_ini:section_exist(id) then
+			local prev = st.prev_requirement or 0
+			local req = st.requirement or 0
+			local exp = st.experience or 0
+			local denom = req - prev
+			local p = 1
+			if denom > 0 then p = (exp - prev) / denom end
+			list[#list + 1] = {
+				id = id,
+				name = T("st_player_skills_" .. id),
+				level = st.current_level or 0,
+				max_level = st.max_level,
+				progress = clamp01(p),
+				exp = exp - prev,
+				need = denom,
+			}
+		end
+	end
+	table.sort(list, function(a, b) return a.name < b.name end)
+	return list
+end
+
+-- description = flavour text + the list of live stat lines (same logic as the old window)
+local ini_descr = nil
+function skill_description(id)
+	local hint = T("st_player_skills_hint_" .. id)
+	local ok, res = pcall(function()
+		if not (haru_skills and haru_skills.skills_stats and haru_skills.skills_stats[id]) then return hint end
+		if not ini_descr then ini_descr = ini_file_ex("plugins\\skills\\ui_settings\\base.ltx") end
+		if not ini_descr:section_exist(id) then return hint end
+		local parse_keys = utils_data.parse_string_keys
+		local stats = haru_skills.skills_stats[id]
+		local lines = {}
+		for stat, stat_sec in pairs(ini_descr:collect_section(id)) do
+			repeat
+				if not ini_descr:section_exist(stat_sec) then
+					lines[stat_sec] = parse_keys(T("st_skills_stats_" .. stat), { ["stat"] = stats[stat] })
+					break
+				end
+				local functor = ini_descr:r_string_ex(stat_sec, "functor")
+				if functor then
+					functor = str_explode(functor, ",")
+					functor[#functor + 1] = stats[stat]
+					lines[stat_sec] = ui_haru_skills.get_stats_func_value(unpack(functor))
+					break
+				end
+				local magnitude = ini_descr:r_float_ex(stat_sec, "magnitude") or 1
+				local val = stats[stat] * magnitude
+				local str = ui_haru_skills.get_val_string(stat, val, {
+					positive = ini_descr:r_string_ex(stat_sec, "positive_str"),
+					negative = ini_descr:r_string_ex(stat_sec, "negative_str"),
+				}, ini_descr:r_string_ex(stat_sec, "str") or ("st_skills_stats_" .. stat))
+				if ini_descr:r_bool_ex(stat_sec, "abs", false) then val = math.abs(val) end
+				lines[stat_sec] = parse_keys(T(str), { ["stat"] = val })
+			until true
+		end
+		if is_empty(lines) then return hint end
+		local out = hint .. T("st_player_skill_stats")
+		for _, text in spairs(lines) do
+			out = out .. tostring(text)
+		end
+		return out
+	end)
+	if ok and res then return res end
+	return hint
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- data layer: perks (traits)
+-- ---------------------------------------------------------------------------------------------
+function has_traits()
+	return utjan_traits ~= nil and utjan_traits.traits_list ~= nil and utjan_traits.traits_stats ~= nil
+		and next(utjan_traits.traits_list) ~= nil
+end
+
+function get_traits()
+	local out = {}
+	if not has_traits() then return out end
+	local L, S = utjan_traits.traits_list, utjan_traits.traits_stats
+	for id, tr in pairs(L) do
+		local st = S[id] or {}
+		local req = st.trait_req
+		local locked = false
+		if req then
+			locked = not (L[req] and L[req].enabled)
+		end
+		out[#out + 1] = {
+			id = id,
+			name = T("st_trait_name_" .. tostring(id)),
+			desc = T("st_trait_desc_" .. tostring(id)),
+			req = req,
+			req_name = req and T("st_trait_name_" .. tostring(req)) or nil,
+			enabled = tr.enabled and true or false,
+			locked = locked and not tr.enabled,
+		}
+	end
+	table.sort(out, function(a, b) return a.name < b.name end)
+	return out
+end
+
+function get_points()
+	local res = { total = 0, count = 0, level = 0, enabled = 0, avail = 0, progress = 0, trait_count = 0 }
+	if has_skills() then
+		for _, st in pairs(haru_skills.skills_levels) do
+			res.total = res.total + (st.current_level or 0)
+			res.count = res.count + 1
+		end
+	end
+	if has_traits() then
+		for _, tr in pairs(utjan_traits.traits_list) do
+			res.trait_count = res.trait_count + 1
+			if tr.enabled then res.enabled = res.enabled + 1 end
+		end
+	end
+	local mult = 1
+	if utjan_skills_mcm and utjan_skills_mcm.get_config then
+		mult = utjan_skills_mcm.get_config("traits_gain_mult") or 1
+	end
+	if res.count > 0 then
+		local adj = (res.total * mult) / res.count
+		res.level = math.floor(adj)
+		res.progress = clamp01(adj - res.level)
+	end
+	res.avail = res.level - res.enabled
+	return res
+end
+
+-- the same rules the old "J" window used: a free point, an unlearned perk, a learned requirement
+function learn_trait(id)
+	if not has_traits() then return false, "st_sp_err_no_traits" end
+	local tr = utjan_traits.traits_list[id]
+	if not tr then return false, "st_sp_err_no_traits" end
+	if tr.enabled then return false, "st_sp_err_learned" end
+	local st = utjan_traits.traits_stats[id]
+	local req = st and st.trait_req
+	if req and not (utjan_traits.traits_list[req] and utjan_traits.traits_list[req].enabled) then
+		return false, "st_sp_err_locked"
+	end
+	if get_points().avail <= 0 then return false, "st_sp_err_no_points" end
+	tr.enabled = true
+	utjan_traits.update_trait(id)
+	return true
+end
+
+function notify(id, clr)
+	pcall(function() actor_menu.set_msg(1, T(id), clr or "red") end)
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- tab window
+-- ---------------------------------------------------------------------------------------------
+function get_ui()
+	local v = get_variant()
+	if WND and (WND.variant ~= v or WND:IsStale()) then
+		WND = nil
+	end
+	if not WND then
+		local ok, w = pcall(skills_pda_ui.create, v)
+		if not ok then
+			log("window creation failed: %s", tostring(w))
+			return nil
+		end
+		WND = w
+	end
+	local ok, err = pcall(WND.Reset, WND)
+	if not ok then
+		log("window reset failed: %s", tostring(err))
+	end
+	return WND
+end
+
+-- open the PDA directly on the tab (PDA must be in the slot)
+function open_tab()
+	if not db.actor then return false end
+	local ok = pcall(function()
+		local pda_menu = ActorMenu.get_pda_menu()
+		local pda3d = get_console_cmd(1, "g_3d_pda")
+		if not pda_menu:IsShown() then
+			if not db.actor:item_in_slot(8) then error("no pda") end
+			if pda3d then
+				db.actor:activate_slot(8)
+			else
+				pda_menu:ShowDialog(true)
+			end
+		end
+		pda_menu:SetActiveSubdialog(TAB_ID)
+	end)
+	return ok
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- registration: the PDA asks pda.set_active_subdialog for the window of our tab id
+-- ---------------------------------------------------------------------------------------------
+local function hook_pda()
+	if HOOKED then return end
+	local ok = pcall(function()
+		local base = pda.set_active_subdialog
+		if type(base) ~= "function" then error("pda.set_active_subdialog is missing") end
+		pda.set_active_subdialog = function(section)
+			if section == TAB_ID then
+				local w = get_ui()
+				if w then return w end
+				return base(FIRST_TAB)
+			end
+			return base(section)
+		end
+	end)
+	if ok then
+		HOOKED = true
+		dbg("pda.set_active_subdialog hooked")
+	else
+		log("pda hook failed")
+	end
+end
+
+local function on_game_load()
+	hook_pda()
+end
+
+local function actor_on_first_update()
+	hook_pda()
+end
+
+-- a script window must never survive a load / level change
+local function actor_on_net_destroy()
+	WND = nil
+end
+
+function on_game_start()
+	hook_xml()
+	RegisterScriptCallback("on_game_load", on_game_load)
+	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+	RegisterScriptCallback("actor_on_net_destroy", actor_on_net_destroy)
+end

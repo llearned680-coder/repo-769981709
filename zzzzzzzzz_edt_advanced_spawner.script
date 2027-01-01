@@ -1,0 +1,869 @@
+-- Extended Debug Tools v1.7.0 UNIFIED RELEASE - Advanced F7 spawner layer.
+-- Adds search + quantity to both stock F7 spawners and spawn-time NPC/mutant
+-- parameters without replacing Anomaly's normal placement UI.
+
+local VERSION = "1.7.0"
+local patched_obj = false
+local patched_item = false
+local retry_at = 0
+local classify_section
+
+local WEAPON_CATEGORIES = {
+    "Weapons (Pistol)", "Weapons (Shotgun)", "Weapons (SMG)",
+    "Weapons (Rifle)", "Weapons (Sniper)", "Weapons (Explosive)",
+}
+
+local ARMOR_PRESETS = {
+    {tier=-1, text_id="edt_spawn_armor_default", fallback="Default / section model"},
+    {tier=0,  text_id="edt_spawn_armor_t0", fallback="T0 - light / novice"},
+    {tier=1,  text_id="edt_spawn_armor_t1", fallback="T1 - light / experienced"},
+    {tier=2,  text_id="edt_spawn_armor_t2", fallback="T2 - medium / veteran"},
+    {tier=3,  text_id="edt_spawn_armor_t3", fallback="T3 - heavy / expert"},
+    {tier=4,  text_id="edt_spawn_armor_t4", fallback="T4 - elite / exo"},
+}
+
+local STALKER_CLASSES = {
+    AI_STL_S = true,
+    AI_TRD_S = true,
+}
+
+local MUTANT_CLASSES = {
+    SM_KAR=true, SM_BLOOD=true, SM_BOARW=true, SM_BURER=true, SM_CAT_S=true,
+    SM_CHIMS=true, SM_CONTR=true, SM_DOG_S=true, SM_FLESH=true, SM_IZLOM=true,
+    SM_GIANT=true, SM_POLTR=true, SM_P_DOG=true, SM_DOG_P=true, SM_DOG_F=true,
+    SM_SNORK=true, SM_TUSHK=true, SM_ZOMBI=true, SM_RAT=true, SM_KARLIK=true,
+    SM_LURKER=true, SM_PSYSUCKER=true,
+}
+
+local function log(fmt, ...)
+    local msg = tostring(fmt or "")
+    if select('#', ...) > 0 then
+        local ok, out = pcall(string.format, msg, ...)
+        if ok then msg = out end
+    end
+    printf("[EDT][SPAWNER+] %s", msg)
+end
+
+local function clamp_num(v, lo, hi, fallback)
+    v = tonumber(v)
+    if not v or v~=v or v==math.huge or v==-math.huge then return fallback end
+    if v < lo then v = lo end
+    if v > hi then v = hi end
+    return v
+end
+
+local function text_of(ctrl, fallback)
+    if not ctrl then return fallback or "" end
+    local ok, v = pcall(function() return ctrl:GetText() end)
+    if ok and v ~= nil then return tostring(v) end
+    return fallback or ""
+end
+
+-- X-Ray UI bindings are inconsistent here: CUIEditBox exposes SetText(), while
+-- CUIStatic returned by InitStatic() does not on every engine build.  Never call
+-- a text method blindly from the spawner constructor because that turns a purely
+-- cosmetic caption into a fatal F7 crash.
+local function safe_set_control_text(ctrl, value)
+    if not ctrl then return false end
+    value = tostring(value or "")
+
+    local ok = pcall(function() ctrl:SetText(value) end)
+    if ok then return true end
+
+    ok = pcall(function()
+        local item = ctrl:GetTextItem()
+        if item then item:SetText(value) end
+    end)
+    if ok then return true end
+
+    ok = pcall(function()
+        local item = ctrl:TextItemControl()
+        if item then item:SetText(value) end
+    end)
+    return ok
+end
+
+local function lower(s) return string.lower(tostring(s or "")) end
+
+local function tr(id, fallback)
+    if game and game.translate_string then
+        local ok, v = pcall(game.translate_string, id)
+        if ok and v and v ~= "" and v ~= id then return v end
+    end
+    return fallback or id
+end
+
+local function section_display_blob(sec)
+    local out = tostring(sec or "")
+    if ini_sys and sec and ini_sys:section_exist(sec) then
+        local inv = ini_sys:r_string_ex(sec, "inv_name") or ""
+        local char = ini_sys:r_string_ex(sec, "character_name") or ""
+        if inv ~= "" and game and game.translate_string then
+            local ok, tr = pcall(game.translate_string, inv)
+            if ok and tr and tr ~= inv then inv = tr end
+        end
+        out = out .. " " .. tostring(inv) .. " " .. tostring(char)
+    end
+    if ui_item and ui_item.get_sec_name then
+        local ok, name = pcall(ui_item.get_sec_name, sec)
+        if ok and name then out = out .. " " .. tostring(name) end
+    end
+    return lower(out)
+end
+
+class "EDTAdvSpawnListItem" (CUIListBoxItem)
+function EDTAdvSpawnListItem:__init(sec, width, height) super(0, width, height, 0, "", nil, false)
+    self.sec = sec
+    self.index = sec -- UIDebug_ItemSpawn expects selected.index to be a section string.
+    local t = self:GetTextItem()
+    t:SetWndRect(Frect():set(0,0,width,height))
+    t:SetWndSize(vector2():set(width-8,height))
+    t:SetWndPos(vector2():set(4,0))
+    t:SetFont(GetFontLetterica16Russian())
+    t:SetEllipsis(true)
+    t:SetTextColor(GetARGB(255, 200, 204, 187))
+    t:SetText(tostring(sec))
+end
+
+local function init_common_controls(self)
+    if not (self and self.xml and self.d12) then return end
+    if not self.edt_search then
+        self.edt_search = self.xml:InitEditBox("dbg_spawn_list:edt_search", self.d12)
+        safe_set_control_text(self.edt_search, "")
+    end
+    if not self.edt_count then
+        self.edt_count = self.xml:InitEditBox("dbg_spawn_list:edt_count", self.d12)
+        safe_set_control_text(self.edt_count, "1")
+    end
+    if self.Register and not self._edt_registered_common then
+        pcall(function() self:Register(self.edt_search, "edt_spawn_search") end)
+        pcall(function() self:Register(self.edt_count, "edt_spawn_count") end)
+        self._edt_registered_common = true
+    end
+    safe_set_control_text(self.d12_cap, tr("edt_spawn_search_cap", "List - search | qty"))
+    self._edt_search_last = nil
+    self._edt_filter_at = 0
+end
+
+local function item_display_name(sec)
+    sec = tostring(sec or "")
+    if sec == "" then return "" end
+    local name = ""
+    if ini_sys and ini_sys:section_exist(sec) then
+        name = ini_sys:r_string_ex(sec, "inv_name") or ""
+        if name ~= "" and game and game.translate_string then
+            local ok, v = pcall(game.translate_string, name)
+            if ok and v and v ~= "" and v ~= name then name = v end
+        end
+    end
+    if (name == "" or name == sec) and ui_item and ui_item.get_sec_name then
+        local ok, v = pcall(ui_item.get_sec_name, sec)
+        if ok and v and v ~= "" then name = tostring(v) end
+    end
+    if name == "" then name = sec end
+    return string.format("%s  [%s]", tostring(name), sec)
+end
+
+local function fill_weapon_combo(self)
+    if not self or not self.edt_weapon then return end
+    self._edt_weapon_map = {}
+    local rows, seen = {}, {}
+    if ui_debug_launcher and ui_debug_launcher.get_spawn_table then
+        for _, category in ipairs(WEAPON_CATEGORIES) do
+            local ok, src = pcall(ui_debug_launcher.get_spawn_table, category)
+            if ok and src then
+                for _, row in ipairs(src) do
+                    local sec = type(row) == "table" and row.sec or row
+                    sec = sec and tostring(sec) or nil
+                    if sec and sec ~= "" and not seen[sec] then
+                        seen[sec] = true
+                        rows[#rows+1] = {sec=sec, label=item_display_name(sec)}
+                    end
+                end
+            end
+        end
+    end
+    table.sort(rows, function(a,b) return lower(a.label) < lower(b.label) end)
+    local id = 1
+    self._edt_weapon_map[id] = ""
+    self.edt_weapon:AddItem(tr("edt_spawn_weapon_default", "Default NPC loadout"), id)
+    local default_text = tr("edt_spawn_weapon_default", "Default NPC loadout")
+    for _, row in ipairs(rows) do
+        id = id + 1
+        self._edt_weapon_map[id] = row.sec
+        self.edt_weapon:AddItem(row.label, id)
+    end
+    pcall(function() self.edt_weapon:enable_id(1) end)
+    safe_set_control_text(self.edt_weapon, default_text)
+    log("weapon selector populated count=%s", tostring(#rows))
+end
+
+local function fill_armor_combo(self)
+    if not self or not self.edt_armor then return end
+    self._edt_armor_map = {}
+    for i, row in ipairs(ARMOR_PRESETS) do
+        self._edt_armor_map[i] = row.tier
+        self.edt_armor:AddItem(tr(row.text_id, row.fallback), i)
+    end
+    pcall(function() self.edt_armor:enable_id(1) end)
+    safe_set_control_text(self.edt_armor, tr(ARMOR_PRESETS[1].text_id, ARMOR_PRESETS[1].fallback))
+end
+
+local function combo_value(ctrl, map, fallback)
+    if not (ctrl and map) then return fallback end
+    local ok, id = pcall(function() return ctrl:CurrentID() end)
+    if ok and id ~= nil and map[id] ~= nil then return map[id] end
+    return fallback
+end
+
+local function show_control(ctrl, visible)
+    if ctrl then pcall(function() ctrl:Show(visible and true or false) end) end
+end
+
+local function selected_section(self)
+    if not (self and self.list) then return nil end
+    local ok, item = pcall(function() return self.list:GetSelectedItem() end)
+    if not ok or not item then return nil end
+    return item.sec or item.index
+end
+
+local function refresh_advanced_visibility(self, force)
+    if not (self and self.edt_adv) then return end
+    local sec = selected_section(self)
+    local kind = sec and classify_section(sec) or "other"
+    local living = kind == "stalker" or kind == "mutant" or kind == "npc_squad" or kind == "mutant_squad"
+    local npc_kind = kind == "stalker" or kind == "npc_squad"
+    local custom_weapon = npc_kind and tostring(combo_value(self.edt_weapon, self._edt_weapon_map, "") or "") ~= ""
+
+    -- Release: keep the parameter panel alive all the time. Repeated Show()/Hide()
+    -- calls from Update() could steal focus from edit boxes on some X-Ray builds,
+    -- so only touch child visibility when the selected kind/loadout actually changes.
+    if not self._edt_adv_panel_shown then
+        show_control(self.edt_adv, true)
+        self._edt_adv_panel_shown = true
+    end
+    local signature = tostring(sec or "") .. "|" .. tostring(kind) .. "|" .. tostring(custom_weapon)
+    if not force and self._edt_adv_visibility_signature == signature then return end
+    self._edt_adv_visibility_signature = signature
+
+    -- Quantity is useful for every object category and therefore remains visible.
+    show_control(self.edt_count_cap, true); show_control(self.edt_count_adv, true)
+
+    -- Release v1.7.1: keep the base spawn parameters visible at all times.
+    -- This avoids the confusing empty panel before a creature is selected and
+    -- keeps Quantity / HP / Distance editable without another UI transition.
+    -- Non-living objects simply ignore HP/spread when Spawn() executes.
+    show_control(self.edt_hp_cap, true); show_control(self.edt_hp, true)
+    show_control(self.edt_spread_cap, true); show_control(self.edt_spread, true)
+
+    -- Weapon/ammo/armor remain contextual: only human NPCs / human NPC squads.
+    show_control(self.edt_weapon_cap, npc_kind); show_control(self.edt_weapon, npc_kind)
+    show_control(self.edt_ammo_cap, custom_weapon); show_control(self.edt_ammo, custom_weapon)
+    show_control(self.edt_armor_cap, npc_kind); show_control(self.edt_armor, npc_kind)
+    -- Native CUIEditBox userdata has no luabind equality operator.
+    -- Identify the binding by its logical key, never by comparing UI objects.
+    for _,b in ipairs(self.edt_numeric or {}) do if b.key=="ammo" then b.slider:Show(custom_weapon) end end
+    show_control(self.edt_frozen, kind == "mutant" or kind == "mutant_squad")
+    self._edt_adv_kind = kind
+end
+
+local function init_object_advanced_controls(self)
+    if not (self and self.xml) or self.edt_adv then return end
+    local x = self.xml
+    self.edt_adv = x:InitStatic("edt_spawn_adv", self)
+    x:InitStatic("edt_spawn_adv:frame", self.edt_adv)
+    x:InitStatic("edt_spawn_adv:title", self.edt_adv)
+    self.edt_count_cap = x:InitStatic("edt_spawn_adv:count_cap", self.edt_adv)
+    self.edt_hp_cap = x:InitStatic("edt_spawn_adv:hp_cap", self.edt_adv)
+    self.edt_weapon_cap = x:InitStatic("edt_spawn_adv:weapon_cap", self.edt_adv)
+    self.edt_ammo_cap = x:InitStatic("edt_spawn_adv:ammo_cap", self.edt_adv)
+    self.edt_armor_cap = x:InitStatic("edt_spawn_adv:armor_cap", self.edt_adv)
+    self.edt_spread_cap = x:InitStatic("edt_spawn_adv:spread_cap", self.edt_adv)
+    self.edt_help = x:InitStatic("edt_spawn_adv:help", self.edt_adv)
+    self.edt_count_adv = x:InitEditBox("edt_spawn_adv:count", self.edt_adv)
+    self.edt_hp = x:InitEditBox("edt_spawn_adv:hp", self.edt_adv)
+    self.edt_weapon = x:InitComboBox("edt_spawn_adv:weapon", self.edt_adv)
+    self.edt_ammo = x:InitEditBox("edt_spawn_adv:ammo", self.edt_adv)
+    self.edt_armor = x:InitComboBox("edt_spawn_adv:armor", self.edt_adv)
+    self.edt_spread = x:InitEditBox("edt_spawn_adv:spread", self.edt_adv)
+    self.edt_frozen = x:InitCheck("edt_spawn_adv:frozen",self.edt_adv)
+    self.edt_frozen:TextControl():SetText(tr("edt_spawn_frozen","Spawn frozen"))
+    self.edt_frozen:SetCheck(false)
+    if self.Register then
+        pcall(function() self:Register(self.edt_count_adv, "edt_spawn_count_adv") end)
+        pcall(function() self:Register(self.edt_hp, "edt_spawn_hp") end)
+        pcall(function() self:Register(self.edt_weapon, "edt_spawn_weapon") end)
+        pcall(function() self:Register(self.edt_ammo, "edt_spawn_ammo") end)
+        pcall(function() self:Register(self.edt_armor, "edt_spawn_armor") end)
+        pcall(function() self:Register(self.edt_spread, "edt_spawn_spread") end)
+    end
+    safe_set_control_text(self.edt_count_adv, "1")
+    safe_set_control_text(self.edt_hp, "100")
+    safe_set_control_text(self.edt_ammo, "180")
+    safe_set_control_text(self.edt_spread, "2")
+    self.edt_numeric={}
+    if edt_ui_controls then
+        for _,row in ipairs({{key="count",field=self.edt_count_adv,min=1,max=50,integer=true},{key="hp",field=self.edt_hp,min=1,max=100,integer=true},{key="spread",field=self.edt_spread,min=0,max=50,step=.5},{key="ammo",field=self.edt_ammo,min=0,max=3000,integer=true}}) do
+            local b=edt_ui_controls.api.bind(x,"edt_spawn_adv:slider_"..row.key,self.edt_adv,row.field,row)
+            if b then b.key=row.key;self.edt_numeric[#self.edt_numeric+1]=b end
+        end
+    end
+    fill_weapon_combo(self)
+    fill_armor_combo(self)
+    -- The tiny header quantity field is retained for Item Spawner only.
+    -- Object Spawner uses the large always-visible field in the advanced panel.
+    show_control(self.edt_count, false)
+    safe_set_control_text(self.d12_cap, tr("edt_spawn_search_only_cap", "List - search"))
+    refresh_advanced_visibility(self, true)
+end
+
+local function read_count(self, maxn)
+    local ctrl = self and (self.edt_count_adv or self.edt_count) or nil
+    return math.floor(clamp_num(text_of(ctrl, "1"), 1, maxn or 50, 1))
+end
+
+classify_section = function(sec)
+    if not (ini_sys and sec and ini_sys:section_exist(sec)) then return "other" end
+    local kind = ini_sys:r_string_ex(sec, "kind")
+    local class = ini_sys:r_string_ex(sec, "class")
+    local probe = kind or class or ""
+    local faction = tostring(ini_sys:r_string_ex(sec, "faction") or "")
+    local lsec = lower(sec)
+    local lclass = lower(probe)
+
+    if string.find(lclass, "online_offline_group", 1, true)
+        or string.find(lclass, "group_s", 1, true)
+        or string.find(lsec, "_sim_squad_", 1, true)
+        or string.find(lsec, "sim_squad", 1, true) then
+        if faction == "monster" or string.find(faction, "monster_", 1, true) == 1 then return "mutant_squad" end
+        return "npc_squad"
+    end
+
+    if STALKER_CLASSES[probe] or STALKER_CLASSES[class] or STALKER_CLASSES[kind] then return "stalker" end
+    if MUTANT_CLASSES[probe] or MUTANT_CLASSES[class] or MUTANT_CLASSES[kind] then return "mutant" end
+    if probe == "C_HLCP_S" or class == "C_HLCP_S" then return "helicopter" end
+
+    local species = lower(ini_sys:r_string_ex(sec, "species") or "")
+    if species ~= "" and species ~= "stalker" and species ~= "human" then return "mutant" end
+    if faction == "monster" or string.find(faction, "monster_", 1, true) == 1 then return "mutant" end
+    return "other"
+end
+
+local function rebuild_list(self, sections)
+    if not (self and self.list) then return end
+    local q = lower(text_of(self.edt_search, ""))
+    self.list:RemoveAll()
+    local visible = 0
+    for _, sec in ipairs(sections or {}) do
+        if q == "" or string.find(section_display_blob(sec), q, 1, true) then
+            self.list:AddExistingItem(EDTAdvSpawnListItem(sec, self.list:GetWidth(), 22))
+            visible = visible + 1
+        end
+    end
+    self._edt_search_last = q
+    self._edt_visible = visible
+end
+
+local function capture_object_sections(self, index)
+    if not (ui_debug_launcher and ui_debug_launcher.obj_to_spawn_table and ui_debug_launcher.get_obj_spawn_table) then return end
+    local name = ui_debug_launcher.obj_to_spawn_table[index]
+    local src = name and ui_debug_launcher.get_obj_spawn_table(name) or nil
+    self._edt_full_sections = {}
+    for _, sec in ipairs(src or {}) do self._edt_full_sections[#self._edt_full_sections+1] = sec end
+    self._edt_category = name
+    rebuild_list(self, self._edt_full_sections)
+end
+
+local function capture_item_sections(self, index)
+    if not (ui_debug_launcher and ui_debug_launcher.itm_to_spawn_table and ui_debug_launcher.get_spawn_table) then return end
+    local name = ui_debug_launcher.itm_to_spawn_table[index]
+    local src = name and ui_debug_launcher.get_spawn_table(name) or nil
+    self._edt_full_sections = {}
+    for _, row in ipairs(src or {}) do
+        local sec = type(row) == "table" and row.sec or row
+        if sec then self._edt_full_sections[#self._edt_full_sections+1] = sec end
+    end
+    self._edt_category = name
+    rebuild_list(self, self._edt_full_sections)
+    if self.d2_CC and self.d2_CC.Reinit then
+        pcall(function() self.d2_CC:Reinit(self._edt_full_sections) end)
+    end
+end
+
+local function filter_update(self, kind)
+    if edt_ui_controls then edt_ui_controls.api.update(self.edt_numeric) end
+    if not (self and self.edt_search) then return end
+    local now = time_global and time_global() or 0
+    if now < (self._edt_filter_at or 0) then return end
+    self._edt_filter_at = now + 150
+    local q = lower(text_of(self.edt_search, ""))
+    if q == (self._edt_search_last or "") then return end
+    rebuild_list(self, self._edt_full_sections or {})
+    if kind == "item" and self.d2_CC and self.d2_CC.Reinit then
+        local filtered = {}
+        for _,sec in ipairs(self._edt_full_sections or {}) do
+            if q == "" or string.find(section_display_blob(sec), q, 1, true) then filtered[#filtered+1] = sec end
+        end
+        pcall(function() self.d2_CC:Reinit(filtered) end)
+    end
+end
+
+local function base_spawn_point(self)
+    local pos, lvid, gvid
+    local ext = "near actor"
+    local chk_smart = self.d14_chk_s and self.d14_chk_s:GetCheck() or false
+    local chk_point = self.d15_chk_p and self.d15_chk_p:GetCheck() or false
+    local smart_name = self.d14_list_smrt and string.sub(text_of(self.d14_list_smrt, ""), 1, -2) or ""
+    if smart_name == "" or not (SIMBOARD and SIMBOARD.smarts_by_names and SIMBOARD.smarts_by_names[smart_name]) then chk_smart = false end
+    if chk_smart then
+        local smrt = SIMBOARD.smarts_by_names[smart_name]
+        local se_smart = smrt and alife_object(smrt.id) or nil
+        if se_smart then
+            pos = vector():set(se_smart.position)
+            lvid = se_smart.m_level_vertex_id
+            gvid = se_smart.m_game_vertex_id
+            ext = "at smart " .. tostring(smart_name)
+        end
+    elseif chk_point then
+        gvid = db.actor:game_vertex_id()
+        local r = level.get_target_dist and level.get_target_dist() or 4
+        if r < 3 then r = 3 end
+        pos = vector():set(db.actor:position())
+        local dir = vector():set(device().cam_dir)
+        pos:add(dir:mul(r))
+        pos = vector():set(pos.x, db.actor:position().y, pos.z)
+        lvid = level.vertex_id(pos)
+        ext = "at cursor"
+    end
+    if not pos then
+        pos = vector():set(db.actor:position())
+        lvid = db.actor:level_vertex_id()
+        gvid = db.actor:game_vertex_id()
+    end
+    return pos, lvid, gvid, ext
+end
+
+local function spread_position(base, base_lvid, i, count, spread)
+    local p = vector():set(base.x, base.y, base.z)
+    if count > 1 and spread > 0 then
+        local frac = (i-1) / math.max(1, count-1)
+        local radius = spread * math.sqrt(frac)
+        local angle = (i-1) * 2.399963229728653 -- golden angle
+        p.x = p.x + math.cos(angle) * radius
+        p.z = p.z + math.sin(angle) * radius
+        local ok, lv = pcall(level.vertex_id, p)
+        if ok and lv then return p, lv end
+    end
+    return p, base_lvid
+end
+
+local function server_community(se_obj)
+    if not se_obj then return nil end
+    local ok, c = pcall(function()
+        if se_obj.community then return se_obj:community() end
+        return nil
+    end)
+    return ok and c and tostring(c) or nil
+end
+
+local function visual_for_armor_tier(se_obj, tier)
+    tier = tonumber(tier)
+    if tier == nil or tier < 0 then return nil, "default" end
+    local comm = server_community(se_obj)
+    if not comm then return nil, "community_missing" end
+    local api = edt_npc_appearance
+    if not (api and api.get_variants) then return nil, "appearance_catalog_missing" end
+    local ok, variants = pcall(api.get_variants, comm, tier)
+    if not ok or not variants or #variants == 0 then return nil, "tier_missing:" .. tostring(comm) .. ":" .. tostring(tier) end
+    local entry = variants[math.random(1, #variants)]
+    return entry and entry.visual or nil, string.format("%s:T%s", comm, tostring(tier))
+end
+
+local function apply_spawn_visual(se_obj, tier)
+    if not se_obj then return false, "no_server_object" end
+    if tonumber(tier) == nil or tonumber(tier) < 0 then return true, "default" end
+    -- Spawn-time only. Never touch an already-online stalker packet.
+    if se_obj.online == true then return false, "npc_already_online_skip_visual" end
+    local visual, source = visual_for_armor_tier(se_obj, tier)
+    if not visual then return false, source end
+    if not (utils_stpk and utils_stpk.get_stalker_data and utils_stpk.set_stalker_data) then return false, "stpk_unavailable" end
+    local ok, data = pcall(utils_stpk.get_stalker_data, se_obj)
+    if not ok or not data then return false, "stpk_read_failed" end
+    data.visual_name = tostring(visual):gsub("%.ogf$", "")
+    local ok2, err = pcall(utils_stpk.set_stalker_data, data, se_obj)
+    if not ok2 then return false, "stpk_write_failed:" .. tostring(err) end
+    return true, tostring(source) .. ":" .. tostring(visual)
+end
+
+local function first_ammo_section(weapon)
+    if not (weapon and weapon ~= "" and ini_sys and ini_sys:section_exist(weapon)) then return nil end
+    local line = ini_sys:r_string_ex(weapon, "ammo_class") or ""
+    return line:match("^%s*([^,%s]+)")
+end
+
+local function replace_spawned_npc_weapons(se_obj, immediate_offline)
+    if not (se_obj and alife and alife().get_children) then return 0 end
+    local release_ids = {}
+    for id in alife():get_children(se_obj) do
+        local itm = alife_object(id)
+        if itm then
+            local sec = itm:section_name() or ""
+            local cls = itm:clsid()
+            local is_weapon = IsWeapon and IsWeapon(nil, cls) or false
+            local is_ammo = IsAmmo and IsAmmo(nil, cls) or false
+            local keep_melee = string.find(sec, "wpn_knife", 1, true) or sec == "wpn_binoc"
+            if (is_weapon and not keep_melee) or is_ammo then release_ids[#release_ids+1] = id end
+        end
+    end
+    if immediate_offline then
+        if se_obj.online==true then error("battle_loadout_not_offline") end
+        for _,id in ipairs(release_ids) do local itm=alife_object(id);if itm and itm.online==true then error("battle_loadout_not_offline") end end
+    end
+    for _,id in ipairs(release_ids) do
+        local itm = alife_object(id)
+        if itm then
+            if immediate_offline then
+                alife():release(itm,true)
+                if alife_object(id) then error("battle_loadout_release_refused") end
+                if type(alife_record)=="function" then pcall(alife_record,nil,false) end
+            elseif safe_release_manager and safe_release_manager.release then pcall(safe_release_manager.release, itm)
+            else pcall(function() alife():release(itm, true) end) end
+        end
+    end
+    return #release_ids
+end
+
+local function ammo_box_size(ammo)
+    if not (ammo and ini_sys and ini_sys:section_exist(ammo)) then return 1 end
+    local n = ini_sys:r_float_ex(ammo, "box_size") or ini_sys:r_float_ex(ammo, "box_size_2") or 1
+    n = math.floor(tonumber(n) or 1)
+    return math.max(1, n)
+end
+
+local function give_npc_loadout(se_obj, weapon, ammo_rounds, immediate_offline)
+    if not (se_obj and weapon and weapon ~= "") then return true, "default" end
+    if not (ini_sys and ini_sys:section_exist(weapon)) then return false, "weapon_section_missing" end
+    if not alife_create_item then return false, "alife_create_item_missing" end
+    local removed = replace_spawned_npc_weapons(se_obj, immediate_offline)
+    local p = se_obj.position
+    local params = {p, se_obj.m_level_vertex_id, se_obj.m_game_vertex_id, se_obj.id}
+    local ok, item = pcall(alife_create_item, weapon, params)
+    if not ok or not item then return false, "weapon_create_failed" end
+    local ammo = first_ammo_section(weapon)
+    local boxes, actual_rounds = 0, 0
+    ammo_rounds = math.max(0, math.floor(tonumber(ammo_rounds) or 0))
+    if ammo and ammo_rounds > 0 and ini_sys:section_exist(ammo) then
+        local box = ammo_box_size(ammo)
+        boxes = math.ceil(ammo_rounds / box)
+        actual_rounds = boxes * box
+        for _=1,boxes do
+            local aok,aitem=pcall(alife_create_item,ammo,params)
+            if immediate_offline and (not aok or not aitem) then return false,"ammo_create_failed" end
+        end
+    end
+    return true, string.format("ammo=%s requested_rounds=%s boxes=%s actual_rounds=%s removed_old=%s", tostring(ammo or "no_ammo_class"), tostring(ammo_rounds), tostring(boxes), tostring(actual_rounds), tostring(removed))
+end
+
+local function arm_health_when_online(id, hp_ratio, identity)
+    if not (CreateTimeEvent and id and hp_ratio) then return end
+    local tries = 0
+    CreateTimeEvent("edt_adv_spawn_health", id, 0, function()
+        tries = tries + 1
+        local obj = level.object_by_id(id)
+        if not obj then return tries > 80 end
+        if identity and obj:name()~=identity then return true end
+        local ok = pcall(function()
+            if obj.set_health_ex then obj:set_health_ex(hp_ratio) else obj.health = hp_ratio - obj.health end
+        end)
+        log("health applied id=%s ratio=%.2f ok=%s", tostring(id), hp_ratio, tostring(ok))
+        return true
+    end)
+end
+
+-- Encounter builder shares the already validated spawn-time inventory path.
+-- Caller owns the created NPC and journals its identity before invoking this.
+function battle_loadout(se_obj,weapon,ammo_rounds)
+    -- New encounter actors have not switched online yet. Complete replacement
+    -- synchronously so no queued old-weapon ID can outlive encounter cleanup.
+    return give_npc_loadout(se_obj,weapon,ammo_rounds,true)
+end
+
+local function custom_spawn_living(self, section, kind, count)
+    local base, base_lvid, gvid, ext = base_spawn_point(self)
+    local hp = clamp_num(text_of(self.edt_hp, "100"), 1, 100, 100)
+    local spread = clamp_num(text_of(self.edt_spread, "2"), 0, 50, 2)
+    local weapon = tostring(combo_value(self.edt_weapon, self._edt_weapon_map, "") or "")
+    local armor_tier = tonumber(combo_value(self.edt_armor, self._edt_armor_map, -1)) or -1
+    local ammo_rounds = math.floor(clamp_num(text_of(self.edt_ammo, "180"), 0, 3000, 180))
+    local made, failed = 0, 0
+    for i=1,count do
+        local pos, lvid = spread_position(base, base_lvid, i, count, spread)
+        local ok, se_obj = pcall(alife_create, section, pos, lvid, gvid)
+        if ok and se_obj then
+            made = made + 1
+            if kind == "stalker" and armor_tier >= 0 then
+                local vok, why = apply_spawn_visual(se_obj, armor_tier)
+                log("spawn armor id=%s tier=%s ok=%s reason=%s", tostring(se_obj.id), tostring(armor_tier), tostring(vok), tostring(why))
+            end
+            if kind == "stalker" and weapon ~= "" then
+                local wok, why = give_npc_loadout(se_obj, weapon, ammo_rounds)
+                log("spawn loadout id=%s weapon=%s ammo_rounds=%s ok=%s reason=%s", tostring(se_obj.id), weapon, tostring(ammo_rounds), tostring(wok), tostring(why))
+            end
+            if kind=="mutant" and self.edt_frozen and self.edt_frozen:GetCheck() then
+                local frozen=edt_target_freeze.api.spawn(se_obj.id,se_obj:name())
+                if not frozen then log("spawn freeze failed id=%s",tostring(se_obj.id)) end
+            end
+            arm_health_when_online(se_obj.id, hp/100, se_obj:name())
+        else
+            failed = failed + 1
+        end
+    end
+    if self.SetMsg then
+        local extra = kind == "stalker" and string.format("; weapon=%s; ammo=%s; armor=T%s", weapon ~= "" and weapon or "default", tostring(ammo_rounds), armor_tier >= 0 and tostring(armor_tier) or "default") or ""
+        self:SetMsg(string.format("EDT spawned [%s] x%d (%s); failed=%d; HP=%d%%%s", tostring(section), made, ext, failed, hp, extra), failed == 0 and "-" or "!")
+    end
+    log("living spawn sec=%s kind=%s requested=%s made=%s failed=%s hp=%s weapon=%s ammo_rounds=%s armor_tier=%s", tostring(section), tostring(kind), tostring(count), tostring(made), tostring(failed), tostring(hp), weapon ~= "" and weapon or "default", tostring(ammo_rounds), tostring(armor_tier))
+end
+
+local function squad_spawn_context(self)
+    local pos, lvid, gvid, ext = base_spawn_point(self)
+    local smrt = nil
+    if self and self.d14_chk_s and self.d14_chk_s:GetCheck() and self.d14_list_smrt and SIMBOARD and SIMBOARD.smarts_by_names then
+        local smart_name = string.sub(text_of(self.d14_list_smrt, ""), 1, -2)
+        smrt = smart_name ~= "" and SIMBOARD.smarts_by_names[smart_name] or nil
+    end
+    return pos, lvid, gvid, ext, smrt
+end
+
+local function custom_spawn_squad(self, section, kind, count)
+    local base, base_lvid, gvid, ext, smrt = squad_spawn_context(self)
+    local hp = clamp_num(text_of(self.edt_hp, "100"), 1, 100, 100)
+    local spread = clamp_num(text_of(self.edt_spread, "2"), 0, 50, 2)
+    local npc_kind = kind == "npc_squad"
+    local weapon = npc_kind and tostring(combo_value(self.edt_weapon, self._edt_weapon_map, "") or "") or ""
+    local armor_tier = npc_kind and (tonumber(combo_value(self.edt_armor, self._edt_armor_map, -1)) or -1) or -1
+    local ammo_rounds = npc_kind and math.floor(clamp_num(text_of(self.edt_ammo, "180"), 0, 3000, 180)) or 0
+    local made, failed, members = 0, 0, 0
+
+    for i=1,count do
+        local pos, lvid = spread_position(base, base_lvid, i, count, spread)
+        local ok, squad = pcall(alife_create, section, pos, lvid, gvid)
+        if ok and squad then
+            made = made + 1
+            local create_ok = pcall(function()
+                if smrt then squad:create_npc(smrt) else squad:create_npc(nil, pos, lvid, gvid) end
+            end)
+            if create_ok then
+                local sim = alife()
+                for k in squad:squad_members() do
+                    local se_npc = k.object or (k.id and sim:object(k.id)) or nil
+                    if se_npc then
+                        members = members + 1
+                        if npc_kind and armor_tier >= 0 then
+                            local vok, why = apply_spawn_visual(se_npc, armor_tier)
+                            log("squad member armor squad=%s npc=%s tier=%s ok=%s reason=%s", tostring(squad.id), tostring(se_npc.id), tostring(armor_tier), tostring(vok), tostring(why))
+                        end
+                        if npc_kind and weapon ~= "" then
+                            local wok, why = give_npc_loadout(se_npc, weapon, ammo_rounds)
+                            log("squad member loadout squad=%s npc=%s weapon=%s ammo_rounds=%s ok=%s reason=%s", tostring(squad.id), tostring(se_npc.id), weapon, tostring(ammo_rounds), tostring(wok), tostring(why))
+                        end
+                        if not npc_kind and self.edt_frozen and self.edt_frozen:GetCheck() then
+                            edt_target_freeze.api.spawn(se_npc.id,se_npc:name())
+                        end
+                        arm_health_when_online(se_npc.id, hp/100, se_npc:name())
+                        if SIMBOARD and SIMBOARD.setup_squad_and_group then pcall(function() SIMBOARD:setup_squad_and_group(se_npc) end) end
+                        pcall(function() SendScriptCallback("squad_on_npc_creation", squad, se_npc, smrt) end)
+                    end
+                end
+            else
+                failed = failed + 1
+            end
+        else
+            failed = failed + 1
+        end
+    end
+
+    if self.SetMsg then
+        local extra = npc_kind and string.format("; weapon=%s; ammo=%s; armor=%s", weapon ~= "" and weapon or "default", tostring(ammo_rounds), armor_tier >= 0 and ("T"..tostring(armor_tier)) or "default") or ""
+        self:SetMsg(string.format("EDT spawned squads [%s] x%d (%s); members=%d; failed=%d; HP=%d%%%s", tostring(section), made, ext, members, failed, hp, extra), failed == 0 and "-" or "!")
+    end
+    log("squad spawn sec=%s kind=%s requested=%s made=%s members=%s failed=%s hp=%s weapon=%s ammo_rounds=%s armor_tier=%s", tostring(section), tostring(kind), tostring(count), tostring(made), tostring(members), tostring(failed), tostring(hp), weapon ~= "" and weapon or "default", tostring(ammo_rounds), tostring(armor_tier))
+end
+
+local function patch_object_spawner()
+    if patched_obj then return true end
+    if not (ui_debug_launcher and ui_debug_launcher.UIDebug_ObjSpawn) then return false end
+    local cls = ui_debug_launcher.UIDebug_ObjSpawn
+    if type(cls.InitControls) ~= "function" or type(cls.InitObjects) ~= "function" or type(cls.Spawn) ~= "function" or type(cls.Update) ~= "function" then return false end
+
+    -- Release interaction model: single click selects/configures, double click executes.
+    -- Vanilla spawns on LIST_ITEM_SELECT, which makes it impossible to select an NPC
+    -- first and then type quantity/HP/spread. Replace only that one behavior.
+    if not cls._edt_adv_orig_on_list_object and type(cls.OnList_Object) == "function" then
+        cls._edt_adv_orig_on_list_object = cls.OnList_Object
+        cls.OnList_Object = function(self)
+            local sec = selected_section(self)
+            self._edt_selected_section = sec
+            refresh_advanced_visibility(self, true)
+        end
+    end
+    if not cls.OnEDTDoubleSpawn then
+        cls.OnEDTDoubleSpawn = function(self)
+            local sec = selected_section(self)
+            if sec and sec ~= "" then self:Spawn(sec) end
+        end
+    end
+    if not cls.OnEDTLoadoutChanged then
+        cls.OnEDTLoadoutChanged = function(self)
+            refresh_advanced_visibility(self, true)
+        end
+    end
+    if not cls._edt_adv_orig_init_callbacks and type(cls.InitCallBacks) == "function" then
+        cls._edt_adv_orig_init_callbacks = cls.InitCallBacks
+        cls.InitCallBacks = function(self)
+            cls._edt_adv_orig_init_callbacks(self)
+            pcall(function() self:AddCallback("obj_list", ui_events.WINDOW_LBUTTON_DB_CLICK, self.OnEDTDoubleSpawn, self) end)
+            pcall(function() self:AddCallback("edt_spawn_weapon", ui_events.LIST_ITEM_SELECT, self.OnEDTLoadoutChanged, self) end)
+            pcall(function() self:AddCallback("edt_spawn_armor", ui_events.LIST_ITEM_SELECT, self.OnEDTLoadoutChanged, self) end)
+        end
+    end
+
+    if not cls._edt_adv_orig_init_controls then
+        cls._edt_adv_orig_init_controls = cls.InitControls
+        cls.InitControls = function(self)
+            cls._edt_adv_orig_init_controls(self)
+            init_common_controls(self)
+            init_object_advanced_controls(self)
+        end
+    end
+
+    if not cls._edt_adv_orig_init_objects then
+        cls._edt_adv_orig_init_objects = cls.InitObjects
+        cls.InitObjects = function(self, index)
+            local r = cls._edt_adv_orig_init_objects(self, index)
+            capture_object_sections(self, index)
+            return r
+        end
+    end
+
+    if not cls._edt_adv_orig_update then
+        cls._edt_adv_orig_update = cls.Update
+        cls.Update = function(self)
+            cls._edt_adv_orig_update(self)
+            filter_update(self, "object")
+            refresh_advanced_visibility(self)
+        end
+    end
+
+    if not cls._edt_adv_orig_spawn then
+        cls._edt_adv_orig_spawn = cls.Spawn
+        cls.Spawn = function(self, section)
+            local kind = classify_section(section)
+            local maxn = kind == "helicopter" and 5 or 50
+            local count = read_count(self, maxn)
+            local hp = clamp_num(text_of(self.edt_hp, "100"), 1, 100, 100)
+            local weapon = tostring(combo_value(self.edt_weapon, self._edt_weapon_map, "") or "")
+            local armor_tier = tonumber(combo_value(self.edt_armor, self._edt_armor_map, -1)) or -1
+            local living_custom = (kind == "stalker" or kind == "mutant") and (count > 1 or hp ~= 100 or weapon ~= "" or armor_tier >= 0)
+            local squad_custom = (kind == "npc_squad" or kind == "mutant_squad") and (count > 1 or hp ~= 100 or (kind == "npc_squad" and (weapon ~= "" or armor_tier >= 0)))
+            if living_custom then return custom_spawn_living(self, section, kind, count) end
+            if squad_custom then return custom_spawn_squad(self, section, kind, count) end
+            if count <= 1 then return cls._edt_adv_orig_spawn(self, section) end
+            for _=1,count do cls._edt_adv_orig_spawn(self, section) end
+            if self.SetMsg then self:SetMsg(string.format("EDT quantity spawn [%s] x%d", tostring(section), count), "-") end
+            log("quantity spawn sec=%s kind=%s count=%s via_stock=true", tostring(section), tostring(kind), tostring(count))
+        end
+    end
+
+    patched_obj = true
+    log("object spawner patched search=true quantity_panel=true hp=true spread_editable=true base_params_always_visible=true single_select=true double_click_spawn=true persistent_panel=true npc_weapon_combo=true npc_squad_loadout=true mutant_compact=true ammo_rounds=true")
+    return true
+end
+
+local function patch_item_spawner()
+    if patched_item then return true end
+    if not (ui_debug_launcher and ui_debug_launcher.UIDebug_ItemSpawn) then return false end
+    local cls = ui_debug_launcher.UIDebug_ItemSpawn
+    if type(cls.InitControls) ~= "function" or type(cls.InitItems) ~= "function" or type(cls.Spawn) ~= "function" or type(cls.Update) ~= "function" then return false end
+
+    -- Match Object Spawner: single click selects an item; double click spawns it.
+    if not cls._edt_adv_orig_on_item_list and type(cls.OnItemList) == "function" then
+        cls._edt_adv_orig_on_item_list = cls.OnItemList
+        cls.OnItemList = function(self)
+            local pick = self.list and self.list:GetSelectedItem() or nil
+            self._edt_selected_section = pick and (pick.sec or pick.index) or nil
+        end
+    end
+    if not cls.OnEDTDoubleSpawn then
+        cls.OnEDTDoubleSpawn = function(self)
+            local pick = self.list and self.list:GetSelectedItem() or nil
+            local sec = pick and (pick.sec or pick.index) or nil
+            if sec and sec ~= "" then self:Spawn(sec) end
+        end
+    end
+    if not cls._edt_adv_orig_init_callbacks and type(cls.InitCallBacks) == "function" then
+        cls._edt_adv_orig_init_callbacks = cls.InitCallBacks
+        cls.InitCallBacks = function(self)
+            cls._edt_adv_orig_init_callbacks(self)
+            pcall(function() self:AddCallback("itm_list", ui_events.WINDOW_LBUTTON_DB_CLICK, self.OnEDTDoubleSpawn, self) end)
+        end
+    end
+
+    if not cls._edt_adv_orig_init_controls then
+        cls._edt_adv_orig_init_controls = cls.InitControls
+        cls.InitControls = function(self)
+            cls._edt_adv_orig_init_controls(self)
+            init_common_controls(self)
+        end
+    end
+
+    if not cls._edt_adv_orig_init_items then
+        cls._edt_adv_orig_init_items = cls.InitItems
+        cls.InitItems = function(self, index)
+            local r = cls._edt_adv_orig_init_items(self, index)
+            capture_item_sections(self, index)
+            return r
+        end
+    end
+
+    if not cls._edt_adv_orig_update then
+        cls._edt_adv_orig_update = cls.Update
+        cls.Update = function(self)
+            cls._edt_adv_orig_update(self)
+            filter_update(self, "item")
+        end
+    end
+
+    if not cls._edt_adv_orig_spawn then
+        cls._edt_adv_orig_spawn = cls.Spawn
+        cls.Spawn = function(self, section)
+            local count = read_count(self, 100)
+            for _=1,count do cls._edt_adv_orig_spawn(self, section) end
+            if count > 1 and self.SetMsg then self:SetMsg(string.format("EDT item quantity [%s] x%d", tostring(section), count), "-") end
+            if count > 1 then log("item quantity sec=%s count=%s", tostring(section), tostring(count)) end
+        end
+    end
+
+    patched_item = true
+    log("item spawner patched search=true quantity=true single_select=true double_click_spawn=true")
+    return true
+end
+
+local function try_patch()
+    if not patched_obj then patch_object_spawner() end
+    if not patched_item then patch_item_spawner() end
+end
+
+function on_game_start()
+    patched_obj = false
+    patched_item = false
+    retry_at = 0
+    RegisterScriptCallback("actor_on_update", function()
+        if patched_obj and patched_item then return end
+        local now = time_global and time_global() or 0
+        if now < retry_at then return end
+        retry_at = now + 500
+        try_patch()
+    end)
+    log("module loaded v%s", VERSION)
+end
