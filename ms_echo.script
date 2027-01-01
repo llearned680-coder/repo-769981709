@@ -1,0 +1,1147 @@
+-- ======================================================================
+-- MY STORY: «ФОНОАВТОГРАФ КАЖИНСКОГО»   (секции ms_phonautograph, ms_echo_fork)
+-- ======================================================================
+-- Тайник «Запорожец» в Тёмной Долине. Прибор, которого в Anomaly нет:
+--   * пока он в рюкзаке, барабан «слушает» округу (1 раз в секунду) и помнит
+--     последние 90 секунд: кто где шёл и кто где умер;
+--   * в руках (настоящая 3D-модель перед камерой) его можно завести рукоятью и
+--     «проиграть» прошлое: в мире проступают карандашные силуэты-эхо;
+--   * прошлое НИКОГДА не моложе 20 секунд - это не радар и не чит;
+--   * с камертоном Кёнига (435 Гц) - режим «Резонанс»: след последней смерти,
+--     сердцебиение и последние слова у места гибели.
+--
+-- Управление, пока прибор в руках:
+--   ЛКМ (держать)  - крутить рукоять (завод пружины); во время проигрывания - отмотать назад
+--   ПКМ            - опустить / поднять иглу (играть / стоп)
+--   R              - режим: Эхо / Резонанс (нужен камертон)
+--   G / 1-6 / I    - убрать прибор
+--
+-- Отладка из консоли:  run_string ms_echo.tune(0.075,-0.085,0.36, 0,-8,0)
+--                      run_string ms_echo.debug_give()
+-- Требуется движок с script_attachment (modded exes) - он у этой сборки есть.
+-- ======================================================================
+
+local SEC_DEVICE = "ms_phonautograph"
+local SEC_FORK   = "ms_echo_fork"
+local SEC_BOOK   = "ms_echo_book"
+
+local BOX_ID       = 4490                 -- тот же ящик, что в my_story_stage_2_logic
+local TARGET_POS   = vector():set(60.919, -5.197, -322.793)
+local DELIVERY     = {
+    { sec = SEC_DEVICE, info = "ms_echo_got_device" },
+    { sec = SEC_FORK,   info = "ms_echo_got_fork" },
+    { sec = SEC_BOOK,   info = "ms_echo_got_book" },
+}
+local INFO_FORK     = "ms_echo_fork_installed"
+local INFO_ZAZ      = "ms_echo_zaz_seen"
+local INFO_STRANGER = "ms_echo_stranger_seen"
+
+local MODEL        = "ms\\phono\\ms_phonautograph"
+local ATT          = "ms_phonautograph_hud"
+local SND          = "ms\\phono\\"
+
+local MEMORY_MS    = 90000    -- глубина памяти барабана
+local DELAY_MS     = 20000    -- эхо никогда не моложе этого
+local SAMPLE_MS    = 1000
+local HEAR_RADIUS  = 40
+local MAX_TRACKS   = 48
+local SPRING_WIND  = 38       -- завод в секунду
+local SPRING_USE   = 3.4      -- расход в секунду (полный завод ~ 30 с)
+local SPEED        = 2.0      -- скорость проигрывания
+local REWIND       = 5.0
+local PSY_PER_SEC  = 0.0015   -- цена прослушивания
+local MAX_GHOSTS   = 10
+local MAX_DOTS     = 40
+local BARS         = 90
+
+local POS = { x = 0.048, y = -0.12, z = 0.36 }   -- запасная позиция, если кости рук не найдены
+local ROT = { h = 0, p = -8, b = 0 }
+
+-- [MS-HANDS] руки: HUD-клип без item_visual, прибор каждый кадр ставится на кисти
+local HAND_SETS  = { "ms_phono_hands_hud", "ms_phono_hands_hud_nbp", "ms_phono_hands_hud_std" }
+local hands_pose = 1
+-- [MS-PALM] смещения в осях камеры: вправо, вверх, вперёд (метры) и масштаб модели
+local FIT = { dx = 0, dy = 0.005, dz = 0, scale = 0.8 }
+local CALIB_MS  = 600    -- столько мс прибор "усаживается" на ладонь, дальше жёстко едет с рукой
+local PALM_K    = 0.75  -- 0 = запястье, 1 = основание среднего пальца
+local L_FINGER  = { "bip01_l_finger2", "l_finger2", "bip01_l_finger1", "l_finger1" }
+local PROBE     = { wrist = "ms_phonautograph_probe_w", finger = "ms_phonautograph_probe_f" }
+local PROBE_S   = 0.001
+local BOX_CX, BOX_BOTTOM, REF_Z = 0.027, -0.061, 0.36   -- центр и низ корпуса в модели
+local L_HAND = { "bip01_l_hand", "l_hand", "lhand" }
+local R_HAND = { "bip01_r_hand", "r_hand", "rhand" }
+
+local tracks, deaths, spoken = {}, {}, {}
+local next_sample, next_delivery, rec_since = 0, 0, nil
+local H = nil                 -- состояние «прибор в руках»
+local wnd = nil
+local sounds = {}
+local play_count = 0
+
+-- ---------------- общие ------------------------------------------------
+local function tr(id) return game.translate_string(id) end
+local function rnd(a, b) return math.random(a, b) end
+
+local function msg(id, sec)
+    pcall(function() actor_menu.set_msg(1, tr(id), sec or 4) end)
+end
+
+local function news(id, show)
+    if not db.actor then return end
+    pcall(function()
+        db.actor:give_game_news(tr("st_ms_echo_caption"), tr(id), "ui_inGame2_Radiopomehi", 0, show or 8000)
+    end)
+end
+
+local function give_info(id)
+    if db.actor and not has_alife_info(id) then db.actor:give_info_portion(id) end
+end
+
+local function sfx(name, vol, looped)
+    local ok, s = pcall(function()
+        local snd = sound_object(SND .. name)
+        snd:play_at_pos(db.actor, vector():set(0, 0, 0), 0, looped and (sound_object.s2d + sound_object.looped) or sound_object.s2d)
+        snd.volume = vol or 0.8
+        return snd
+    end)
+    if ok then sounds[name] = s return s end
+    return nil
+end
+
+local function sfx_stop(name)
+    local s = sounds[name]
+    sounds[name] = nil
+    if s then pcall(function() s:stop() end) end
+end
+
+local function sfx_stop_all()
+    for name in pairs(sounds) do sfx_stop(name) end
+end
+
+local subtitle_seq = 0
+local function subtitle(id, sec)
+    if not my_story_after_td_logic then news(id, sec * 1000) return end
+    my_story_after_td_logic.update_subtitle(id)
+    subtitle_seq = subtitle_seq + 1
+    local mine = subtitle_seq
+    CreateTimeEvent("ms_echo_sub", "clear" .. mine, sec or 4, function()
+        if mine == subtitle_seq then my_story_after_td_logic.clear_subtitle() end
+        return true
+    end)
+end
+
+-- ======================================================================
+-- 1. ПОСТАВКА В ТАЙНИК (вместе с фотографией)
+-- ======================================================================
+local function deliver()
+    if not has_alife_info("st_ms_forced_marker_set") then return end
+    local box = alife_object(BOX_ID)
+    if not box then return end
+    local late = has_alife_info("st_ms_stash_opened")
+    local added = false
+    for _, d in ipairs(DELIVERY) do
+        if not has_alife_info(d.info) and ini_sys:section_exist(d.sec) then
+            local ok, se = pcall(function()
+                return alife():create(d.sec, box.position, box.m_level_vertex_id, box.m_game_vertex_id, box.id)
+            end)
+            if ok and se then
+                give_info(d.info)
+                added = true
+            end
+        end
+    end
+    -- старое сохранение: тайник уже открывали до установки патча
+    if added and late then news("st_ms_echo_late_delivery", 10000) end
+end
+
+-- ======================================================================
+-- 2. БАРАБАН «СЛУШАЕТ»
+-- ======================================================================
+local function push_sample(id, name, monster, p, now)
+    local t = tracks[id]
+    if not t then
+        local count = 0
+        for _ in pairs(tracks) do count = count + 1 end
+        if count >= MAX_TRACKS then return end
+        t = { name = name, monster = monster, s = {} }
+        tracks[id] = t
+    end
+    local s = t.s
+    local last = s[#s]
+    -- неподвижных пишем реже: экономим память
+    if last and now - last.t < 2000 and math.abs(last.x - p.x) + math.abs(last.z - p.z) < 0.15 then return end
+    s[#s + 1] = { t = now, x = p.x, y = p.y, z = p.z }
+end
+
+local function record(now)
+    local apos = db.actor:position()
+    local aid = db.actor:id()
+    push_sample(0, "", false, apos, now)
+    level.iterate_nearest(apos, HEAR_RADIUS, function(o)
+        if o and o:id() ~= aid then
+            local man = IsStalker(o)
+            if (man or IsMonster(o)) and o:alive() then
+                push_sample(o:id(), man and o:character_name() or "", not man, o:position(), now)
+            end
+        end
+    end)
+    for id, t in pairs(tracks) do
+        local s = t.s
+        while s[1] and now - s[1].t > MEMORY_MS do table.remove(s, 1) end
+        if #s == 0 then tracks[id] = nil end
+    end
+    while deaths[1] and now - deaths[1].t > MEMORY_MS do table.remove(deaths, 1) end
+end
+
+local function on_death(victim)
+    if not (db.actor and victim and db.actor:object(SEC_DEVICE)) then return end
+    local p = victim:position()
+    if p:distance_to(db.actor:position()) > HEAR_RADIUS * 2 then return end
+    local man = IsStalker(victim)
+    deaths[#deaths + 1] = { t = time_global(), id = victim:id(), x = p.x, y = p.y, z = p.z,
+                            name = man and victim:character_name() or "", monster = not man }
+    if #deaths > 20 then table.remove(deaths, 1) end
+end
+
+-- положение дорожки в момент t (линейная интерполяция, двоичный поиск)
+local function sample_at(track, t)
+    local s = track.s
+    local n = #s
+    if n == 0 or t < s[1].t or t > s[n].t then return nil end
+    local lo, hi = 1, n
+    while hi - lo > 1 do
+        local m = math.floor((lo + hi) / 2)
+        if s[m].t <= t then lo = m else hi = m end
+    end
+    local a, b = s[lo], s[hi]
+    if b.t - a.t > 3500 then return nil end -- пропал из слышимости
+    local k = (b.t > a.t) and (t - a.t) / (b.t - a.t) or 0
+    return a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k, a.z + (b.z - a.z) * k
+end
+
+local function oldest_sample()
+    local o = nil
+    for _, t in pairs(tracks) do
+        if t.s[1] and (not o or t.s[1].t < o) then o = t.s[1].t end
+    end
+    return o
+end
+
+-- ======================================================================
+-- 3. ОКНО ЭХО (поверх мира, ввод не перехватывает)
+-- ======================================================================
+class "ms_echo_wnd" (CUIScriptWnd)
+
+function ms_echo_wnd:__init() super()
+    self:SetWndRect(Frect():set(0, 0, 1024, 768))
+    local function static(tex, w, h)
+        local s = CUIStatic()
+        s:SetAutoDelete(true)
+        self:AttachChild(s)
+        s:InitTexture(tex)
+        s:SetStretchTexture(true)
+        s:SetWndSize(vector2():set(w, h))
+        s:Show(false)
+        return s
+    end
+    local function text(x, y, w, font, align)
+        local t = CUITextWnd()
+        self:AttachChild(t)
+        t:SetWndPos(vector2():set(x, y))
+        t:SetWndSize(vector2():set(w, 22))
+        t:SetFont(font)
+        t:SetTextAlignment(align or 0)
+        t:SetText("")
+        return t
+    end
+    self.ghosts, self.names = {}, {}
+    for i = 1, MAX_GHOSTS do
+        self.ghosts[i] = { stand = static("ms_ghost_stand_img", 10, 20), crouch = static("ms_ghost_crouch_img", 10, 20) }
+    end
+    self.dots = {}
+    for i = 1, MAX_DOTS do self.dots[i] = static("ms_dot_img", 6, 6) end
+    for i = 1, MAX_GHOSTS do self.names[i] = text(0, 0, 200, GetFontLetterica16Russian(), 2) end
+    self.paper = static("ui_inGame2_white_rect", 376, 46)
+    self.paper:SetWndPos(vector2():set(324, 690))
+    self.paper:SetTextureColor(GetARGB(215, 18, 16, 14))
+    self.paper:Show(true)
+    self.bars = {}
+    for i = 1, BARS do
+        local b = static("ui_inGame2_white_rect", 2, 2)
+        b:SetTextureColor(GetARGB(230, 232, 226, 210))
+        b:Show(true)
+        self.bars[i] = b
+    end
+    self.wave = {}
+    for i = 1, BARS do self.wave[i] = 0 end
+    self.gauge_bg = static("ui_inGame2_white_rect", 376, 4)
+    self.gauge_bg:SetWndPos(vector2():set(324, 738))
+    self.gauge_bg:SetTextureColor(GetARGB(160, 40, 36, 30))
+    self.gauge_bg:Show(true)
+    self.gauge = static("ui_inGame2_white_rect", 2, 4)
+    self.gauge:SetWndPos(vector2():set(324, 738))
+    self.gauge:SetTextureColor(GetARGB(255, 214, 162, 72))
+    self.gauge:Show(true)
+    self.status = text(212, 668, 600, GetFontLetterica18Russian(), 2)
+    self.status:SetTextColor(GetARGB(230, 222, 210, 180))
+    self.hint = text(112, 744, 800, GetFontLetterica16Russian(), 2)
+    self.hint:SetTextColor(GetARGB(150, 200, 195, 180))
+    self.hint:SetText(tr("st_ms_echo_hint"))
+    self.g_used, self.d_used = 0, 0
+end
+
+function ms_echo_wnd:begin_frame()
+    self.g_used, self.d_used = 0, 0
+end
+
+function ms_echo_wnd:end_frame()
+    for i = self.g_used + 1, MAX_GHOSTS do
+        self.ghosts[i].stand:Show(false)
+        self.ghosts[i].crouch:Show(false)
+        self.names[i]:SetText("")
+    end
+    for i = self.d_used + 1, MAX_DOTS do self.dots[i]:Show(false) end
+end
+
+local function project(x, y, z)
+    local v = game.world2ui(vector():set(x, y, z), false, false)
+    if not v or v.x <= -9000 then return nil end
+    return v.x, v.y
+end
+
+function ms_echo_wnd:ghost(x, y, z, alpha, crouch, tall, label)
+    if self.g_used >= MAX_GHOSTS then return end
+    local fx, fy = project(x, y, z)
+    local hx, hy = project(x, y + (crouch and 1.15 or tall), z)
+    if not (fx and hx) then return end
+    local h = fy - hy
+    if h < 9 or h > 700 then return end
+    local d = device()
+    -- силуэт 1:2 в пикселях -> виртуальные координаты 1024x768
+    local w = h * (crouch and 0.75 or 0.5) * (d.height / 768) * (1024 / d.width)
+    self.g_used = self.g_used + 1
+    local g = self.ghosts[self.g_used]
+    local s, other = g.stand, g.crouch
+    if crouch then s, other = g.crouch, g.stand end
+    other:Show(false)
+    s:SetWndSize(vector2():set(w, h))
+    s:SetWndPos(vector2():set(fx - w / 2, fy - h))
+    s:SetTextureColor(GetARGB(math.floor(alpha), 255, 255, 255))
+    s:Show(true)
+    local n = self.names[self.g_used]
+    if label and label ~= "" then
+        n:SetWndPos(vector2():set(fx - 100, fy - h - 20))
+        n:SetText(label)
+        n:SetTextColor(GetARGB(math.floor(alpha), 222, 232, 238))
+    else
+        n:SetText("")
+    end
+end
+
+function ms_echo_wnd:dot(x, y, z, alpha)
+    if self.d_used >= MAX_DOTS then return end
+    local sx, sy = project(x, y + 0.03, z)
+    if not sx then return end
+    self.d_used = self.d_used + 1
+    local s = self.dots[self.d_used]
+    s:SetWndPos(vector2():set(sx - 3, sy - 3))
+    s:SetTextureColor(GetARGB(math.floor(alpha), 196, 214, 224))
+    s:Show(true)
+end
+
+function ms_echo_wnd:trace(amp)
+    local w = self.wave
+    table.remove(w, 1)
+    w[BARS] = amp
+    for i = 1, BARS do
+        local y = math.floor(w[i])
+        self.bars[i]:SetWndSize(vector2():set(2, 2))
+        self.bars[i]:SetWndPos(vector2():set(330 + (i - 1) * 4, 712 + y))
+    end
+end
+
+local function show_wnd()
+    local hud = get_hud()
+    if not hud then return end
+    wnd = ms_echo_wnd()
+    hud:AddDialogToRender(wnd)
+end
+
+local function hide_wnd()
+    local hud = get_hud()
+    if wnd and hud then pcall(function() hud:RemoveDialogToRender(wnd) end) end
+    wnd = nil
+end
+
+-- ======================================================================
+-- 4. 3D-МОДЕЛЬ В РУКАХ
+-- ======================================================================
+-- матрица поворота кости вокруг оси X, проходящей через точку pivot
+local function rot_x(angle, px, py, pz)
+    local m = matrix()
+    m:identity()
+    m:setHPB(0, angle, 0)
+    local p, rp = vector():set(px, py, pz), vector()
+    m:transform(rp, p)
+    m:translate_over(px - rp.x, py - rp.y, pz - rp.z)
+    return m
+end
+
+local function can_attach()
+    if not (db.actor and type(db.actor.add_attachment) == "function" and rawget(_G, "script_attachment_type")) then
+        return false
+    end
+    local ok, yes = pcall(function() return getFS():exist("$game_meshes$", MODEL .. ".ogf") end)
+    return ok and yes and true or false
+end
+
+local function set_paper(name)
+    if not (H and H.att) or H.paper == name then return end
+    H.paper = name
+    pcall(function() H.att:set_shader(1, "models\\model", "ms\\phono\\" .. name) end)
+end
+
+-- [MS-PALM] ------------------------------------------------------------
+-- Движок рисует аттачмент типа Hud внутри того же вызова, что и руки (player_hud::render_hud),
+-- поэтому прибор не может появиться раньше рук и не может "висеть в воздухе".
+local function find_bone(names)
+    for _, name in ipairs(names) do
+        local id = db.actor:bone_id(name, true)
+        if id and id ~= 65535 then return id end
+    end
+    return nil
+end
+
+local function add_probe(name, bone)
+    local p = db.actor:add_attachment(name, MODEL)
+    p:set_type(script_attachment_type.Hud)
+    p:set_parent_bone(bone)
+    p:set_position(0, 0, 0)
+    p:set_rotation(0, 0, 0)
+    p:set_scale(PROBE_S)
+    return p
+end
+
+local function remove_probes()
+    if not db.actor then return end
+    pcall(function() db.actor:remove_attachment(PROBE.wrist) end)
+    pcall(function() db.actor:remove_attachment(PROBE.finger) end)
+end
+
+-- true = прибор посажен на кость руки; false = старый режим перед камерой
+local function setup_hand_mount()
+    H.mount, H.loc, H.shown_t = false, nil, nil
+    if not (script_attachment_type.Hud and game.play_hud_motion) then return false end
+    if not ini_sys:section_exist(HAND_SETS[hands_pose]) then return false end
+    local ok = pcall(function()
+        local wrist = find_bone(L_HAND)
+        if not wrist then error("no left hand bone") end
+        H.att:set_type(script_attachment_type.Hud)
+        H.att:set_parent_bone(wrist)
+        H.att:set_position(0, 0, 0)
+        H.att:set_rotation(0, 0, 0)
+        H.att:set_scale(0)          -- невидим, пока не появились руки
+        H.p_wrist = add_probe(PROBE.wrist, wrist)
+        local finger = find_bone(L_FINGER)
+        H.p_finger = finger and add_probe(PROBE.finger, finger) or nil
+    end)
+    if not ok then
+        remove_probes()
+        H.p_wrist, H.p_finger = nil, nil
+        return false
+    end
+    H.mount = true
+    return true
+end
+
+local function use_camera_mount()
+    H.mount, H.fit = false, nil
+    remove_probes()
+    H.p_wrist, H.p_finger = nil, nil
+    pcall(function()
+        H.att:set_type(script_attachment_type.CamAttached)
+        H.att:set_position(POS.x, POS.y, POS.z)
+        H.att:set_rotation(ROT.h, ROT.p, ROT.b)
+        H.att:set_scale(FIT.scale)
+    end)
+end
+
+local function unit(v)
+    local l = math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+    if l < 0.000001 then return nil end
+    return vector():set(v.x / l, v.y / l, v.z / l)
+end
+
+local function dot(a, b) return a.x * b.x + a.y * b.y + a.z * b.z end
+
+-- мировая матрица кости в HUD-пространстве (из зонда); nil, пока зонд ни разу не отрисован
+local function probe_bone(p, cam_pos)
+    if not p then return nil end
+    local m = p:get_transform()
+    local c = vector():set(m.c.x, m.c.y, m.c.z)
+    local dist = c:distance_to(cam_pos)
+    if dist < 0.03 or dist > 1.5 then return nil end
+    local i, j, k = unit(m.i), unit(m.j), unit(m.k)
+    if not (i and j and k) then return nil end
+    return { i = i, j = j, k = k, c = c }
+end
+
+-- локальное смещение относительно кисти: прибор стоит на ладони и смотрит на игрока
+local function calibrate()
+    local d = device()
+    local bone = probe_bone(H.p_wrist, d.cam_pos)
+    if not bone then return false end
+    local palm = vector():set(bone.c)
+    local finger = probe_bone(H.p_finger, d.cam_pos)
+    if finger and finger.c:distance_to(bone.c) < 0.2 then
+        palm.x = bone.c.x + (finger.c.x - bone.c.x) * PALM_K
+        palm.y = bone.c.y + (finger.c.y - bone.c.y) * PALM_K
+        palm.z = bone.c.z + (finger.c.z - bone.c.z) * PALM_K
+    end
+
+    local r = matrix()
+    r:identity()
+    r:setHPB(math.rad(ROT.h), math.rad(ROT.p), math.rad(ROT.b))
+    local function cam_axis(a)
+        return vector():set(
+            d.cam_right.x * a.x + d.cam_top.x * a.y + d.cam_dir.x * a.z,
+            d.cam_right.y * a.x + d.cam_top.y * a.y + d.cam_dir.y * a.z,
+            d.cam_right.z * a.x + d.cam_top.z * a.y + d.cam_dir.z * a.z)
+    end
+    local ai, aj, ak = cam_axis(r.i), cam_axis(r.j), cam_axis(r.k)
+
+    local depth = dot(vector():set(palm):sub(d.cam_pos), d.cam_dir)
+    local s = FIT.scale * math.max(0.7, math.min(1.4, depth / REF_Z))
+
+    -- центр низа корпуса модели ставим в центр ладони
+    local pos = vector():set(
+        palm.x - ai.x * BOX_CX * s - aj.x * BOX_BOTTOM * s + d.cam_right.x * FIT.dx + d.cam_top.x * FIT.dy + d.cam_dir.x * FIT.dz,
+        palm.y - ai.y * BOX_CX * s - aj.y * BOX_BOTTOM * s + d.cam_right.y * FIT.dx + d.cam_top.y * FIT.dy + d.cam_dir.y * FIT.dz,
+        palm.z - ai.z * BOX_CX * s - aj.z * BOX_BOTTOM * s + d.cam_right.z * FIT.dx + d.cam_top.z * FIT.dy + d.cam_dir.z * FIT.dz)
+    local rel = vector():set(pos):sub(bone.c)
+
+    local function to_bone(v) return vector():set(dot(v, bone.i), dot(v, bone.j), dot(v, bone.k)) end
+    local l = matrix()
+    l:identity()
+    l.i = to_bone(ai)
+    l.j = to_bone(aj)
+    l.k = to_bone(ak)
+    local hpb = l:getHPB()
+    H.loc = { pos = to_bone(rel), h = math.deg(hpb.x), p = math.deg(hpb.y), b = math.deg(hpb.z), s = s }
+    return true
+end
+
+local function place_on_hand(now)
+    local busy = enhanced_animations and enhanced_animations.used_item
+    if not H.hands or busy then
+        H.att:set_scale(0)
+        -- руки так и не запустились: не оставляем игрока без прибора
+        if not H.shown_t and now - H.t0 > 3000 then use_camera_mount() end
+        return
+    end
+    if not H.shown_t or now - H.shown_t < CALIB_MS or not H.loc then
+        if calibrate() then
+            H.shown_t = H.shown_t or now
+        elseif not H.loc then
+            H.att:set_scale(0)
+            if now - H.t0 > 3000 then use_camera_mount() end
+            return
+        end
+    end
+    local l = H.loc
+    H.att:set_position(l.pos.x, l.pos.y, l.pos.z)
+    H.att:set_rotation(l.h, l.p, l.b)
+    H.att:set_scale(l.s)
+    -- Hud-аттачмент без анимаций не пересчитывает кости сам: вызов обновляет барабан/рукоять/иглу
+    H.att:set_bone_visible("fork", has_alife_info(INFO_FORK) and true or false, true)
+end
+
+local function attach_model()
+    local ok, err = pcall(function()
+        H.att = db.actor:add_attachment(ATT, MODEL)
+        if not setup_hand_mount() then use_camera_mount() end
+        H.att:bone_callback("drum", function()
+            return rot_x(H and H.drum or 0, 0, 0.062, 0.004)
+        end, true)
+        H.att:bone_callback("crank", function()
+            return rot_x(H and H.crank or 0, 0, 0.062, 0.004)
+        end, true)
+        H.att:bone_callback("needle", function()
+            return rot_x(H and H.needle or 0, 0, 0.06, -0.044)
+        end, true)
+        H.att:set_bone_visible("fork", has_alife_info(INFO_FORK) and true or false, true)
+        set_paper(rec_since and "ms_soot_trace" or "ms_soot_blank")
+    end)
+    if not ok then printf("![ms_echo] attach failed: %s", tostring(err)) end
+    return ok and H.att ~= nil
+end
+
+local function stop_play()
+    if not H then return end
+    H.playing, H.rewinding, H.scene, H.res, H.stranger = false, false, nil, nil, nil
+    sfx_stop("drum_loop")
+    sfx_stop("clair")
+end
+
+-- ---------------- [MS-HANDS] руки под прибором -------------------------
+local function hands_play(now)
+    local sec = HAND_SETS[hands_pose]
+    if not ini_sys:section_exist(sec) then
+        if H.hands_t == 0 then printf("![ms_echo] нет секции %s (mod_system_ms_phono_hands.ltx)", sec) end
+        H.hands_t = now
+        return
+    end
+    local ok = pcall(game.play_hud_motion, 2, sec, "anm_ea_idle", true, 1)
+    if ok and game.hold_hud_motion then game.hold_hud_motion(true) end
+    H.hands, H.hands_t = ok, now
+end
+
+-- (пере)запускаем клип, когда HUD свободен: оружие убрано, чужая анимация кончилась
+local function hands_keep(now)
+    if not game.play_hud_motion or now - H.t0 < 250 then return end
+    if H.hands_t > 0 and now - H.hands_t < 400 then return end
+    if game.hud_motion_allowed then
+        if game.hud_motion_allowed() then hands_play(now) end
+    elseif H.hands_t == 0 and now - H.t0 > 600 then
+        hands_play(now)
+    end
+end
+
+local function hands_stop()
+    if not (H and H.hands and game.stop_hud_motion) then return end
+    H.hands = false
+    -- если руки уже заняты анимацией предмета, не обрываем её
+    if enhanced_animations and enhanced_animations.used_item then return end
+    pcall(game.stop_hud_motion)
+end
+
+-- позиция HUD-кости в координатах камеры (вправо, вверх, вперёд)
+local function hud_bone_cam(names)
+    for _, name in ipairs(names) do
+        local id = db.actor:bone_id(name, true)
+        if id and id ~= 65535 then
+            local d = device()
+            local v = vector():set(db.actor:bone_position(name, true)):sub(d.cam_pos)
+            local x, y, z = v:dotproduct(d.cam_right), v:dotproduct(d.cam_top), v:dotproduct(d.cam_dir)
+            if z > 0.12 and z < 0.9 and math.abs(x) < 0.35 and y > -0.4 and y < 0.06 then
+                return x, y, z, name
+            end
+            return nil
+        end
+    end
+    return nil
+end
+
+local function hands_target()
+    if H.hands and time_global() - H.hands_t > 150 then
+        local lx, ly, lz = hud_bone_cam(L_HAND)
+        local rx, ry, rz = hud_bone_cam(R_HAND)
+        local mx, my, mz, side = nil, nil, nil, 0
+        if lx and rx then mx, my, mz = (lx + rx) / 2, (ly + ry) / 2, (lz + rz) / 2
+        elseif rx then mx, my, mz, side = rx, ry, rz, -0.07
+        elseif lx then mx, my, mz, side = lx, ly, lz, 0.07 end
+        if mx then
+            local s = FIT.scale * mz / REF_Z
+            return mx + (side - BOX_CX) * s + FIT.dx, my - BOX_BOTTOM * s + FIT.dy, mz + FIT.dz, s
+        end
+    end
+    return POS.x, POS.y, POS.z, FIT.scale
+end
+
+local function place_model(now, dt, k)
+    if H.mount then
+        local ok, err = pcall(place_on_hand, now)
+        if not ok then
+            printf("![ms_echo] hand mount failed: %s", tostring(err))
+            use_camera_mount()
+        end
+        return
+    end
+    local x, y, z, s = hands_target()
+    local f = H.fit
+    if not f then
+        f = { x = x, y = y, z = z, s = s }
+        H.fit = f
+    else
+        local a = math.min(1, dt * 14)
+        f.x, f.y, f.z, f.s = f.x + (x - f.x) * a, f.y + (y - f.y) * a, f.z + (z - f.z) * a, f.s + (s - f.s) * a
+    end
+    H.att:set_scale(f.s)
+    H.att:set_position(f.x + math.sin(now / 1300) * 0.0015, f.y - 0.18 * (1 - k) + math.sin(now / 900) * 0.0015, f.z)
+end
+
+function stow(restore)
+    if not H then return end
+    local slot = H.slot
+    stop_play()
+    hands_stop()
+    H = nil
+    pcall(function() db.actor:remove_attachment(ATT) end)
+    remove_probes()
+    hide_wnd()
+    sfx_stop_all()
+    if db.actor and db.actor:alive() then
+        sfx("close", 0.7)
+        if restore ~= false and slot and slot > 0 and db.actor:item_in_slot(slot) then
+            db.actor:activate_slot(slot)
+        end
+    end
+end
+
+local function take()
+    if H or not db.actor or not db.actor:alive() then return end
+    if not can_attach() then
+        msg("st_ms_echo_no_engine", 8)
+        return
+    end
+    local slot = db.actor:active_slot()
+    if get_hud() then get_hud():HideActorMenu() end
+    db.actor:activate_slot(0)
+    H = { slot = slot, t0 = time_global(), spring = 0, drum = 0, crank = 0, needle = 0,
+          mode = "echo", cursor = 0, last = time_global(), snd_t = 0, heart_t = 0,
+          hands = false, hands_t = 0, fit = nil }
+    if not attach_model() then H = nil msg("st_ms_echo_no_engine", 8) return end
+    show_wnd()
+    sfx("open", 0.85)
+    news("st_ms_echo_taken", 6000)
+end
+
+-- ======================================================================
+-- 5. ПРОИГРЫВАНИЕ
+-- ======================================================================
+local function walk_vertex(from_vid, dx, dz, dist)
+    local d = dist
+    while d >= 1 do
+        local ok, v = pcall(level.vertex_in_direction, from_vid, vector():set(dx, 0, dz), d)
+        if ok and v and v ~= 4294967295 and v ~= from_vid then return v end
+        d = d - 1
+    end
+    return from_vid
+end
+
+-- особая запись: тот, кто прятал тайник в «Запорожце»
+local function start_zaz_scene()
+    local v0 = level.vertex_id(TARGET_POS)
+    if not v0 or v0 == 4294967295 then v0 = db.actor:level_vertex_id() end
+    local from = level.vertex_position(walk_vertex(v0, 1, 0.4, 8))
+    local near = level.vertex_position(walk_vertex(v0, 1, 0.4, 1))
+    local away = level.vertex_position(walk_vertex(v0, -0.5, 1, 9))
+    H.scene = { t0 = time_global(), from = from, near = near, away = away, step = 0 }
+    sfx("clair", 0.8)
+end
+
+local function scene_frame(now)
+    local c = H.scene
+    local t = (now - c.t0) / 1000
+    local function lerp(a, b, k) return a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k, a.z + (b.z - a.z) * k end
+    local x, y, z, crouch = nil, nil, nil, false
+    if t < 7 then
+        x, y, z = lerp(c.from, c.near, t / 7)
+        for i = 1, 7 do
+            if i < t then local dx, dy, dz = lerp(c.from, c.near, i / 7) wnd:dot(dx, dy, dz, 150) end
+        end
+    elseif t < 13.5 then
+        x, y, z, crouch = c.near.x, c.near.y, c.near.z, true
+    elseif t < 20 then
+        x, y, z = lerp(c.near, c.away, (t - 13.5) / 6.5)
+    end
+    if x then
+        local a = 215 * math.min(1, t) * math.min(1, (20 - t) / 2) + rnd(-25, 25)
+        wnd:ghost(x, y, z, math.max(0, math.min(255, a)), crouch, 1.78)
+    end
+    if c.step == 0 and t > 1 then c.step = 1 subtitle("st_ms_echo_zaz_1", 5) sfx("step", 0.6)
+    elseif c.step == 1 and t > 8 then c.step = 2 subtitle("st_ms_echo_zaz_2", 5) sfx("whisper1", 0.8)
+    elseif c.step == 2 and t > 14 then c.step = 3 subtitle("st_ms_echo_zaz_3", 6) sfx("step", 0.5)
+    elseif t > 21 then
+        H.scene = nil
+        give_info(INFO_ZAZ)
+        news("st_ms_echo_zaz_after", 10000)
+    end
+    wnd:trace((c.step % 2 == 1) and rnd(-16, 16) or rnd(-6, 6))
+    return 1
+end
+
+local function start_resonance(now)
+    local ap = db.actor:position()
+    for i = #deaths, 1, -1 do
+        local d = deaths[i]
+        if now - d.t >= DELAY_MS and ap:distance_to(vector():set(d.x, d.y, d.z)) < 60 then
+            H.res = { death = d, t = d.t - 25000 }
+            sfx("fork", 0.85)
+            set_paper("ms_soot_res")
+            return true
+        end
+    end
+    msg("st_ms_echo_fork_silent", 5)
+    return false
+end
+
+local function start_play()
+    local now = time_global()
+    if H.spring <= 1 then msg("st_ms_echo_no_spring", 4) return end
+    if H.mode == "res" then
+        if not start_resonance(now) then return end
+    else
+        if level.name() == "l04_darkvalley" and not has_alife_info(INFO_ZAZ)
+           and db.actor:position():distance_to(TARGET_POS) <= 14 then
+            start_zaz_scene()
+        else
+            local o = oldest_sample()
+            if o then o = math.max(o, now - MEMORY_MS) end
+            if not o or now - o < DELAY_MS + 2000 then msg("st_ms_echo_blank", 6) return end
+            H.cursor = o
+        end
+        set_paper("ms_soot_trace")
+    end
+    H.playing = true
+    sfx("drum_loop", 0.55, true)
+    play_count = play_count + 1
+    -- редкая запись, которой на барабане быть не может (один раз за игру)
+    if H.mode == "echo" and not H.scene and play_count >= 3 and not has_alife_info(INFO_STRANGER) then
+        local h = level.get_time_hours()
+        if (h >= 22 or h < 5) and rnd(1, 4) == 1 then
+            local dir = device().cam_dir
+            local v = walk_vertex(db.actor:level_vertex_id(), dir.x, dir.z, 14)
+            H.stranger = { t0 = now, from = level.vertex_position(v), said = false }
+        end
+    end
+end
+
+local function stranger_frame(now)
+    local s = H.stranger
+    local t = (now - s.t0) / 1000
+    local ap = db.actor:position()
+    local dx, dz = s.from.x - ap.x, s.from.z - ap.z
+    local len = math.max(0.1, math.sqrt(dx * dx + dz * dz))
+    local stop = 2.5 / len
+    local k = 1 - (1 - stop) * math.min(1, t / 9)
+    wnd:ghost(ap.x + dx * k, ap.y, ap.z + dz * k, 190 + rnd(-40, 40), false, 1.85)
+    if not s.said and t > 9 then
+        s.said = true
+        sfx("whisper2", 1.0)
+        subtitle("st_ms_echo_stranger", 5)
+        give_info(INFO_STRANGER)
+    elseif t > 10.5 then
+        H.stranger = nil
+    end
+end
+
+local function echo_frame(now, dt)
+    local newest = now - DELAY_MS
+    if H.rewinding then
+        H.cursor = H.cursor - REWIND * dt * 1000
+    else
+        H.cursor = H.cursor + SPEED * dt * 1000
+    end
+    local o = math.max(oldest_sample() or newest, now - MEMORY_MS)
+    if H.cursor < o then H.cursor = o end
+    if H.cursor >= newest then
+        msg("st_ms_echo_end", 4)
+        stop_play()
+        return 0
+    end
+    local ap = db.actor:position()
+    local activity, shown = 0, 0
+    for id, t in pairs(tracks) do
+        local x, y, z = sample_at(t, H.cursor)
+        if x then
+            local dx, dz = x - ap.x, z - ap.z
+            local dist = math.sqrt(dx * dx + dz * dz)
+            -- собственное эхо рядом с собой не рисуем, чтобы не заслонять обзор
+            if dist < HEAR_RADIUS and not (id == 0 and dist < 3) and shown < MAX_GHOSTS then
+                shown = shown + 1
+                local alpha = math.max(60, 220 - dist * 4) + rnd(-30, 20)
+                local px, _, pz = sample_at(t, H.cursor - 1500)
+                local still = px and (math.abs(px - x) + math.abs(pz - z) < 0.1)
+                wnd:ghost(x, y, z, alpha, still and t.monster, t.monster and 1.2 or 1.78, id == 0 and tr("st_ms_echo_self") or nil)
+                for k = 1, 3 do
+                    local tx, ty, tz = sample_at(t, H.cursor - k * 2200)
+                    if tx then wnd:dot(tx, ty, tz, 170 - k * 40) end
+                end
+                activity = activity + math.max(0, 1 - dist / HEAR_RADIUS)
+            end
+        end
+    end
+    wnd:trace(math.sin(now / 37) * math.min(17, 2 + activity * 8) + rnd(-2, 2))
+    local ago = math.ceil((now - H.cursor) / 1000)
+    wnd.status:SetText(string.format(tr("st_ms_echo_ago"), ago))
+    return activity
+end
+
+local function resonance_frame(now, dt)
+    local r = H.res
+    local d = r.death
+    r.t = r.t + (H.rewinding and -REWIND or 1.2) * dt * 1000
+    if r.t > d.t + 1500 then r.t = d.t - 25000 end
+    local tr_ = tracks[d.id]
+    local x, y, z = nil, nil, nil
+    if tr_ then
+        x, y, z = sample_at(tr_, math.min(r.t, d.t))
+        for k = 0, 24 do
+            local tx, ty, tz = sample_at(tr_, d.t - k * 1000)
+            if tx then wnd:dot(tx, ty, tz, 230 - k * 8) end
+        end
+    end
+    if x then
+        wnd:ghost(x, y, z, 215 + rnd(-30, 30), r.t >= d.t, d.monster and 1.2 or 1.78, d.name)
+    end
+    wnd:ghost(d.x, d.y, d.z, 90 + 60 * math.sin(now / 400), true, 1.78)
+    local dist = db.actor:position():distance_to(vector():set(d.x, d.y, d.z))
+    local gap = math.max(450, math.min(2400, dist * 80))
+    local beat = 0
+    if now - H.heart_t > gap then
+        H.heart_t = now
+        sfx("heart", math.max(0.25, 1 - dist / 40))
+    end
+    if now - H.heart_t < 200 then beat = rnd(-18, 18) end
+    wnd:trace(beat + rnd(-1, 1))
+    wnd.status:SetText(string.format(tr("st_ms_echo_res"), math.floor(dist)))
+    if dist < 2.5 and not spoken[d.id] then
+        spoken[d.id] = true
+        sfx("fork", 0.6)
+        sfx(rnd(1, 2) == 1 and "whisper1" or "whisper2", 0.9)
+        subtitle(d.monster and "st_ms_echo_last_beast" or ("st_ms_echo_last_" .. rnd(1, 8)), 6)
+    end
+    return 0.5
+end
+
+local function held_update(now)
+    local dt = math.min(0.1, (now - H.last) / 1000)
+    H.last = now
+    if not db.actor:alive() then stow(false) return end
+    if now - H.t0 > 1500 and db.actor:active_item() then stow(false) return end
+    if actor_menu.is_hud_free and now - H.t0 > 800 and not actor_menu.is_hud_free() then stow(true) return end
+
+    -- подъём и «дыхание» в руках
+    local k = math.min(1, (now - H.t0) / 450)
+    k = k * k * (3 - 2 * k)
+    hands_keep(now)
+    place_model(now, dt, k)
+
+    if H.winding and not H.playing then
+        if H.spring < 100 then
+            H.spring = math.min(100, H.spring + SPRING_WIND * dt)
+            H.crank = H.crank + 9 * dt
+            if now - H.snd_t > 520 then H.snd_t = now sfx("wind", 0.7) end
+        end
+    end
+
+    wnd:begin_frame()
+    if H.playing then
+        if not H.scene then H.spring = H.spring - SPRING_USE * dt end
+        local speed = H.rewinding and -7 or 3.2
+        H.drum = H.drum + speed * dt
+        if H.rewinding then
+            H.crank = H.crank - 9 * dt
+            if now - H.snd_t > 520 then H.snd_t = now sfx("wind", 0.5) end
+        end
+        local activity
+        if H.scene then activity = scene_frame(now)
+        elseif H.res then activity = resonance_frame(now, dt)
+        else activity = echo_frame(now, dt) end
+        if H and H.playing then
+            H.needle = math.sin(now / 23) * (0.02 + 0.06 * math.min(1.5, activity or 0))
+            if H.stranger then stranger_frame(now) end
+            db.actor:change_psy_health(-PSY_PER_SEC * dt)
+            if H.spring <= 0 then
+                H.spring = 0
+                msg("st_ms_echo_spring_out", 4)
+                stop_play()
+            end
+        end
+    else
+        H.needle = 0
+        wnd:trace(H.winding and rnd(-2, 2) or 0)
+        wnd.status:SetText(tr(H.mode == "res" and "st_ms_echo_mode_res" or "st_ms_echo_mode_echo"))
+    end
+    wnd:end_frame()
+    wnd.gauge:SetWndSize(vector2():set(math.max(1, 376 * H.spring / 100), 4))
+end
+
+-- ======================================================================
+-- 6. КОЛБЭКИ
+-- ======================================================================
+function actor_on_update()
+    if not db.actor then return end
+    local now = time_global()
+    if now >= next_delivery then
+        next_delivery = now + 2000
+        deliver()
+    end
+    if now >= next_sample then
+        next_sample = now + SAMPLE_MS
+        -- пока прибора нет, ничего не считаем (нулевая нагрузка)
+        if db.actor:object(SEC_DEVICE) then
+            rec_since = rec_since or now
+            if not (H and H.playing) then record(now) end
+        else
+            rec_since = nil
+            if H then stow(true) end
+        end
+    end
+    if H then
+        local ok, err = pcall(held_update, now)
+        if not ok then
+            printf("![ms_echo] %s", tostring(err))
+            stow(true)
+        end
+    end
+end
+
+local function weapon_bind(bind)
+    return bind == key_bindings.kWPN_1 or bind == key_bindings.kWPN_2 or bind == key_bindings.kWPN_3
+        or bind == key_bindings.kWPN_4 or bind == key_bindings.kWPN_5 or bind == key_bindings.kWPN_6
+        or bind == key_bindings.kWPN_NEXT or bind == key_bindings.kDROP
+end
+
+local function on_before_key_press(dik, bind, dis, flags)
+    if not H then return end
+    if bind == key_bindings.kWPN_FIRE then
+        H.winding = true
+        if H.playing then H.rewinding = true end
+    elseif bind == key_bindings.kWPN_ZOOM then
+        if H.playing then stop_play() else start_play() end
+    elseif bind == key_bindings.kWPN_RELOAD then
+        if has_alife_info(INFO_FORK) then
+            stop_play()
+            H.mode = (H.mode == "echo") and "res" or "echo"
+            if H.mode == "res" then sfx("fork", 0.7) end
+        else
+            msg("st_ms_echo_need_fork", 4)
+        end
+    elseif weapon_bind(bind) then
+        stow(true)
+    elseif bind == key_bindings.kINVENTORY or bind == key_bindings.kACTIVE_JOBS
+        or bind == key_bindings.kQUICK_USE_1 or bind == key_bindings.kQUICK_USE_2
+        or bind == key_bindings.kQUICK_USE_3 or bind == key_bindings.kQUICK_USE_4
+        or bind == key_bindings.kDETECTOR then
+        stow(true)
+        return
+    else
+        return
+    end
+    flags.ret_value = false
+    return true
+end
+
+local function on_key_release(dik)
+    if H and dik_to_bind(dik) == key_bindings.kWPN_FIRE then
+        H.winding, H.rewinding = false, false
+    end
+end
+
+-- ---------------- ПКМ-меню предметов -----------------------------------
+function get_take_text(obj)
+    return tr(H and "st_ms_echo_stow_btn" or "st_ms_echo_take_btn")
+end
+
+function on_take_click(obj)
+    if H then stow(true) return end
+    if get_hud() then get_hud():HideActorMenu() end
+    CreateTimeEvent("ms_echo_take", "take", 0.35, function()
+        take()
+        return true
+    end)
+end
+
+function get_fork_text(obj)
+    return tr(has_alife_info(INFO_FORK) and "st_ms_echo_fork_off_btn" or "st_ms_echo_fork_on_btn")
+end
+
+function on_fork_click(obj)
+    if not db.actor then return end
+    if not db.actor:object(SEC_DEVICE) then msg("st_ms_echo_fork_nodev", 5) return end
+    if has_alife_info(INFO_FORK) then
+        db.actor:disable_info_portion(INFO_FORK)
+        msg("st_ms_echo_fork_removed", 4)
+    else
+        db.actor:give_info_portion(INFO_FORK)
+        msg("st_ms_echo_fork_installed", 6)
+    end
+    sfx("fork", 0.85)
+end
+
+-- ---------------- страховка «нельзя выбросить» --------------------------
+local function actor_on_item_drop(obj)
+    if not obj then return end
+    local sec = obj:section()
+    if sec ~= SEC_DEVICE and sec ~= SEC_FORK and sec ~= SEC_BOOK then return end
+    local oid = obj:id()
+    CreateTimeEvent("ms_echo_regive", "r" .. oid, 0.5, function()
+        local se = alife_object(oid)
+        if se and se.parent_id == 65535 then
+            alife_release(se)
+            alife_create_item(sec, db.actor)
+            msg("st_ms_echo_cant_drop", 5)
+        end
+        return true
+    end)
+end
+
+local function reset()
+    if H then pcall(stow, false) end
+    wnd, H = nil, nil
+    sfx_stop_all()
+    tracks, deaths, spoken = {}, {}, {}
+    next_sample, next_delivery, rec_since = 0, 0, nil
+end
+
+-- ---------------- отладка ----------------------------------------------
+-- run_string ms_echo.pose(2)                 другая поза рук: 1, 2 или 3
+-- run_string ms_echo.fit(0, 0.03, 0.02, 0.8) сдвиг прибора относительно кистей и масштаб
+-- run_string ms_echo.dump_hands()            записать кости и координаты кистей в лог
+function pose(n)
+    if not HAND_SETS[n or 0] then return end
+    hands_pose = n
+    if H then hands_stop() H.hands_t, H.fit, H.loc, H.shown_t = 0, nil, nil, nil end
+end
+
+function fit(dx, dy, dz, scale)
+    FIT.dx, FIT.dy, FIT.dz = dx or FIT.dx, dy or FIT.dy, dz or FIT.dz
+    FIT.scale = scale or FIT.scale
+    if H then H.loc, H.shown_t = nil, nil end
+end
+
+-- run_string ms_echo.rot(h, p, b)             повернуть прибор в ладони (градусы)
+function rot(h, p, b)
+    ROT.h, ROT.p, ROT.b = h or ROT.h, p or ROT.p, b or ROT.b
+    if H then H.loc, H.shown_t = nil, nil end
+end
+
+-- run_string ms_echo.reseat()                 посадить прибор на ладонь заново (после fit)
+function reseat()
+    if H then H.loc, H.shown_t, H.fit = nil, nil, nil end
+end
+
+function dump_hands()
+    if not db.actor then return end
+    for i = 0, 60 do
+        local name = db.actor:bone_name(i, true)
+        if name and name ~= "" then printf("[ms_echo] hud bone %s %s", tostring(i), tostring(name)) end
+    end
+    local lx, ly, lz = hud_bone_cam(L_HAND)
+    local rx, ry, rz = hud_bone_cam(R_HAND)
+    printf("[ms_echo] left %s %s %s | right %s %s %s", tostring(lx), tostring(ly), tostring(lz), tostring(rx), tostring(ry), tostring(rz))
+end
+function tune(x, y, z, h, p, b)
+    POS.x, POS.y, POS.z = x or POS.x, y or POS.y, z or POS.z
+    ROT.h, ROT.p, ROT.b = h or ROT.h, p or ROT.p, b or ROT.b
+    if H and H.att then
+        if H.mount then H.loc, H.shown_t = nil, nil else H.att:set_rotation(ROT.h, ROT.p, ROT.b) end
+    end
+end
+
+function debug_give()
+    for _, d in ipairs(DELIVERY) do alife_create_item(d.sec, db.actor) end
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("on_before_key_press", on_before_key_press)
+    RegisterScriptCallback("on_key_release", on_key_release)
+    RegisterScriptCallback("npc_on_death_callback", on_death)
+    RegisterScriptCallback("monster_on_death_callback", on_death)
+    RegisterScriptCallback("actor_on_item_drop", actor_on_item_drop)
+    RegisterScriptCallback("actor_on_net_destroy", reset)
+    RegisterScriptCallback("main_menu_on_quit", reset)
+end

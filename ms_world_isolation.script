@@ -1,0 +1,364 @@
+-- ======================================================================
+-- ms_world_isolation.script  -  MY STORY: «ТЁМНАЯ ЛОЩИНА»   [PATCH v15]
+-- ИЗОЛЯЦИЯ ИГРОКА ОТ МИРА НА ВРЕМЯ ЧЁРНОГО ЭКРАНА (нокаут -> титры -> пробуждение)
+-- ======================================================================
+-- Файл: gamedata\scripts\ms_world_isolation.script   (НОВЫЙ, подключать ничего не нужно:
+--       Anomaly сам вызовет on_game_start)
+--
+-- ЧТО ДЕЛАЕТ
+--   Пока ms_knockout находится в фазах  turn / strike / fall / black / wake  (т.е. игрока
+--   вырубили и он лежит без сознания), мир «выключается» для игрока:
+--
+--   1) УРОН.  actor_on_before_hit отменяет ЛЮБОЙ урон (мутанты, сталкеры, аномалии, радиация,
+--      падение). Исключение - удар прикладом сталкера ms_knockout_stalker (это сама сцена).
+--      Страховка для «не-хитового» урона (радиация, пси, здоровье): в фазах black/wake
+--      значения здоровья / радиации / пси-здоровья не могут стать хуже, чем были.
+--
+--   2) ИИ.  Все живые сталкеры и мутанты в радиусе PROTECT_RADIUS «слепнут и глохнут» по
+--      отношению к игроку: set_visual_memory_enabled(false) + enable_memory_object(actor,false)
+--      + set_sound_threshold(SOUND_THRESHOLD). Раз в AI_SWEEP_MS обход повторяется (новые
+--      существа тоже попадают под изоляцию). Союзники игрока (друзья) не трогаются.
+--      После окончания изоляции всё возвращается в исходное состояние (touched{}).
+--
+--   3) ЗВУК.  В фазах black/wake громкость эффектов (level.set_snd_volume) падает до
+--      WORLD_SND_FACTOR (по умолчанию 1% - вой мутантов, стрельба, ветер, голоса не слышны)
+--      и глушится музыка уровня (level.set_music_volume). Собственные звуки сцены (скрипка,
+--      «вдох» при пробуждении в ms_night_story) компенсируются множителем snd_gain().
+--      Выход из изоляции - плавное возвращение громкости за SND_RAMP_MS.
+--
+--   Когда игрок очнулся (ms_knockout вернулся в idle) - защита от урона ещё GRACE_PROTECT_MS
+--   (пока вернётся управление), звук возвращается плавно, ИИ видит игрока снова.
+--
+-- НАДЁЖНОСТЬ
+--   * Всё в pcall. Любая ошибка -> hard_stop(): звук, память ИИ и защита приводятся в норму.
+--   * Громкость возвращается при actor_on_net_destroy / main_menu_on_quit / actor_on_first_update
+--     (на случай выхода/загрузки посреди сцены) - громкость не может «залипнуть».
+--   * Ничего не пишется в сохранения (чисто runtime-состояние).
+--
+-- ПУБЛИЧНЫЙ API
+--   ms_world_isolation.is_active()   - true, пока мир изолирован (урон/ИИ/звук)
+--   ms_world_isolation.is_muted()    - true, пока звук мира заглушен
+--   ms_world_isolation.snd_gain()    - множитель громкости для СОБСТВЕННЫХ звуков сцены (>=1)
+--   ms_world_isolation.begin(tag)    - принудительно включить изоляцию (для других сцен)
+--   ms_world_isolation.finish(tag)   - принудительно выключить
+--   ms_world_isolation.debug_begin() / debug_end()
+-- ======================================================================
+
+-- ---------------------------------------------------------------- настройки
+local WORLD_SND_FACTOR   = 0.01     --@cfg  во сколько раз глушим мир (0.01 = -40 dB, 0 = полная тишина)
+local MUTE_LEVEL_MUSIC   = true     --@cfg  глушить и музыку уровня
+local PROTECT_RADIUS     = 160      --@cfg  радиус «слепоты» ИИ (м)
+local SOUND_THRESHOLD    = 1000     --@cfg  порог слышимости ИИ (больше = глуше)
+local AI_SWEEP_MS        = 250      --@cfg  период обхода ИИ
+local GRACE_PROTECT_MS   = 1500     --@cfg  защита от урона после пробуждения (мс)
+local SND_RAMP_MS        = 1200     --@cfg  плавное возвращение звука (мс)
+local MAX_ACTIVE_MS      = 1800000  --@cfg  аварийный предел изоляции (30 минут)
+local KO_NPC_SECTION     = "ms_knockout_stalker"
+
+-- в каких фазах ms_knockout что включено
+local PROTECT_MODES = { turn = true, strike = true, fall = true, black = true, wake = true }
+local MUTE_MODES    = { black = true, wake = true }
+
+-- ---------------------------------------------------------------- состояние
+local st = {
+    protect  = false,   -- защита от урона + слепота ИИ
+    mute     = false,   -- звук мира заглушен
+    forced_p = false,   -- включено извне begin()
+    forced_m = false,
+    p_until  = 0,       -- защита держится до (time_global)
+    t_start  = 0,
+    snap     = nil,     -- {h, rad, psy}
+}
+local touched    = {}   -- [id] = true: существа, которым мы отключили зрение/слух
+local snd_saved  = nil  -- исходная громкость эффектов (нужна для возврата)
+local mus_saved  = nil  -- исходная громкость музыки уровня
+local ratio      = 1.0  -- текущая доля громкости (для snd_gain)
+local ramp_t0    = nil
+local next_sweep = 0
+
+-- ---------------------------------------------------------------- утилиты
+local function clamp01(x)
+    if x < 0 then return 0 elseif x > 1 then return 1 end
+    return x
+end
+
+local function ko_mode()
+    local m = nil
+    pcall(function()
+        if ms_knockout ~= nil and ms_knockout.get_mode ~= nil then
+            m = ms_knockout.get_mode()
+        end
+    end)
+    return m
+end
+
+-- ---------------------------------------------------------------- ЗВУК
+local function set_factor(r)
+    ratio = r
+    if snd_saved then
+        pcall(function() level.set_snd_volume(snd_saved * r) end)
+    end
+    if mus_saved then
+        pcall(function() level.set_music_volume(mus_saved * r) end)
+    end
+end
+
+local function mute_begin()
+    st.mute = true
+    ramp_t0 = nil
+    if snd_saved == nil then
+        local v = nil
+        pcall(function() v = level.get_snd_volume() end)
+        v = tonumber(v)
+        if not v or v < 0.001 then v = 1.0 end
+        snd_saved = v
+        if MUTE_LEVEL_MUSIC then
+            local mv = nil
+            pcall(function() mv = level.get_music_volume() end)
+            mv = tonumber(mv)
+            if not mv or mv < 0.001 then mv = 1.0 end
+            mus_saved = mv
+        end
+    end
+    -- музыка глушится полностью (r = 0), эффекты - до WORLD_SND_FACTOR
+    set_factor(WORLD_SND_FACTOR)
+    if mus_saved then pcall(function() level.set_music_volume(0) end) end
+end
+
+local function mute_end()
+    st.mute = false
+    ramp_t0 = nil            -- запустится в sound_tick
+end
+
+local function sound_restore_now()
+    local s, m = snd_saved, mus_saved
+    snd_saved, mus_saved, ramp_t0, ratio = nil, nil, nil, 1.0
+    st.mute = false
+    if s then pcall(function() level.set_snd_volume(s) end) end
+    if m then pcall(function() level.set_music_volume(m) end) end
+end
+
+local function sound_tick(tg)
+    if st.mute or not snd_saved then return end
+    -- плавное возвращение громкости
+    if not ramp_t0 then ramp_t0 = tg end
+    local k = clamp01((tg - ramp_t0) / SND_RAMP_MS)
+    local e = k * k * (3 - 2 * k)
+    set_factor(WORLD_SND_FACTOR + (1 - WORLD_SND_FACTOR) * e)
+    if k >= 1 then sound_restore_now() end
+end
+
+-- множитель для собственных звуков сцены (скрипка и т.п.): грубо говоря 1 / (доля громкости мира)
+function snd_gain()
+    if not snd_saved then return 1.0 end
+    local r = ratio
+    if r < 0.01 then r = 0.01 end
+    return 1.0 / r
+end
+
+function is_muted()
+    return snd_saved ~= nil and st.mute
+end
+
+-- ---------------------------------------------------------------- ИИ
+local function is_hostile_candidate(obj)
+    local ok, res = pcall(function()
+        if not obj then return false end
+        -- [FIX v16] alive() только для существ: для прочих объектов движок спамит в лог
+        if not (IsStalker(obj) or IsMonster(obj)) then return false end
+        if not obj:alive() then return false end
+        if obj:section() == KO_NPC_SECTION then return false end
+        if obj:id() == AC_ID then return false end
+        -- союзников не слепим (напарники должны продолжать видеть врагов)
+        local rel = obj:relation(db.actor)
+        if rel == game_object.friend then return false end
+        return true
+    end)
+    return ok and res or false
+end
+
+local function blind(obj)
+    local id = obj:id()
+    pcall(function() obj:set_visual_memory_enabled(false) end)
+    pcall(function() obj:enable_memory_object(db.actor, false) end)
+    pcall(function() obj:set_sound_threshold(SOUND_THRESHOLD) end)
+    touched[id] = true
+end
+
+local function ai_sweep(tg)
+    if tg < next_sweep then return end
+    next_sweep = tg + AI_SWEEP_MS
+    local ap = db.actor:position()
+    local r2 = PROTECT_RADIUS * PROTECT_RADIUS
+    for id, _ in pairs(db.storage) do
+        if id ~= AC_ID then
+            local obj = level.object_by_id(id)
+            if obj and is_hostile_candidate(obj) then
+                local near = false
+                pcall(function() near = obj:position():distance_to_sqr(ap) <= r2 end)
+                if near then blind(obj) end
+            end
+        end
+    end
+end
+
+local function ai_restore()
+    for id, _ in pairs(touched) do
+        local obj = level.object_by_id(id)
+        if obj and (IsStalker(obj) or IsMonster(obj)) then   -- [FIX v16]
+            pcall(function() obj:set_visual_memory_enabled(true) end)
+            pcall(function() if db.actor then obj:enable_memory_object(db.actor, true) end end)
+            pcall(function() obj:restore_sound_threshold() end)
+        end
+    end
+    touched = {}
+end
+
+-- ---------------------------------------------------------------- УРОН / состояние тела
+local function snap_now()
+    local s = { h = 1, rad = 0, psy = 1 }
+    pcall(function() s.h = db.actor.health end)
+    pcall(function() s.rad = db.actor.radiation end)
+    pcall(function() s.psy = db.actor.psy_health end)
+    st.snap = s
+end
+
+local function body_guard()
+    -- работает только после того, как жёсткий удар сцены уже нанесён (фазы black/wake и «хвост» защиты)
+    local m = ko_mode()
+    if not (st.mute or not PROTECT_MODES[m]) then return end
+    local s = st.snap
+    if not s then snap_now() return end
+    pcall(function()
+        local h = db.actor.health
+        if h < s.h - 0.0005 then db.actor.health = s.h else s.h = h end
+    end)
+    pcall(function()
+        local r = db.actor.radiation
+        if r > s.rad + 0.0005 then db.actor.radiation = s.rad else s.rad = r end
+    end)
+    pcall(function()
+        local p = db.actor.psy_health
+        if p < s.psy - 0.0005 then db.actor.psy_health = s.psy else s.psy = p end
+    end)
+end
+
+-- отмена урона по игроку (cancelled hit -> flags.ret_value = false)
+function actor_on_before_hit(shit, bone_id, flags)
+    if not st.protect then return end
+    -- удар прикладом самой сцены пропускаем
+    local from_scene = false
+    pcall(function()
+        local d = shit.draftsman
+        if d and d:section() == KO_NPC_SECTION then from_scene = true end
+    end)
+    if from_scene then return end
+    pcall(function() shit.power = 0 end)
+    if flags then flags.ret_value = false end
+end
+
+-- ---------------------------------------------------------------- ФАЗЫ
+local function protect_begin(tg)
+    st.protect = true
+    st.t_start = tg
+    next_sweep = 0
+    snap_now()
+    printf("ms_world_isolation: ON (protect) mode=%s", tostring(ko_mode()))
+end
+
+local function protect_end()
+    st.protect = false
+    st.snap = nil
+    ai_restore()
+    printf("ms_world_isolation: OFF")
+end
+
+local function hard_stop(why)
+    printf("!ms_world_isolation: hard stop: %s", tostring(why))
+    st.forced_p, st.forced_m = false, false
+    st.protect, st.mute, st.snap = false, false, nil
+    ai_restore()
+    sound_restore_now()
+end
+
+local function tick(tg)
+    local m = ko_mode()
+    local want_p = st.forced_p or (m ~= nil and PROTECT_MODES[m] == true)
+    local want_m = st.forced_m or (m ~= nil and MUTE_MODES[m] == true)
+
+    if want_p then st.p_until = tg + GRACE_PROTECT_MS end
+    local protect = want_p or tg < st.p_until
+
+    if protect and not st.protect then
+        protect_begin(tg)
+    elseif (not protect) and st.protect then
+        protect_end()
+    end
+
+    if want_m and not st.mute then
+        mute_begin()
+        snap_now()      -- удар сцены уже нанесён: новая «точка отсчёта» для здоровья
+    elseif (not want_m) and st.mute then
+        mute_end()
+    end
+
+    if st.protect then
+        ai_sweep(tg)
+        body_guard()
+        if tg - st.t_start > MAX_ACTIVE_MS then hard_stop("max active time") end
+    end
+    sound_tick(tg)
+end
+
+-- ---------------------------------------------------------------- ПУБЛИЧНЫЙ API
+function is_active()
+    return st.protect == true
+end
+
+function begin(tag)
+    st.forced_p, st.forced_m = true, true
+    printf("ms_world_isolation.begin(%s)", tostring(tag))
+end
+
+function finish(tag)
+    st.forced_p, st.forced_m = false, false
+    printf("ms_world_isolation.finish(%s)", tostring(tag))
+end
+
+function debug_begin() begin("debug") end
+function debug_end()   finish("debug") end
+function debug_stop()  hard_stop("debug") end
+
+-- ---------------------------------------------------------------- КОЛБЭКИ
+function actor_on_update()
+    if not db.actor then return end
+    local tg = time_global()
+    local ok, err = pcall(tick, tg)
+    if not ok then
+        printf("!ms_world_isolation: update error: %s", tostring(err))
+        hard_stop("update error")
+    end
+end
+
+function actor_on_first_update()
+    -- новая локация / загрузка сохранения: возможные «хвосты» прошлой сессии убираем
+    local was_muted = (snd_saved ~= nil)
+    st = { protect = false, mute = false, forced_p = false, forced_m = false, p_until = 0, t_start = 0, snap = nil }
+    touched, next_sweep, ramp_t0 = {}, 0, nil
+    if was_muted then sound_restore_now() end
+end
+
+function actor_on_net_destroy()
+    -- мир уходит: объекты ИИ уже не существуют, а громкость надо вернуть обязательно
+    touched = {}
+    st = { protect = false, mute = false, forced_p = false, forced_m = false, p_until = 0, t_start = 0, snap = nil }
+    sound_restore_now()
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    RegisterScriptCallback("actor_on_net_destroy", actor_on_net_destroy)
+    RegisterScriptCallback("actor_on_before_hit", actor_on_before_hit)
+    RegisterScriptCallback("main_menu_on_quit", actor_on_net_destroy)
+end
