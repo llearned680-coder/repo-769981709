@@ -1,0 +1,230 @@
+-- ======================================================================
+-- ms_lacuna_loss.script  -  MY STORY: «ТЁМНАЯ ЛОЩИНА»   [PATCH v15]
+-- ПОТЕРЯ АРТЕФАКТА «ЛАКУНА» ЧЕРЕЗ 1 СЕКУНДУ ПОСЛЕ ТОГО, КАК ИГРОК ОЧНУЛСЯ
+-- ======================================================================
+-- Файл: gamedata\scripts\ms_lacuna_loss.script   (НОВЫЙ, подключать ничего не нужно)
+--
+-- СЦЕНАРИЙ
+--   1) ms_knockout.finish_scene() выдаёт инфо ms_knockout_done -> игрок очнулся (экран светлый,
+--      управление вернулось). Скрипт замечает это инфо не позже чем через POLL_MS (100 мс).
+--      (Колбэк ms_knockout_finished использовать нельзя: его нет в списке axr_main.intercepts,
+--       RegisterScriptCallback на него молча не сработает.)
+--   2) Через DELAY_MS (1 с) в левом верхнем углу (сталкерский лог / game news) приходит
+--      сообщение «Потерян предмет: Неопознанный артефакт «Лакуна»» (штатный
+--      news_manager.relocate_item(db.actor, "out", "ms_af_unknown"): та же иконка, тот же заголовок
+--      general_out_item, что и у остальных потерь предметов в игре).
+--   3) Артефакт исчезает из инвентаря (рюкзак / пояс / слот) - все его экземпляры.
+--
+-- ВАЖНО: ПОРЯДОК ДЕЙСТВИЙ
+--   Сначала выдаётся инфо-портион ms_af_unknown_lost, и только потом предмет удаляется. Все «сторожа»
+--   артефакта (ms_unknown_artefact.guard_artefact / actor_on_item_drop, ms_item_guard.actor_on_trade)
+--   проверяют это инфо и больше НЕ возвращают предмет игроку.
+--
+-- ОЖИДАНИЕ
+--   Пока открыт инвентарь / КПК / диалог или идут титры, потеря откладывается (игрок успеет закрыть
+--   окно), но не дольше MAX_WAIT_UI_MS - потом всё равно происходит.
+--
+-- СТАРЫЕ СЕЙВЫ
+--   Если нокаут уже пройден (ms_knockout_done), а артефакт ещё в инвентаре - он будет потерян при
+--   первой возможности. RECOVER_ON_LOAD = false отключает это (тогда потеря только в момент пробуждения).
+--   Потеря происходит ровно один раз (ms_af_unknown_lost).
+--
+-- ОТЛАДКА
+--   ms_lacuna_loss.debug_lose()    - потерять немедленно (в т.ч. без сцены)
+--   ms_lacuna_loss.debug_reset()   - снять флаг потери (для повторных тестов)
+-- ======================================================================
+
+local SECTION         = "ms_af_unknown"
+local INFO_LOST       = "ms_af_unknown_lost"
+local INFO_KO_DONE    = "ms_knockout_done"
+
+-- ---------------------------------------------------------------- настройки
+local DELAY_MS        = 1000    --@cfg  через сколько мс после пробуждения приходит сообщение и пропадает предмет
+local MAX_WAIT_UI_MS  = 60000   --@cfg  максимум ожидания закрытия окон
+local POLL_MS         = 100     --@cfg  период опроса флага пробуждения (ms_knockout_done)
+local RECOVER_ON_LOAD = true    --@cfg  старые сейвы: нокаут пройден, а артефакт всё ещё в инвентаре
+local MSG_TIME_MS     = 4000    --@cfg  сколько висит сообщение (запасной вариант give_game_news)
+
+-- ---------------------------------------------------------------- состояние
+local due         = nil     -- time_global, когда терять
+local wait_from   = nil     -- с какого момента ждём закрытия окон
+local next_poll   = 0
+local done_here   = false   -- за эту сессию уже потеряли (защита от повторов)
+
+-- ---------------------------------------------------------------- утилиты
+local function is_lost()
+    return done_here or has_alife_info(INFO_LOST)
+end
+
+local function tr(id)
+    local s = id
+    pcall(function() s = game.translate_string(id) end)
+    return s or id
+end
+
+local function ui_open()
+    local open = false
+    pcall(function()
+        local m = ActorMenu.get_actor_menu()
+        if m and m:IsShown() then open = true end
+    end)
+    pcall(function()
+        local m = ActorMenu.get_pda_menu()
+        if m and m:IsShown() then open = true end
+    end)
+    pcall(function() if db.actor:is_talking() then open = true end end)
+    pcall(function()
+        if ms_night_story ~= nil and ms_night_story.is_active() then open = true end
+    end)
+    pcall(function()
+        if ms_knockout ~= nil and ms_knockout.is_scene_active ~= nil and ms_knockout.is_scene_active() then open = true end
+    end)
+    return open
+end
+
+-- ids всех экземпляров артефакта у игрока (рюкзак, пояс, слоты)
+local function collect_ids()
+    local ids, seen = {}, {}
+    pcall(function()
+        db.actor:iterate_inventory(function(owner, item)
+            if item and item:section() == SECTION then
+                local id = item:id()
+                if not seen[id] then
+                    seen[id] = true
+                    ids[#ids + 1] = id
+                end
+            end
+        end)
+    end)
+    return ids
+end
+
+local function release_item(id)
+    local ok = false
+    pcall(function()
+        local se = alife_object(id)
+        if se then
+            alife():release(se, true)
+            ok = true
+        end
+    end)
+    if ok then return true end
+    pcall(function()
+        local obj = level.object_by_id(id)
+        if obj then
+            alife_release(obj)
+            ok = true
+        end
+    end)
+    return ok
+end
+
+-- «Потерян предмет: <название>» в левом верхнем углу
+local function show_lost_message()
+    local shown = false
+    pcall(function()
+        news_manager.relocate_item(db.actor, "out", SECTION)
+        shown = true
+    end)
+    if shown then return end
+    -- запасной вариант: то же самое вручную
+    pcall(function()
+        local caption = tr("general_out_item")
+        local name = tr("st_ms_af_unknown_name")
+        db.actor:give_game_news(caption, name, "ui_inGame2_Predmet_otdan", 0, MSG_TIME_MS)
+    end)
+end
+
+local function lose_now()
+    if not db.actor then return end
+    -- 1) СНАЧАЛА флаг (сторожа перестанут возвращать предмет), 2) потом удаление, 3) сообщение
+    done_here = true
+    pcall(function()
+        if not has_alife_info(INFO_LOST) then db.actor:give_info_portion(INFO_LOST) end
+    end)
+
+    local ids = collect_ids()
+    local removed = 0
+    for i = 1, #ids do
+        if release_item(ids[i]) then removed = removed + 1 end
+    end
+    due, wait_from = nil, nil
+    printf("ms_lacuna_loss: Lacuna lost, %d item(s) removed", removed)
+    if removed > 0 then show_lost_message() end
+end
+
+-- ---------------------------------------------------------------- расписание
+local function schedule(tg, why)
+    if due or is_lost() then return end
+    due = tg + DELAY_MS
+    wait_from = nil
+    printf("ms_lacuna_loss: scheduled in %d ms (%s)", DELAY_MS, tostring(why))
+end
+
+-- наблюдаем момент пробуждения: ms_knockout.finish_scene() выдаёт инфо ms_knockout_done.
+-- armed_ko = true, если в этой сессии мы видели сцену нокаута своими глазами (игрок очнулся «при нас»).
+local armed_ko = false
+local function ko_in_progress()
+    local act = false
+    pcall(function()
+        act = ms_knockout ~= nil and ms_knockout.is_scene_active ~= nil and ms_knockout.is_scene_active() and true or false
+    end)
+    return act
+end
+
+function actor_on_update()
+    if not db.actor then return end
+    local tg = time_global()
+
+    if due then
+        if tg >= due then
+            if ui_open() then
+                if not wait_from then wait_from = tg end
+                if tg - wait_from < MAX_WAIT_UI_MS then return end
+            end
+            local ok, err = pcall(lose_now)
+            if not ok then
+                printf("!ms_lacuna_loss: error: %s", tostring(err))
+                due, wait_from = nil, nil
+            end
+        end
+        return
+    end
+
+    if tg < next_poll then return end
+    next_poll = tg + POLL_MS
+    if is_lost() then return end
+
+    -- видим сцену нокаута: значит, пробуждение произойдёт «при нас»
+    if ko_in_progress() then armed_ko = true return end
+
+    if not has_alife_info(INFO_KO_DONE) then return end
+    -- нокаут пройден: либо только что очнулись (armed_ko), либо это старый сейв (RECOVER_ON_LOAD)
+    if not armed_ko and not RECOVER_ON_LOAD then return end
+    schedule(tg, armed_ko and "woke up" or "old save")
+end
+
+function actor_on_first_update()
+    due, wait_from, next_poll, done_here, armed_ko = nil, nil, 0, false, false
+end
+
+function actor_on_net_destroy()
+    due, wait_from = nil, nil
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    RegisterScriptCallback("actor_on_net_destroy", actor_on_net_destroy)
+    RegisterScriptCallback("main_menu_on_quit", actor_on_net_destroy)
+end
+
+-- ---------------------------------------------------------------- ОТЛАДКА
+function debug_lose()
+    if db.actor then lose_now() end
+end
+
+function debug_reset()
+    done_here, due, wait_from, armed_ko = false, nil, nil, false
+    if db.actor then pcall(function() db.actor:disable_info_portion(INFO_LOST) end) end
+end

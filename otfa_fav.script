@@ -1,0 +1,118 @@
+-- On The Fly Attachments 0.6.6 - favorites (Alpha, Bravo, Charlie per weapon)
+
+-- Per weapon (object id, kept in the save): the active favorite and up to three sets of
+-- { scope, sil, gl, laser = section or false }. No set or nothing in it = empty = bare weapon.
+-- The active set follows what is on the weapon; another set is fitted from what is carried.
+local DATA = {}
+local TYPES = { "scope", "sil", "gl", "laser" }
+local HOLD_MS = 1500  -- after a switch the weapon is not read back until the changes are done
+
+local function api() return otfa.API end
+
+function entry(wpn, create)
+	if not wpn then return end
+	local e = DATA[wpn:id()]
+	if not e and create then
+		e = { base = api().base_section(wpn:section()), act = 1, sets = {} }
+		DATA[wpn:id()] = e
+	end
+	return e
+end
+
+-- what is on the weapon now, from the menu's slots (attachments only, ammo is not stored)
+local function current(slots)
+	local set = {}
+	for _, s in ipairs(slots) do
+		local typ = s.def.typ
+		if typ ~= "ammo" then set[typ] = s.current or false end
+	end
+	return set
+end
+
+-- nothing in it (or never filled): shown as "Empty", fitted as the bare weapon
+function is_empty(set)
+	if not set then return true end
+	for _, typ in ipairs(TYPES) do
+		if set[typ] then return false end
+	end
+	return true
+end
+
+-- The active set takes what is on the weapon. A wish that could not be fitted (not carried any
+-- more) stays while the slot is empty, so it is fitted again once the item is back.
+function observe(wpn, slots)
+	local S = api().S
+	if S.queue or S.await or (otfa.API.RUN and otfa.API.RUN.job) or time_global() < (S.fav_hold or 0) then return end
+	local e = entry(wpn, true)
+	local set = e.sets[e.act] or {}
+	e.sets[e.act] = set
+	for k, v in pairs(current(slots)) do
+		local old = set[k]
+		if not (v == false and old and not db.actor:object(old)) then set[k] = v end
+	end
+end
+
+-- Switch to favorite n: the steps to fit it (an empty one = everything off)
+function switch(wpn, slots, n)
+	local A = api()
+	local e = entry(wpn, true)
+	if e.act == n then return end
+	-- the one left keeps what is on the weapon now
+	observe(wpn, slots)
+	e.act = n
+	local want = e.sets[n] or {}
+	e.sets[n] = want
+	local now = current(slots)
+	local steps = {}
+	for _, typ in ipairs(TYPES) do
+		local w, c = want[typ] or false, now[typ]
+		-- slots the weapon doesn't have are left out; not carried: the slot stays free
+		if c ~= nil and w ~= (c or false) then
+			local fit = w and db.actor:object(w) and w or false
+			if fit ~= (c or false) then steps[#steps + 1] = { typ = typ, sec = fit } end
+		end
+	end
+	A.S.fav_hold = time_global() + HOLD_MS
+	return #steps > 0 and steps or nil
+end
+
+-- a sight variant replaced the weapon object
+function moved(old, new)
+	local e = DATA[old]
+	if not e then return end
+	DATA[old] = nil
+	DATA[new] = e
+end
+
+-- after loading: weapons that are gone (or an id given to something else) are dropped
+local function prune()
+	local A = api()
+	for id, e in pairs(DATA) do
+		local se = alife_object(id)
+		local sec = se and se:section_name()
+		if not (sec and A.base_section(sec) == e.base) then DATA[id] = nil end
+	end
+end
+
+local function save_state(m_data)
+	m_data.otfa_fav = DATA
+end
+
+local function load_state(m_data)
+	DATA = type(m_data.otfa_fav) == "table" and m_data.otfa_fav or {}
+	-- 0.6.0 / 0.6.1 also kept the ammo type
+	for _, e in pairs(DATA) do
+		for _, set in pairs(type(e) == "table" and e.sets or {}) do set.ammo = nil end
+	end
+end
+
+local function actor_on_first_update()
+	local ok, err = pcall(prune)
+	if not ok then printf("! otfa_fav: %s", tostring(err)) end
+end
+
+function on_game_start()
+	RegisterScriptCallback("save_state", save_state)
+	RegisterScriptCallback("load_state", load_state)
+	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+end
