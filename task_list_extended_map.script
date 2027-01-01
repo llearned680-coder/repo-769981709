@@ -1,0 +1,125 @@
+-- This script was generated with Anomaly Packer v0.4.0 (https://github.com/piscopancer/anomaly-packer)
+-- Author: piscopancer
+-- Version: 1.0.1
+-- Created at: 17.08.2026
+-- Source: https://github.com/piscopancer/stalker-anomaly-task-list-extended
+
+function drop(caption)
+  caption.wnd:Show(false)
+end
+--- Drops every caption, e.g. when the option is switched off or the panel goes away.
+function clear()
+  for ____, caption in pairs(captions) do
+    drop(caption)
+  end
+  captions = {}
+end
+--- Spot types a task uses, as `task_objects.script` picks them.
+TASK_SPOTS = {"storyline_task_location", "storyline_task_location_complex_timer", "secondary_task_location", "secondary_task_location_complex_timer"}
+--- Gap between the top of a spot and the bottom of its caption.
+GAP = 2
+--- Main-plot captions take the yellow `map_spots.xml` tints `storyline_task_spot`'s border with; the rest are white.
+CLR_STORYLINE = GetARGB(255, 242, 231, 11)
+CLR_PLAIN = GetARGB(255, 255, 255, 255)
+captions = {}
+xml = nil
+function key_of(id, spot)
+  return (tostring(id) .. "|") .. spot
+end
+--- Every spot that should carry a caption right now, keyed the way {@link captions} is.
+function desired(entries)
+  local wanted = {}
+  do
+    local i = 0
+    while i < #entries do
+      do
+        local entry = entries[i + 1]
+        if not entry.target then
+          goto __continue5
+        end
+        do
+          local s = 0
+          while s < #TASK_SPOTS do
+            local spot = TASK_SPOTS[s + 1]
+            if level.map_has_object_spot(entry.target, spot) ~= 0 then
+              wanted[key_of(entry.target, spot)] = {id = entry.target, spot_type = spot, text = entry.title, storyline = entry.storyline}
+            end
+            s = s + 1
+          end
+        end
+      end
+      ::__continue5::
+      i = i + 1
+    end
+  end
+  return wanted
+end
+--- Hands over the layout captions are built from; called once, when the panel is built.
+function attach(parsed_xml)
+  xml = parsed_xml
+end
+--- [TLE-FIX:map-refresh] Unique window names: a caption is looked up on its spot by name, so an old hidden caption can never be mistaken for a new one.
+serial = 0
+--- True when this caption is already a child of the spot. Attaching twice is not harmless: the engine logs "already attached" for every repeat.
+function is_attached(spot, caption)
+  local ok, found = pcall(spot.FindChild, spot, caption.name)
+  if ok then
+    return found ~= nil
+  end
+  return caption.attached == true
+end
+--- Rebuilds the caption set from the tasks in progress, creating and dropping windows only for spots that moved in or out.
+function refresh(entries)
+  if not xml then
+    return
+  end
+  if not task_list_extended.settings.task_captions then
+    clear()
+    return
+  end
+  local wanted = desired(entries)
+  for key, caption in pairs(captions) do
+    if not wanted[key] then
+      drop(caption)
+      captions[key] = nil
+    end
+  end
+  for key, want in pairs(wanted) do
+    local caption = captions[key]
+    local wnd = caption and caption.wnd or xml:InitTextWnd("map_caption", nil)
+    if wnd then
+      if not caption then
+        serial = serial + 1
+        caption = {wnd = wnd, name = "tle_caption_" .. tostring(serial), attached = false}
+        wnd:SetWindowName(caption.name)
+      end
+      if caption.text ~= want.text then
+        wnd:SetText(want.text)
+        wnd:AdjustHeightToText()
+        caption.text = want.text
+      end
+      if caption.storyline ~= want.storyline then
+        wnd:SetTextColor(want.storyline and CLR_STORYLINE or CLR_PLAIN)
+        caption.storyline = want.storyline
+      end
+      captions[key] = caption
+      local spot = level.map_get_object_spot_static(want.id, want.spot_type)
+      if spot then
+        if not is_attached(spot, caption) then
+          spot:AttachChildKeepOwner(wnd)
+          caption.attached = true
+        end
+        wnd:SetWndPos(vector2():set(
+          (spot:GetWidth() - wnd:GetWidth()) / 2,
+          -wnd:GetHeight() - GAP
+        ))
+        wnd:Show(true)
+      end
+    end
+  end
+end
+--- Forgets everything, for when the panel the module belonged to is gone (a level change takes the PDA and the whole map with it).
+function detach()
+  captions = {}
+  xml = nil
+end
