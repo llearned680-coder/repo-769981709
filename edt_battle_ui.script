@@ -1,0 +1,326 @@
+-- One-sheet encounter editor, in-world placement, and a non-interactive HUD.
+local B=edt_battle_builder.api
+local K=edt_battle_catalog.api
+local S=edt_battle_storage.api
+local C=edt_world_common.api
+local G=edt_battle_gear.api
+local D=edt_battle_defense.api
+local active=nil
+local hud=nil
+local parent=nil
+local hud_labels={}
+local hud_text=nil
+local objective=nil
+local last_hud=0
+local function tr(key) return C.tr('edt_battle_'..key,key) end
+local function text(w,value) w:TextControl():SetText(value) end
+local function selected(combo,rows)
+ return rows and rows[combo:GetCurrentIdx()+1]
+end
+local function fill(combo,rows,wanted)
+ combo:ClearList();local index=0
+ for i,r in ipairs(rows) do combo:AddItem(r.label or r.name,i-1);if r.key==wanted then index=i-1 end end
+ combo:SetCurrentIdx(index)
+end
+local function progress(st)
+ local result=tr('phase_'..st.phase)..' | A '..st.alive[1]..'/'..st.total[1]..' | B '..st.alive[2]..'/'..st.total[2]
+ if st.defense then
+  result=tr('wave')..' '..st.wave..'/'..st.waves..' | '..result
+  if st.phase=='intermission' or st.phase=='wave_cleanup' then result=result..' | '..tr('next_wave')..' '..st.next_wave..' s'
+  else result=result..' | '..tr('capture')..' '..st.capture..'/'..st.capture_limit..' s' end
+ else result=result..' | '..(st.phase=='preparing' and st.ready..'/'..st.expected or st.elapsed..' s') end
+ if st.result then result=result..' | '..tr(st.result) end
+ return result
+end
+class 'EDTBattleBuilder' (CUIScriptWnd)
+function EDTBattleBuilder:__init() super()
+ self.loading=true;self.level_name=level.name();self.plan=B.plan();self.index=1
+ self:SetWndRect(Frect():set(0,0,1024,768));self:AllowMovement(false)
+ local x=CScriptXmlInit();x:ParseFile('ui_edt_battle_builder.xml');self.xml=x
+ self.panel=x:InitStatic('panel',self);x:InitStatic('panel:frame',self.panel)
+ for _,key in ipairs({'title','name_label','groups_label','unit_label','armor_label','count_label','health_label','spread_label','weapon_label','ammo_label','player_label','limit_label'}) do
+  local label=x:InitTextWnd('panel:'..key,self.panel);label:SetText(tr(key))
+ end
+ self.intro=x:InitTextWnd('panel:intro',self.panel)
+ self.status=x:InitTextWnd('panel:status',self.panel)
+ self.point=x:InitTextWnd('panel:point',self.panel)
+ self.name_field=x:InitEditBox('panel:name',self.panel);self.name_field:SetText(self.plan.name)
+ self.saved=x:InitComboBox('panel:saved',self.panel)
+ self.list=x:InitListBox('panel:groups',self.panel)
+ self.unit=x:InitComboBox('panel:unit',self.panel)
+ self.weapon=x:InitComboBox('panel:weapon',self.panel)
+ self.player=x:InitComboBox('panel:player',self.panel)
+ self.mode=x:InitComboBox('panel:mode',self.panel)
+ self.mode:AddItem(tr('mode_battle'),0);self.mode:AddItem(tr('mode_defense'),1)
+ self.mode:SetCurrentIdx(self.plan.mode=='defense' and 1 or 0)
+ self.armor=x:InitComboBox('panel:armor',self.panel)
+ self.units=K.units();self.weapons=K.weapons()
+ self.numbers={};self.numeric={}
+ for _,r in ipairs({{key='count',min=1,max=8,integer=true},{key='health',min=1,max=100,integer=true},{key='spread',min=2,max=15,step=.5},{key='ammo',min=0,max=600,integer=true},{key='limit',min=0,max=1800,integer=true}}) do
+  local field=x:InitEditBox('panel:'..r.key,self.panel);field:SetText(r.key=='limit' and tostring(self.plan.limit) or '1')
+  self.numbers[r.key]=field
+  local binding=edt_ui_controls.api.bind(x,'panel:'..r.key..'_slider',self.panel,field,r)
+  if binding then binding.key=r.key;self.numeric[#self.numeric+1]=binding end
+ end
+ for i=0,2 do self.player:AddItem(tr('player_'..i),i) end
+ self.player:SetCurrentIdx(self.plan.player)
+ self.buttons={}
+ for _,key in ipairs({'save','load','forget','add_a','add_b','remove','place','here','aim','example','prepare','start','cleanup','repeat_battle','guide','close','defense_setup'}) do
+  local b=x:Init3tButton('panel:'..key,self.panel);self.buttons[key]=b;text(b,tr(key))
+  self:Register(b,key);self:AddCallback(key,ui_events.BUTTON_CLICKED,function() self:Action(key) end,self)
+ end
+ self:Register(self.list,'groups');self:AddCallback('groups',ui_events.LIST_ITEM_SELECT,self.Select,self)
+ self:Register(self.unit,'unit');self:AddCallback('unit',ui_events.LIST_ITEM_SELECT,self.Unit,self)
+ self:Register(self.weapon,'weapon');self:AddCallback('weapon',ui_events.LIST_ITEM_SELECT,self.Unit,self)
+ self:Register(self.mode,'mode');self:AddCallback('mode',ui_events.LIST_ITEM_SELECT,self.Mode,self)
+ self.help_frame=x:InitStatic('panel:help_frame',self.panel)
+ self.help=x:InitScrollView('panel:help_scroll',self.panel)
+ self.help_text=x:InitTextWnd('help_text',nil);self.help_text:SetText(tr('guide_text'));self.help_text:AdjustHeightToText();self.help:AddWindow(self.help_text,true)
+ self.help_frame:Show(false);self.help:Show(false)
+ self.loading=false;self:Saved();self:Groups();self:ShowGroup();self:Lock()
+end
+function EDTBattleBuilder:Saved()
+ self.saves=S.book()
+ if #self.saves==0 then self.saved:ClearList();self.saved:AddItem(tr('no_saves'),0);self.saved:SetCurrentIdx(0)
+ else fill(self.saved,self.saves) end
+end
+function EDTBattleBuilder:Groups()
+ self.loading=true;self.list:RemoveAll()
+ local numbers={0,0}
+ for _,g in ipairs(self.plan.groups) do
+  numbers[g.side]=numbers[g.side]+1
+  local unit=K.find(g.unit)
+  self.list:AddTextItem((g.side==1 and 'A' or 'B')..numbers[g.side]..(D.active(self.plan) and '' or g.point and ' *' or ' ?')..' | '..g.count..' | '..(unit and unit.label or g.unit))
+ end
+ self.index=math.min(math.max(1,self.index),#self.plan.groups);self.list:SetSelectedIndex(self.index-1);self.loading=false
+end
+function EDTBattleBuilder:ShowGroup()
+ self.loading=true
+ local g=self.plan.groups[self.index]
+ if g then
+  fill(self.unit,self.units,g.unit);fill(self.weapon,self.weapons,g.weapon)
+  self.armors=G.options(g.unit);fill(self.armor,self.armors,g.armor or '');self.armor_unit=g.unit
+  for _,key in ipairs({'count','health','spread','ammo'}) do self.numbers[key]:SetText(tostring(g[key])) end
+  local pt=g.point
+  local distance=pt and math.floor(math.sqrt(vector():set(pt.x,pt.y,pt.z):distance_to_sqr(db.actor:position()))+.5)
+  if D.active(self.plan) then
+   local d=self.plan.defense
+   self.point:SetText(d and d.center and tr('bound_to')..' '..(d.anchor_name or tr('anchor_player'))..' | '..d.radius..' m' or tr('defense_anchor'))
+  else
+  self.point:SetText(pt and (tr('point_set')..' '..tr(pt.level==level.name() and 'point_this_level' or 'point_other_level')..' | '..string.format(tr('point_distance'),distance)) or tr('point_help'))
+  end
+ end
+ self.loading=false;self:Unit();for _,b in ipairs(self.numeric) do b:refresh() end
+end
+function EDTBattleBuilder:ReadGroup()
+ local g=self.plan.groups[self.index];if not g then return true end
+ local unit=selected(self.unit,self.units);local weapon=selected(self.weapon,self.weapons)
+ if unit then g.unit=unit.key end
+ g.weapon=unit and unit.kind=='monster' and '' or weapon and weapon.key or ''
+ local armor=selected(self.armor,self.armors)
+ g.armor=unit and unit.kind=='human' and armor and armor.key or ''
+ for _,key in ipairs({'count','health','spread','ammo'}) do g[key]=tonumber(self.numbers[key]:GetText()) end
+ self.plan.name=self.name_field:GetText();self.plan.player=self.player:GetCurrentIdx();self.plan.limit=tonumber(self.numbers.limit:GetText())
+ local ok,why=B.validate(self.plan,false)
+ if not ok then self:Result(false,why) end
+ return ok
+end
+function EDTBattleBuilder:Select()
+ if self.loading then return end
+ local next_index=self.list:GetSelectedIndex()+1
+ if not self.plan.groups[next_index] or next_index==self.index then return end
+ if not self:ReadGroup() then self.loading=true;self.list:SetSelectedIndex(self.index-1);self.loading=false;return end
+ self.index=next_index;self:Groups();self:ShowGroup()
+end
+function EDTBattleBuilder:Unit()
+ if self.loading then return end
+ local u=selected(self.unit,self.units);local human=u and u.kind=='human'
+ if u and self.armor_unit~=u.key then
+  self.loading=true;local row=self.plan.groups[self.index]
+  self.armors=G.options(u.key);fill(self.armor,self.armors,row and row.armor or '')
+  self.armor_unit=u.key;self.loading=false
+ end
+ self.armor:Enable(human and not B.busy())
+ local gun=selected(self.weapon,self.weapons);local custom=human and gun and gun.key~=''
+ self.weapon:Enable(human and not B.busy());self.numbers.ammo:Enable(custom and not B.busy())
+ for _,b in ipairs(self.numeric) do if b.key=='ammo' then b.slider:Enable(custom and not B.busy()) end end
+end
+function EDTBattleBuilder:Mode()
+ if self.loading or B.busy() then return end
+ local mode=self.mode:GetCurrentIdx()==1 and 'defense' or 'battle'
+ if not self:ReadGroup() then self.mode:SetCurrentIdx(self.plan.mode=='defense' and 1 or 0);return end
+ local prior=self.plan.mode or 'battle';self.plan.mode=mode
+ if mode=='defense' and prior~='defense' then self.plan.defense=self.plan.defense or D.defaults();self.plan.player=1;self.plan.limit=0 end
+ local ok,why=B.set_plan(self.plan)
+ if not ok then self.plan.mode=prior;self.mode:SetCurrentIdx(prior=='defense' and 1 or 0);self:Result(false,why);return end
+ self:Reload()
+end
+function EDTBattleBuilder:Result(ok,why)
+ self.status:SetText(tr(why or (ok and 'saved_ok' or 'bad_settings')))
+end
+function EDTBattleBuilder:Reload()
+ self.plan=B.plan();self.name_field:SetText(self.plan.name);self.player:SetCurrentIdx(self.plan.player)
+ self.numbers.limit:SetText(tostring(self.plan.limit));self:Groups();self:ShowGroup();self:Saved()
+ self.loading=true;self.mode:SetCurrentIdx(self.plan.mode=='defense' and 1 or 0);self.loading=false;self:Lock()
+end
+function EDTBattleBuilder:Lock()
+ local st=B.status();local busy=st.phase~='idle'
+ local editable=not busy and not self.guiding
+ local defense=D.active(self.plan)
+ self.intro:SetText(tr(defense and 'def_short_intro' or 'intro'))
+ text(self.buttons.add_a,tr(defense and 'def_add_a' or 'add_a'))
+ text(self.buttons.add_b,tr(defense and 'def_add_b' or 'add_b'))
+ self.list:Enable(editable);self.name_field:Enable(editable);self.unit:Enable(editable);self.player:Enable(editable);self.saved:Enable(editable)
+ self.mode:Enable(editable)
+ for _,field in pairs(self.numbers) do field:Enable(editable) end
+ for _,b in ipairs(self.numeric) do b.slider:Enable(editable) end
+ for _,key in ipairs({'save','load','forget','add_a','add_b','remove','place','here','aim','example','prepare'}) do self.buttons[key]:Enable(editable) end
+ self.buttons.defense_setup:Enable(editable)
+ for _,key in ipairs({'place','here','aim'}) do self.buttons[key]:Enable(editable and not D.active(self.plan)) end
+ self.buttons.start:Enable(st.phase=='ready' and not self.guiding)
+ self.buttons.cleanup:Enable(busy and st.phase~='cleaning')
+ self.buttons.repeat_battle:Enable((st.phase=='finished' or st.phase=='ready') and not self.guiding)
+ if editable then self:Unit() else self.weapon:Enable(false);self.armor:Enable(false) end
+ self.locked_phase=st.phase
+end
+function EDTBattleBuilder:Action(key)
+ if key=='close' then self:Close();return end
+ if key=='guide' then
+  self.guiding=not self.guiding;self.help_frame:Show(self.guiding);self.help:Show(self.guiding)
+  text(self.buttons.guide,tr(self.guiding and 'back' or 'guide'));self:Lock();return
+ end
+ if key=='start' then local ok,why=B.start();self:Result(ok,why or 'countdown');if ok then self:Close() end;return end
+ if key=='cleanup' then B.cleanup();self:Lock();return end
+ if key=='repeat_battle' then local ok,why=B.repeat_battle();self:Result(ok,why or 'preparing');self:Lock();return end
+ if B.busy() then self:Result(false,'busy');return end
+ if self.guiding then return end
+ -- Loading a known scenario/example remains possible after invalid draft input.
+ if key=='load' then local ok,why=B.load(self.saved:GetCurrentIdx()+1);if ok then self:Reload() end;self:Result(ok,why);return end
+ if key=='example' then local ok,why=B.example();if ok then self:Reload() end;self:Result(ok,why);return end
+ if not self:ReadGroup() then return end
+ local ok,why=true,nil
+ if key=='defense_setup' then
+  if not D.active(self.plan) then self.plan.mode='defense';self.plan.defense=self.plan.defense or D.defaults();self.plan.player=1;self.plan.limit=0 end
+  ok,why=B.set_plan(self.plan);if ok then self:Close();edt_defense_ui.open();return end
+ elseif key=='save' then ok,why=B.set_plan(self.plan);if ok then ok,why=B.save(self.plan) end;self:Saved()
+ elseif key=='load' then ok,why=B.load(self.saved:GetCurrentIdx()+1);if ok then self:Reload() end
+ elseif key=='forget' then ok,why=S.forget(self.saved:GetCurrentIdx()+1);self:Saved()
+ elseif key=='example' then ok,why=B.example();if ok then self:Reload() end
+ elseif key=='add_a' or key=='add_b' then
+  local side=key=='add_a' and 1 or 2;local source
+  for _,g in ipairs(self.plan.groups) do if g.side==side then source=g end end
+  local g=S.copy(source or self.plan.groups[1]);g.side=side;g.point=nil
+  self.plan.groups[#self.plan.groups+1]=g
+  ok,why=B.set_plan(self.plan)
+  if not ok then table.remove(self.plan.groups) else self.index=#self.plan.groups;self:Groups();self:ShowGroup() end
+ elseif key=='remove' then
+  local old=table.remove(self.plan.groups,self.index);ok,why=B.set_plan(self.plan)
+  if not ok then table.insert(self.plan.groups,self.index,old) else self:Groups();self:ShowGroup() end
+ elseif key=='place' then
+  ok,why=B.set_plan(self.plan);if ok then ok,why=B.place(self.index) end
+  if ok then self:Close();return end
+ elseif key=='here' or key=='aim' then
+  local pt,err=key=='here' and B.here() or nil,nil
+  if key=='aim' then pt,err=self.open_aim,self.open_aim_error end
+  if not pt then ok=false;why=err or 'bad_point'
+  else self.plan.groups[self.index].point=pt;self.plan.level=level.name();ok,why=B.set_plan(self.plan);if ok then self:Groups();self:ShowGroup() end end
+ elseif key=='prepare' then
+  if D.active(self.plan) and not self.plan.defense.center then
+   ok,why=B.set_plan(self.plan);if ok then self:Close();edt_defense_ui.open();return end
+  else ok,why=B.prepare(self.plan);if ok then why='preparing' end end
+ end
+ self:Result(ok,why);self:Lock()
+end
+function EDTBattleBuilder:Update()
+ CUIScriptWnd.Update(self)
+ if not db.actor or not db.actor:alive() or self.level_name~=level.name() then self:Close();return end
+ edt_ui_controls.api.update(self.numeric)
+ if self.locked_phase~=B.status().phase then self:Lock() end
+ local st=B.status()
+ if st.phase~='idle' then
+  self.status:SetText(progress(st))
+ end
+end
+function EDTBattleBuilder:Close(discard)
+ if not discard and not B.busy() and self:ReadGroup() then B.set_plan(self.plan) end
+ self:HideDialog();self:Show(false);if Unregister_UI then Unregister_UI('EDTBattleBuilder') end
+ active=nil;GUI=nil
+end
+function EDTBattleBuilder:OnKeyboard(key,event)
+ if event==ui_events.WINDOW_KEY_PRESSED and key==DIK_keys.DIK_ESCAPE then self:Close();return true end
+ return CUIScriptWnd.OnKeyboard(self,key,event)
+end
+function open()
+ if active then return true end
+ if not db.actor then return false end
+ B.cancel_place()
+ local aim,why=B.aim()
+ local ok,err=pcall(function()
+  active=EDTBattleBuilder();active.open_aim=aim;active.open_aim_error=why;GUI=active
+  active:ShowDialog(true);if Register_UI then Register_UI('EDTBattleBuilder','edt_battle_ui','GUI') end
+ end)
+ if not ok then active=nil;GUI=nil;printf('[EDT][BATTLE-UI] open failed: %s',tostring(err));C.say(tr('ui_failed'));return false end
+ return true
+end
+local function clear_hud()
+ if hud then local old=hud;hud=nil
+  pcall(function() if parent then parent:DetachChild(old) else get_hud():RemoveDialogToRender(old) end end)
+  pcall(old.Show,old,false)
+ end
+ parent=nil;hud_text=nil;hud_labels={};objective=nil
+end
+local function update_hud()
+ local st=B.status();local placing=B.placing()
+ if not db.actor or not db.actor:alive() or not (active or placing or st.phase~='idle') then if hud then clear_hud() end;return end
+ if time_global()<last_hud then return end;last_hud=time_global()+100
+ if not hud then
+  if not get_hud or not get_hud() then return end
+  hud=CUIScriptWnd();hud:SetWndRect(Frect():set(0,0,1024,768));hud:Show(true)
+  if hud.SetAutoDelete then hud:SetAutoDelete(false) end
+  local owner=get_hud();parent=owner.GetWindow and owner:GetWindow()
+  if parent then parent:AttachChild(hud) else owner:AddDialogToRender(hud) end
+  local x=CScriptXmlInit();x:ParseFile('ui_edt_battle_builder.xml')
+  hud_text=x:InitTextWnd('hud_status',hud)
+  objective=x:InitTextWnd('world_objective',hud)
+  for i=1,8 do hud_labels[i]=x:InitTextWnd('world_label',hud) end
+ end
+ local message=placing and tr('placement_help') or st.phase=='countdown' and tr('phase_countdown')..' '..st.countdown
+  or progress(st)
+ hud_text:SetText(message)
+ local counters={0,0};local plan=B.scene_plan()
+ objective:Show(false)
+ local center=D.active(plan) and plan.defense and plan.defense.center
+ if center and center.level==level.name() and edt_npc_markers and edt_npc_markers.api then
+  local u=edt_npc_markers.api.project(vector():set(center.x,center.y+1,center.z))
+  if u and u.x>=0 and u.x<=1024 and u.y>=0 and u.y<=768 then
+   objective:SetText(tr('defense_point')..' | '..plan.defense.radius..' m')
+   objective:SetWndPos(vector2():set(math.max(0,math.min(804,u.x-110)),math.max(0,math.min(728,u.y-20))))
+   objective:Show(true)
+  end
+ end
+ for i,label in ipairs(hud_labels) do
+  local g=plan.groups[i];local pt=g and g.point;label:Show(false)
+  if g then counters[g.side]=counters[g.side]+1 end
+  if pt and pt.level==level.name() and edt_npc_markers and edt_npc_markers.api then
+   local u=edt_npc_markers.api.project(vector():set(pt.x,pt.y+1,pt.z))
+   if u and u.x>=0 and u.x<=1024 and u.y>=0 and u.y<=768 then
+    label:SetText((g.side==1 and 'A' or 'B')..counters[g.side]..' | '..g.count)
+    label:SetWndPos(vector2():set(math.max(0,math.min(884,u.x-70)),math.max(0,math.min(738,u.y-20))))
+    if label.SetTextColor then label:SetTextColor(g.side==1 and GetARGB(255,170,194,153) or GetARGB(255,210,177,122)) end
+    label:Show(true)
+   end
+  end
+ end
+end
+function on_game_start()
+ clear_hud();active=nil;GUI=nil
+ local function clear_session_ui()
+  B.cancel_place();clear_hud();last_hud=0
+  if active then pcall(active.Close,active,true) end
+  active=nil;GUI=nil
+ end
+ RegisterScriptCallback('actor_on_update',function() local ok,why=pcall(update_hud);if not ok then clear_hud();printf('[EDT][BATTLE-HUD] %s',tostring(why)) end end)
+ RegisterScriptCallback('actor_on_first_update',clear_session_ui)
+ RegisterScriptCallback('on_before_level_changing',clear_session_ui)
+ RegisterScriptCallback('on_before_load_input',clear_session_ui)
+end
