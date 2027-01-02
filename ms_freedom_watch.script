@@ -1,0 +1,280 @@
+-- ======================================================================
+-- ms_freedom_watch.script  (мод my_story, задание "Свободовский Шепот")
+-- Одна ночь, один пост:
+--   * день получения задания запоминается;
+--   * охрана стоит с 22:00 этого дня до 05:00 следующего и ровно один раз;
+--   * не успел или пост исчез - задание провалено;
+--   * таймер в правом верхнем углу до начала разговора с часовыми.
+-- ======================================================================
+
+local TASK_ID = "ms_freedom_base_infiltration"
+
+local SPAWN_HOUR = 22
+local LEAVE_HOUR = 5
+local ALARM_LEAVE_MIN = 60     -- [MSFIX-1] после тревоги: через час игры (если ГГ дальше 40 м)
+local ALARM_NEAR = 40
+local ALARM_FAR = 100          -- ...или сразу, как только ГГ ушел дальше
+local KEEP_GUARDS_FOR_FINALE = true -- не убирать пост, если игрок уже прошел внутрь
+
+-- [MSFIX-1] HUD вынесен в ms_freedom_card.script
+local next_tick = 0
+
+-- ---------------------------------------------------------------- состояние
+
+local function var(name)
+    return db.actor and load_var(db.actor, name)
+end
+
+local function set_var(name, value)
+    save_var(db.actor, name, value)
+end
+
+local function window_start()
+    return var("ms_fw_day") * 1440 + SPAWN_HOUR * 60
+end
+
+local function window_end()
+    return (var("ms_fw_day") + 1) * 1440 + LEAVE_HOUR * 60
+end
+
+function is_failed()
+    return var("ms_fw_failed") and true or false
+end
+
+-- Пост пройден: часовые пропустили или игрок уже на базе
+function is_cleared()
+    return (var("ms_barrier_free") or has_alife_info("st_ms_freedom_base_infil_done")) and true or false
+end
+
+local function is_talking()
+    return has_alife_info("ms_freedom_dialogue_ui_active") and not var("ms_barrier_free") and not is_failed()
+end
+
+-- Вызывается в момент выдачи задания
+function on_task_given()
+    if not db.actor or var("ms_fw_day") then return end
+    set_var("ms_fw_day", ms_utils.game_day())
+    set_var("ms_fw_given_min", ms_utils.game_minutes())
+end
+
+function may_spawn_guards()
+    if not var("ms_fw_day") or var("ms_fw_spawned") or is_failed() or is_cleared() then return false end
+    local now = ms_utils.game_minutes()
+    return now >= window_start() and now < window_end()
+end
+
+function on_guards_spawned()
+    if var("ms_guard_1") then
+        set_var("ms_fw_spawned", true)
+    end
+end
+
+function on_talk_started()
+    set_var("ms_fw_talk", true)
+    hud_remove()
+end
+
+-- Метку-объект можно удалять только после того, как движок обработал провал
+function can_release_target()
+    if not is_failed() then return false end
+    local info = task_manager.get_task_manager().task_info[TASK_ID]
+    return not info or info.status ~= "selected"
+end
+
+function fail(reason)
+    if not db.actor or is_failed() or has_alife_info("st_ms_freedom_base_infil_done") then return end
+    set_var("ms_fw_failed", true)
+    hud_remove()
+
+    local tm = task_manager.get_task_manager()
+    if tm.task_info[TASK_ID] then
+        tm:set_task_failed(TASK_ID)
+    end
+
+    if reason == "time" or reason == "guards" or reason == "hostile" or reason == "hit" then
+        if reason == "hit" then reason = "hostile" end
+        db.actor:give_game_news(
+            game.translate_string("st_ms_liman_name"),
+            game.translate_string("st_msfw_fail_" .. reason),
+            "ui_inGame2_Radiopomehi", 0, 9000)
+        xr_sound.set_sound_play(db.actor:id(), "pda_tips")
+    end
+end
+
+local function any_guard_alive()
+    for i = 1, 3 do
+        local id = var("ms_guard_" .. i)
+        local se = id and alife_object(id)
+        if se and se:alive() then return true end
+    end
+    return false
+end
+
+local function remove_post()
+    ms_freedom_base_logic.despawn_night_guards()
+    ms_freedom_base_logic.despawn_liman()
+    set_var("ms_guard_relaxed", nil)
+    if has_alife_info("ms_freedom_dialogue_ui_active") then
+        db.actor:disable_info_portion("ms_freedom_dialogue_ui_active")
+    end
+end
+
+-- Сейв, сделанный старой версией мода: задание уже выдано, а дня нет
+local function adopt_old_task(info)
+    local minutes = ms_utils.game_minutes()
+    if info.inited_time then
+        local ok, sec = pcall(function() return game.get_game_time():diffSec(info.inited_time) end)
+        if ok and sec then
+            minutes = minutes - math.floor(sec / 60)
+        end
+    end
+    set_var("ms_fw_day", math.floor(minutes / 1440))
+
+    if var("ms_guard_1") then
+        if ms_utils.game_minutes() >= window_start() then
+            set_var("ms_fw_spawned", true)
+        elseif not is_cleared() then
+            remove_post() -- пост из старой логики стоит раньше времени
+        end
+    end
+end
+
+-- [MSFIX-1] тревога: враг у поста или выстрел по часовому
+function trigger_alarm(reason)
+    if not db.actor or var("ms_fw_alarm") then return end
+    set_var("ms_fw_alarm", true)
+    set_var("ms_fw_alarm_min", ms_utils.game_minutes())
+    fail(reason)
+    hud_remove()
+    -- [MSFIX-2] открытый разговор обрывается сразу
+    if ms_freedom_dialogue_ui then ms_freedom_dialogue_ui.abort() end
+    if has_alife_info("ms_freedom_dialogue_ui_active") then
+        db.actor:disable_info_portion("ms_freedom_dialogue_ui_active")
+    end
+end
+
+-- Пост после тревоги тихо исчезает, и всё становится как раньше
+local function update_alarm()
+    if not (var("ms_fw_alarm") and var("ms_guard_1")) then return end
+    local gone = level.name() ~= "l07_military"
+    if not gone then
+        local dist = db.actor:position():distance_to(vector():set(-6.8, -6.14, 82.3))
+        local waited = ms_utils.game_minutes() - (var("ms_fw_alarm_min") or 0)
+        gone = dist > ALARM_FAR or (dist > ALARM_NEAR and waited >= ALARM_LEAVE_MIN)
+    end
+    if gone then remove_post() end
+end
+
+local function update_state()
+    update_alarm()
+    local info = task_manager.get_task_manager().task_info[TASK_ID]
+    if not var("ms_fw_day") then
+        if not info or is_cleared() then return end
+        adopt_old_task(info)
+    end
+
+    local expired = ms_utils.game_minutes() >= window_end()
+
+    if not is_failed() and not is_cleared() then
+        -- Начатый разговор дает доиграть сцену, даже если пробило 05:00
+        if expired and not is_talking() then
+            fail("time")
+        elseif var("ms_fw_spawned") and not any_guard_alive() then
+            fail("guards")
+        end
+    end
+
+    if expired and var("ms_guard_1") and not is_talking() then
+        if not (KEEP_GUARDS_FOR_FINALE and is_cleared()) then
+            remove_post()
+        end
+    end
+end
+
+-- ---------------------------------------------------------------------- HUD
+
+
+
+
+
+
+function hud_remove()
+    if ms_freedom_card then ms_freedom_card.hide() end
+end
+
+local function tr(id)
+    return game.translate_string(id)
+end
+
+local function span(minutes)
+    minutes = math.max(0, math.floor(minutes))
+    return string.format("%d %s %02d %s", math.floor(minutes / 60), tr("st_msfw_hours"), minutes % 60, tr("st_msfw_min"))
+end
+
+-- [MSFIX-1] данные для карточки (nil = карточка не нужна)
+function card_data()
+    if not db.actor or has_alife_info("ms_mod_complete_final")
+        or not has_alife_info("st_ms_freedom_infil_start") then
+        return nil
+    end
+    local visible = var("ms_fw_day")
+        and not var("ms_fw_talk")
+        and not var("ms_fw_alarm")
+        and not is_failed()
+        and not is_cleared()
+        and task_manager.get_task_manager().task_info[TASK_ID] ~= nil
+        and ms_utils.game_minutes() < window_end()
+    if not visible then return nil end
+
+    local now = ms_utils.game_minutes()
+    local given = var("ms_fw_given_min") or (window_start() - 12 * 60)
+    local total = math.max(1, window_end() - given)
+    local left = window_end() - now
+    local on_post = now >= window_start()
+    local hour = math.floor((now % 1440) / 60)
+
+    return {
+        caption = tr("st_msfw_caption"),
+        title = tr("st_msfw_title"),
+        left_label = tr("st_msfw_left"),
+        left_value = span(left),
+        fraction = math.max(0, math.min(1, left / total)),
+        urgent = left <= 180,
+        on_post = on_post,
+        status = on_post and tr("st_msfw_on_post") or (tr("st_msfw_to_post") .. " " .. span(window_start() - now)),
+        info = tr("st_msfw_info"),
+        quote = (hour < 4) and tr("st_msfw_dog") or tr("st_msfw_quote"),
+    }
+end
+
+
+
+-- ----------------------------------------------------------------- колбэки
+
+local function actor_on_update()
+    local tg = time_global()
+    if tg < next_tick then return end
+    next_tick = tg + 250
+
+    if not db.actor or has_alife_info("ms_mod_complete_final") or not has_alife_info("st_ms_freedom_infil_start") then
+        hud_remove()
+        return
+    end
+
+    update_state()
+end
+
+local function actor_on_first_update()
+    -- Окно диалога не переживает загрузку: сбрасываем "зависший" разговор
+    if has_alife_info("ms_freedom_dialogue_ui_active") and not var("ms_barrier_free") and not is_failed() then
+        db.actor:disable_info_portion("ms_freedom_dialogue_ui_active")
+        set_var("ms_guard_relaxed", nil)
+        set_var("ms_fw_talk", nil)
+    end
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    RegisterScriptCallback("actor_on_net_destroy", hud_remove)
+end

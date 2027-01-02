@@ -1,0 +1,834 @@
+-- ======================================================================
+-- MY STORY: «ТЁМНАЯ ЛОЩИНА» - КИНО-ТИТРЫ ВО ВРЕМЯ ЧЁРНОГО ЭКРАНА + НОЧНАЯ АТМОСФЕРА   [PATCH v14]
+-- ======================================================================
+-- Файл: gamedata\scripts\ms_night_story.script   (НОВЫЙ)
+--
+-- СЦЕНАРИЙ
+--   1) ms_knockout.script (фаза "black": игрока вырубил сталкер-одиночка) вызывает ms_night_story.start().
+--   2) Экран остаётся чёрным. На ~1.2 с тихо входит скрипка (холодная, ре минор, ~40% громкости),
+--      игровая музыка на это время приглушается.
+--   3) На 4-й секунде чёрного экрана начинают проявляться белые титры (карточки):
+--        эпиграф Мартина Гонсалеса де Селлорихо (Вальядолид, 1600), Потоси и банкротства Испании,
+--        лесопилка Саттера 1848 г., «Много ли человеку земли нужно?» Л. Н. Толстого, завершающая карточка.
+--      Каждая строка проявляется по очереди, медленно плывёт вверх, «дышит», затем карточка гаснет.
+--   4) После последней карточки внизу пульсирует приглашение: «ПРОБЕЛ или ЛКМ».
+--   5) Нажатие -> текст гаснет, скрипка затихает, игровое время переводится на ночь
+--      (по умолчанию 23:00-23:25, если сейчас не ночь), погода пересчитывается, окно закрывается,
+--      ms_knockout продолжает сцену (экран светлеет, игрок встаёт) - и уже ночь.
+--   6) Ночная атмосфера (волки, сверчки, ветер, шелест листвы, филин, скрип и треск ветвей, низкий гул)
+--      играет, пока на уровне НОЧЬ (по умолчанию 22:00-05:00) и пока игрок не покинул текущую локацию.
+--      Состояние хранится в save_var, поэтому переживает сохранение/загрузку на том же уровне.
+--
+-- ВАЖНО ДЛЯ ВВОДА
+--   Пока идёт сцена нокаута, ms_knockout держит level.disable_input(), а при отключённом вводе окна UI
+--   клавиши НЕ получают (Level_input.cpp: g_bDisableAllInput). Поэтому на время показа окна титров мы
+--   включаем ввод (окно диалога само блокирует движение: StopAnyMove()==true) и возвращаем блокировку
+--   при закрытии. ms_knockout.keep_locked() на это время приостанавливается (см. wants_input()).
+--
+-- НАДЁЖНОСТЬ
+--   * Всё, что может упасть, - в pcall. Нет файла звука -> тишина (sound_object подменяется на пустой).
+--   * Тексты лежат в string_table (rus - windows-1251, eng): в скрипте только ASCII-идентификаторы.
+--   * Любая ошибка в окне -> story пропускается, но ночь и звуки применяются.
+--
+-- ОТЛАДКА (консоль / другой скрипт):
+--   ms_night_story.debug_story()   - показать титры отдельно (без нокаута)
+--   ms_night_story.debug_night()   - сразу ночь + атмосфера
+--   ms_night_story.debug_stop()    - остановить всё (звуки, окно, вернуть громкость музыки)
+--   ms_night_story.debug_reset()   - снять флаг "титры уже показаны"
+-- ======================================================================
+
+local SND_DIR   = "scripts\\my_story\\"
+local VAR_DONE  = "ms_ns_story_done"
+local VAR_LEVEL = "ms_ns_amb_level"
+local VAR_MUS   = "ms_ns_mus_backup"
+
+-- ---------------------------------------------------------------- настройки (меняются в дашборде)
+local TEXT_DELAY_MS      = 4000     --@cfg  чёрный экран до появления первого текста
+local MUSIC_DELAY_MS     = 1200     --@cfg  когда входит скрипка
+local MUSIC_VOLUME       = 0.4      --@cfg  громкость скрипки (0..1) - тихая, ненавязчивая
+local MUSIC_FADE_IN_MS   = 7000     --@cfg
+local MUSIC_FADE_OUT_MS  = 5500     --@cfg
+local MUTE_GAME_MUSIC    = true     --@cfg  приглушить игровую музыку на время титров
+local LINE_STAGGER_MS    = 1800     --@cfg  пауза между строками карточки
+local LINE_FADE_MS       = 2400     --@cfg  сколько проявляется строка
+local CARD_FADEOUT_MS    = 1800     --@cfg  угасание карточки
+local CARD_GAP_MS        = 1100     --@cfg  чёрная пауза между карточками
+local READ_MS_PER_CHAR   = 70       --@cfg  время чтения (мс на символ) - длительность «удержания» карточки
+local DRIFT_PX           = 15       --@cfg  медленный дрейф текста вверх (px за карточку)
+local ALLOW_EARLY_SKIP   = false    --@cfg  true: пробел/ЛКМ можно жать и во время текста (для повторных прогонов)
+local FORCE_NIGHT        = true     --@cfg  переводить время на ночь
+local NIGHT_FROM_H       = 23       --@cfg  ночь начинается (час)
+local NIGHT_TO_H         = 5        --@cfg  ночь заканчивается (час)
+local NIGHT_TARGET_H     = 23       --@cfg  на какой час перескочить, если сейчас не ночь
+local NIGHT_TARGET_MIN   = 25       --@cfg  + случайные 0..N минут
+local AMB_ENABLED        = true     --@cfg  ночная атмосфера
+local AMB_WIND_VOL       = 0.4      --@cfg
+local AMB_CRICKET_VOL    = 0.26     --@cfg
+local AMB_EVENT_VOL      = 1        --@cfg  множитель громкости одиночных звуков (волки, филин, ветки...)
+local AMB_FADE_IN_MS     = 9500     --@cfg
+local AMB_FADE_OUT_MS    = 6000     --@cfg
+
+local MAX_LINES = 5
+
+-- карточки: строки лежат в string_table (идентификаторы st_ms_ns_*)
+-- @@CARDS_BEGIN
+local CARDS = {
+    { lines = { "st_ms_ns_c1_l1" }, src = "st_ms_ns_c1_src" },
+    { lines = { "st_ms_ns_c2_l1", "st_ms_ns_c2_l2", "st_ms_ns_c2_l3", "st_ms_ns_c2_l4" }, src = "st_ms_ns_c2_src" },
+    { lines = { "st_ms_ns_c3_l1", "st_ms_ns_c3_l2", "st_ms_ns_c3_l3", "st_ms_ns_c3_l4" }, src = "st_ms_ns_c3_src" },
+    { lines = { "st_ms_ns_c4_l1", "st_ms_ns_c4_l2", "st_ms_ns_c4_l3" }, src = "st_ms_ns_c4_src" },
+    { lines = { "st_ms_ns_c5_l1", "st_ms_ns_c5_l2", "st_ms_ns_c5_l3" }, src = "st_ms_ns_c5_src" },
+}
+-- @@CARDS_END
+local PROMPT_ID = "st_ms_ns_prompt"
+
+-- одиночные звуки ночи: интервалы в секундах, громкость min..max
+local EVENTS = {
+    { key = "wolf",   files = { "ns_wolf_1", "ns_wolf_2", "ns_wolf_3" },   imin = 75,  imax = 190, first_min = 25, first_max = 55,  vmin = 0.55, vmax = 0.90 },
+    { key = "owl",    files = { "ns_owl_1", "ns_owl_2" },                  imin = 45,  imax = 120, first_min = 14, first_max = 40,  vmin = 0.50, vmax = 0.80 },
+    { key = "leaves", files = { "ns_leaves_1", "ns_leaves_2", "ns_leaves_3" }, imin = 20, imax = 55, first_min = 8, first_max = 22, vmin = 0.45, vmax = 0.80 },
+    { key = "creak",  files = { "ns_creak_1", "ns_creak_2" },              imin = 50,  imax = 130, first_min = 30, first_max = 70,  vmin = 0.50, vmax = 0.80 },
+    { key = "snap",   files = { "ns_snap_1", "ns_snap_2" },                imin = 38,  imax = 105, first_min = 20, first_max = 60,  vmin = 0.50, vmax = 0.85 },
+    { key = "drone",  files = { "ns_drone_1" },                            imin = 130, imax = 270, first_min = 40, first_max = 90,  vmin = 0.45, vmax = 0.65 },
+}
+
+-- ---------------------------------------------------------------- состояние
+local S = { active = false, phase = "idle" }
+local wnd = nil
+local music = { snd = nil, started = false, vol_k = 0, fading_out = false, fade_t0 = 0, done = true }
+local A = { level = nil, gain = 0, last_tick = 0, next_update = 0, loops = {}, shots = {}, due = {}, last_file = {} }
+local snd_exists = {}
+local last_tg = nil
+
+-- ---------------------------------------------------------------- утилиты
+local function clamp01(x)
+    if x < 0 then return 0 elseif x > 1 then return 1 end
+    return x
+end
+
+local function ease(x)
+    x = clamp01(x)
+    return x * x * (3 - 2 * x)
+end
+
+-- [PATCH v15] iso_gain: множитель громкости СОБСТВЕННЫХ звуков, пока ms_world_isolation глушит мир
+local function iso_gain()
+    local g = 1.0
+    pcall(function()
+        if ms_world_isolation ~= nil then g = ms_world_isolation.snd_gain() end
+    end)
+    return g
+end
+
+local function tr(id)
+    local s = id
+    pcall(function() s = game.translate_string(id) end)
+    return s or id
+end
+
+local function sound_ok(name)
+    local v = snd_exists[name]
+    if v ~= nil then return v end
+    local ok, res = pcall(function() return getFS():exist("$game_sounds$", SND_DIR .. name .. ".ogg") end)
+    v = (ok and res ~= nil and res ~= false) and true or false
+    snd_exists[name] = v
+    return v
+end
+
+local function make_sound(name)
+    if not sound_ok(name) then return nil end
+    local ok, s = pcall(function() return sound_object(SND_DIR .. name) end)
+    if ok then return s end
+    return nil
+end
+
+local function is_night_hour(h)
+    if NIGHT_FROM_H > NIGHT_TO_H then
+        return h >= NIGHT_FROM_H or h < NIGHT_TO_H
+    end
+    return h >= NIGHT_FROM_H and h < NIGHT_TO_H
+end
+
+local function is_night_now()
+    local h = 12
+    pcall(function() h = level.get_time_hours() end)
+    return is_night_hour(h)
+end
+
+local function story_done()
+    local v = nil
+    pcall(function() v = load_var(db.actor, VAR_DONE) end)
+    return v ~= nil and v ~= "" and v ~= 0
+end
+
+-- ---------------------------------------------------------------- ИГРОВАЯ МУЗЫКА (приглушаем на время титров)
+local function mute_game_music()
+    if not MUTE_GAME_MUSIC or S.mus_backup then return end
+    pcall(function()
+        local v = get_console():get_float("snd_volume_music")
+        if v and v > 0.001 then
+            S.mus_backup = v
+            save_var(db.actor, VAR_MUS, v)
+            exec_console_cmd("snd_volume_music 0")
+        end
+    end)
+end
+
+local function restore_game_music()
+    local v = S.mus_backup
+    S.mus_backup = nil
+    if not v then return end
+    pcall(function()
+        exec_console_cmd("snd_volume_music " .. tostring(v))
+        save_var(db.actor, VAR_MUS, nil)
+    end)
+end
+
+-- после аварийного выхода из игры громкость могла остаться нулевой
+local function restore_music_after_crash()
+    pcall(function()
+        local v = load_var(db.actor, VAR_MUS)
+        if v and tonumber(v) and tonumber(v) > 0 then
+            local cur = get_console():get_float("snd_volume_music")
+            if not cur or cur < 0.001 then
+                exec_console_cmd("snd_volume_music " .. tostring(v))
+            end
+            save_var(db.actor, VAR_MUS, nil)
+        end
+    end)
+end
+
+-- ---------------------------------------------------------------- СКРИПКА
+local function music_start()
+    if music.snd then return end
+    local s = make_sound("ns_violin_theme")
+    if not s then music.done = true return end
+    local ok = pcall(function()
+        s:play_at_pos(db.actor, db.actor:position(), 0, sound_object.s2d + sound_object.looped)
+        s.volume = 0
+    end)
+    if not ok then return end
+    music.snd, music.started, music.vol_k, music.fading_out, music.done = s, true, 0, false, false
+    music.t0 = time_global()
+end
+
+local function music_begin_fade_out(tg)
+    if music.snd and not music.fading_out then
+        music.fading_out = true
+        music.fade_t0 = tg
+        music.fade_from = music.vol_k
+    end
+end
+
+local function music_stop_now()
+    local s = music.snd
+    music.snd, music.done, music.fading_out, music.started = nil, true, false, false
+    if s then pcall(function() s:stop() end) end
+end
+
+local function music_update(tg)
+    if music.done or not music.snd then return end
+    local k
+    if music.fading_out then
+        k = (music.fade_from or 1) * (1 - ease((tg - music.fade_t0) / MUSIC_FADE_OUT_MS))
+        if k <= 0.003 then
+            music_stop_now()
+            restore_game_music()
+            return
+        end
+    else
+        k = ease((tg - music.t0) / MUSIC_FADE_IN_MS)
+    end
+    music.vol_k = k
+    pcall(function() music.snd.volume = MUSIC_VOLUME * k * iso_gain() end)
+end
+
+-- ---------------------------------------------------------------- ВРЕМЯ СУТОК
+local function force_night()
+    if not FORCE_NIGHT then return end
+    pcall(function()
+        local h = level.get_time_hours()
+        local m = level.get_time_minutes()
+        if is_night_hour(h) then return end
+        local target = NIGHT_TARGET_H * 60 + math.random(0, math.max(0, NIGHT_TARGET_MIN))
+        local now = h * 60 + m
+        local diff = (target - now) % 1440
+        if diff < 5 then diff = diff + 1440 end
+        level.change_game_time(0, math.floor(diff / 60), diff % 60)
+        pcall(function() level_weathers.get_weather_manager():forced_weather_change() end)
+        pcall(function() surge_manager.SurgeManager.time_forwarded = true end)
+    end)
+end
+
+-- ---------------------------------------------------------------- НОЧНАЯ АТМОСФЕРА
+local function schedule_event(ev, tg, first)
+    local lo, hi = ev.imin, ev.imax
+    if first then lo, hi = ev.first_min, ev.first_max end
+    A.due[ev.key] = tg + math.random(lo, hi) * 1000
+end
+
+local function amb_loop_start(key, name, base)
+    local cur = A.loops[key]
+    if cur and cur.snd then
+        local pl = true
+        pcall(function() pl = cur.snd:playing() end)
+        if pl then return end
+    end
+    local s = make_sound(name)
+    if not s then return end
+    local ok = pcall(function()
+        s:play_at_pos(db.actor, db.actor:position(), 0, sound_object.s2d + sound_object.looped)
+        s.volume = 0
+    end)
+    if ok then A.loops[key] = { snd = s, base = base } end
+end
+
+local function amb_loops_stop()
+    for key, l in pairs(A.loops) do
+        if l.snd then pcall(function() l.snd:stop() end) end
+        A.loops[key] = nil
+    end
+end
+
+local function amb_oneshot(ev, tg)
+    local files = ev.files
+    local pick = math.random(1, #files)
+    if #files > 1 and A.last_file[ev.key] == pick then pick = (pick % #files) + 1 end
+    A.last_file[ev.key] = pick
+    local s = make_sound(files[pick])
+    if not s then return end
+    local vol = (ev.vmin + math.random() * (ev.vmax - ev.vmin)) * AMB_EVENT_VOL * A.gain
+    pcall(function()
+        s:play_at_pos(db.actor, db.actor:position(), 0, sound_object.s2d)
+        s.volume = vol
+        A.shots[#A.shots + 1] = { snd = s, t = tg }
+    end)
+end
+
+local function amb_prune_shots(tg)
+    for i = #A.shots, 1, -1 do
+        local e = A.shots[i]
+        local drop = false
+        if tg - e.t > 2500 then
+            local pl = false
+            pcall(function() pl = e.snd:playing() end)
+            if not pl or tg - e.t > 45000 then drop = true end
+        end
+        if drop then table.remove(A.shots, i) end
+    end
+end
+
+local function amb_set_loop_volumes()
+    for key, l in pairs(A.loops) do
+        if l.snd then pcall(function() l.snd.volume = l.base * A.gain end) end
+    end
+end
+
+local function amb_begin(lvl, silent_start)
+    if not AMB_ENABLED then return end
+    A.level = lvl
+    A.gain = silent_start and 0 or A.gain
+    A.next_update = 0
+    A.last_tick = 0
+    A.due = {}
+    local tg = time_global()
+    for _, ev in ipairs(EVENTS) do schedule_event(ev, tg, true) end
+    pcall(function() save_var(db.actor, VAR_LEVEL, lvl) end)
+end
+
+local function amb_end(permanent)
+    amb_loops_stop()
+    for i = #A.shots, 1, -1 do
+        pcall(function() A.shots[i].snd:stop() end)
+        A.shots[i] = nil
+    end
+    A.level, A.gain = nil, 0
+    if permanent then
+        pcall(function() save_var(db.actor, VAR_LEVEL, "") end)
+    end
+end
+
+local function amb_update(tg)
+    if not A.level then return end
+    if tg < A.next_update then return end
+    local dt = tg - (A.last_tick > 0 and A.last_tick or tg)
+    A.last_tick = tg
+    A.next_update = tg + 150
+    if dt < 0 or dt > 2000 then dt = 150 end
+
+    -- игрок покинул локацию -> атмосфера выключается насовсем
+    local lvl = nil
+    pcall(function() lvl = level.name() end)
+    if lvl and lvl ~= A.level then
+        amb_end(true)
+        return
+    end
+    if not db.actor or not db.actor:alive() then
+        A.gain = math.max(0, A.gain - dt / 1500)
+        amb_set_loop_volumes()
+        return
+    end
+
+    local want = is_night_now() and 1 or 0
+    if want > A.gain then
+        A.gain = math.min(want, A.gain + dt / AMB_FADE_IN_MS)
+    elseif want < A.gain then
+        A.gain = math.max(want, A.gain - dt / AMB_FADE_OUT_MS)
+    end
+
+    if A.gain > 0.002 then
+        amb_loop_start("wind", "ns_wind_loop", AMB_WIND_VOL)
+        amb_loop_start("crick", "ns_crickets_loop", AMB_CRICKET_VOL)
+        amb_set_loop_volumes()
+        if A.gain > 0.7 then
+            for _, ev in ipairs(EVENTS) do
+                local due = A.due[ev.key]
+                if not due then
+                    schedule_event(ev, tg, true)
+                elseif tg >= due then
+                    amb_oneshot(ev, tg)
+                    schedule_event(ev, tg, false)
+                end
+            end
+        end
+    elseif next(A.loops) ~= nil then
+        amb_loops_stop()     -- рассвет: сверчки и ветер умолкли
+    end
+    amb_prune_shots(tg)
+end
+
+-- ---------------------------------------------------------------- ОКНО ТИТРОВ
+class "ms_ns_wnd" (CUIScriptWnd)
+
+function ms_ns_wnd:__init() super()
+    self:SetWndRect(Frect():set(0, 0, 1024, 768))
+    pcall(function() self:AllowCursor(false) end)
+
+    local bg = CUIStatic()
+    bg:SetAutoDelete(true)
+    self:AttachChild(bg)
+    bg:InitTexture("ui_inGame2_white_rect")
+    bg:SetStretchTexture(true)
+    bg:SetWndPos(vector2():set(-512, -384))
+    bg:SetWndSize(vector2():set(2048, 1536))
+    bg:SetTextureColor(GetARGB(255, 0, 0, 0))
+    self.bg = bg
+
+    local rule = CUIStatic()
+    rule:SetAutoDelete(true)
+    self:AttachChild(rule)
+    rule:InitTexture("ui_inGame2_white_rect")
+    rule:SetStretchTexture(true)
+    rule:SetWndPos(vector2():set(432, 500))
+    rule:SetWndSize(vector2():set(160, 1))
+    rule:SetTextureColor(GetARGB(0, 200, 196, 186))
+    self.rule = rule
+
+    local f_main, f_src, f_prompt = nil, nil, nil
+    pcall(function() f_main = GetFontLetterica25() end)
+    f_src = GetFontLetterica16Russian()
+    f_prompt = GetFontLetterica18Russian()
+    if not f_main then f_main = GetFontLetterica18Russian() end
+
+    self.lines = {}
+    for i = 1, MAX_LINES do
+        self.lines[i] = self:MkText(f_main, 2)
+    end
+    self.src = self:MkText(f_src, 2)
+    self.prompt = self:MkText(f_prompt, 2)
+    self.cache = {}
+end
+
+function ms_ns_wnd:MkText(font, align)
+    local t = CUITextWnd()
+    self:AttachChild(t)
+    t:SetWndPos(vector2():set(62, 340))
+    t:SetWndSize(vector2():set(900, 40))
+    t:SetFont(font)
+    t:SetTextComplexMode(true)
+    t:SetTextAlignment(align or 2)
+    t:SetTextColor(GetARGB(0, 236, 232, 222))
+    t:SetText("")
+    return t
+end
+
+-- пишем альфу только при изменении (экономим вызовы)
+function ms_ns_wnd:SetA(ctl, key, a, r, g, b)
+    a = math.floor(a + 0.5)
+    if a < 0 then a = 0 elseif a > 255 then a = 255 end
+    if self.cache[key] == a then return end
+    self.cache[key] = a
+    ctl:SetTextColor(GetARGB(a, r, g, b))
+end
+
+function ms_ns_wnd:SetRuleA(a)
+    a = math.floor(a + 0.5)
+    if a < 0 then a = 0 elseif a > 255 then a = 255 end
+    if self.cache.rule == a then return end
+    self.cache.rule = a
+    self.rule:SetTextureColor(GetARGB(a, 200, 196, 186))
+end
+
+function ms_ns_wnd:Place(ctl, y, h)
+    ctl:SetWndPos(vector2():set(62, y))
+    ctl:SetWndSize(vector2():set(900, h or 40))
+end
+
+function ms_ns_wnd:OnKeyboard(dik, keyboard_action)
+    if keyboard_action == ui_events.WINDOW_KEY_PRESSED then
+        if dik == DIK_keys.DIK_SPACE or dik == DIK_keys.MOUSE_1 or dik == DIK_keys.DIK_RETURN
+            or (dik == DIK_keys.DIK_ESCAPE and S.phase == "prompt") then
+            pcall(function() ms_night_story.on_confirm() end)
+        end
+    end
+    return true
+end
+
+local function wnd_create()
+    local ok, w = pcall(function() return ms_ns_wnd() end)
+    if ok and w then
+        wnd = w
+        return true
+    end
+    printf("!ms_night_story: cannot create window: %s", tostring(w))
+    return false
+end
+
+local function wnd_show()
+    if not wnd then return false end
+    local ok = pcall(function()
+        if not wnd:IsShown() then wnd:ShowDialog(true) end
+    end)
+    return ok
+end
+
+local function wnd_hide()
+    local w = wnd
+    wnd = nil
+    if not w then return end
+    pcall(function() if w:IsShown() then w:HideDialog() end end)
+end
+
+-- ---------------------------------------------------------------- КАРТОЧКИ
+local function card_prepare(idx, tg)
+    local card = CARDS[idx]
+    local lines, chars = {}, 0
+    for i, id in ipairs(card.lines) do
+        if i > MAX_LINES then break end
+        local s = tr(id)
+        lines[i] = s
+        chars = chars + #s
+    end
+    local n = #lines
+    local src = card.src and tr(card.src) or nil
+    if src then chars = chars + #src * 0.5 end
+
+    local line_h = 42
+    local block_h = n * line_h
+    local top = 384 - (block_h + (src and 44 or 0)) / 2 - 8
+    local last_start = 700 + (n - 1) * LINE_STAGGER_MS
+    local src_start = last_start + math.floor(LINE_FADE_MS * 0.6) + 500
+    local reveal_end = (src and (src_start + LINE_FADE_MS)) or (last_start + LINE_FADE_MS)
+    local hold = math.max(2400, math.floor(chars * READ_MS_PER_CHAR * 0.55))
+    local out_start = reveal_end + hold
+    S.card = {
+        idx = idx, t0 = tg, n = n, top = top, line_h = line_h, block_h = block_h,
+        has_src = src ~= nil, src_start = src_start,
+        out_start = out_start, total = out_start + CARD_FADEOUT_MS,
+    }
+    for i = 1, MAX_LINES do
+        wnd.lines[i]:SetText(lines[i] or "")
+        wnd.cache["l" .. i] = nil
+    end
+    wnd.src:SetText(src or "")
+    wnd.cache.src = nil
+    wnd.cache.rule = nil
+end
+
+local function card_render(tg)
+    local c = S.card
+    if not c or not wnd then return end
+    local t = tg - c.t0
+    local out_k = 1 - ease((t - c.out_start) / CARD_FADEOUT_MS)
+    local drift = -DRIFT_PX * ease(t / c.total)
+    local breath = 0.94 + 0.06 * math.sin(t / 1000 * 1.6)
+    for i = 1, MAX_LINES do
+        local ctl = wnd.lines[i]
+        if i <= c.n then
+            local a = ease((t - (700 + (i - 1) * LINE_STAGGER_MS)) / LINE_FADE_MS) * out_k * breath * 255
+            wnd:SetA(ctl, "l" .. i, a, 236, 232, 222)
+            wnd:Place(ctl, c.top + (i - 1) * c.line_h + drift, c.line_h)
+        else
+            wnd:SetA(ctl, "l" .. i, 0, 236, 232, 222)
+        end
+    end
+    local ry = c.top + c.block_h + 10 + drift
+    if c.has_src then
+        local k = ease((t - c.src_start) / LINE_FADE_MS) * out_k
+        wnd:SetRuleA(k * 150)
+        wnd.rule:SetWndPos(vector2():set(432, ry))
+        wnd:SetA(wnd.src, "src", k * breath * 205, 168, 164, 154)
+        wnd:Place(wnd.src, ry + 14, 26)
+    else
+        wnd:SetRuleA(0)
+        wnd:SetA(wnd.src, "src", 0, 168, 164, 154)
+    end
+end
+
+local function cards_clear()
+    if not wnd then return end
+    for i = 1, MAX_LINES do wnd:SetA(wnd.lines[i], "l" .. i, 0, 236, 232, 222) end
+    wnd:SetA(wnd.src, "src", 0, 168, 164, 154)
+    wnd:SetRuleA(0)
+    S.card = nil
+end
+
+-- ---------------------------------------------------------------- ФАЗЫ
+local function relock_input()
+    if S.relock then
+        S.relock = false
+        pcall(function() level.disable_input() end)
+    end
+end
+
+local function finalize(tg)
+    wnd_hide()
+    relock_input()
+    S.active = false
+    S.phase = "idle"
+    pcall(function() save_var(db.actor, VAR_DONE, "1") end)
+    -- скрипка дотихает сама (music_update), громкость игровой музыки вернётся по окончании затухания
+    if music.done then restore_game_music() end
+    pcall(function() SendScriptCallback("ms_night_story_finished") end)
+end
+
+local function world_change()
+    force_night()
+    if AMB_ENABLED then
+        local lvl = nil
+        pcall(function() lvl = level.name() end)
+        if lvl then amb_begin(lvl, true) end
+    end
+end
+
+local function story_update(tg)
+    if not S.active then return end
+    local ph = S.phase
+    local el = tg - S.t0
+
+    if ph == "intro" then
+        if not S.music_on and el >= MUSIC_DELAY_MS then
+            S.music_on = true
+            music_start()
+        end
+        if el >= TEXT_DELAY_MS then
+            S.card_i = 1
+            card_prepare(1, tg)
+            S.phase = "card"
+        end
+
+    elseif ph == "card" then
+        card_render(tg)
+        if tg - S.card.t0 >= S.card.total then
+            cards_clear()
+            S.phase = "gap"
+            S.gap_t0 = tg
+        end
+
+    elseif ph == "gap" then
+        if tg - S.gap_t0 >= CARD_GAP_MS then
+            if S.card_i < #CARDS then
+                S.card_i = S.card_i + 1
+                card_prepare(S.card_i, tg)
+                S.phase = "card"
+            else
+                S.phase = "prompt"
+                S.prompt_t0 = tg
+                wnd.prompt:SetText(tr(PROMPT_ID))
+                local y = 640
+                wnd:Place(wnd.prompt, y, 30)
+                wnd.cache.prompt = nil
+            end
+        end
+
+    elseif ph == "prompt" then
+        local t = tg - S.prompt_t0
+        local pulse = 0.62 + 0.38 * math.sin(t / 1000 * 2.1)
+        wnd:SetA(wnd.prompt, "prompt", ease(t / 1800) * pulse * 235, 226, 222, 212)
+
+    elseif ph == "closing" then
+        local t = tg - S.close_t0
+        local pk = 1 - ease(t / 700)
+        wnd:SetA(wnd.prompt, "prompt", pk * 200, 226, 222, 212)
+        if not S.world_done and t >= 1100 then
+            S.world_done = true
+            world_change()
+        end
+        if t >= 2000 then finalize(tg) end
+    end
+
+end
+
+function on_confirm()
+    if not S.active then return end
+    local tg = time_global()
+    if S.phase == "prompt" then
+        if tg - S.prompt_t0 < 700 then return end
+        S.phase = "closing"
+        S.close_t0 = tg
+        music_begin_fade_out(tg)
+        pcall(function()
+            local snd = make_sound("ns_drone_1")      -- мягкая «нота-вдох» при пробуждении
+            if snd then
+                snd:play_at_pos(db.actor, db.actor:position(), 0, sound_object.s2d)
+                snd.volume = 0.30 * iso_gain()
+                S.refs = S.refs or {}
+                S.refs[#S.refs + 1] = snd
+            end
+        end)
+    elseif ALLOW_EARLY_SKIP and (S.phase == "intro" or S.phase == "card" or S.phase == "gap") then
+        cards_clear()
+        S.phase = "prompt"
+        S.prompt_t0 = tg - 1800
+        wnd.prompt:SetText(tr(PROMPT_ID))
+        wnd:Place(wnd.prompt, 640, 30)
+        wnd.cache.prompt = nil
+        S.music_on = true
+        music_start()
+    end
+end
+
+-- ---------------------------------------------------------------- ПУБЛИЧНЫЙ API
+-- Возвращает true, если титры запущены (тогда ms_knockout ждёт is_active()==false).
+function start()
+    if S.active then return true end
+    if not db.actor then return false end
+    if story_done() then return false end
+    if not wnd_create() then
+        world_change()          -- окно не создалось: хотя бы ночь и звуки
+        pcall(function() save_var(db.actor, VAR_DONE, "1") end)
+        return false
+    end
+    S = { active = true, phase = "intro", t0 = time_global(), card_i = 0, music_on = false, relock = false }
+    pcall(function()
+        S.relock = ms_knockout ~= nil and ms_knockout.is_scene_active ~= nil and ms_knockout.is_scene_active() and true or false
+    end)
+    mute_game_music()
+    if not wnd_show() then
+        wnd_hide()
+        S.active = false
+        S.phase = "idle"
+        restore_game_music()
+        world_change()
+        pcall(function() save_var(db.actor, VAR_DONE, "1") end)
+        return false
+    end
+    -- при отключённом вводе окно не получает клавиш: включаем ввод (движение блокирует сам диалог)
+    pcall(function() level.enable_input() end)
+    return true
+end
+
+function is_active()
+    return S.active == true
+end
+
+-- true, пока окно титров открыто: ms_knockout не должен повторно вызывать level.disable_input()
+function wants_input()
+    return S.active == true and wnd ~= nil
+end
+
+function abort(why)
+    if not S.active and not wnd then return end
+    printf("!ms_night_story: aborted: %s", tostring(why))
+    wnd_hide()
+    S.active = false
+    S.phase = "idle"
+    music_stop_now()
+    restore_game_music()
+end
+
+-- ---------------------------------------------------------------- КОЛБЭКИ
+function actor_on_update()
+    if not db.actor then return end
+    local tg = time_global()
+    local ok, err = pcall(function()
+        music_update(tg)
+        if S.active then
+            story_update(tg)
+        end
+        amb_update(tg)
+    end)
+    if not ok then
+        printf("!ms_night_story: update error: %s", tostring(err))
+        if S.active then abort("update error") end
+    end
+end
+
+function actor_on_first_update()
+    -- (новая локация/загрузка) всё runtime-состояние сбрасывается
+    S = { active = false, phase = "idle" }
+    wnd = nil
+    music = { snd = nil, started = false, vol_k = 0, fading_out = false, fade_t0 = 0, done = true }
+    A = { level = nil, gain = 0, last_tick = 0, next_update = 0, loops = {}, shots = {}, due = {}, last_file = {} }
+    if not db.actor then return end
+
+    restore_music_after_crash()
+
+    local saved = nil
+    pcall(function() saved = load_var(db.actor, VAR_LEVEL) end)
+    if saved and saved ~= "" then
+        local lvl = nil
+        pcall(function() lvl = level.name() end)
+        if lvl == saved then
+            amb_begin(lvl, true)           -- загрузка на той же локации: атмосфера возвращается плавно
+        else
+            pcall(function() save_var(db.actor, VAR_LEVEL, "") end)   -- игрок ушёл с локации: насовсем
+        end
+    end
+end
+
+function actor_on_net_destroy()
+    -- звуки и окно принадлежат уходящему миру; громкость музыки возвращаем
+    pcall(function()
+        if S.mus_backup then exec_console_cmd("snd_volume_music " .. tostring(S.mus_backup)) end
+    end)
+    pcall(function() save_var(db.actor, VAR_MUS, nil) end)
+    S = { active = false, phase = "idle" }
+    wnd = nil
+    music = { snd = nil, started = false, vol_k = 0, fading_out = false, fade_t0 = 0, done = true }
+    A = { level = nil, gain = 0, last_tick = 0, next_update = 0, loops = {}, shots = {}, due = {}, last_file = {} }
+end
+
+function on_game_start()
+    -- [MS-FIX] без объявления axr_main пишет "non existing intercept" при SendScriptCallback
+    pcall(function() AddScriptCallback("ms_night_story_finished") end)
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    RegisterScriptCallback("actor_on_net_destroy", actor_on_net_destroy)
+    RegisterScriptCallback("main_menu_on_quit", actor_on_net_destroy)
+end
+
+-- ---------------------------------------------------------------- ОТЛАДКА
+function debug_reset()
+    if not db.actor then return end
+    pcall(function() save_var(db.actor, VAR_DONE, nil) end)
+end
+
+function debug_story()
+    debug_reset()
+    start()
+end
+
+function debug_night()
+    force_night()
+    local lvl = nil
+    pcall(function() lvl = level.name() end)
+    if lvl then amb_begin(lvl, true) end
+end
+
+function debug_stop()
+    abort("debug_stop")
+    amb_end(true)
+    restore_game_music()
+    pcall(function() level.enable_input() end)
+end

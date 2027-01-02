@@ -1,0 +1,79 @@
+-- ======================================================================
+-- MY STORY: замер просадок FPS (диагностика, по умолчанию ВЫКЛЮЧЕН)
+-- ======================================================================
+-- Консоль:   run_string ms_perf_probe.start()
+--            ... походить по Тёмной Лощине до просадки ...
+--            run_string ms_perf_probe.report()
+-- В лог пишется: какой actor_on_update сюжетного мода работал дольше 4 мс,
+-- и каждый «длинный кадр» (> 45 мс) с отметкой, был ли в нём виноват мод.
+-- ======================================================================
+local MODULES = {
+    "ms_bar_noman_logic", "ms_cordon_stash", "ms_distress_manager", "ms_echo", "ms_freedom_base_logic",
+    "ms_isg_ambush", "ms_knockout", "ms_level_transfer", "ms_marsh_encounter", "ms_night_story",
+    "ms_novikov_marker", "ms_pda_intercept", "ms_plethysmograph", "ms_pripyat_scene", "ms_radio_handler",
+    "ms_red_forest_scene", "ms_signal_handler", "ms_torch_manager", "ms_truck_cemetery_vision",
+    "ms_world_isolation", "my_story_after_td_logic", "my_story_ambush_logic", "my_story_dark_forest",
+    "my_story_messages", "my_story_pda_chat", "my_story_stage_2_logic",
+}
+local SLOW_MS, SPIKE_MS = 4, 45
+local wrapped, stats, frame_cost, spikes, ours, last_log = {}, {}, 0, 0, 0, 0
+
+local function on_frame()
+    local d = device().time_delta
+    if d > SPIKE_MS then
+        spikes = spikes + 1
+        if frame_cost > d * 0.4 then ours = ours + 1 end
+        if time_global() - last_log > 500 then
+            last_log = time_global()
+            printf("[MS_PERF] spike %s ms on %s, story scripts: %s ms", tostring(d), level.name(), string.format("%.2f", frame_cost))
+        end
+    end
+    frame_cost = 0
+end
+
+function start()
+    if next(wrapped) then return end
+    for _, name in ipairs(MODULES) do
+        local mod = _G[name]
+        local fn = mod and (mod.actor_on_update or mod.on_actor_update)
+        if fn then
+            local timer = profile_timer()
+            local st = { total = 0, calls = 0, max = 0 }
+            stats[name] = st
+            local wrap = function(...)
+                timer:start()
+                fn(...)
+                timer:stop()
+                local ms = timer:time() / 1000 - st.total
+                st.total = st.total + ms
+                st.calls = st.calls + 1
+                if ms > st.max then st.max = ms end
+                frame_cost = frame_cost + ms
+                if ms > SLOW_MS then printf("[MS_PERF] slow: %s %s ms", name, string.format("%.2f", ms)) end
+            end
+            UnregisterScriptCallback("actor_on_update", fn)
+            RegisterScriptCallback("actor_on_update", wrap)
+            wrapped[name] = { fn = fn, wrap = wrap }
+        end
+    end
+    RegisterScriptCallback("actor_on_update", on_frame)
+    printf("[MS_PERF] started")
+end
+
+function report()
+    printf("[MS_PERF] long frames: %s, of them story mod is to blame: %s", tostring(spikes), tostring(ours))
+    for name, st in pairs(stats) do
+        if st.calls > 0 then
+            printf("[MS_PERF] %s avg %s ms, max %s ms", name, string.format("%.3f", st.total / st.calls), string.format("%.2f", st.max))
+        end
+    end
+end
+
+function stop()
+    for _, w in pairs(wrapped) do
+        UnregisterScriptCallback("actor_on_update", w.wrap)
+        RegisterScriptCallback("actor_on_update", w.fn)
+    end
+    UnregisterScriptCallback("actor_on_update", on_frame)
+    wrapped = {}
+end

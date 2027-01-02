@@ -1,0 +1,1112 @@
+-- ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+-- СЮЖЕТНЫЙ МОД: БАЗА СВОБОДЫ (INFOPORSHEN & PROXIMITY V49.0 - CINEMATIC)
+-- ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+local GUARD_POS = vector():set(-5.0560, -6.1444, 82.5526)
+local GUARD_LVID = 287019
+local GUARD_GVID = 2103
+local AGGRO_DISTANCE = 2.0 
+-- [MSFIX-1] посты часовых: отсюда они не уходят (кроме финального отступления)
+local GUARD_POSTS = {
+    vector():set(-4.8, -6.14, 82.5),
+    vector():set(-6.8, -6.14, 82.3),
+    vector():set(-8.8, -6.14, 82.1),
+}
+local POST_DRIFT = 0.6           -- допустимое смещение, м
+local HOSTILE_RANGE = 15.0       -- с этой дистанции часовой опознает врага
+local HOSTILE_CLOSE = 8.0        -- ближе этого опознает и без прямой видимости
+local next_hostile_check = 0
+local DIST_PAUSE = 5.0 
+
+-- Спокойная стойка: стоят, оружие в руках, никого не берут на прицел
+local CALM_STATE = "guard_na"
+local FIRE_STATE = "ms_guard_fire"    -- огонь с места
+local FIRE_DIST = 60
+local AIM_ALARM_DIST = 60             -- выстрел в сторону часового
+local AIM_ALARM_MISS = 2.5            -- на сколько метров можно "промахнуться"
+local NEAR_SHOT_DIST = 12             -- любой выстрел рядом с постом (до пропуска)
+
+local current_step = 0
+local step_timer = 0
+local is_paused = false
+local current_snd_obj = nil
+
+_G.ms_block_pda_news = false 
+
+-- ЛИМАН (ОБНОВЛЕННЫЕ КООРДИНАТЫ)
+local LIMAN_SPAWN_POS = vector():set(-14.7736, 7.2556, 68.4941)
+local LIMAN_SPAWN_LVID = 278249
+local LIMAN_GROUND_POS = vector():set(-23.5, 0.2, 65.0)
+local LIMAN_DEST_POS = vector():set(-40.5141, -10.7701, -44.8558)
+local LIMAN_DEST_LVID = 255075
+
+local BARRIER_Z_LINE = 83.8 
+local BARRIER_X_MIN = -15.0
+local BARRIER_X_MAX = 5.0
+
+-- ТОЧНЫЕ КООРДИНАТЫ МЕТКИ ЗАДАНИЯ
+local TARGET_SPOT_POS = vector():set(-6.8649, -6.1393, 83.8462)
+local TARGET_SPOT_LVID = 285603
+local TARGET_SPOT_GVID = 2103
+local TARGET_STORY_ID = "ms_freedom_checkpoint_target"
+
+local ms_cleanup_full_stop = 0
+local is_script_spawning = false
+
+-- НОВЫЕ КООРДИНАТЫ ДЛЯ ЗАВЕРШЕНИЯ (МОСТ)
+local BRIDGE_FINISH_POS = vector():set(-6.7815, -6.1278, 67.9628)
+
+-- ФИНАЛЬНЫЕ КООРДИНАТЫ (ВЗРЫВЫ)
+local FINAL_TRIGGER_POS = vector():set(-6.7896, -6.1171, 85.9509)
+local FINAL_TELEPORT_POS = vector():set(-7.0012, -6.1222, 85.3097)
+local RETREAT_DEST_POS = vector():set(-40.5141, -10.7701, -44.8558)
+local RETREAT_DEST_LVID = 255075
+
+-- 11 БАЗОВЫХ ТОЧЕК (НАЧАЛО С ДИСТАНЦИИ 30М ОТ ИГРОКА)
+local explosion_points = {
+    vector():set(-5.0, -6.1, 55.0),           -- Первая точка (далеко впереди)
+    vector():set(-9.2, -3.5, 48.0),           -- Спуск с моста
+    vector():set(-12.8, 0.0, 40.0),           -- Подход к склону
+    vector():set(-15.8, 0.0, 30.0),           -- Склон
+    vector():set(6.2, -5.2, 23.0),            -- Площадка справа
+    vector():set(-13.8, 8.5, 3.3),            -- У здания
+    vector():set(-6.6, -6.8, -0.9),           -- Центр базы
+    vector():set(-0.9, -5.2, -20.3),          -- Путь к штабу
+    vector():set(2.7, 8.7, 4.1),              -- Хоздвор
+    vector():set(-25.2, -7.3, -20.7),         -- Около лута
+    vector():set(-40.5, -10.7, -40.8)         -- Глубина базы
+}
+
+-- ДАННЫЕ ДЛЯ ДИНАМИЧЕСКИХ НОВОСТЕЙ
+local ms_dynamic_news_config = {
+    [1] = { h = "st_ms_news_h_1", t = "st_ms_news_t_1", i = "ui_inGame2_Strelok" },
+    [2] = { h = "st_ms_news_h_2", t = "st_ms_news_t_2", i = "ui_inGame2_Strelok" },
+    [3] = { h = "st_ms_news_h_3", t = "st_ms_news_t_3", i = "ui_inGame2_Freedom_1" },
+    [4] = { h = "st_ms_news_h_4", t = "st_ms_news_t_4", i = "ui_inGame2_Freedom_2" },
+    [5] = { h = "st_ms_news_h_5", t = "st_ms_news_t_5", i = "ui_inGame2_Freedom_3" },
+    [6] = { h = "st_ms_news_h_6", t = "st_ms_news_t_6", i = "ui_inGame2_Dolg_1" },
+    [7] = { h = "st_ms_news_h_7", t = "st_ms_news_t_7", i = "ui_inGame2_Radiopomehi" },
+    [8] = { h = "st_ms_news_h_8", t = "st_ms_news_t_8", i = "ui_inGame2_Dolg_2" },
+    [9] = { h = "st_ms_news_h_9", t = "st_ms_news_t_9", i = "ui_inGame2_Strelok" },
+    [10] = { h = "st_ms_news_h_10", t = "st_ms_news_t_10", i = "ui_inGame2_Strelok" },
+    [11] = { h = "st_ms_news_h_11", t = "st_ms_news_t_11", i = "ui_inGame2_Radiopomehi" }
+}
+
+function on_game_start()
+    if state_lib and state_lib.states and not state_lib.states[FIRE_STATE] then
+        state_lib.states[FIRE_STATE] = {
+            weapon = "fire",
+            movement = move.stand,
+            mental = anim.danger,
+            bodystate = move.standing,
+            animstate = nil,
+            animation = nil,
+            fast_set = true,
+        }
+    end
+    -- мгновенная тревога: выстрел в сторону поста или попадание по часовому
+    RegisterScriptCallback("actor_on_weapon_fired", actor_on_weapon_fired)
+    RegisterScriptCallback("npc_on_before_hit", npc_on_before_hit)
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    RegisterScriptCallback("on_enemy_eval", on_enemy_eval)
+    RegisterScriptCallback("npc_on_hit_callback", npc_on_hit_callback)
+    -- [MSFIX-1] зачистку вокруг поста ведет ms_freedom_zone.script
+    RegisterScriptCallback("actor_on_item_take", actor_on_item_take)
+    RegisterScriptCallback("on_before_key_press", on_before_key_press)
+    RegisterScriptCallback("on_before_key_hold", on_before_key_hold)
+
+    -- [CRASH FIX]: Защита оффлайн-боевки от фантомных/удаленных членов сквада
+    if _G.get_random_npc then
+        local orig_get_random_npc = _G.get_random_npc
+        _G.get_random_npc = function(squad)
+            if not (squad and squad.squad_members) then return nil end
+            local valid_members = {}
+            for k in squad:squad_members() do
+                local se_obj = alife_object(k.id)
+                if se_obj then
+                    valid_members[#valid_members + 1] = se_obj
+                end
+            end
+            if #valid_members == 0 then return nil end
+            return valid_members[math.random(#valid_members)]
+        end
+    end
+
+    if sim_offline_combat and sim_offline_combat.CalculateNPCPowerOrig then
+        local orig_calc_power = sim_offline_combat.CalculateNPCPowerOrig
+        sim_offline_combat.CalculateNPCPowerOrig = function(se_obj, ...)
+            if not se_obj then return 0 end
+            return orig_calc_power(se_obj, ...)
+        end
+    end
+end
+
+function actor_on_first_update()
+    ensure_checkpoint_target()
+end
+
+-- ПРОВЕРКА АКТИВНОСТИ НЕВИДИМОГО БАРЬЕРА ПЕРЕД БЛОКПОСТОМ
+function is_barrier_active()
+    if not (db.actor and level and level.name) then return false end
+    if level.name() ~= "l07_military" then return false end
+    if has_alife_info("ms_mod_complete_final") then return false end
+    if not has_alife_info("st_ms_freedom_infil_start") then return false end
+
+    -- [MSFIX-1] тревога: задание провалено, ограничения сняты
+    if load_var(db.actor, "ms_fw_alarm") then return false end
+
+    -- Барьер снят по сюжету (диалог успешно завершен или финал сцены)
+    if load_var(db.actor, "ms_barrier_free") then return false end
+
+    -- Барьер отключается, если охрана уже отступает
+    if load_var(db.actor, "ms_guards_retreating") then return false end
+
+    -- Проверяем наличие охраны на посту
+    local g1_id = load_var(db.actor, "ms_guard_1")
+    if not g1_id then return false end
+
+    -- Если началась стрельба и охрана сагрена — снимаем невидимую стену для честного боя
+    if db.storage[g1_id] and db.storage[g1_id].ms_guard_angry then
+        return false
+    end
+
+    return true
+end
+
+-- МЯГКИЙ БАРЬЕР: ПРОВЕРКА ДВИЖЕНИЯ В СТОРОНУ БАЗЫ
+local function is_moving_towards_base(bind)
+    if not is_barrier_active() then return false end
+    
+    local pos = db.actor:position()
+    -- Проверяем створ прохода перед блокпостом
+    if pos.x > BARRIER_X_MIN and pos.x < BARRIER_X_MAX then
+        -- Рубеж блокировки перед охраной
+        if pos.z <= (BARRIER_Z_LINE + 1.2) and pos.z >= (BARRIER_Z_LINE - 4.0) then
+            local cam_dir = device().cam_dir
+            if not cam_dir then return false end
+            
+            -- cam_dir.z < -0.05: игрок смотрит в сторону базы/моста (вглубь)
+            if cam_dir.z < -0.05 then
+                if bind == key_bindings.kFWD 
+                   or bind == key_bindings.kSPRINT_TOGGLE 
+                   or bind == key_bindings.kJUMP 
+                   or bind == key_bindings.kL_STRAFE 
+                   or bind == key_bindings.kR_STRAFE then
+                    return true
+                end
+            -- cam_dir.z > 0.05: игрок смотрит назад на дорогу, но пятится
+            elseif cam_dir.z > 0.05 then
+                if bind == key_bindings.kBACK then
+                    return true
+                end
+            else
+                -- Боковой стрейф вдоль линии
+                if bind == key_bindings.kL_STRAFE or bind == key_bindings.kR_STRAFE then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+function on_before_key_press(dik, bind, dis, flags)
+    if is_moving_towards_base(bind) then
+        flags.ret_value = false
+        return true
+    end
+end
+
+function on_before_key_hold(dik, bind, dis, flags)
+    if is_moving_towards_base(bind) then
+        flags.ret_value = false
+        return true
+    end
+end
+
+-- РЕГИСТРАЦИЯ И ОЧИСТКА МЕТКИ ЗАДАНИЯ
+function ensure_checkpoint_target()
+    if not db.actor then return end
+    
+    local failed = ms_freedom_watch.is_failed()
+    if has_alife_info("st_ms_freedom_base_infil_done") or ms_freedom_watch.can_release_target() then
+        local t_id = load_var(db.actor, "ms_freedom_target_id")
+        if t_id then
+            local se_obj = alife_object(t_id)
+            if se_obj then
+                if safe_release_manager then
+                    safe_release_manager.release(se_obj)
+                else
+                    alife():release(se_obj, true)
+                end
+            end
+            save_var(db.actor, "ms_freedom_target_id", nil)
+        end
+        return
+    end
+
+    if failed or not has_alife_info("st_ms_freedom_infil_start") then return end
+
+    local t_id = load_var(db.actor, "ms_freedom_target_id")
+    local t_obj = t_id and alife_object(t_id)
+    if not (t_obj and t_obj:section_name() == "space_restrictor") then
+        local se_spot = alife():create("space_restrictor", TARGET_SPOT_POS, TARGET_SPOT_LVID, TARGET_SPOT_GVID)
+        if se_spot then
+            save_var(db.actor, "ms_freedom_target_id", se_spot.id)
+            if story_objects then
+                story_objects.register(se_spot.id, TARGET_STORY_ID)
+            end
+        end
+    else
+        if story_objects and not get_story_object_id(TARGET_STORY_ID) then
+            story_objects.register(t_id, TARGET_STORY_ID)
+        end
+    end
+end
+
+-- [MSFIX-1] server_entity_on_register перенесен в ms_freedom_zone.script
+-- (там же исправлен вызов alife_object(65535) для объектов без отряда)
+
+function clear_area_150m()
+    -- [MSFIX-1] вместо 150 м чистим запретную зону 20 м
+    ms_freedom_zone.sweep_now()
+end
+
+function npc_on_hit_callback(npc, amount, local_direction, who, bone_index)
+    if not (npc and who and who:id() == db.actor:id()) then return end
+    if not (amount > 0 and is_post_guard(npc:id())) then return end
+    if load_var(db.actor, "ms_guards_retreating") then return end
+
+    local tm = task_manager.get_task_manager()
+    if tm.task_info["ms_find_freedom_documents"] then
+        tm:set_task_failed("ms_find_freedom_documents")
+    end
+    -- [MSFIX-1] одна общая тревога: провал, снятие ограничений, огонь по ГГ
+    raise_alarm("hit")
+end
+
+function is_post_guard(id)
+    if not (db.actor and id) then return false end
+    for i = 1, 3 do
+        if id == load_var(db.actor, "ms_guard_" .. i) then return true end
+    end
+    return false
+end
+
+-- [MSFIX-1] Враг ли ГГ для часового: личное отношение ИЛИ вражда группировок
+local function is_actor_hostile(npc)
+    if npc:relation(db.actor) == game_object.enemy then return true end
+    local comm = string.gsub(db.actor:character_community(), "^actor_", "")
+    return game_relations.is_factions_enemies("freedom", comm) and true or false
+end
+
+local function check_hostile_actor()
+    local tg = time_global()
+    if tg < next_hostile_check and (next_hostile_check - tg) <= 250 then return end
+    next_hostile_check = tg + 250
+
+    if load_var(db.actor, "ms_fw_alarm") or load_var(db.actor, "ms_guards_retreating")
+        or load_var(db.actor, "ms_guards_aiming") or ms_freedom_watch.is_cleared()
+        or has_alife_info("ms_freedom_dialogue_ui_active") or not db.actor:alive() then
+        return
+    end
+
+    for i = 1, 3 do
+        local id = load_var(db.actor, "ms_guard_" .. i)
+        local npc = id and level.object_by_id(id)
+        if npc and npc:alive() then
+            local dist = npc:position():distance_to(db.actor:position())
+            if dist <= HOSTILE_RANGE and (dist <= HOSTILE_CLOSE or npc:see(db.actor))
+                and is_actor_hostile(npc) then
+                raise_alarm("hostile")
+                return
+            end
+        end
+    end
+end
+
+function actor_on_update()
+    if not db.actor or has_alife_info("ms_mod_complete_final") then return end
+    if not has_alife_info("st_ms_freedom_infil_start") then return end
+
+    ensure_checkpoint_target()
+    if level.name() ~= "l07_military" then return end
+
+    check_documents_inventory()
+
+    local tm = task_manager.get_task_manager()
+    local is_docs_task_active = tm.task_info["ms_find_freedom_documents"] ~= nil
+
+    -- ЛОГИКА ЗАВЕРШЕНИЯ СКРИПТА (Cleanup)
+    if load_var(db.actor, "ms_final_scene_done") then
+        local dist_to_base = db.actor:position():distance_to(GUARD_POS)
+        if dist_to_base > 150 then
+            despawn_night_guards()
+            despawn_liman()
+            save_var(db.actor, "ms_barrier_free", true)
+            db.actor:give_info_portion("ms_mod_complete_final")
+            return 
+        end
+    end
+
+    -- ЛОГИКА ФИНАЛЬНОЙ СЦЕНЫ (ВЗРЫВЫ И ПОБЕГ)
+    if has_alife_info("st_ms_freedom_docs_found") and not load_var(db.actor, "ms_final_scene_done") then
+        if db.actor:position():distance_to(FINAL_TRIGGER_POS) < 5.0 then
+            start_final_explosion_sequence()
+        end
+    end
+
+    -- ТРИГГЕР ЗАВЕРШЕНИЯ ТЕКУЩЕГО ЗАДАНИЯ И ВЫДАЧИ НОВОГО
+    if not has_alife_info("st_ms_freedom_base_infil_done")
+        and load_var(db.actor, "ms_barrier_free") and not ms_freedom_watch.is_failed() then
+        local check_pos = vector():set(-6.7815, -6.1278, 67.9628)
+        if db.actor:position():distance_to(check_pos) < 8.0 then
+            db.actor:give_info_portion("st_ms_freedom_base_infil_done")
+            ensure_checkpoint_target()
+            spawn_freedom_loot()
+            CreateTimeEvent("ms_new_task_delay", "start", 3.0, function()
+                tm:give_task("ms_find_freedom_documents")
+                return true
+            end)
+        end
+    end
+
+    -- ЛОГИКА ЗАВЕРШЕНИЯ КВЕСТА НА МОСТУ
+    if is_docs_task_active and not has_alife_info("st_ms_freedom_docs_found") then
+        if db.actor:position():distance_to(BRIDGE_FINISH_POS) < 5.0 then
+            if db.actor:object("ms_freedom_protocol_zero") and 
+               db.actor:object("ms_freedom_personal_report") and 
+               db.actor:object("itm_xxx_usb_2") then
+                db.actor:give_info_portion("st_ms_freedom_docs_found")
+            end
+        end
+    end
+
+    -- ЛОГИКА СКРЯГИ (ТОЛЬКО ОЗВУЧКА N)
+    if is_docs_task_active then
+        local skryaga_id = get_story_object_id("mil_smart_terrain_7_10_freedom_trader_stalker")
+        local skryaga = skryaga_id and level.object_by_id(skryaga_id)
+        if skryaga then
+            if db.actor:position():distance_to(skryaga:position()) < 5.0 and not load_var(db.actor, "ms_voice_n_skryaga_played") then
+                local snd_n = sound_object([[scripts\my_story\ms_v_n_skryaga_hint]])
+                if snd_n then snd_n:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+                ms_show_subtitle("st_ms_v_n_skryaga_hint", 7.0)
+                save_var(db.actor, "ms_voice_n_skryaga_played", true)
+            end
+        end
+    end
+
+    -- Спавн и снятие поста управляются ms_freedom_watch (одна ночь)
+    if not load_var(db.actor, "ms_guard_1") and ms_freedom_watch.may_spawn_guards() then
+        spawn_night_guards()
+        ms_freedom_watch.on_guards_spawned()
+        ms_freedom_zone.sweep_now()   -- [MSFIX-1] сразу после появления поста
+    end
+
+    local g1 = load_var(db.actor, "ms_guard_1")
+    local g2_id = load_var(db.actor, "ms_guard_2")
+    local noman_id = load_var(db.actor, "ms_liman_tower_id")
+
+    if g1 then check_hostile_actor() end   -- [MSFIX-1]
+
+    if g1 and g2_id and not ms_freedom_watch.is_failed() and not load_var(db.actor, "ms_fw_alarm")
+        and not has_alife_info("ms_freedom_dialogue_ui_active") and not load_var(db.actor, "ms_guard_relaxed") then
+        check_dialogue_trigger(g2_id)
+    end
+
+    if noman_id then update_liman_run(noman_id) end
+    update_guards() 
+    if g1 then apply_wide_barrier() end
+end
+
+function trigger_ms_news_chain(step)
+    local cfg = ms_dynamic_news_config[step]
+    if not cfg then return end
+
+
+    local header = game.translate_string(cfg.h)
+    local text = game.translate_string(cfg.t)
+    
+    -- Разблокируем вывод, если он был перекрыт, и отправляем
+    _G.ms_block_pda_news = false
+    db.actor:give_game_news(header, text, cfg.i, 0, 10000)
+
+
+    if ms_dynamic_news_config[step + 1] then
+        -- Увеличенный кулдаун: 4-7 реальных секунд
+        local delay = math.random(4, 7)
+        CreateTimeEvent("ms_news_chain_event", "step_" .. (step + 1), delay, function()
+            trigger_ms_news_chain(step + 1)
+            return true
+        end)
+    end
+end
+
+function start_final_explosion_sequence()
+    save_var(db.actor, "ms_final_scene_done", true)
+    
+    -- 1. ПОДГОТОВКА И ПРИЦЕЛИВАНИЕ ВСЕХ ОХРАННИКОВ
+    db.actor:set_actor_position(FINAL_TELEPORT_POS)
+    level.add_pp_effector("teleport.ppe", 2024, false)
+    _G.ms_block_pda_news = true
+    level.disable_input()
+    
+    -- Включаем режим прицеливания для всех троих
+    save_var(db.actor, "ms_guards_aiming", true) 
+    
+    local g2_id = load_var(db.actor, "ms_guard_2")
+    local guard = g2_id and level.object_by_id(g2_id)
+    if guard then
+        local dir = guard:position():sub(db.actor:position()):getH()
+        db.actor:set_actor_direction(-dir)
+    end
+
+    -- 2. ОЗВУЧКА ГВАРДА (Охрана уже целится через update_guards)
+    local snd_r = sound_object([[scripts\my_story\ms_v_guard_final_r]])
+    if snd_r then snd_r:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+    ms_show_subtitle("st_ms_v_guard_final_r", 4.0)
+    
+    -- 3. ОТВЕТ ГГ И НАЧАЛО ЭФФЕКТОВ
+    CreateTimeEvent("ms_final_scene", "actor_reply_s", 4.0, function()
+        local snd_s = sound_object([[scripts\my_story\ms_v_actor_final_s]])
+        if snd_s then snd_s:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+        ms_show_subtitle("st_ms_v_actor_final_s", 3.0)
+        
+        -- МОМЕНТ ПРИСТУПА И ПОБЕГА (через 3.5 сек)
+        CreateTimeEvent("ms_final_scene", "actor_disorient", 3.5, function()
+            level.add_cam_effector("camera_effects\\head_shot.anm", 2501, false, "")
+            level.add_cam_effector("camera_effects\\surge_02.anm", 2502, false, "")
+            level.add_pp_effector("sleep_fade.ppe", 2503, false)
+            
+            -- ПЕРЕХОД ИЗ ПРИЦЕЛИВАНИЯ В БЕГ
+            save_var(db.actor, "ms_guards_aiming", nil)
+            save_var(db.actor, "ms_guards_retreating", true)
+            save_var(db.actor, "ms_barrier_free", true)
+            
+            for i=1, 3 do
+                local id = load_var(db.actor, "ms_guard_" .. i)
+                local npc = id and level.object_by_id(id)
+                if npc and npc:alive() then
+                    npc:clear_animations()
+                    npc:set_item(object.idle, nil)
+                    
+                    -- Сброс взгляда, чтобы голова не крутилась назад к игроку
+                    npc:set_sight(look.path_dir, nil, 0)
+                    
+                    local dir = vector():sub(RETREAT_DEST_POS, npc:position()):normalize()
+                    local teleport_pos = npc:position():add(dir:mul(3.0))
+                    npc:set_npc_position(teleport_pos)
+                    
+                    npc:movement_enabled(true)
+                    npc:set_movement_type(move.run)
+                    npc:set_mental_state(anim.panic)
+                    npc:set_dest_level_vertex_id(RETREAT_DEST_LVID)
+                    state_mgr.set_state(npc, "run", nil, nil, {look_position = RETREAT_DEST_POS}, {fast_set = true, locked = true})
+                end
+            end
+
+            -- 4. ВЗРЫВЫ
+            CreateTimeEvent("ms_final_scene", "explosions_start", 4.0, function()
+                local actor_pos = db.actor:position()
+                local sorted_groups = {}
+                for _, pos in ipairs(explosion_points) do table.insert(sorted_groups, pos) end
+                table.sort(sorted_groups, function(a, b) return actor_pos:distance_to_sqr(a) < actor_pos:distance_to_sqr(b) end)
+
+                for i, base_pos in ipairs(sorted_groups) do
+                    local group_delay = (i - 1) * 0.8 
+                    for j = 0, 2 do
+                        local micro_delay = group_delay + (j * 0.2) 
+                        CreateTimeEvent("ms_cinematic_boom", "exp_"..i.."_"..j, micro_delay, function()
+                            local offset = vector():set((j == 0 and 0) or (j == 1 and 2.5) or -2.2, 0, (j == 0 and 0) or (j == 1 and 0.8) or -1.8)
+                            local p_pos = vector():set(base_pos.x + offset.x, base_pos.y + offset.y, base_pos.z + offset.z)
+                            local p = particles_object([[explosions\explosion_barrel]])
+                            if p then p:play_at_pos(p_pos) end
+                            local s = sound_object([[weapons\explo\thermite_explosion]])
+                            if s then s:play_no_feedback(db.actor, sound_object.s2d, 0, p_pos, 1.0, 1.0) end
+                            return true
+                        end)
+                    end
+                end
+
+                CreateTimeEvent("ms_final_scene_extra", "delayed_events", 5.0, function()
+                    trigger_ms_news_chain(1)
+                    return true
+                end)
+                return true
+            end)
+
+            -- 5. ПРОБУЖДЕНИЕ
+            CreateTimeEvent("ms_final_scene", "actor_wakeup", 6.0, function()
+                level.enable_input()
+                level.remove_pp_effector(2503)
+                return true
+            end)
+            return true
+        end)
+        return true
+    end)
+end
+
+function spawn_freedom_loot()
+    local pos = vector():set(-25.2383, -7.3701, -20.7790)
+    local lvid = 269124
+    local gvid = 2091
+    local se_backpack = alife():create("inv_backpack", pos, lvid, gvid)
+    
+    if se_backpack then
+        local id = se_backpack.id
+        alife():create("money_box_high2", pos, lvid, gvid, id)
+        
+        alife():create("ms_freedom_protocol_zero", pos, lvid, gvid, id)
+        alife():create("ms_freedom_personal_report", pos, lvid, gvid, id)
+        alife():create("itm_xxx_usb_2", pos, lvid, gvid, id)
+        
+        local loot = {
+            "bsp_silver_bar_10g",
+            "bsp_gold_bar_100g",
+            "geroin",
+            "drug_booster",
+            "yadylin",
+            "emetic"
+        }
+        
+        for _, section in ipairs(loot) do
+            local count = math.random(2, 5)
+            for i = 1, count do
+                alife():create(section, pos, lvid, gvid, id)
+            end
+        end
+    end
+end
+
+function spawn_liman_scene()
+    if load_var(db.actor, "ms_liman_tower_id") or load_var(db.actor, "ms_liman_run_done") then return end
+    
+    is_script_spawning = true
+    ms_utils.release_story("ms_noman")
+    local se_obj = alife_create("ms_noman", LIMAN_SPAWN_POS, LIMAN_SPAWN_LVID, 2103)
+    if se_obj then
+        save_var(db.actor, "ms_liman_tower_id", se_obj.id)
+        CreateTimeEvent("ms_liman_drop", "execute", 0.1, function()
+            local npc = level.object_by_id(se_obj.id)
+            if npc then 
+                if db.storage[se_obj.id] then db.storage[se_obj.id].ms_ignore_interaction = true end
+                npc:set_npc_position(LIMAN_GROUND_POS) 
+            end
+            return true
+        end)
+    end
+    is_script_spawning = false
+end
+
+function update_liman_run(id)
+    local npc = level.object_by_id(id)
+    if not npc or not npc:alive() then return end
+    if db.storage[id] then db.storage[id].ms_ignore_interaction = true end
+
+    local dist = npc:position():distance_to(LIMAN_DEST_POS)
+    if dist > 3.0 then
+        npc:set_movement_type(move.run)
+        npc:set_mental_state(anim.free)
+        npc:set_dest_level_vertex_id(LIMAN_DEST_LVID)
+        npc:set_sight(look.path_dir, nil, 0)
+        state_mgr.set_state(npc, "run", nil, nil, {look_position = LIMAN_DEST_POS}, {locked = true})
+    else
+        npc:set_npc_position(vector():set(0, -100, 0))
+        local id_to_rel = id 
+        CreateTimeEvent("ms_liman_cleanup", id_to_rel, 0.1, function()
+            local se_obj = alife_object(id_to_rel)
+            if se_obj then alife():release(se_obj, true) end
+            return true
+        end)
+        save_var(db.actor, "ms_liman_tower_id", nil)
+        save_var(db.actor, "ms_liman_run_done", true)
+    end
+end
+
+-- Точка на дороге перед мостом, куда целятся боковые охранники
+local BRIDGE_ROAD_AIM = vector():set(-6.5, -6.1, 95.0)
+
+-- [MSFIX-1] часовой не уходит с поста: шаг запрещен, смещение возвращается
+local function hold_post(npc, st, i)
+    npc:movement_enabled(false)
+    local post = GUARD_POSTS[i]
+    local tg = time_global()
+    if npc:position():distance_to(post) > POST_DRIFT
+        and (not st.ms_next_pin or tg >= st.ms_next_pin or st.ms_next_pin - tg > 1000) then
+        st.ms_next_pin = tg + 1000
+        npc:set_npc_position(post)
+    end
+end
+
+-- [MSFIX-1] отключаем бытовые схемы, уводящие с поста (трупы, раненые, лут)
+local function pin_schemes(st)
+    if st.corpse_detection then st.corpse_detection.corpse_detection_enabled = false end
+    if st.help_wounded then st.help_wounded.help_wounded_enabled = false end
+    if st.gather_items then st.gather_items.gather_items_enabled = false end
+    st.meet = nil
+    st.combat_ignore = nil
+    st.danger = nil
+end
+
+local function attack_actor(npc, st)
+    st.ms_guard_angry = true
+    st.ms_cur_state = "combat"
+    local tg = time_global()
+
+    if not st.ms_next_aggro or tg >= st.ms_next_aggro or st.ms_next_aggro - tg > 1000 then
+        st.ms_next_aggro = tg + 1000
+        npc:force_set_goodwill(-5000, db.actor)
+        npc:set_relation(game_object.enemy, db.actor)
+        npc:make_object_visible_somewhen(db.actor)
+    end
+
+    if not db.actor:alive() then
+        state_mgr.set_state(npc, "threat", nil, nil, {look_object = db.actor}, {fast_set = true})
+        return
+    end
+
+    if npc:see(db.actor) then st.ms_last_seen = tg end
+
+    local wpn = npc:active_item() or npc:best_weapon()
+    if wpn and IsWeapon(wpn) and wpn:get_ammo_in_magazine() == 0 then
+        wpn:set_ammo_elapsed(30)
+    end
+
+    -- стреляем сразу: по видимому, по только что стрелявшему или в упор
+    local dist = npc:position():distance_to(db.actor:position())
+    local seen = st.ms_last_seen and tg >= st.ms_last_seen and tg - st.ms_last_seen < 3000
+    local can_fire = dist <= FIRE_DIST and (dist < 8 or seen)
+    state_mgr.set_state(npc, can_fire and FIRE_STATE or "threat", nil, nil,
+        {look_object = db.actor}, {fast_set = true})
+end
+
+-- Общая тревога: все живые часовые отвечают в этот же кадр
+function raise_alarm(reason)
+    if not db.actor or load_var(db.actor, "ms_guards_retreating")
+        or load_var(db.actor, "ms_guards_aiming") then
+        return
+    end
+
+    if ms_freedom_dialogue_ui then ms_freedom_dialogue_ui.abort() end
+    ms_freedom_watch.trigger_alarm(reason)
+
+    local tg = time_global()
+    for i = 1, 3 do
+        local id = load_var(db.actor, "ms_guard_" .. i)
+        local npc = id and level.object_by_id(id)
+        local st = id and db.storage[id]
+        if npc and npc:alive() and st then
+            st.ms_last_seen = tg
+            pin_schemes(st)
+            hold_post(npc, st, i)
+            attack_actor(npc, st)
+        end
+    end
+end
+
+function npc_on_before_hit(npc, shit, bone_id, flags)
+    if not (npc and shit and db.actor and is_post_guard(npc:id())) then return end
+    local who = shit.draftsman
+    if not (who and who:id() == db.actor:id() and shit.power > 0) then return end
+    local st = db.storage[npc:id()]
+    if st and st.ms_guard_angry then
+        st.ms_last_seen = time_global()
+        return
+    end
+    local tm = task_manager.get_task_manager()
+    if tm.task_info["ms_find_freedom_documents"] then
+        tm:set_task_failed("ms_find_freedom_documents")
+    end
+    raise_alarm("hit")
+end
+
+function actor_on_weapon_fired(obj, wpn)
+    if not (db.actor and load_var(db.actor, "ms_guard_1")) then return end
+    if level.name() ~= "l07_military" then return end
+    if load_var(db.actor, "ms_guards_retreating") or load_var(db.actor, "ms_guards_aiming") then return end
+
+    local alarm = load_var(db.actor, "ms_fw_alarm")
+    local cleared = ms_freedom_watch.is_cleared()
+    local cam_pos, cam_dir = device().cam_pos, device().cam_dir
+
+    for i = 1, 3 do
+        local id = load_var(db.actor, "ms_guard_" .. i)
+        local npc = id and level.object_by_id(id)
+        if npc and npc:alive() then
+            if alarm then
+                -- вспышка выдает стрелка: не теряем его в темноте
+                local st = db.storage[id]
+                if st then st.ms_last_seen = time_global() end
+            else
+                local p = npc:position()
+                local dx, dy, dz = p.x - cam_pos.x, p.y + 1.2 - cam_pos.y, p.z - cam_pos.z
+                local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+                local along = dx * cam_dir.x + dy * cam_dir.y + dz * cam_dir.z
+                local miss = math.sqrt(math.max(0, dist * dist - along * along))
+                local aimed = along > 0 and dist <= AIM_ALARM_DIST and miss <= AIM_ALARM_MISS
+                if aimed or (not cleared and dist <= NEAR_SHOT_DIST) then
+                    raise_alarm("hostile")
+                    return
+                end
+            end
+        end
+    end
+end
+
+function update_guards()
+    if not db.actor then return end
+    local is_relaxed = load_var(db.actor, "ms_guard_relaxed")
+    local is_retreating = load_var(db.actor, "ms_guards_retreating")
+    local is_aiming = load_var(db.actor, "ms_guards_aiming")
+    local is_alarm = load_var(db.actor, "ms_fw_alarm")
+
+    for i = 1, 3 do
+        local id = load_var(db.actor, "ms_guard_" .. i)
+        local npc = id and level.object_by_id(id)
+        local st = id and db.storage[id]
+        if npc and npc:alive() and st then
+            st.ms_ignore_interaction = true
+            pin_schemes(st)
+
+            if is_retreating then
+                -- единственный разрешенный сюжетом уход с позиции
+                npc:set_sight(look.path_dir, nil, 0)
+                npc:movement_enabled(true)
+                npc:set_item(object.idle, nil)
+                npc:set_movement_type(move.run)
+                npc:set_mental_state(anim.panic)
+                npc:set_dest_level_vertex_id(RETREAT_DEST_LVID)
+                if st.ms_cur_state ~= "run" then
+                    st.ms_cur_state = "run"
+                    state_mgr.set_state(npc, "run", nil, nil, {look_position = RETREAT_DEST_POS}, {fast_set = true, locked = true})
+                end
+            elseif is_alarm or st.ms_guard_angry then
+                hold_post(npc, st, i)
+                attack_actor(npc, st)
+            elseif is_aiming then
+                hold_post(npc, st, i)
+                local act_head = vector():set(db.actor:position().x, db.actor:position().y + 1.4, db.actor:position().z)
+                npc:set_sight(look.fire_point, act_head, true)
+                if st.ms_cur_state ~= "threat" then
+                    st.ms_cur_state = "threat"
+                    state_mgr.set_state(npc, "threat", nil, nil, {look_position = act_head}, {fast_set = true, locked = true})
+                end
+            else
+                -- спокойно стоят, оружие в руках
+                hold_post(npc, st, i)
+                local p = npc:position()
+                local a = db.actor:position()
+                local look_radius = (i == 2) and 10.0 or 6.0
+                local look_target = vector():set(p.x, p.y + 1.5, p.z + 8.0)
+                if p:distance_to(a) < look_radius then
+                    look_target = vector():set(a.x, a.y + 1.5, a.z)
+                end
+                st.ms_cur_state = "calm"
+                -- вызывается каждый тик: если схема сменила позу, вернем
+                state_mgr.set_state(npc, CALM_STATE, nil, nil, {look_position = look_target}, {fast_set = true})
+            end
+            npc:set_tip_text("")
+            npc:disable_talk()
+        end
+    end
+end
+
+function send_liman_pda_news()
+    local snd_pda = sound_object([[scripts\my_story\ms_liman_pda_msg]])
+    if snd_pda then snd_pda:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+    local header = game.translate_string("st_ms_liman_name")
+    local log_text = game.translate_string("st_ms_voice_msg_received")
+    db.actor:give_game_news(header, log_text, "ui_inGame2_Strelok", 0, 10000)
+    xr_sound.set_sound_play(db.actor:id(), "pda_tips")
+    ms_show_subtitle("st_ms_liman_pda_msg", 13.5)
+    CreateTimeEvent("ms_pda_sync", "give_info", 13.5, function()
+        db.actor:give_info_portion("ms_liman_audio_finished")
+        return true
+    end)
+end
+
+local ms_sub_index = 0
+function ms_hide_subtitle()
+    ms_sub_index = ms_sub_index + 1
+    ms_freedom_style.hide_subtitle()
+end
+
+function ms_show_subtitle(text_id, duration)
+    if not get_hud() then return end
+    ms_sub_index = ms_sub_index + 1
+    local current_index = ms_sub_index
+    ms_freedom_style.show_subtitle(game.translate_string(text_id))
+    CreateTimeEvent("ms_subs", "clear_" .. current_index, duration, function()
+        if ms_sub_index == current_index then
+            ms_freedom_style.hide_subtitle()
+        end
+        return true
+    end)
+end
+
+function is_wearing_freedom_outfit()
+    if not db.actor then return false end
+    local outfit = db.actor:item_in_slot(7)
+    if not outfit then return false end
+
+    local sec = outfit:section()
+    local comm = ini_sys:r_string_ex(sec, "community")
+    if comm == "freedom" then
+        return true
+    end
+
+    if string.find(sec, "freedom") or string.find(sec, "svoboda") then
+        return true
+    end
+
+    return false
+end
+
+local last_outfit_warn_time = 0
+
+function check_dialogue_trigger(id)
+    local npc = level.object_by_id(id)
+    if not (npc and npc:alive()) then return end
+
+    local dist = db.actor:position():distance_to(npc:position())
+    if dist >= 3.5 then return end
+
+    local is_freedom = (db.actor:character_community() == "actor_freedom")
+    local has_outfit = is_wearing_freedom_outfit()
+
+    -- Если условия не выполнены (нет комбеза или игрок не свободовец)
+    if not (is_freedom and has_outfit) then
+        local tg = time_global()
+        if tg > last_outfit_warn_time then
+            last_outfit_warn_time = tg + 4000 -- Кулдаун 4 секунды между показами
+            local warn_text = game.translate_string("st_ms_freedom_outfit_required_hint")
+            if actor_menu and actor_menu.set_msg then
+                actor_menu.set_msg(1, warn_text, 3)
+            else
+                news_manager.send_tip(db.actor, "st_ms_freedom_outfit_required_hint", nil, nil, 3000)
+            end
+        end
+        return
+    end
+
+    -- Условия выполнены: запускаем диалог
+    if not has_alife_info("ms_freedom_dialogue_ui_active") then
+        db.actor:give_info_portion("ms_freedom_dialogue_ui_active")
+        local dir = npc:position():sub(db.actor:position()):getH()
+        db.actor:set_actor_direction(-dir)
+        ms_freedom_watch.on_talk_started()
+        ms_freedom_dialogue_ui.start_ms_dialogue()
+    end
+end
+
+function apply_wide_barrier()
+    if not is_barrier_active() then return end
+    
+    local pos = db.actor:position()
+    if pos.x > BARRIER_X_MIN and pos.x < BARRIER_X_MAX then
+        -- Если игрок после загрузки сейва или инерции оказался за рубежом барьера
+        if pos.z < BARRIER_Z_LINE and pos.z > (BARRIER_Z_LINE - 8.0) then
+            db.actor:set_actor_position(vector():set(pos.x, pos.y, BARRIER_Z_LINE + 0.3))
+        end
+    end
+end
+
+function spawn_night_guards()
+    is_script_spawning = true
+    
+    local spawn_data = {
+        { pos = vector():set(-4.8, -6.14, 82.5), lvid = GUARD_LVID, var = "ms_guard_1", wpn = "wpn_m4", ammo = "ammo_5.56x45_ss190" },
+        { pos = vector():set(-6.8, -6.14, 82.3), lvid = 284815, var = "ms_guard_2", wpn = "wpn_famas_f1", ammo = "ammo_5.56x45_ss190" },
+        { pos = vector():set(-8.8, -6.14, 82.1), lvid = 283504, var = "ms_guard_3", wpn = "wpn_dtmdr_black", ammo = "ammo_7.62x51_fmj" }
+    }
+    
+    for _, data in ipairs(spawn_data) do
+        local se_obj = alife():create("sim_default_freedom_3", data.pos, data.lvid, 2103)
+        if se_obj then 
+            save_var(db.actor, data.var, se_obj.id)
+            
+            CreateTimeEvent("ms_guard_setup", "init_" .. se_obj.id, 0.2, function()
+                local npc = level.object_by_id(se_obj.id)
+                if npc then
+                    npc:set_desired_direction(vector():set(0, 0, 1))
+
+                    if data.var == "ms_guard_2" then
+                        npc:set_visual_name([[actors\stalker_freedom\stalker_freedom_4_proto.ogf]])
+                    end
+
+                    local new_wpn = alife():create(data.wpn, npc:position(), npc:level_vertex_id(), npc:game_vertex_id(), npc:id())
+                    alife():create(data.ammo, npc:position(), npc:level_vertex_id(), npc:game_vertex_id(), npc:id())
+                    alife():create(data.ammo, npc:position(), npc:level_vertex_id(), npc:game_vertex_id(), npc:id())
+                    
+                    CreateTimeEvent("ms_equip_wpn", "eq_" .. se_obj.id, 0.3, function()
+                        local live_npc = level.object_by_id(se_obj.id)
+                        if live_npc and new_wpn then
+                            local wpn_obj = level.object_by_id(new_wpn.id)
+                            if wpn_obj then
+                                live_npc:make_item_active(wpn_obj)
+                            end
+                            local look_pt = vector():set(live_npc:position().x, live_npc:position().y + 1.5, live_npc:position().z + 8.0)
+                            state_mgr.set_state(live_npc, CALM_STATE, nil, nil, {look_position = look_pt}, {fast_set = true})
+                        end
+                        return true
+                    end)
+                    return true
+                end
+                return false
+            end)
+        end
+    end
+
+    local light_coords = {
+        {pos = vector():set(-5.05, -3.5, 82.5),  var = "ms_bridge_light_1"}, 
+        {pos = vector():set(-9.21, -3.5, 75.0),  var = "ms_bridge_light_2"}, 
+        {pos = vector():set(-9.25, -3.5, 62.0),  var = "ms_bridge_light_3"}, 
+        {pos = vector():set(-9.30, -3.5, 50.0),  var = "ms_bridge_light_4"}, 
+        {pos = vector():set(-9.31, -3.5, 38.0),  var = "ms_bridge_light_5"}, 
+        {pos = vector():set(-9.31, -3.5, 27.0),  var = "ms_bridge_light_6"}  
+    }
+    for _, l in ipairs(light_coords) do
+        local se_light = alife():create("ms_bridge_spotlight", l.pos, 283504, 2071)
+        if se_light then save_var(db.actor, l.var, se_light.id) end
+    end
+
+    is_script_spawning = false
+end
+
+function despawn_night_guards()
+    local function drop(var)
+        local id = load_var(db.actor, var)
+        if id then
+            local se_obj = alife_object(id)
+            if se_obj then safe_release_manager.release(se_obj) end   -- [MSFIX-1]
+            save_var(db.actor, var, nil)
+        end
+    end
+    for i = 1, 3 do drop("ms_guard_" .. i) end
+    for i = 1, 6 do drop("ms_bridge_light_" .. i) end
+end
+
+function despawn_liman()
+    local id = load_var(db.actor, "ms_liman_tower_id")
+    if id then
+        local se_obj = alife_object(id)
+        if se_obj then alife():release(se_obj) end
+        save_var(db.actor, "ms_liman_tower_id", nil)
+    end
+end
+
+function on_enemy_eval(npc, enemy, flags)
+    if not (npc and enemy and db.actor and enemy:id() == db.actor:id()) then return end
+
+    -- ИГНОРИРОВАНИЕ ВРАГОВ ВО ВРЕМЯ ПОБЕГА (Fix AI)
+    if load_var(db.actor, "ms_guards_retreating") then
+        flags.override, flags.result = true, false
+        return
+    end
+
+    local nid = npc:id()
+    local st = db.storage[nid]
+    local is_guard = is_post_guard(nid)
+
+    -- Огнем часового управляет скрипт (state "ms_guard_fire"): боевой
+    -- планировщик движка увел бы его искать укрытие при запрещенном движении
+    if (st and st.ms_guard_angry) or is_guard then
+        flags.override, flags.result = true, false
+        return
+    end
+
+    local tm = task_manager.get_task_manager()
+    if tm.task_info["ms_find_freedom_documents"] then
+        flags.override, flags.result = true, false
+        return
+    end
+
+end
+
+function start_post_dialogue_sequence()
+    CreateTimeEvent("ms_radio_final", "liman_start", 5.0, function()
+        local snd_liman = sound_object([[scripts\my_story\ms_v_liman_final_instr]])
+        if snd_liman then snd_liman:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+        
+        ms_show_subtitle("st_ms_liman_final_instr", 8.0)
+        
+        local header = game.translate_string("st_ms_liman_name")
+        local log_text = game.translate_string("st_ms_voice_msg_received")
+        db.actor:give_game_news(header, log_text, "ui_inGame2_Strelok", 0, 10000)
+        xr_sound.set_sound_play(db.actor:id(), "pda_tips")
+
+        CreateTimeEvent("ms_radio_final", "actor_reply", 9.0, function()
+            local snd_actor = sound_object([[scripts\my_story\ms_v_actor_where_are_you]])
+            if snd_actor then snd_actor:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+            
+            ms_show_subtitle("st_ms_actor_where_are_you", 2.0)
+            db.actor:give_game_news(game.translate_string("st_ms_system_sender"), game.translate_string("st_ms_voice_msg_sent"), "ui_inGame2_Radiopomehi", 0, 5000)
+            
+            return true
+        end)
+
+        return true
+    end)
+end
+
+function trigger_ms_docs_found_scene()
+    if load_var(db.actor, "ms_voice_n_docs_played") then return end
+    save_var(db.actor, "ms_voice_n_docs_played", true)
+    save_var(db.actor, "ms_docs_timer_started", nil)
+
+    local snd_n = sound_object([[scripts\my_story\ms_v_s_docs_found]])
+    if snd_n then snd_n:play_no_feedback(db.actor, sound_object.s2d, 0, vector(), 1.0, 1.0) end
+    
+    ms_show_subtitle("st_ms_v_s_docs_found", 8.0)
+    
+    local header = game.translate_string("st_ms_system_sender")
+    local log_text = game.translate_string("st_ms_voice_msg_sent")
+    db.actor:give_game_news(header, log_text, "ui_inGame2_Radiopomehi", 0, 5000)
+    xr_sound.set_sound_play(db.actor:id(), "pda_tips")
+
+    CreateTimeEvent("ms_docs_delay_queue", "system_error_msg", 6, function()
+        local sender_name = game.translate_string("my_story_msg_1_sys_sender")
+        local text = game.translate_string("my_story_msg_1_sys_text")
+        local icon = "ui_inGame2_Radiopomehi"
+
+        if dynamic_news_helper then
+            dynamic_news_helper.send_tip(text, sender_name, nil, 10, icon, nil, "npc")
+        else
+            db.actor:give_game_news(sender_name, text, icon, 0, 10000)
+        end
+        
+        xr_sound.set_sound_play(db.actor:id(), "pda_alarm")
+        return true
+    end)
+end
+
+function start_ms_docs_timer()
+    if load_var(db.actor, "ms_voice_n_docs_played") or load_var(db.actor, "ms_docs_timer_started") then 
+        return 
+    end
+    save_var(db.actor, "ms_docs_timer_started", true)
+
+    CreateTimeEvent("ms_docs_delay_queue", "play_voice_n", 10, function()
+        trigger_ms_docs_found_scene()
+        return true
+    end)
+end
+
+function check_documents_inventory()
+    if load_var(db.actor, "ms_voice_n_docs_played") or load_var(db.actor, "ms_docs_timer_started") then return end
+    if db.actor:object("ms_freedom_protocol_zero") or 
+       db.actor:object("ms_freedom_personal_report") or 
+       db.actor:object("itm_xxx_usb_2") then
+        start_ms_docs_timer()
+    end
+end
+
+function actor_on_item_take(obj)
+    if not obj then return end
+    local sec = obj:section()
+    if (sec == "ms_freedom_protocol_zero" or sec == "ms_freedom_personal_report" or sec == "itm_xxx_usb_2") then
+        start_ms_docs_timer()
+    end
+end

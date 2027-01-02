@@ -1,0 +1,205 @@
+-- ======================================================================
+-- ms_freedom_zone.script  [MSFIX-1]  (мод my_story, "Свободовский Шепот")
+-- Запретная зона 75 м вокруг поста часовых.
+-- Пока часовые стоят, сталкеры и мутанты внутри зоны удаляются.
+-- НЕ трогаются: ГГ, часовые, Лиман, объекты и отряды со story_id,
+-- секции мода "ms_*", компаньоны, заложники и цели заданий.
+--
+-- Безопасность:
+--   * ничего не удаляется внутри колбэков: только очередь;
+--   * перед удалением объект проверяется заново;
+--   * удаляется один боец, а не весь отряд (остальные могут быть далеко);
+--   * release идет через safe_release_manager (сначала offline);
+--   * проверяется уровень: одинаковые координаты на других картах не в счет;
+--   * не больше MAX_PER_TICK удалений за тик.
+-- ======================================================================
+
+local RADIUS = 75.0
+local RADIUS_SQR = RADIUS * RADIUS
+local LEVEL_NAME = "l07_military"
+local CENTER = vector():set(-6.8, -6.14, 82.3)   -- центр поста
+local CENTER_GVID = 2103
+
+local TICK_MS = 250
+local SCAN_PER_TICK = 1500     -- порция фонового обхода серверных объектов
+local MAX_PER_TICK = 4
+local MAX_ID = 65534
+
+local queue, queued = {}, {}
+local incoming = {}
+local cursor = 1
+local next_tick = 0
+local level_cache = {}
+
+local function valid_id(id)
+	return type(id) == "number" and id > 0 and id < 65535
+end
+
+local function level_of(gvid)
+	if not gvid then return nil end
+	local lid = level_cache[gvid]
+	if lid == nil then
+		local v = game_graph():valid_vertex_id(gvid) and game_graph():vertex(gvid)
+		lid = v and v:level_id() or false
+		level_cache[gvid] = lid
+	end
+	return lid
+end
+
+function is_active()
+	if not (db.actor and level.present() and level.name() == LEVEL_NAME) then return false end
+	if has_alife_info("ms_mod_complete_final") then return false end
+	if load_var(db.actor, "ms_fw_alarm") or load_var(db.actor, "ms_guards_retreating") then return false end
+	for i = 1, 3 do
+		local id = load_var(db.actor, "ms_guard_" .. i)
+		local se = valid_id(id) and alife_object(id)
+		if se and se:alive() then return true end
+	end
+	return false
+end
+
+local function own_object(id)
+	for i = 1, 3 do
+		if id == load_var(db.actor, "ms_guard_" .. i) then return true end
+	end
+	return id == load_var(db.actor, "ms_liman_tower_id")
+end
+
+local function is_task_related(id, squad_id)
+	if axr_task_manager and axr_task_manager.hostages_by_id and axr_task_manager.hostages_by_id[id] then
+		return true
+	end
+	local tm = task_manager.get_task_manager()
+	for _, task in pairs(tm.task_info) do
+		local t = task.current_target
+		if t and (t == id or t == squad_id) then return true end
+	end
+	return false
+end
+
+local function is_protected(se)
+	local id = se.id
+	if id == 0 or id == db.actor:id() or own_object(id) then return true end
+	if get_object_story_id(id) then return true end
+
+	local sec = se:section_name()
+	if sec and string.sub(sec, 1, 3) == "ms_" then return true end
+
+	local gid = valid_id(se.group_id) and se.group_id or nil
+	if gid then
+		if get_object_story_id(gid) then return true end
+		local squad = alife_object(gid)
+		local ssec = squad and squad:section_name()
+		if ssec and string.sub(ssec, 1, 3) == "ms_" then return true end
+		if axr_companions and axr_companions.companion_squads and axr_companions.companion_squads[gid] then
+			return true
+		end
+	end
+
+	local ok, companion = pcall(function() return alife():has_info(id, "npcx_is_companion") end)
+	if ok and companion then return true end
+
+	return is_task_related(id, gid)
+end
+
+local function inside(se)
+	if not (se and se.position) then return false end
+	if se.position:distance_to_sqr(CENTER) > RADIUS_SQR then return false end
+	return level_of(se.m_game_vertex_id) == level_of(CENTER_GVID)
+end
+
+-- Серверный объект-существо, подлежащий удалению (или nil)
+local function candidate(id)
+	if not valid_id(id) then return nil end
+	local se = alife_object(id)
+	if not (se and (IsStalker(se) or IsMonster(se))) then return nil end
+	-- у онлайн-объекта берем точную клиентскую позицию
+	local obj = level.object_by_id(id)
+	if obj then
+		if obj:position():distance_to_sqr(CENTER) > RADIUS_SQR then return nil end
+	elseif not inside(se) then
+		return nil
+	end
+	if is_protected(se) then return nil end
+	return se
+end
+
+local function enqueue(id)
+	if not queued[id] and candidate(id) then
+		queued[id] = true
+		queue[#queue + 1] = id
+	end
+end
+
+local function remove(id)
+	local se = candidate(id)   -- повторная проверка прямо перед удалением
+	if not se then return end
+
+	local gid = valid_id(se.group_id) and se.group_id or nil
+	local squad = gid and alife_object(gid)
+	if squad and squad.remove_npc then
+		squad:remove_npc(id, true)
+	else
+		safe_release_manager.release(se)
+	end
+end
+
+local function process_queue(limit)
+	local n = 0
+	while n < limit and #queue > 0 do
+		local id = table.remove(queue)
+		queued[id] = nil
+		remove(id)
+		n = n + 1
+	end
+end
+
+-- Полный обход: один раз, в момент появления часовых
+function sweep_now()
+	if not db.actor then return end
+	for id = 1, MAX_ID do
+		local se = alife():object(id)
+		if se and (IsStalker(se) or IsMonster(se)) then enqueue(id) end
+	end
+	process_queue(#queue)
+end
+
+local function actor_on_update()
+	local tg = time_global()
+	if tg < next_tick and (next_tick - tg) <= TICK_MS then return end
+	next_tick = tg + TICK_MS
+
+	if not is_active() then
+		queue, queued, incoming = {}, {}, {}
+		return
+	end
+
+	-- 1) только что зарегистрированные (спавн внутри зоны)
+	for id in pairs(incoming) do enqueue(id) end
+	incoming = {}
+
+	-- 2) онлайн-объекты: каждый тик
+	for id in pairs(db.storage) do
+		if id ~= 0 then enqueue(id) end
+	end
+
+	-- 3) офлайн: порциями по кругу
+	local sim = alife()
+	for _ = 1, SCAN_PER_TICK do
+		local se = sim:object(cursor)
+		if se and (IsStalker(se) or IsMonster(se)) then enqueue(cursor) end
+		cursor = cursor + 1
+		if cursor > MAX_ID then cursor = 1 end
+	end
+
+	process_queue(MAX_PER_TICK)
+end
+
+local function server_entity_on_register(se_obj)
+	if se_obj and valid_id(se_obj.id) then incoming[se_obj.id] = true end
+end
+
+function on_game_start()
+	RegisterScriptCallback("actor_on_update", actor_on_update)
+	RegisterScriptCallback("server_entity_on_register", server_entity_on_register)
+end

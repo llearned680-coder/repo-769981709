@@ -1,0 +1,182 @@
+-- ======================================================================
+-- ms_freedom_style.script  (мод my_story, "Свободовский Шепот")
+-- Оформление реплик и вариантов диалога в стиле pih_prompt.
+-- Рисование идет через pih_ui, цвета берутся из темы pih_themes
+-- (той, что выбрана в MCM PRO HUD INDICATORS; по умолчанию terminal).
+-- Исходник без русских строковых литералов: тексты приходят из XML.
+-- ======================================================================
+
+local max, min = math.max, math.min
+
+local LINE_H = 19
+local SUB_MAX_W = 720
+local SUB_BOTTOM = 722
+local SUB_MAX_LINES = 14
+
+function get_theme()
+    local th = nil
+    local ok, name = pcall(function() return pih_mcm.get_config("theme") end)
+    if ok and name then th = pih_themes.get(name) end
+    -- у темы minimal нет подложки: на диалогах текст потерялся бы
+    if not th or th.plate.shape == "none" then th = pih_themes.get("terminal") end
+    return th
+end
+
+function color(c, alpha)
+    return GetARGB(alpha or c[4] or 255, c[1], c[2], c[3])
+end
+
+-- перенос по словам; учитывает переводы строк из XML
+function wrap(font, text, maxw)
+    local ui = pih_ui
+    local out = {}
+    text = string.gsub(text or "", "\\n", "\n")
+    for paragraph in string.gmatch(text .. "\n", "([^\n]*)\n") do
+        local line = ""
+        for word in string.gmatch(paragraph, "[^ \t\r]+") do
+            local test = (line == "") and word or (line .. " " .. word)
+            if line ~= "" and ui.text_w(font, test) > maxw then
+                out[#out + 1] = line
+                line = word
+            else
+                line = test
+            end
+        end
+        out[#out + 1] = line
+    end
+    while #out > 0 and out[#out] == "" do out[#out] = nil end
+    return out
+end
+
+-- ------------------------------------------------------------------ плашка
+function new_plate(parent)
+    local ui = pih_ui
+    return {
+        glow = ui.new_part(parent, "pih_glow"),
+        bg = ui.new_box(parent),
+        bd = ui.new_frame(parent),
+        bar = ui.new_part(parent, "pih_solid"),
+        br = {
+            ui.new_part(parent, "pih_br_tl"), ui.new_part(parent, "pih_br_tr"),
+            ui.new_part(parent, "pih_br_bl"), ui.new_part(parent, "pih_br_br"),
+        },
+    }
+end
+
+function plate_hide(p)
+    local ui = pih_ui
+    ui.part_hide(p.glow)
+    ui.box_hide(p.bg)
+    ui.frame_hide(p.bd)
+    ui.part_hide(p.bar)
+    for i = 1, 4 do ui.part_hide(p.br[i]) end
+end
+
+function plate_set(p, th, x1, y1, x2, y2, hover)
+    local ui = pih_ui
+    local rx = ui.get_rx()
+    local acc = th.accent
+    local pl = th.plate
+
+    if th.glow then
+        ui.part_set(p.glow, x1 - 34 * rx, y1 - 22, x2 + 34 * rx, y2 + 22, color(acc, hover and 110 or 55))
+    else
+        ui.part_hide(p.glow)
+    end
+
+    local bg = pl.bg
+    if hover then
+        bg = ui.lerp_color(pl.bg, { acc[1], acc[2], acc[3], 240 }, 0.18)
+    end
+    local rad = 0
+    if pl.shape == "pill" then rad = min(12, (y2 - y1) / 2)
+    elseif pl.shape == "round" then rad = pl.radius end
+    ui.box_set(p.bg, x1, y1, x2, y2, rad, color(bg, bg[4] or 220))
+
+    if pl.border and pl.shape == "rect" then
+        local bc = (pl.border == "accent") and acc or pl.border
+        ui.frame_set(p.bd, x1, y1, x2, y2, pl.borderW or 1, color(bc, pl.borderA or bc[4] or 110))
+    else
+        ui.frame_hide(p.bd)
+    end
+
+    ui.part_hide(p.bar)
+    for i = 1, 4 do ui.part_hide(p.br[i]) end
+    if th.deco == "brackets" then
+        local bw, bh, o = 12 * rx, 12, 3
+        local ox = o * rx
+        local c = color(acc, 255)
+        ui.part_set(p.br[1], x1 - ox, y1 - o, x1 - ox + bw, y1 - o + bh, c)
+        ui.part_set(p.br[2], x2 + ox - bw, y1 - o, x2 + ox, y1 - o + bh, c)
+        ui.part_set(p.br[3], x1 - ox, y2 + o - bh, x1 - ox + bw, y2 + o, c)
+        ui.part_set(p.br[4], x2 + ox - bw, y2 + o - bh, x2 + ox, y2 + o, c)
+    else
+        ui.part_set(p.bar, x1, y1, x1 + 3 * rx, y2, color(acc, 255))
+    end
+end
+
+-- ------------------------------------------------------------------ реплики
+local sub = nil -- { wnd, plate, head, lines }
+
+function hide_subtitle()
+    if sub then
+        pih_ui.detach_window(sub.wnd)
+        sub = nil
+    end
+end
+
+function show_subtitle(text)
+    hide_subtitle()
+    if not text or text == "" then return end
+
+    local ui = pih_ui
+    ui.refresh_metrics()
+    local th = get_theme()
+    local rx = ui.get_rx()
+
+    -- "Name: phrase" -> заголовок и текст
+    local speaker, body = nil, text
+    local pos = string.find(text, ":", 1, true)
+    if pos and pos <= 40 then
+        speaker = ui.ucase(string.sub(text, 1, pos - 1))
+        body = (string.gsub(string.sub(text, pos + 1), "^%s+", ""))
+    end
+
+    local lines = wrap("m", body, SUB_MAX_W)
+    while #lines > SUB_MAX_LINES do lines[#lines] = nil end
+
+    local w = speaker and ui.text_w("m", speaker) or 0
+    for i = 1, #lines do w = max(w, ui.text_w("m", lines[i])) end
+
+    local pad = 18 * rx
+    local head_h = speaker and (LINE_H + 7) or 0
+    local h = 10 + head_h + #lines * LINE_H + 10
+    local x1 = 512 - (w / 2 + pad)
+    local x2 = 512 + (w / 2 + pad)
+    local y1 = SUB_BOTTOM - h
+
+    local s = { wnd = ui.new_window(), lines = {} }
+    s.plate = new_plate(s.wnd)
+    s.sep = ui.new_part(s.wnd, "pih_solid")
+    plate_set(s.plate, th, x1, y1, x2, SUB_BOTTOM, false)
+
+    local shadow = GetARGB(190, 0, 0, 0)
+    local y = y1 + 10
+    if speaker then
+        s.head = ui.new_shadowed(s.wnd)
+        ui.shadowed_set(s.head, speaker, x1 + pad, y, x2 - pad + 8, y + LINE_H, "m", color(th.accent, 255), "left", shadow)
+        ui.part_set(s.sep, x1 + pad, y + LINE_H + 2, x2 - pad, y + LINE_H + 3.2, color(th.accent, 90))
+        y = y + head_h
+    end
+    for i = 1, #lines do
+        if lines[i] ~= "" then
+            local l = ui.new_shadowed(s.wnd)
+            ui.shadowed_set(l, lines[i], x1 + pad, y, x2 - pad + 8, y + LINE_H, "m", color(th.text, 255), "left", shadow)
+            s.lines[#s.lines + 1] = l
+        end
+        y = y + LINE_H
+    end
+
+    sub = s
+    ui.attach_window(s.wnd)
+end

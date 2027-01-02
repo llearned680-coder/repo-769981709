@@ -1,0 +1,408 @@
+-- ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+-- СЮЖЕТНЫЙ МОД: ИНТЕРФЕЙС ДИАЛОГА (UNIVERSAL PAUSE V44 - INTRO INTEGRATED)
+-- ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+local ms_ui = nil
+local DIST_PAUSE = 5.0 
+
+-- Вступительная сцена
+local intro_config = {
+    [1] = { snd = "scripts\\my_story\\ms_freedom_guard_stop",  sub = "st_ms_freedom_guard_warning", d = 3.5 },
+    [2] = { snd = "scripts\\my_story\\ms_voice_n",            sub = "st_ms_freedom_actor_reply",   d = 7.5 },
+    [3] = { snd = "scripts\\my_story\\ms_freedom_guard_final", sub = "st_ms_freedom_guard_final",   d = 5.5 }
+}
+
+local dialogue_config = {
+    [1] = { 
+        [1] = { a_id = "st_ms_actor_distraction",      a_dur = 26, g_id = "st_ms_freedom_guard_response",       g_dur = 6 },
+        [2] = { a_id = "st_ms_freedom_stage1_option3", a_dur = 24, g_id = "st_ms_freedom_guard_watch_reply",    g_dur = 9 },
+        [3] = { a_id = "st_ms_actor_watch_comment",    a_dur = 20, g_id = "st_ms_freedom_guard_stage1_success_reply", g_dur = 13 }
+    },
+    [2] = { 
+        [1] = { a_id = "st_ms_freedom_stage2_option1", a_dur = 14, g_id = "st_ms_freedom_guard_stage2_reply_1", g_dur = 11 },
+        [2] = { a_id = "st_ms_freedom_stage2_option2", a_dur = 19, g_id = "st_ms_freedom_guard_stage2_reply_2", g_dur = 12 },
+        [3] = { a_id = "st_ms_freedom_stage2_option3", a_dur = 20, g_id = "st_ms_freedom_guard_stage2_reply_3", g_dur = 15 }
+    },
+    [3] = { 
+        [1] = { a_id = "st_ms_freedom_stage3_option1", a_dur = 12, g_id = "st_ms_freedom_guard_stage3_reply_1", g_dur = 11 },
+        [2] = { a_id = "st_ms_freedom_stage3_option2", a_dur = 22, g_id = "st_ms_freedom_guard_stage3_reply_2", g_dur = 12 },
+        [3] = { a_id = "st_ms_freedom_stage3_option3", a_dur = 24, g_id = "st_ms_freedom_guard_stage3_reply_3", g_dur = 15 }
+    }
+}
+
+class "ms_dialogue_window" (CUIScriptWnd)
+
+function ms_dialogue_window:__init() super()
+    self.stage = 0 
+    self.intro_step = 1
+    self.choice_idx = 0
+    self.is_busy = true 
+    self.is_paused = false
+    self.waiting_for_liman = false 
+    self.dialogue_phase = 0 
+    self.step_timer = 0
+    self.current_snd = nil
+    
+    _G.ms_block_pda_news = true 
+    
+    -- Даем сигнал скрипту охраны перевести центрального в стойку ward
+    save_var(db.actor, "ms_guard_relaxed", true)
+
+    self:InitControls()
+    self:PlayIntroStep(1)
+end
+
+function ms_dialogue_window:InitControls()
+    self:SetWndRect(Frect():set(0, 0, 1024, 768))
+
+    local ui = pih_ui
+    ui.refresh_metrics()
+
+    self.rows = {}
+    self.btn = {}
+    self.hover = 0
+    self.choices_visible = false
+
+    for i = 1, 3 do
+        local r = {}
+        r.plate = ms_freedom_style.new_plate(self)
+        r.key = ui.new_shadowed(self)
+        r.act = ui.new_shadowed(self)
+        r.sep = ui.new_part(self, "pih_solid")
+        r.line1 = ui.new_shadowed(self)
+        r.line2 = ui.new_shadowed(self)
+        self.rows[i] = r
+    end
+
+    -- Прозрачные кнопки (без текстуры) поверх плашек ловят клики
+    for i = 1, 3 do
+        self.btn[i] = CUI3tButton()
+        self.btn[i]:SetAutoDelete(true)
+        self.btn[i]:SetWndRect(Frect():set(0, 0, 1, 1))
+        self:Register(self.btn[i], "btn_" .. i)
+        self:AddCallback("btn_" .. i, ui_events.BUTTON_CLICKED, function() self:OnChoice(i) end)
+        self:AttachChild(self.btn[i])
+        self.btn[i]:Show(false)
+    end
+end
+
+-- Отрисовка трех вариантов в стиле pih_prompt
+function ms_dialogue_window:PaintChoices()
+    local ui = pih_ui
+    local style = ms_freedom_style
+    local th = style.get_theme()
+    local rx = ui.get_rx()
+    local pad, gap = 14 * rx, 12 * rx
+    local sep_w = th.sep and gap * 1.6 or gap
+
+    local keyw, actw, textw = 0, 0, 0
+    for i = 1, 3 do
+        local r = self.rows[i]
+        keyw = math.max(keyw, ui.text_w("m", "[" .. i .. "]"))
+        actw = math.max(actw, ui.text_w("m", r.action))
+    end
+    local maxw = 990 - (pad * 2 + keyw + gap + actw + sep_w)
+    for i = 1, 3 do
+        local r = self.rows[i]
+        r.lines = style.wrap("m", r.phrase, math.min(620, maxw))
+        for k = 1, math.min(2, #r.lines) do
+            textw = math.max(textw, ui.text_w("m", r.lines[k]))
+        end
+    end
+
+    local total = pad * 2 + keyw + gap + actw + sep_w + textw
+    local x1, x2 = 512 - total / 2, 512 + total / 2
+    local shadow = GetARGB(190, 0, 0, 0)
+
+    local y = 700
+    for i = 3, 1, -1 do
+        local r = self.rows[i]
+        local two = r.lines[2] ~= nil
+        local h = two and 54 or 38
+        local y1, y2 = y - h, y
+        y = y1 - 14
+
+        local hover = self.hover == i
+        style.plate_set(r.plate, th, x1, y1, x2, y2, hover)
+
+        local acc = style.color(th.accent, 255)
+        local act_col = hover and GetARGB(255, 255, 255, 255) or style.color(th.text, 255)
+        local txt_col = hover and style.color(th.text, 255) or style.color(th.sub, 255)
+        local cy = (y1 + y2) / 2
+        local x = x1 + pad
+
+        ui.shadowed_set(r.key, "[" .. i .. "]", x, cy - 10, x + keyw + 8, cy + 10, "m", acc, "left", shadow)
+        x = x + keyw + gap
+        ui.shadowed_set(r.act, r.action, x, cy - 10, x + actw + 8, cy + 10, "m", act_col, "left", shadow)
+        local sx = x + actw + sep_w * 0.5
+        ui.part_set(r.sep, sx, cy - 8, sx + 1.2 / ui.get_sx(), cy + 8, style.color(th.accent, 180))
+        x = x + actw + sep_w
+
+        if two then
+            ui.shadowed_set(r.line1, r.lines[1], x, cy - 19, x2, cy, "m", txt_col, "left", shadow)
+            ui.shadowed_set(r.line2, r.lines[2], x, cy, x2, cy + 19, "m", txt_col, "left", shadow)
+        else
+            ui.shadowed_set(r.line1, r.lines[1] or "", x, cy - 10, x2, cy + 10, "m", txt_col, "left", shadow)
+            ui.shadowed_hide(r.line2)
+        end
+
+        r.x1, r.y1, r.x2, r.y2 = x1, y1, x2, y2
+        self.btn[i]:SetWndPos(vector2():set(x1, y1))
+        self.btn[i]:SetWndSize(vector2():set(x2 - x1, h))
+    end
+end
+
+function ms_dialogue_window:HideChoices()
+    local ui = pih_ui
+    self.choices_visible = false
+    self.hover = 0
+    for i = 1, 3 do
+        local r = self.rows[i]
+        ms_freedom_style.plate_hide(r.plate)
+        ui.shadowed_hide(r.key)
+        ui.shadowed_hide(r.act)
+        ui.part_hide(r.sep)
+        ui.shadowed_hide(r.line1)
+        ui.shadowed_hide(r.line2)
+        self.btn[i]:Show(false)
+    end
+end
+
+function ms_dialogue_window:RowAt(x, y)
+    for i = 1, 3 do
+        local r = self.rows[i]
+        if r.x1 and x >= r.x1 and x <= r.x2 and y >= r.y1 and y <= r.y2 then
+            return i
+        end
+    end
+    return 0
+end
+
+function ms_dialogue_window:UpdateHover()
+    if not self.choices_visible then return end
+    local pos = GetCursorPosition()
+    local row = self:RowAt(pos.x, pos.y)
+    if row ~= self.hover then
+        self.hover = row
+        self:PaintChoices()
+    end
+end
+
+function ms_dialogue_window:PlayIntroStep(idx)
+    local cfg = intro_config[idx]
+    if not cfg then 
+        self:FinishIntro()
+        return 
+    end
+
+    if self.current_snd then self.current_snd:stop() end
+    self.current_snd = sound_object(cfg.snd)
+    if self.current_snd then self.current_snd:play(db.actor, 0, sound_object.s2d) end
+    
+    ms_freedom_base_logic.ms_show_subtitle(cfg.sub, cfg.d)
+    self.step_timer = time_global() + (cfg.d * 1000)
+end
+
+function ms_dialogue_window:FinishIntro()
+    self.stage = 1
+    self.waiting_for_liman = true
+    self.is_busy = false
+    save_var(db.actor, "ms_guard_relaxed", true)
+    ms_freedom_base_logic.send_liman_pda_news()
+end
+
+function ms_dialogue_window:Update()
+    CUIScriptWnd.Update(self)
+    self:UpdateHover()
+
+    if self.waiting_for_liman then
+        if has_alife_info("ms_liman_audio_finished") then
+            self.waiting_for_liman = false
+            self.is_busy = false
+            self:UpdateStageTexts()
+        end
+        return 
+    end
+    
+    local g2_id = load_var(db.actor, "ms_guard_2")
+    local npc = g2_id and level.object_by_id(g2_id)
+    if not npc then return end
+
+    local dist = db.actor:position():distance_to(npc:position())
+    local tg = time_global()
+
+    if dist > DIST_PAUSE then
+        if not self.is_paused then
+            self.is_paused = true
+            if self.current_snd then self.current_snd:stop() end
+            ms_freedom_base_logic.ms_show_subtitle("st_ms_marsh_scene_paused", 999999)
+        end
+        return
+    elseif self.is_paused then
+        self.is_paused = false
+        if self.stage == 0 then self:PlayIntroStep(self.intro_step)
+        elseif self.dialogue_phase == 0 then ms_freedom_base_logic.ms_hide_subtitle()
+        else self:PlayStep(self.dialogue_phase) end
+    end
+
+    if tg > self.step_timer then
+        if self.stage == 0 then
+            self.intro_step = self.intro_step + 1
+            self:PlayIntroStep(self.intro_step)
+        elseif self.dialogue_phase == 1 then 
+            self:PlayStep(2)
+        elseif self.dialogue_phase == 2 then 
+            if self.stage == 3 and self.choice_idx == 3 then
+                self.dialogue_phase = 2.5
+                self.step_timer = tg + 6000 
+            elseif self.choice_idx ~= 3 then 
+                self:PlayStep(3)
+            else 
+                self:NextStage() 
+            end
+        elseif self.dialogue_phase == 2.5 then
+            self:PlayStep(5) -- Озвучка N
+        elseif self.dialogue_phase == 3 then 
+            self:PlayStep(4)
+        elseif self.dialogue_phase == 4 then 
+            self:FailTask()
+        elseif self.dialogue_phase == 5 then -- Озвучка N закончена
+            save_var(db.actor, "ms_barrier_free", true) -- УДАЛЯЕМ БАРЬЕР
+            ms_freedom_base_logic.start_post_dialogue_sequence()
+            self:CloseDialog()
+            return -- Выходим из апдейта
+        end
+    end
+end
+
+function ms_dialogue_window:PlayStep(phase)
+    self.dialogue_phase = phase
+    local cfg = dialogue_config[self.stage] and dialogue_config[self.stage][self.choice_idx]
+    local snd_path, sub_id, duration = "", "", 0
+
+    if phase == 1 then
+        snd_path = "scripts\\my_story\\ms_v_actor_s" .. self.stage .. "_o" .. self.choice_idx
+        sub_id, duration = cfg.a_id, cfg.a_dur
+        if self.stage == 3 and self.choice_idx == 3 then
+            ms_freedom_base_logic.spawn_liman_scene()
+        end
+    elseif phase == 2 then
+        snd_path = "scripts\\my_story\\ms_v_guard_s" .. self.stage .. "_r" .. self.choice_idx
+        sub_id, duration = cfg.g_id, cfg.g_dur
+    elseif phase == 3 then
+        sub_id, duration = "", 3.0 
+    elseif phase == 4 then
+        snd_path = "scripts\\my_story\\ms_v_guard_fail_final"
+        sub_id, duration = "st_ms_freedom_guard_fail_msg", 7.0
+    elseif phase == 5 then
+        snd_path = "scripts\\my_story\\ms_v_guard_final_pass"
+        sub_id, duration = "st_ms_freedom_guard_final_pass", 6.0
+    elseif phase == 6 then
+        snd_path = "scripts\\my_story\\ms_v_liman_final_instr"
+        sub_id, duration = "st_ms_liman_final_instr", 8.0
+        
+        -- ДИНАМИЧЕСКОЕ СООБЩЕНИЕ (PDA)
+        local header = game.translate_string("st_ms_liman_name")
+        local log_text = game.translate_string("st_ms_voice_msg_received")
+        db.actor:give_game_news(header, log_text, "ui_inGame2_Strelok", 0, 10000)
+        xr_sound.set_sound_play(db.actor:id(), "pda_tips")
+    elseif phase == 7 then
+        snd_path = "scripts\\my_story\\ms_v_actor_where_are_you"
+        sub_id, duration = "st_ms_actor_where_are_you", 2.0
+        db.actor:give_game_news(game.translate_string("st_ms_system_sender"), game.translate_string("st_ms_voice_msg_sent"), "ui_inGame2_Radiopomehi", 0, 5000)
+    end
+
+    if self.current_snd then self.current_snd:stop() end
+    if snd_path ~= "" then
+        self.current_snd = sound_object(snd_path)
+        if self.current_snd then self.current_snd:play(db.actor, 0, sound_object.s2d) end
+    end
+
+    if sub_id ~= "" then ms_freedom_base_logic.ms_show_subtitle(sub_id, duration) end
+    self.step_timer = time_global() + (duration * 1000)
+end
+
+function ms_dialogue_window:OnChoice(idx)
+    if self.is_busy or not self.choices_visible then return end
+    self.is_busy = true
+    self.choice_idx = idx
+    
+    self:HideChoices()
+    
+    self:PlayStep(1)
+end
+
+function ms_dialogue_window:NextStage()
+    self.stage = self.stage + 1
+    self.dialogue_phase = 0
+    if self.stage > 3 then
+        self:CloseDialog()
+    else
+        self.is_busy = false
+        self:UpdateStageTexts()
+    end
+end
+
+function ms_dialogue_window:FailTask()
+    ms_freedom_watch.fail("dialog")
+    self:CloseDialog()
+end
+
+function ms_dialogue_window:UpdateStageTexts()
+    ms_freedom_base_logic.ms_hide_subtitle()
+    for i = 1, 3 do
+        local text = game.translate_string("st_ms_btn_s" .. self.stage .. "_" .. i)
+        local r = self.rows[i]
+        -- "Action: phrase" из XML -> ДЕЙСТВИЕ | фраза
+        local pos = string.find(text, ":", 1, true)
+        if pos then
+            r.action = pih_ui.ucase(string.sub(text, 1, pos - 1))
+            r.phrase = (string.gsub(string.sub(text, pos + 1), "^%s+", ""))
+        else
+            r.action = ""
+            r.phrase = text
+        end
+        self.btn[i]:Show(true)
+        self.btn[i]:Enable(true)
+    end
+    self.choices_visible = true
+    self.hover = 0
+    self:PaintChoices()
+end
+
+function ms_dialogue_window:OnKeyboard(dik, keyboard_action)
+    CUIScriptWnd.OnKeyboard(self, dik, keyboard_action)
+    if keyboard_action == ui_events.WINDOW_KEY_PRESSED then
+        if dik == DIK_keys.DIK_1 or dik == DIK_keys.DIK_NUMPAD1 then self:OnChoice(1)
+        elseif dik == DIK_keys.DIK_2 or dik == DIK_keys.DIK_NUMPAD2 then self:OnChoice(2)
+        elseif dik == DIK_keys.DIK_3 or dik == DIK_keys.DIK_NUMPAD3 then self:OnChoice(3) end
+    end
+    return true
+end
+
+function ms_dialogue_window:OnMouseAction(x, y, event)
+    CUIScriptWnd.OnMouseAction(self, x, y, event)
+    if event == ui_events.WINDOW_LBUTTON_DOWN and self.choices_visible and not self.is_busy then
+        local row = self:RowAt(x, y)
+        if row > 0 then self:OnChoice(row) end
+    end
+    return true
+end
+
+function ms_dialogue_window:CloseDialog()
+    self:HideChoices()
+    if self.current_snd then self.current_snd:stop() end
+    _G.ms_block_pda_news = false
+    self:HideDialog()
+    ms_ui = nil
+end
+
+-- Аварийное закрытие (пост стал враждебным)
+function abort()
+    if ms_ui then ms_ui:CloseDialog() end
+end
+
+function start_ms_dialogue()
+    if not ms_ui then ms_ui = ms_dialogue_window() end
+    ms_ui:ShowDialog(true)
+end
