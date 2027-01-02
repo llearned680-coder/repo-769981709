@@ -1,0 +1,1200 @@
+local VERSION = "1.7.0"
+local VERBOSE_LOG = false
+local SPEED_KEY = "edt_v123_run_speed"
+local LEGACY_SPEED_KEY = "edt_debug_speed"
+local SPEED_PRESETS = {1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 5.0}
+local SPEED_SAVE_KEY = "edt_v123_speed_index"
+local WPO_REPAIR_CONDITION = 99
+
+local speed_index = 1
+local speed_entry = nil
+local speed_base_run = nil
+local wpo_header = nil
+local wpo_status_entry = nil
+local wpo_repair_entry = nil
+local wpo_repair_all_entry = nil
+local wpo_unjam_entry = nil
+local wpo_api_entry = nil
+local artifact_header = nil
+local artifact_status_entry = nil
+local artifact_repair_belt_entry = nil
+local artifact_repair_all_entry = nil
+local artifact_api_entry = nil
+local npc_header = nil
+local npc_diag_entry = nil
+local npc_recover_target_entry = nil
+local npc_recover_nearest_entry = nil
+local npc_recover_quest_entry = nil
+local injected = false
+local reset_wrapped = false
+local legacy_cleaned = false
+
+local function tr(id, fallback)
+    if game and game.translate_string then
+        local ok, value = pcall(game.translate_string, id)
+        if ok and value and value ~= "" and value ~= id then return value end
+    end
+    return fallback or id
+end
+
+local function fmt(id, fallback, ...)
+    local text = tr(id, fallback)
+    local ok, value = pcall(string.format, text, ...)
+    return ok and value or text
+end
+
+local function log(msg, ...)
+    if select('#', ...) > 0 then
+        local ok, out = pcall(string.format, msg, ...)
+        msg = ok and out or msg
+    end
+    printf("~ [EDT-EXT] %s", tostring(msg))
+end
+
+local function wpo_loaded()
+    return type(arti_jamming) == "table"
+end
+
+local function active_weapon()
+    if not db or not db.actor then return nil end
+    local ok, obj = pcall(function() return db.actor:active_item() end)
+    if not ok or not obj then return nil end
+    if IsWeapon then
+        local ok_w, yes = pcall(IsWeapon, obj)
+        if ok_w and yes then return obj end
+    end
+    local ok_sec, sec = pcall(function() return obj:section() end)
+    if ok_sec and tostring(sec):find("^wpn_") then return obj end
+    return nil
+end
+
+local function actor_run_coef()
+    if not db or not db.actor or not db.actor.get_actor_run_coef then return nil end
+    local ok, value = pcall(function() return db.actor:get_actor_run_coef() end)
+    return ok and tonumber(value) or nil
+end
+
+local function update_speed_name()
+    if speed_entry then
+        speed_entry.name = fmt("edt_ext_speed_row", "Movement speed: x%s", tostring(SPEED_PRESETS[speed_index] or 1))
+    end
+end
+
+local function cleanup_legacy_speed_once()
+    if legacy_cleaned then return end
+    legacy_cleaned = true
+    if speed and speed.remove_speed then
+        pcall(speed.remove_speed, LEGACY_SPEED_KEY)
+    end
+end
+
+local function apply_speed_index(index, persist)
+    index = tonumber(index) or 1
+    if index < 1 or index > #SPEED_PRESETS then index = 1 end
+    speed_index = index
+    cleanup_legacy_speed_once()
+
+    if not (speed and speed.add_speed and speed.remove_speed) then
+        speed_index = 1
+        update_speed_name()
+        log(tr("edt_ext_speed_api_missing", "speed.script API not found; speed remains x1."))
+        return false
+    end
+
+    local mult = SPEED_PRESETS[speed_index] or 1.0
+    if mult <= 1.0001 then
+        pcall(speed.remove_speed, SPEED_KEY)
+        local current = actor_run_coef()
+        if current then speed_base_run = current end
+    else
+        -- Run-only backend: never register a second sprint multiplier.
+        -- This intentionally keeps WPO/injury/gear movement modifiers composable and
+        -- avoids the historical EDT double-multiplied sprint / movement stall path.
+        local ok, result = pcall(speed.add_speed, SPEED_KEY, mult, false, true)
+        if not ok or result == false then
+            pcall(speed.remove_speed, SPEED_KEY)
+            speed_index = 1
+            update_speed_name()
+            log("speed apply failed; restored x1")
+            return false
+        end
+    end
+
+    if persist and db and db.actor and save_var then
+        pcall(save_var, db.actor, SPEED_SAVE_KEY, speed_index)
+    end
+    update_speed_name()
+
+    local actual = actor_run_coef()
+    local effective = (actual and speed_base_run and speed_base_run > 0) and (actual / speed_base_run) or nil
+    if persist or VERBOSE_LOG then
+        if actual and effective then
+            log("movement speed set x%s (run-only) actual_run=%.3f effective=x%.2f", tostring(mult), actual, effective)
+        elseif actual then
+            log("movement speed set x%s (run-only) actual_run=%.3f", tostring(mult), actual)
+        else
+            log("movement speed set x%s (run-only backend)", tostring(mult))
+        end
+    end
+    return true
+end
+
+local function cycle_speed()
+    local next_index = speed_index + 1
+    if next_index > #SPEED_PRESETS then next_index = 1 end
+    apply_speed_index(next_index, true)
+end
+
+local function reset_speed()
+    apply_speed_index(1, true)
+end
+
+-- ---------------------------------------------------------------------------
+-- WPO integration.  v1.26.0 keeps item_parts as the persistent
+-- source of truth instead of arti_jamming.get_parts()/update_part().  The latter
+-- only operates on WPO's private cgd cache for the weapon currently in hand and
+-- proved incomplete in real runtime tests.  item_parts is the same persistent
+-- backend WPO itself uses when it ingests and saves component conditions.
+-- ---------------------------------------------------------------------------
+local function wpo_parts_backend_loaded()
+    return type(item_parts) == "table"
+        and type(item_parts.get_parts_con) == "function"
+        and type(item_parts.set_parts_con) == "function"
+end
+
+local function wpo_weapon_id(wpn)
+    if not wpn then return nil end
+    local id = nil
+    pcall(function() id = wpn:id() end)
+    return tonumber(id) or id
+end
+
+local function wpo_weapon_section(wpn)
+    if not wpn then return "?" end
+    local sec = "?"
+    pcall(function() sec = wpn:section() end)
+    return tostring(sec or "?")
+end
+
+local function wpo_parent_section(wpn)
+    local sec = wpo_weapon_section(wpn)
+    if type(ini_sys) == "userdata" or type(ini_sys) == "table" then
+        local ok, parent = pcall(function() return ini_sys:r_string_ex(sec, "parent_section") end)
+        if ok and parent and parent ~= "" then return tostring(parent) end
+    end
+    return sec
+end
+
+local function wpo_is_component(part)
+    if part == nil then return false end
+    if type(arti_jamming) == "table" and type(arti_jamming.is_part) == "function" then
+        local ok, yes = pcall(arti_jamming.is_part, part)
+        if ok and yes then return true end
+    end
+    -- Compatibility fallback for custom WPO part sections not present in the
+    -- particular parts_list shipped by a fork/addon.
+    return tostring(part):find("^prt_w_") ~= nil
+end
+
+local function wpo_read_parts(wpn, evaluate)
+    if not wpo_parts_backend_loaded() then return nil, "item_parts API unavailable" end
+    if not wpn then return nil, "no weapon" end
+    local ok, parts = pcall(item_parts.get_parts_con, wpn, nil, evaluate ~= false)
+    if not ok then return nil, tostring(parts) end
+    if type(parts) ~= "table" then return nil, "no component table" end
+    return parts
+end
+
+local function wpo_copy_table(src)
+    local out = {}
+    if type(src) == "table" then
+        for k,v in pairs(src) do out[k] = v end
+    end
+    return out
+end
+
+local function wpo_component_stats(parts)
+    local count, missing, min_cond, sum, damaged = 0, 0, nil, 0, 0
+    if type(parts) ~= "table" then return count, missing, min_cond, 0, damaged end
+    for part, value in pairs(parts) do
+        if wpo_is_component(part) then
+            local c = tonumber(value)
+            if c then
+                if c < 0 then
+                    missing = missing + 1
+                else
+                    count = count + 1
+                    sum = sum + c
+                    if c < WPO_REPAIR_CONDITION then damaged = damaged + 1 end
+                    min_cond = (not min_cond or c < min_cond) and c or min_cond
+                end
+            end
+        end
+    end
+    local avg = count > 0 and math.floor(sum / count + 0.5) or 0
+    return count, missing, min_cond, avg, damaged
+end
+
+local function wpo_refresh_active_cache(wpn)
+    if not wpn or not wpo_loaded() or type(arti_jamming.reset_cgd) ~= "function" then return end
+    local active = active_weapon()
+    if not active then return end
+    local aid, wid = wpo_weapon_id(active), wpo_weapon_id(wpn)
+    if aid ~= nil and wid ~= nil and tonumber(aid) == tonumber(wid) then
+        pcall(arti_jamming.reset_cgd)
+    end
+end
+
+local function wpo_status()
+    if not wpo_loaded() then
+        log(tr("edt_ext_wpo_missing", "WPO/arti_jamming is not loaded."))
+        return
+    end
+    local wpn = active_weapon()
+    if not wpn then
+        log(tr("edt_ext_wpo_no_weapon", "WPO loaded; no active weapon."))
+        return
+    end
+    local sec, id, cond = wpo_weapon_section(wpn), wpo_weapon_id(wpn) or "?", 0
+    pcall(function() cond = math.floor((wpn:condition() or 0) * 100 + 0.5) end)
+
+    local parts, err = wpo_read_parts(wpn, true)
+    if not parts then
+        log("WPO active | %s | id=%s | weapon=%s%% | component backend unavailable: %s",
+            tostring(sec), tostring(id), tostring(cond), tostring(err))
+        return
+    end
+    local count, missing, min_cond, avg, damaged = wpo_component_stats(parts)
+    log("WPO active | %s | id=%s | weapon=%s%% | parts=%s damaged=%s min=%s%% avg=%s%% missing=%s",
+        tostring(sec), tostring(id), tostring(cond), tostring(count), tostring(damaged),
+        tostring(min_cond or 0), tostring(avg), tostring(missing))
+end
+
+local function wpo_repair_one_weapon(wpn, defer_cache_refresh)
+    local result = {supported=false, changed=false, repaired=0, already=0, missing=0, found=0, failed=0}
+    if not wpn then return result end
+
+    -- Ask item_parts directly.  Weapons without con_parts_list simply return no
+    -- usable component table, while WPO/custom weapons expose their persistent data.
+    local parts, err = wpo_read_parts(wpn, true)
+    if not parts then
+        result.error = err
+        return result
+    end
+
+    local data = wpo_copy_table(parts)
+    local parent = wpo_parent_section(wpn)
+    local main_cond = nil
+    pcall(function() main_cond = math.ceil((wpn:condition() or 0) * 100) end)
+    if parent and main_cond then data[parent] = main_cond end
+
+    for part, value in pairs(parts) do
+        if wpo_is_component(part) then
+            local c = tonumber(value)
+            if c then
+                result.found = result.found + 1
+                if c < 0 then
+                    result.missing = result.missing + 1
+                elseif c < WPO_REPAIR_CONDITION then
+                    data[part] = WPO_REPAIR_CONDITION
+                    result.repaired = result.repaired + 1
+                else
+                    result.already = result.already + 1
+                end
+            end
+        end
+    end
+
+    if result.found == 0 then
+        result.error = "no WPO component keys"
+        return result
+    end
+    result.supported = true
+
+    if result.repaired > 0 then
+        local id = wpo_weapon_id(wpn)
+        local ok, save_err = pcall(item_parts.set_parts_con, id, data)
+        if not ok then
+            result.failed = 1
+            result.error = tostring(save_err)
+            result.repaired = 0
+            return result
+        end
+        result.changed = true
+        if not defer_cache_refresh then wpo_refresh_active_cache(wpn) end
+
+        -- Verify the persistent item_parts table without invoking evaluate_parts again.
+        local verify, verr = wpo_read_parts(wpn, false)
+        if not verify then
+            result.failed = 1
+            result.error = "verification read failed: " .. tostring(verr)
+            return result
+        end
+        local broken = 0
+        for part, value in pairs(verify) do
+            if wpo_is_component(part) then
+                local c = tonumber(value)
+                if c and c >= 0 and c < WPO_REPAIR_CONDITION then broken = broken + 1 end
+            end
+        end
+        if broken > 0 then
+            result.failed = broken
+            result.error = "verification found " .. tostring(broken) .. " unrepaired components"
+        end
+    end
+    return result
+end
+
+local function wpo_repair_components()
+    if not wpo_loaded() then
+        log(tr("edt_ext_wpo_missing", "WPO/arti_jamming is not loaded."))
+        return
+    end
+    if not wpo_parts_backend_loaded() then
+        log(tr("edt_ext_wpo_repair_api_missing", "WPO item_parts repair backend is unavailable."))
+        return
+    end
+    local wpn = active_weapon()
+    if not wpn then
+        log(tr("edt_ext_wpo_no_weapon", "WPO loaded; no active weapon."))
+        return
+    end
+
+    local r = wpo_repair_one_weapon(wpn, false)
+    local sec, id = wpo_weapon_section(wpn), wpo_weapon_id(wpn) or "?"
+    printf("[EDT-EXT][WPO] repair active weapon=%s id=%s parts=%s repaired=%s already=%s missing=%s failed=%s",
+        tostring(sec), tostring(id), tostring(r.found), tostring(r.repaired), tostring(r.already), tostring(r.missing), tostring(r.failed))
+    if not r.supported then
+        log(tr("edt_ext_wpo_no_parts", "Active weapon has no WPO-managed component data."))
+    elseif r.failed > 0 then
+        log(fmt("edt_ext_wpo_repair_failed", "WPO component repair failed for %s: %s", tostring(sec), tostring(r.error or "verification failed")))
+    else
+        log(fmt("edt_ext_wpo_repair_done", "WPO components restored to 99%%: %d; already full: %d; missing untouched: %d.", r.repaired, r.already, r.missing))
+    end
+end
+
+local function wpo_repair_all_components()
+    if not wpo_loaded() then
+        log(tr("edt_ext_wpo_missing", "WPO/arti_jamming is not loaded."))
+        return
+    end
+    if not wpo_parts_backend_loaded() then
+        log(tr("edt_ext_wpo_repair_api_missing", "WPO item_parts repair backend is unavailable."))
+        return
+    end
+    if not (db and db.actor and db.actor.iterate_inventory) then return end
+
+    local totals = {weapons=0, supported=0, changed=0, parts=0, repaired=0, already=0, missing=0, failed=0}
+    local seen = {}
+    local function repair_obj(obj)
+        if not obj then return end
+        local is_weapon = false
+        if IsWeapon then
+            local ok, yes = pcall(IsWeapon, obj)
+            is_weapon = ok and yes or false
+        else
+            local sec = wpo_weapon_section(obj)
+            is_weapon = sec:find("^wpn_") ~= nil
+        end
+        if not is_weapon then return end
+        local id = wpo_weapon_id(obj)
+        local key = id or tostring(obj)
+        if seen[key] then return end
+        seen[key] = true
+        totals.weapons = totals.weapons + 1
+
+        local r = wpo_repair_one_weapon(obj, true)
+        if r.supported then totals.supported = totals.supported + 1 end
+        if r.changed then totals.changed = totals.changed + 1 end
+        totals.parts = totals.parts + (r.found or 0)
+        totals.repaired = totals.repaired + (r.repaired or 0)
+        totals.already = totals.already + (r.already or 0)
+        totals.missing = totals.missing + (r.missing or 0)
+        totals.failed = totals.failed + (r.failed or 0)
+        if r.failed and r.failed > 0 then
+            printf("! [EDT-EXT][WPO] inventory repair failed weapon=%s id=%s reason=%s",
+                wpo_weapon_section(obj), tostring(id), tostring(r.error or "unknown"))
+        end
+    end
+
+    local function visit(_, obj) repair_obj(obj) end
+    db.actor:iterate_inventory(visit, db.actor)
+    -- Some engine builds can omit the active slotted item from bag iteration.
+    repair_obj(active_weapon())
+    if type(arti_jamming.reset_cgd) == "function" then pcall(arti_jamming.reset_cgd) end
+
+    printf("[EDT-EXT][WPO] inventory repair weapons=%s supported=%s changed=%s parts=%s repaired=%s already=%s missing=%s failed=%s",
+        tostring(totals.weapons), tostring(totals.supported), tostring(totals.changed), tostring(totals.parts),
+        tostring(totals.repaired), tostring(totals.already), tostring(totals.missing), tostring(totals.failed))
+    log(fmt("edt_ext_wpo_repair_all_done",
+        "WPO inventory repair: weapons %d/%d; changed %d; components repaired %d; already full %d; missing untouched %d; failed %d.",
+        totals.supported, totals.weapons, totals.changed, totals.repaired, totals.already, totals.missing, totals.failed))
+end
+
+local function wpo_clear_jam()
+    if not wpo_loaded() then
+        log(tr("edt_ext_wpo_missing", "WPO/arti_jamming is not loaded."))
+        return
+    end
+    local wpn = active_weapon()
+    if not wpn then
+        log(tr("edt_ext_wpo_no_weapon", "WPO loaded; no active weapon."))
+        return
+    end
+    local id, sec = wpo_weapon_id(wpn), wpo_weapon_section(wpn)
+    if not id then return end
+
+    local jammed = nil
+    if type(arti_jamming.get_jammed) == "function" then
+        local ok, value = pcall(arti_jamming.get_jammed, id)
+        if ok then jammed = value and true or false end
+    end
+    if jammed == false then
+        log(fmt("edt_ext_wpo_not_jammed", "WPO: %s is not jammed.", tostring(sec)))
+        return
+    end
+
+    -- Debug Tools needs a deterministic clear, not an animation-dependent request.
+    -- WPO itself clears jams by set_jam_status(id,nil) inside apply_unjam().
+    if type(arti_jamming.set_jam_status) == "function" then
+        local ok, err = pcall(arti_jamming.set_jam_status, id, nil)
+        if not ok then
+            log(fmt("edt_ext_wpo_unjam_failed", "WPO force unjam failed for %s: %s", tostring(sec), tostring(err)))
+            return
+        end
+        if type(arti_jamming.stop_jammin) == "function" then pcall(arti_jamming.stop_jammin) end
+        local still = false
+        if type(arti_jamming.get_jammed) == "function" then
+            local ok_v, value = pcall(arti_jamming.get_jammed, id)
+            still = ok_v and value and true or false
+        end
+        if still then
+            log(fmt("edt_ext_wpo_unjam_failed", "WPO force unjam verification failed for %s.", tostring(sec)))
+        else
+            log(fmt("edt_ext_wpo_unjam_done", "WPO jam cleared immediately for %s.", tostring(sec)))
+        end
+        return
+    end
+
+    -- Compatibility fallback for unusual WPO forks without the exported setter.
+    if type(arti_jamming.unjam) == "function" then
+        local ok, err = pcall(arti_jamming.unjam, wpn)
+        if ok then
+            log(fmt("edt_ext_wpo_unjam_requested", "WPO: jam removal requested for %s.", tostring(sec)))
+        else
+            log(fmt("edt_ext_wpo_unjam_failed", "WPO unjam failed for %s: %s", tostring(sec), tostring(err)))
+        end
+    else
+        log(tr("edt_ext_wpo_unjam_api_missing", "WPO unjam API is unavailable."))
+    end
+end
+
+local function wpo_api_diagnostics()
+    if not wpo_loaded() then
+        log(tr("edt_ext_wpo_missing", "WPO/arti_jamming is not loaded."))
+        return
+    end
+    local functions, tables, values = {}, {}, {}
+    for k,v in pairs(arti_jamming) do
+        if type(v) == "function" then
+            functions[#functions+1] = tostring(k)
+        elseif type(v) == "table" then
+            tables[#tables+1] = tostring(k)
+        elseif type(v) == "string" or type(v) == "number" or type(v) == "boolean" then
+            values[#values+1] = tostring(k).."="..tostring(v)
+        end
+    end
+    table.sort(functions); table.sort(tables); table.sort(values)
+    log("WPO API functions(%s): %s", tostring(#functions), #functions > 0 and table.concat(functions, ", ") or "none")
+    log("WPO API tables(%s): %s", tostring(#tables), #tables > 0 and table.concat(tables, ", ") or "none")
+    if #values > 0 then log("WPO API values(%s): %s", tostring(#values), table.concat(values, ", ")) end
+    log("WPO persistent parts backend: item_parts=%s get_parts_con=%s set_parts_con=%s",
+        tostring(type(item_parts) == "table"), tostring(type(item_parts) == "table" and type(item_parts.get_parts_con) == "function"),
+        tostring(type(item_parts) == "table" and type(item_parts.set_parts_con) == "function"))
+end
+
+-- Artifact repair. Stock Anomaly uses the regular inventory-item condition.
+-- GAMMA's current zz_item_artefact backend mirrors artefact condition in cond_t
+-- and treats an online value >= 1.0 as a condition-reset event. Therefore a
+-- debug repair must update both the game object and GAMMA's persistent table,
+-- using a near-full value that still renders as 100% in the UI.
+-- ---------------------------------------------------------------------------
+local ARTIFACT_FULL = 0.99999
+local artifact_kinds = {
+    i_arty = true,
+    i_arty_cont = true,
+    i_arty_junk = true,
+}
+
+local function feedback(text)
+    text = tostring(text or "")
+    if actor_menu and actor_menu.set_msg then
+        pcall(actor_menu.set_msg, 1, text, 5)
+    end
+    log(text)
+end
+
+local function artifact_section(obj)
+    if not obj then return nil end
+    local ok, sec = pcall(function() return obj:section() end)
+    return ok and sec or nil
+end
+
+local function artifact_kind(obj)
+    local sec = artifact_section(obj)
+    if not sec then return nil end
+    if SYS_GetParam then
+        local ok, kind = pcall(SYS_GetParam, 0, sec, "kind", "")
+        if ok and kind and kind ~= "" then return tostring(kind) end
+    end
+    if ini_sys and ini_sys.r_string_ex then
+        local ok, kind = pcall(function() return ini_sys:r_string_ex(sec, "kind", "") end)
+        if ok and kind and kind ~= "" then return tostring(kind) end
+    end
+    return nil
+end
+
+local function artifact_is(obj)
+    if not obj then return false end
+
+    -- Engine/Anomaly classifier first.
+    if type(IsArtefact) == "function" then
+        local ok, yes = pcall(IsArtefact, obj)
+        if ok and yes == true then return true end
+    end
+
+    -- GAMMA also works with artefact/container/junk kinds that may not always
+    -- pass IsArtefact() depending on the active item/UI patches.
+    local kind = artifact_kind(obj)
+    if kind and artifact_kinds[kind] then return true end
+
+    return false
+end
+
+local function artifact_condition(obj)
+    if not obj then return nil end
+    local ok, value = pcall(function() return obj:condition() end)
+    return ok and tonumber(value) or nil
+end
+
+local function artifact_name(obj)
+    if not obj then return "?" end
+    local sec, id = "?", "?"
+    pcall(function() sec = obj:section() end)
+    pcall(function() id = obj:id() end)
+    return tostring(sec), tostring(id)
+end
+
+local function gamma_artifact_backend()
+    local mod = rawget(_G, "zz_item_artefact")
+    if type(mod) == "table" and type(mod.cond_t) == "table" then
+        return mod, "zz_item_artefact"
+    end
+
+    -- Compatibility with older GAMMA/standalone variants that exposed the
+    -- random-condition script as their module name.
+    mod = rawget(_G, "grok_artefacts_random_condition")
+    if type(mod) == "table" and type(mod.cond_t) == "table" then
+        return mod, "grok_artefacts_random_condition"
+    end
+
+    return nil, nil
+end
+
+local function artifact_object_id(obj)
+    if not obj then return nil end
+    local ok, id = pcall(function() return obj:id() end)
+    return ok and id or nil
+end
+
+local function artifact_sync_gamma(obj, value)
+    local mod, backend = gamma_artifact_backend()
+    if not mod then return false, nil end
+
+    local id = artifact_object_id(obj)
+    if id == nil then return false, backend end
+
+    -- cond_t is the authoritative mirror used by GAMMA to survive online/load
+    -- transitions. Updating it prevents zz_item_artefact.update() from restoring
+    -- the pre-debug-repair condition.
+    mod.cond_t[id] = value
+
+    -- Keep GAMMA's per-server-object state coherent as well when available.
+    if alife_object and alife_storage_manager and alife_storage_manager.get_se_obj_state then
+        pcall(function()
+            local se = alife_object(id)
+            if se then
+                local state = alife_storage_manager.get_se_obj_state(se, true)
+                if state then state.offline_condition = value end
+            end
+        end)
+    end
+
+    return true, backend
+end
+
+local function artifact_each_all(fn)
+    if not (db and db.actor and fn) then return end
+    local seen = {}
+    local function visit(_, obj)
+        if artifact_is(obj) then
+            local id = nil
+            pcall(function() id = obj:id() end)
+            local key = id or tostring(obj)
+            if not seen[key] then
+                seen[key] = true
+                fn(obj)
+            end
+        end
+    end
+    db.actor:iterate_inventory(visit, db.actor)
+    if db.actor.iterate_belt then db.actor:iterate_belt(visit, db.actor) end
+end
+
+local function artifact_status()
+    if not (db and db.actor) then return end
+    local count, belt_count, damaged, sum, min_c = 0, 0, 0, 0, nil
+    local _, gamma_backend = gamma_artifact_backend()
+    artifact_each_all(function(obj)
+        local c = artifact_condition(obj) or 1
+        local on_belt = false
+        pcall(function() on_belt = db.actor:is_on_belt(obj) == true end)
+        count = count + 1
+        if on_belt then belt_count = belt_count + 1 end
+        if c < 0.999 then damaged = damaged + 1 end
+        sum = sum + c
+        min_c = (not min_c or c < min_c) and c or min_c
+        local sec, id = artifact_name(obj)
+        local kind = artifact_kind(obj) or "?"
+        log("[ARTIFACT] section=%s id=%s kind=%s condition=%.2f%% belt=%s backend=%s", sec, id, kind, c * 100, tostring(on_belt), tostring(gamma_backend or "standard"))
+    end)
+    local avg = count > 0 and (sum / count) * 100 or 0
+    feedback(fmt("edt_ext_artifact_status_result", "Artifacts: %d; belt: %d; damaged: %d; min: %.1f%%; avg: %.1f%%.", count, belt_count, damaged, (min_c or 0) * 100, avg))
+end
+
+local function artifact_repair_one(obj)
+    if not artifact_is(obj) then return false, "not_artifact" end
+    local before = artifact_condition(obj)
+    if before == nil then return false, "no_condition" end
+    if before >= 0.999 then
+        -- Even an already-full artefact may need its GAMMA mirror refreshed.
+        artifact_sync_gamma(obj, math.min(before, ARTIFACT_FULL))
+        return false, "full"
+    end
+
+    local gamma_mod, gamma_backend = gamma_artifact_backend()
+    local target = gamma_mod and ARTIFACT_FULL or 1.0
+
+    -- Update GAMMA first so there is no frame in which its binder can restore
+    -- the old cond_t value after set_condition().
+    if gamma_mod then artifact_sync_gamma(obj, target) end
+
+    local ok, err = pcall(function() obj:set_condition(target) end)
+    if not ok then return false, tostring(err) end
+
+    -- Re-assert after the engine write and synchronize persistent data once more.
+    if gamma_mod then artifact_sync_gamma(obj, target) end
+
+    local after = artifact_condition(obj)
+    local sec, id = artifact_name(obj)
+    if after and after >= 0.999 then
+        log("[ARTIFACT] repaired section=%s id=%s %.2f%% -> %.2f%% backend=%s", sec, id, before * 100, after * 100, tostring(gamma_backend or "standard_condition"))
+        return true, "ok"
+    end
+
+    log("[ARTIFACT] repair verification failed section=%s id=%s before=%.2f%% after=%s backend=%s", sec, id, before * 100, tostring(after and (after * 100) or "?"), tostring(gamma_backend or "standard_condition"))
+    return false, "verification_failed"
+end
+
+local function artifact_repair_belt()
+    if not (db and db.actor) then return end
+    local seen, repaired, already, failed = 0, 0, 0, 0
+    db.actor:iterate_belt(function(_, obj)
+        if artifact_is(obj) then
+            seen = seen + 1
+            local ok, reason = artifact_repair_one(obj)
+            if ok then repaired = repaired + 1
+            elseif reason == "full" then already = already + 1
+            else failed = failed + 1 end
+        end
+    end, db.actor)
+    feedback(fmt("edt_ext_artifact_repair_belt_done", "Belt artifacts repaired: %d; already full: %d; failed/unsupported: %d; found: %d.", repaired, already, failed, seen))
+end
+
+local function artifact_repair_all()
+    if not (db and db.actor) then return end
+    local seen, repaired, already, failed = 0, 0, 0, 0
+    artifact_each_all(function(obj)
+        seen = seen + 1
+        local ok, reason = artifact_repair_one(obj)
+        if ok then repaired = repaired + 1
+        elseif reason == "full" then already = already + 1
+        else failed = failed + 1 end
+    end)
+    feedback(fmt("edt_ext_artifact_repair_all_done", "Inventory artifacts repaired: %d; already full: %d; failed/unsupported: %d; found: %d.", repaired, already, failed, seen))
+end
+
+local function artifact_api_diagnostics()
+    local gamma_mod, gamma_backend = gamma_artifact_backend()
+    local tracked = 0
+    if gamma_mod and gamma_mod.cond_t then
+        for _ in pairs(gamma_mod.cond_t) do tracked = tracked + 1 end
+    end
+    log("[ARTIFACT] GAMMA backend=%s cond_t=%s tracked=%d repair_target=%.5f", tostring(gamma_backend or "not detected"), tostring(gamma_mod and type(gamma_mod.cond_t) == "table"), tracked, ARTIFACT_FULL)
+
+    local candidates = {}
+    for k,v in pairs(_G) do
+        if type(k) == "string" and type(v) == "table" then
+            local low = string.lower(k)
+            if (low:find("artifact", 1, true) or low:find("artefact", 1, true) or low:find("arti", 1, true)) and
+               (low:find("degrad", 1, true) or low:find("repair", 1, true) or low == "item_artefact" or low == "zz_item_artefact") then
+                candidates[#candidates + 1] = k
+            end
+        end
+    end
+    table.sort(candidates)
+    log("[ARTIFACT] degradation/repair candidate modules(%d): %s", #candidates, #candidates > 0 and table.concat(candidates, ", ") or "none")
+    for _,name in ipairs(candidates) do
+        local t = _G[name]
+        local funcs = {}
+        for k,v in pairs(t) do
+            if type(v) == "function" then funcs[#funcs + 1] = tostring(k) end
+        end
+        table.sort(funcs)
+        if #funcs > 0 then log("[ARTIFACT] module=%s functions=%s", name, table.concat(funcs, ", ")) end
+    end
+    artifact_status()
+end
+
+-- ---------------------------------------------------------------------------
+-- NPC recovery. Normal NPCs are respawned only if they are not story/task
+-- objects. Quest/story recovery is separate and remaps story/task references.
+-- ---------------------------------------------------------------------------
+local function npc_task_related(id)
+    if not (id and db and db.actor and task_manager and task_manager.get_task_manager) then return false end
+    local ok_tm, tm = pcall(task_manager.get_task_manager)
+    if not ok_tm or not (tm and tm.task_info) then return false end
+    for task_id, tsk in pairs(tm.task_info) do
+        if tsk then
+            if tonumber(tsk.task_giver_id) == tonumber(id) or tonumber(tsk.current_target) == tonumber(id) then return true end
+            if load_var then
+                local ok, stored = pcall(load_var, db.actor, tostring(task_id) .. "_target_id")
+                if ok and tonumber(stored) == tonumber(id) then return true end
+            end
+        end
+    end
+    return false
+end
+
+local function npc_has_quest_item(obj)
+    if not obj or not (utils_item and utils_item.has_quest_item) then return false end
+    local ok, yes = pcall(utils_item.has_quest_item, obj)
+    return ok and yes == true
+end
+
+local function dead_stalker(obj)
+    if not obj then return false end
+    local ok_s, stalker = pcall(IsStalker, obj)
+    if not ok_s or not stalker then return false end
+    local ok_a, alive = pcall(function() return obj:alive() end)
+    return ok_a and alive ~= true
+end
+
+local function npc_target_dead()
+    if not (level and level.get_target_obj) then return nil end
+    local ok, obj = pcall(level.get_target_obj)
+    if ok and dead_stalker(obj) then return obj end
+    return nil
+end
+
+local function npc_nearest_dead(radius)
+    if not (db and db.actor and db.storage) then return nil end
+    local actor_pos = db.actor:position()
+    local max_d = (tonumber(radius) or 15)^2
+    local best, best_d = nil, max_d
+    for id, st in pairs(db.storage) do
+        local obj = st and st.object
+        if id ~= AC_ID and dead_stalker(obj) then
+            local ok, d = pcall(function() return actor_pos:distance_to_sqr(obj:position()) end)
+            if ok and d <= best_d then best, best_d = obj, d end
+        end
+    end
+    return best
+end
+
+local function vec_copy(v)
+    if not v then return nil end
+    local out = vector()
+    out:set(v.x, v.y, v.z)
+    return out
+end
+
+local function npc_snapshot(obj)
+    if not dead_stalker(obj) then return nil, "not_dead_stalker" end
+    local id = obj:id()
+    local se = alife_object and alife_object(id) or nil
+    if not se then return nil, "no_server_object" end
+    local snap = {id=id, section=nil, pos=nil, lvid=nil, gvid=nil, story_id=nil, group_id=nil, smart_id=nil, community="?", quest_item=false, task_related=false}
+    local ok = pcall(function()
+        snap.section = se:section_name()
+        snap.pos = vec_copy(obj:position())
+        snap.lvid = obj:level_vertex_id()
+        snap.gvid = obj:game_vertex_id()
+        snap.group_id = se.group_id
+        if se.community then snap.community = se:community() end
+    end)
+    if not ok or not snap.section or not snap.pos then return nil, "snapshot_failed" end
+    if get_object_story_id then pcall(function() snap.story_id = get_object_story_id(id) end) end
+    if not snap.story_id and ini_sys then
+        pcall(function()
+            local sid = ini_sys:r_string_ex(snap.section, "story_id")
+            if sid and sid ~= "" then snap.story_id = sid end
+        end)
+    end
+    snap.task_related = npc_task_related(id)
+    snap.quest_item = npc_has_quest_item(obj)
+    local squad = snap.group_id and snap.group_id ~= 65535 and alife_object(snap.group_id) or nil
+    if squad then snap.smart_id = squad.smart_id end
+    return snap, "ok"
+end
+
+local function npc_diag_obj(obj)
+    local snap, reason = npc_snapshot(obj)
+    if not snap then
+        feedback(fmt("edt_ext_npc_no_target", "No dead stalker target found (%s).", tostring(reason)))
+        return nil
+    end
+    log("[NPC-RECOVERY] id=%s section=%s community=%s story_id=%s task_related=%s quest_item=%s group_id=%s smart_id=%s pos=(%.3f,%.3f,%.3f) lvid=%s gvid=%s",
+        tostring(snap.id), tostring(snap.section), tostring(snap.community), tostring(snap.story_id), tostring(snap.task_related), tostring(snap.quest_item), tostring(snap.group_id), tostring(snap.smart_id),
+        snap.pos.x, snap.pos.y, snap.pos.z, tostring(snap.lvid), tostring(snap.gvid))
+    feedback(fmt("edt_ext_npc_diag_result", "Dead NPC: %s | story=%s | task=%s | quest-item=%s.", tostring(snap.section), tostring(snap.story_id or "-"), tostring(snap.task_related), tostring(snap.quest_item)))
+    return snap
+end
+
+local function npc_diagnostics_target()
+    local obj = npc_target_dead() or npc_nearest_dead(8)
+    if not obj then feedback(tr("edt_ext_npc_no_dead", "No dead stalker under crosshair or within 8 m.")); return end
+    npc_diag_obj(obj)
+end
+
+local function npc_remap_tasks(old_id, new_id)
+    local changed = 0
+    if not (db and db.actor and task_manager and task_manager.get_task_manager) then return changed end
+    local ok_tm, tm = pcall(task_manager.get_task_manager)
+    if not ok_tm or not (tm and tm.task_info) then return changed end
+    for task_id, tsk in pairs(tm.task_info) do
+        if tsk then
+            if tonumber(tsk.task_giver_id) == tonumber(old_id) then tsk.task_giver_id = new_id; changed = changed + 1 end
+            if tonumber(tsk.current_target) == tonumber(old_id) then tsk.current_target = new_id; changed = changed + 1 end
+            if load_var and save_var then
+                local key = tostring(task_id) .. "_target_id"
+                local ok, stored = pcall(load_var, db.actor, key)
+                if ok and tonumber(stored) == tonumber(old_id) then
+                    pcall(save_var, db.actor, key, new_id)
+                    changed = changed + 1
+                end
+            end
+        end
+    end
+    return changed
+end
+
+local function npc_attach_to_old_squad(new_se, snap)
+    if not (new_se and snap and snap.group_id and snap.group_id ~= 65535) then return false end
+    local squad = alife_object(snap.group_id)
+    if not squad or type(squad.register_member) ~= "function" then return false end
+    local ok = pcall(function()
+        squad:register_member(new_se.id)
+        local smart = snap.smart_id and db and db.smart_terrain_by_id and db.smart_terrain_by_id[snap.smart_id] or nil
+        if smart and smart.register_npc then smart:register_npc(new_se) end
+        if SIMBOARD and SIMBOARD.setup_squad_and_group then SIMBOARD:setup_squad_and_group(new_se) end
+    end)
+    return ok
+end
+
+local function npc_spawn_replacement(snap)
+    if not (snap and alife_create) then return nil, "no_alife_create" end
+    local new_se = nil
+    local ok, result = pcall(alife_create, snap.section, snap.pos, snap.lvid, snap.gvid)
+    if ok then new_se = result end
+    if not new_se then return nil, "spawn_failed" end
+    return new_se, "ok"
+end
+
+local function npc_release_old(snap)
+    local se = snap and alife_object(snap.id) or nil
+    if not se then return false, "no_server_object" end
+    local sim = alife and alife() or nil
+    if not sim then return false, "no_alife" end
+    local ok, err = pcall(function() sim:release(se, true) end)
+    return ok, ok and "ok" or tostring(err)
+end
+
+local function npc_recover(obj, quest_mode)
+    -- v1.27: important/story/quest recovery is owned by the dedicated
+    -- acquisition module. Resolve its exported table explicitly through the
+    -- script namespace; relying on an unqualified cross-script global could
+    -- silently fall back to the legacy respawn path.
+    local quest_api = nil
+    if zzzzzz_edt_acquisition_npc_logic and type(zzzzzz_edt_acquisition_npc_logic.edt_quest_recovery) == "table" then
+        quest_api = zzzzzz_edt_acquisition_npc_logic.edt_quest_recovery
+    elseif edt_quest_recovery and type(edt_quest_recovery) == "table" then
+        quest_api = edt_quest_recovery
+    end
+    if quest_mode and quest_api and type(quest_api.recover) == "function" then
+        local ok, result = pcall(quest_api.recover, obj)
+        if not ok then
+            feedback(fmt("edt_ext_npc_recover_failed", "NPC recovery failed: %s.", tostring(result)))
+            return false
+        end
+        return result == true
+    end
+
+    local snap, reason = npc_snapshot(obj)
+    if not snap then feedback(fmt("edt_ext_npc_recover_failed", "NPC recovery failed: %s.", tostring(reason))); return false end
+
+    local protected = snap.story_id ~= nil or snap.task_related or snap.quest_item
+    if protected and not quest_mode then
+        feedback(tr("edt_ext_npc_protected", "NPC is story/task protected. Use the quest/story recovery command."))
+        npc_diag_obj(obj)
+        return false
+    end
+    if quest_mode and not (snap.story_id or snap.task_related) then
+        feedback(tr("edt_ext_npc_not_quest", "Target is not linked to story_id or an active task; use normal recovery."))
+        return false
+    end
+    if quest_mode and snap.quest_item then
+        feedback(tr("edt_ext_npc_quest_item_block", "Quest/story recovery blocked: corpse contains a quest item. Loot/recover that item first."))
+        return false
+    end
+    if quest_mode and snap.story_id and not (story_objects and story_objects.unregister and story_objects.register) then
+        feedback(fmt("edt_ext_npc_recover_failed", "NPC recovery failed: %s.", "story_api_unavailable"))
+        return false
+    end
+
+    if quest_mode and snap.story_id and story_objects and story_objects.unregister then
+        pcall(story_objects.unregister, snap.id)
+    end
+
+    -- Transactional order: spawn first, release the corpse only after a replacement exists.
+    local new_se, spawn_reason = npc_spawn_replacement(snap)
+    if not new_se then
+        if quest_mode and snap.story_id and story_objects and story_objects.register then pcall(story_objects.register, snap.id, snap.story_id) end
+        feedback(fmt("edt_ext_npc_recover_failed", "NPC recovery failed: %s.", tostring(spawn_reason)))
+        return false
+    end
+
+    -- Preserve squad continuity before releasing the old corpse. This avoids a
+    -- one-member squad being destroyed between release and replacement attach.
+    if snap.group_id and snap.group_id ~= 65535 then
+        local attached = npc_attach_to_old_squad(new_se, snap)
+        if not attached then
+            if story_objects and story_objects.unregister then pcall(story_objects.unregister, new_se.id) end
+            local sim = alife and alife() or nil
+            if sim then pcall(function() sim:release(new_se, true) end) end
+            if quest_mode and snap.story_id and story_objects and story_objects.register then pcall(story_objects.register, snap.id, snap.story_id) end
+            feedback(fmt("edt_ext_npc_recover_failed", "NPC recovery failed: %s.", "squad_attach_failed"))
+            return false
+        end
+    end
+
+    local released, rel_reason = npc_release_old(snap)
+    if not released then
+        -- Roll back the newly created NPC and restore the original story mapping.
+        if story_objects and story_objects.unregister then pcall(story_objects.unregister, new_se.id) end
+        local sim = alife and alife() or nil
+        if sim then pcall(function() sim:release(new_se, true) end) end
+        if quest_mode and snap.story_id and story_objects and story_objects.register then pcall(story_objects.register, snap.id, snap.story_id) end
+        feedback(fmt("edt_ext_npc_recover_failed", "NPC recovery failed: %s.", tostring(rel_reason)))
+        return false
+    end
+
+    if quest_mode and snap.story_id and story_objects and story_objects.register then
+        pcall(story_objects.register, new_se.id, snap.story_id)
+    end
+
+    local remapped = quest_mode and npc_remap_tasks(snap.id, new_se.id) or 0
+    log("[NPC-RECOVERY] recovered old_id=%s new_id=%s section=%s quest_mode=%s story_id=%s task_refs_remapped=%d group_id=%s smart_id=%s",
+        tostring(snap.id), tostring(new_se.id), tostring(snap.section), tostring(quest_mode), tostring(snap.story_id), remapped, tostring(snap.group_id), tostring(snap.smart_id))
+    feedback(fmt("edt_ext_npc_recover_done", "NPC recovered: %s (old id %s -> new id %s).", tostring(snap.section), tostring(snap.id), tostring(new_se.id)))
+    return true
+end
+
+local function npc_recover_target_safe()
+    local obj = npc_target_dead()
+    if not obj then feedback(tr("edt_ext_npc_target_missing", "Aim at a dead stalker before using this command.")); return end
+    npc_recover(obj, false)
+end
+
+local function npc_recover_nearest_safe()
+    local obj = npc_nearest_dead(15)
+    if not obj then feedback(tr("edt_ext_npc_nearest_missing", "No dead stalker found within 15 m.")); return end
+    npc_recover(obj, false)
+end
+
+local function npc_recover_quest_target()
+    local obj = npc_target_dead() or npc_nearest_dead(8)
+    if not obj then feedback(tr("edt_ext_npc_target_missing", "Aim at a dead stalker before using this command.")); return end
+    npc_recover(obj, true)
+end
+
+local function noop() end
+
+local function entry_exists(id)
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return false end
+    for _, list in pairs(ui_debug_launcher.content) do
+        if type(list) == "table" then
+            for _, e in ipairs(list) do
+                if e and e._edt_ext_id == id then return true end
+            end
+        end
+    end
+    return false
+end
+
+local function insert_after_move_header(entry)
+    if not (ui_debug_launcher and ui_debug_launcher.content and ui_debug_launcher.content.action) then return false end
+    local list = ui_debug_launcher.content.action
+    for i,e in ipairs(list) do
+        if e and e._edt_header_id == "edt_header_move" then
+            table.insert(list, i + 1, entry)
+            return true
+        end
+    end
+    table.insert(list, entry)
+    return true
+end
+
+local function inject_entries()
+    if injected then return true end
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return false end
+    if is_empty and is_empty(ui_debug_launcher.content) and ui_debug_launcher.prepare then pcall(ui_debug_launcher.prepare) end
+    if not ui_debug_launcher.content.action then return false end
+
+    speed_entry = {
+        name = "",
+        functor = {cycle_speed},
+        hide_ui = 0,
+        _edt_ext_id = "speed_cycle",
+    }
+    update_speed_name()
+    if not entry_exists("speed_cycle") then insert_after_move_header(speed_entry) end
+
+    if wpo_loaded() then
+        wpo_header = {
+            name = tr("edt_ext_wpo_header", "WEAPON PARTS OVERHAUL"),
+            functor = {noop}, hide_ui = 0,
+            _edt_header = true, _edt_ext_id = "wpo_header",
+        }
+        wpo_status_entry = {
+            name = tr("edt_ext_wpo_status", "WPO: active weapon status"),
+            functor = {wpo_status}, hide_ui = 0, _edt_ext_id = "wpo_status",
+        }
+        wpo_repair_entry = {
+            name = tr("edt_ext_wpo_repair", "WPO: repair active weapon parts to 99%"),
+            functor = {wpo_repair_components}, hide_ui = 0, _edt_ext_id = "wpo_repair",
+        }
+        wpo_repair_all_entry = {
+            name = tr("edt_ext_wpo_repair_all", "WPO: repair ALL inventory weapon parts to 99%"),
+            functor = {wpo_repair_all_components}, hide_ui = 0, _edt_ext_id = "wpo_repair_all",
+        }
+        wpo_unjam_entry = {
+            name = tr("edt_ext_wpo_unjam", "WPO: FORCE clear active weapon jam"),
+            functor = {wpo_clear_jam}, hide_ui = 0, _edt_ext_id = "wpo_unjam",
+        }
+        wpo_api_entry = {
+            name = tr("edt_ext_wpo_api", "WPO: API diagnostics to log"),
+            functor = {wpo_api_diagnostics}, hide_ui = 0, _edt_ext_id = "wpo_api",
+        }
+        local action = ui_debug_launcher.content.action
+        if not entry_exists("wpo_header") then table.insert(action, wpo_header) end
+        if not entry_exists("wpo_status") then table.insert(action, wpo_status_entry) end
+        if not entry_exists("wpo_repair") then table.insert(action, wpo_repair_entry) end
+        if not entry_exists("wpo_repair_all") then table.insert(action, wpo_repair_all_entry) end
+        if not entry_exists("wpo_unjam") then table.insert(action, wpo_unjam_entry) end
+        if not entry_exists("wpo_api") then table.insert(action, wpo_api_entry) end
+        if VERBOSE_LOG then log("WPO detected: persistent item_parts repair / inventory repair / force-unjam tools injected") end
+    else
+        if VERBOSE_LOG then log("WPO not detected; WPO section hidden") end
+    end
+
+    local action = ui_debug_launcher.content.action
+    artifact_header = {name = tr("edt_ext_artifact_header", "ARTIFACT TOOLS"), functor={noop}, hide_ui=0, _edt_header=true, _edt_ext_id="artifact_header"}
+    artifact_status_entry = {name = tr("edt_ext_artifact_status", "Artifacts: status"), functor={artifact_status}, hide_ui=0, _edt_ext_id="artifact_status"}
+    artifact_repair_belt_entry = {name = tr("edt_ext_artifact_repair_belt", "Artifacts: repair equipped/belt to 100%"), functor={artifact_repair_belt}, hide_ui=0, _edt_ext_id="artifact_repair_belt"}
+    artifact_repair_all_entry = {name = tr("edt_ext_artifact_repair_all", "Artifacts: repair all carried to 100%"), functor={artifact_repair_all}, hide_ui=0, _edt_ext_id="artifact_repair_all"}
+    artifact_api_entry = {name = tr("edt_ext_artifact_api", "Artifacts: degradation API diagnostics"), functor={artifact_api_diagnostics}, hide_ui=0, _edt_ext_id="artifact_api"}
+    if not entry_exists("artifact_header") then table.insert(action, artifact_header) end
+    if not entry_exists("artifact_status") then table.insert(action, artifact_status_entry) end
+    if not entry_exists("artifact_repair_belt") then table.insert(action, artifact_repair_belt_entry) end
+    if not entry_exists("artifact_repair_all") then table.insert(action, artifact_repair_all_entry) end
+    if not entry_exists("artifact_api") then table.insert(action, artifact_api_entry) end
+
+    npc_header = {name = tr("edt_ext_npc_header", "NPC RECOVERY"), functor={noop}, hide_ui=0, _edt_header=true, _edt_ext_id="npc_header"}
+    npc_diag_entry = {name = tr("edt_ext_npc_diag", "NPC: diagnose dead target/nearest"), functor={npc_diagnostics_target}, hide_ui=0, _edt_ext_id="npc_diag"}
+    npc_recover_target_entry = {name = tr("edt_ext_npc_recover_target", "NPC: recover dead target (safe)"), functor={npc_recover_target_safe}, hide_ui=0, _edt_ext_id="npc_recover_target"}
+    npc_recover_nearest_entry = {name = tr("edt_ext_npc_recover_nearest", "NPC: recover nearest dead stalker (safe)"), functor={npc_recover_nearest_safe}, hide_ui=0, _edt_ext_id="npc_recover_nearest"}
+    npc_recover_quest_entry = {name = tr("edt_ext_npc_recover_quest", "NPC: recover important/story/quest target (restore logic)"), functor={npc_recover_quest_target}, hide_ui=0, _edt_ext_id="npc_recover_quest"}
+    if not entry_exists("npc_header") then table.insert(action, npc_header) end
+    if not entry_exists("npc_diag") then table.insert(action, npc_diag_entry) end
+    if not entry_exists("npc_recover_target") then table.insert(action, npc_recover_target_entry) end
+    if not entry_exists("npc_recover_nearest") then table.insert(action, npc_recover_nearest_entry) end
+    if not entry_exists("npc_recover_quest") then table.insert(action, npc_recover_quest_entry) end
+
+    if VERBOSE_LOG then log("artifact tools and guarded NPC recovery injected") end
+    injected = true
+    return true
+end
+
+local function wrap_reset_all()
+    if reset_wrapped then return end
+    if not (ui_debug_launcher and ui_debug_launcher.UIDebugMain and ui_debug_launcher.UIDebugMain.Execute) then return end
+    local cls = ui_debug_launcher.UIDebugMain
+    local original = cls.Execute
+    cls.Execute = function(self, tab, index)
+        local entry = ui_debug_launcher and ui_debug_launcher.content and ui_debug_launcher.content[tab] and ui_debug_launcher.content[tab][index]
+        local name = entry and tostring(entry.name or "") or ""
+        local reset_label = tr("edt_reset_all_modes", "Reset all cheats")
+        local result = original(self, tab, index)
+        if name == reset_label or name:find(reset_label, 1, true) then
+            reset_speed()
+            if zzzzzz_edt_acquisition_npc_logic and type(zzzzzz_edt_acquisition_npc_logic.edt_acquisition_reset) == "function" then
+                pcall(zzzzzz_edt_acquisition_npc_logic.edt_acquisition_reset)
+            elseif type(edt_acquisition_reset) == "function" then
+                pcall(edt_acquisition_reset)
+            end
+        end
+        return result
+    end
+    reset_wrapped = true
+end
+
+local function actor_on_first_update()
+    cleanup_legacy_speed_once()
+    -- Capture the unmodified run coefficient before restoring any saved EDT speed.
+    speed_base_run = actor_run_coef() or speed_base_run
+    if db and db.actor and load_var then
+        local ok, saved = pcall(load_var, db.actor, SPEED_SAVE_KEY, 1)
+        if ok then speed_index = tonumber(saved) or 1 end
+    end
+    if speed_index < 1 or speed_index > #SPEED_PRESETS then speed_index = 1 end
+    apply_speed_index(speed_index, false)
+    inject_entries()
+    wrap_reset_all()
+end
+
+local retry_at = 0
+local function actor_on_update()
+    if injected and reset_wrapped then return end
+    local now = time_global and time_global() or 0
+    if now < retry_at then return end
+    retry_at = now + 1000
+    inject_entries()
+    wrap_reset_all()
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    if VERBOSE_LOG then printf("[EDT] Extended Debug Tools v%s runtime tools module initialized", VERSION) end
+end

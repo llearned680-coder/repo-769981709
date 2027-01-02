@@ -1,0 +1,124 @@
+----------------------------------------------------
+-- Experience Framework
+-- Transferring leveling progress in Ironman mode
+-- REQUIRED: Jabbers Ironman Roguelite mod
+-- Author of the idea: ilrathCXV
+----------------------------------------------------
+if not experience_utils.CanStartFramework() then
+	return
+end
+
+
+----------------------------------------------------
+-- Roguelite Manager Functions Calls
+----------------------------------------------------
+function roguelite_load_state(save_data)
+	if (IsAzazelMode() and gamemode_azazel.CAN_SEND_AZAZEL_CALLBACK and experience_options.Get("Main/AZAZEL_NEW_PROGRESS")) or not experience_options.Get("IronmanRoguelite/TRANSFER_PROGRESS") then
+		return
+	end
+
+	if not save_data.experience_framework_roguelite_save_data then
+		return
+	end
+
+	experience_utils.ResetAllSkills(true)
+	experience_utils.ResetActorProgress(true, true)
+
+	local data = save_data.experience_framework_roguelite_save_data
+	local total_exp = data.XP.experience * (1 - experience_options.Get("IronmanRoguelite/LOSS_PROGRESS") / 100)
+	local XP = experience_core.XP
+
+	XP.prestige = data.XP.prestige
+	while total_exp > 0 do
+		local val = experience_utils.GetNextLevelExperience(XP.level)
+		if total_exp >= val then
+			XP.level			= XP.level + 1
+			XP.skillpoints		= XP.skillpoints + experience_options.Get("Main/G_SKILLPOINT_PER_LEVEL")
+			XP.experience		= XP.experience_cap
+			XP.experience_cap	= XP.experience_cap + experience_utils.GetNextLevelExperience(XP.level)
+			total_exp			= total_exp - val
+		else
+			XP.experience = XP.experience + total_exp
+			break
+		end
+	end
+
+	if experience_options.Get("IronmanRoguelite/RESTORE_SKILLS") then
+		for id, v in pairs(data.skills_savedata) do
+			if (experience_utils.SkillExist(id) and v.curr_level > 0) then
+				local data = { curr_level = v.curr_level, enable = v.enable }
+				if data.enable == nil then
+					data.enable = experience_core.GetSkillOption(id, "enable")
+				end
+
+				local n = clamp(data.curr_level, 0, experience_core.GetSkillOption(id, "max_level"))
+				if not data.enable then
+					XP.skillpoints = XP.skillpoints + n
+				else
+					for i=1, n do
+						if experience_utils.CanLearnSkill(id) then
+							data.curr_level = i
+							experience_core.SetSkillData(id, data, true)
+							XP.skillpoints = XP.skillpoints - 1
+						else
+							break
+						end
+					end
+				end
+			end
+		end
+	end
+
+	if (experience_options.Get("IronmanRoguelite/RESTORE_TRAITS") and data.traits_savedata) then
+		local tr_mngr = experience_traits.get_traits_manager()
+		if tr_mngr then
+			empty_table(tr_mngr.db_traits)
+			tr_mngr.indexer = data.traits_savedata[2] or 0
+			local traits_savedata = data.traits_savedata[1] or {}
+			for id, v in pairs(traits_savedata) do
+				if tr_mngr.loaded_traits[v.section] then
+					tr_mngr.db_traits[id] = experience_traits.trait_object(id, v.section, v.quality, tr_mngr.loaded_traits[v.section], v.curr_level, v.state, v.slot)
+				end
+			end
+		else
+			local m_data = alife_storage_manager.get_state()
+			if m_data then
+				if not m_data.experience_framework_savedata then
+					m_data.experience_framework_savedata = {}
+				end
+				if not m_data.experience_framework_savedata.traits_savedata then
+					m_data.experience_framework_savedata.traits_savedata = {}
+				end
+				m_data.experience_framework_savedata.traits_savedata[1] = data.traits_savedata[1] or {}
+				m_data.experience_framework_savedata.traits_savedata[2] = data.traits_savedata[2] or 0
+			end
+		end
+	end
+end
+
+function roguelite_save_state(save_data)
+	if (IsAzazelMode() and gamemode_azazel.CAN_SEND_AZAZEL_CALLBACK and experience_options.Get("Main/AZAZEL_NEW_PROGRESS")) or not experience_options.Get("IronmanRoguelite/TRANSFER_PROGRESS") then
+		return
+	end
+
+	save_data.experience_framework_roguelite_save_data = {}
+	save_data.experience_framework_roguelite_save_data.XP = experience_core.XP
+	save_data.experience_framework_roguelite_save_data.skills_savedata = {}
+	for id in pairs(experience_core.GetLoadedSkills()) do
+		local data = experience_core.GetSkillData(id)
+		if data then
+			save_data.experience_framework_roguelite_save_data.skills_savedata[id] = data
+		end
+	end
+
+	local tr_mngr = experience_traits.get_traits_manager()
+	if tr_mngr then
+		save_data.experience_framework_roguelite_save_data.traits_savedata = {}
+		local traits_savedata = {}
+		for id, tr in pairs(tr_mngr.db_traits) do
+			traits_savedata[id] = tr:savedata()
+		end
+		save_data.experience_framework_roguelite_save_data.traits_savedata[1] = traits_savedata
+		save_data.experience_framework_roguelite_save_data.traits_savedata[2] = tr_mngr.indexer
+	end
+end

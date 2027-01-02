@@ -1,0 +1,96 @@
+pdabasecall = pda.set_active_subdialog
+
+-- [ASL-FIX] ---------------------------------------------------------------
+-- 1. locator_script is now really hooked into pda.set_active_subdialog
+--    (the original only stored pdabasecall, the hook was never installed,
+--    so the device did nothing at all).
+-- 2. Markers are shown only while the device is in the actor's inventory.
+-- 3. The 65534-call cleanup scan runs only when needed (after load / first
+--    use) instead of on every PDA tab switch for every player.
+-- 4. Everything is wrapped in pcall: a failure can never break the PDA.
+-- -----------------------------------------------------------------------------
+
+local ITEM_SECTION  = "artifact_signature_locator"
+local SPOT_TYPE     = "artefact"
+local MAX_OBJECT_ID = 65534
+
+local spots_dirty = true   -- stale spots may exist (new session / loaded save)
+local added_ids   = {}     -- spots created by this script
+
+local function actor_has_locator()
+	return db.actor ~= nil and db.actor:object(ITEM_SECTION) ~= nil
+end
+
+-- full scan, used rarely
+local function clear_all_spots()
+	for i = 1, MAX_OBJECT_ID do
+		if level.map_has_object_spot(i, SPOT_TYPE) ~= 0 then
+			level.map_remove_object_spot(i, SPOT_TYPE)
+		end
+	end
+	added_ids = {}
+	spots_dirty = false
+end
+
+-- cheap cleanup of only our own spots
+local function clear_added_spots()
+	for id in pairs(added_ids) do
+		if level.map_has_object_spot(id, SPOT_TYPE) ~= 0 then
+			level.map_remove_object_spot(id, SPOT_TYPE)
+		end
+		added_ids[id] = nil
+	end
+end
+
+local function refresh_spots()
+	if spots_dirty then
+		clear_all_spots()
+	else
+		clear_added_spots()
+	end
+
+	if not actor_has_locator() then
+		return
+	end
+
+	local sim = alife()
+	if not sim then
+		return
+	end
+
+	for name, binder in pairs(db.anomaly_by_name) do
+		local ways = binder and binder.artefact_ways_by_id
+		if ways then
+			for k, v in pairs(ways) do
+				local se_obj = sim:object(tonumber(k))
+				if se_obj then
+					level.map_add_object_spot_ser(se_obj.id, SPOT_TYPE, se_obj:name())
+					added_ids[se_obj.id] = true
+				end
+			end
+		end
+	end
+end
+
+function locator_script(section)
+	local ok, err = pcall(refresh_spots)
+	if not ok then
+		printf("[ASL] refresh_spots failed: %s", tostring(err))
+	end
+	if pdabasecall then
+		return pdabasecall(section)
+	end
+end
+
+-- [ASL-FIX] install the hook (this line was missing in the original)
+pda.set_active_subdialog = locator_script
+
+-- [ASL-FIX] after a save is loaded the map may contain stale spots: force a full cleanup
+local function on_first_update()
+	spots_dirty = true
+	added_ids = {}
+end
+
+function on_game_start()
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+end
