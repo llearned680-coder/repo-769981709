@@ -1,0 +1,225 @@
+-- ======================================================================
+-- VAsgen's Cozy Spots Red Flowers: изделие ПУР-1 «Синий мак»
+--
+-- Портативный ультразвуковой репеллент, награда за квест на цветок у учёных.
+-- На поясе отпугивает тех же мутантов, что и сам цветок (само отпугивание --
+-- в vasgen_poppy_arte.fear_tick, он спрашивает fear_active()), но выносливость
+-- не прибавляет.
+--
+-- Заряд аккумулятора -- у каждого экземпляра свой (save_var по id предмета),
+-- тратится только на поясе: полного хватает на неделю игрового времени. Пустой
+-- прибор молчит. Замена аккумулятора -- у Сахарова или Озёрского, смотря у кого
+-- сдан квест, за 30000 (диалог vfq_recharge_*, recharge_all отсюда).
+--
+-- В продаже: после сдачи квеста Сахарову -- у Сахарова, Озёрскому -- у
+-- Германа (торговец бункера на Юпитере). Раз в игровые сутки, если у
+-- торговца его нет, в инвентарь торговца кладётся один экземпляр. Чтобы
+-- торговец его продавал, секция вписана в его список продаж (DLTX
+-- mod_trade_ecolog_*_vasgen_pur1.ltx).
+-- ======================================================================
+
+local LOG = false
+local _printf = printf
+local function printf(fmt, ...)
+    if LOG or (type(fmt) == "string" and (string.sub(fmt, 1, 1) == "!" or string.find(fmt, "!!!", 1, true))) then
+        _printf(fmt, ...)
+    end
+end
+
+local SECTION  = "vasgen_pur1"
+local LIFE_H   = 7 * 24          -- полный заряд -- неделя на поясе
+local CHECK_MS = 500
+
+-- Торговцы: профиль или story id -> флаг «прибор в продаже»
+local TRADERS = {
+    yan_stalker_sakharov                = "vfq_pur1_sak",
+    jup_b6_scientist_nuclear_physicist  = "vfq_pur1_oz",
+    jup_b6_scientist_nuclear            = "vfq_pur1_oz",
+}
+
+local function cvar(id) return "vfq_pur1_c_" .. tostring(id) end
+
+-- Заряд живёт в памяти (за полсекунды он меняется на миллионные доли), в
+-- сохранение уходит при каждом целом проценте.
+local cache = {}
+
+local function charge_of(id)
+    local c = cache[id]
+    if c == nil then
+        c = load_var(db.actor, cvar(id), nil)
+        if c == nil then
+            c = 1.0
+            save_var(db.actor, cvar(id), c)
+        end
+        cache[id] = c
+    end
+    return c
+end
+
+local function set_charge(id, c, save)
+    cache[id] = c
+    if save ~= false then save_var(db.actor, cvar(id), c) end
+end
+
+-- все экземпляры у игрока: пояс и рюкзак
+local function all_items()
+    local t, seen = {}, {}
+    local function add(owner, obj)
+        if obj and obj:section() == SECTION and not seen[obj:id()] then
+            seen[obj:id()] = true
+            t[#t + 1] = obj
+        end
+    end
+    pcall(function() db.actor:iterate_belt(add) end)
+    pcall(function() db.actor:iterate_inventory(add) end)
+    return t
+end
+
+local function belt_items()
+    local t = {}
+    pcall(function()
+        db.actor:iterate_belt(function(owner, obj)
+            if obj and obj:section() == SECTION then t[#t + 1] = obj end
+        end)
+    end)
+    return t
+end
+
+local active, last_check, prev_gt = false, 0, nil
+
+-- Работает ли хоть один заряженный прибор на поясе (спрашивает vasgen_poppy_arte)
+function fear_active()
+    return active
+end
+
+function need_recharge()
+    if not db.actor then return false end
+    for _, o in ipairs(all_items()) do
+        if charge_of(o:id()) < 0.99 then return true end
+    end
+    return false
+end
+
+function recharge_all()
+    local n = 0
+    for _, o in ipairs(all_items()) do
+        if charge_of(o:id()) < 0.99 then
+            set_charge(o:id(), 1.0)
+            n = n + 1
+        end
+    end
+    return n
+end
+
+local function on_update()
+    local tg = time_global()                 -- сначала дешёвый таймер, потом движок
+    if tg < last_check + CHECK_MS then return end
+    last_check = tg
+    if not (db.actor and db.actor:alive()) then return end
+
+    local gt = game.get_game_time()
+    local hours = 0
+    if prev_gt then
+        local sec = gt:diffSec(prev_gt)
+        if sec > 0 and sec < 24 * 3600 then hours = sec / 3600.0 end
+    end
+    prev_gt = gt
+
+    local on = false
+    for _, o in ipairs(belt_items()) do
+        local id = o:id()
+        local c = charge_of(id)
+        if c > 0 then
+            on = true
+            if hours > 0 then
+                local was = c
+                c = math.max(0, c - hours / LIFE_H)
+                -- в сохранение -- при каждом проценте
+                set_charge(id, c, math.floor(was * 100) ~= math.floor(c * 100) or c == 0)
+            end
+        end
+    end
+    active = on
+end
+
+-- ---------------------------------------------------------------- подсказка
+-- Та же строка «Заряд: N%», что у цветка (ui_item.build_desc_header).
+local function charge_line(obj)
+    local pct = math.floor(charge_of(obj:id()) * 100 + 0.5)
+    local clr = utils_xml.get_color_con(pct)
+    local gray = utils_xml.get_color("ui_gray_1")
+    return clr .. " \149 " .. gray .. game.translate_string("st_af_weird_flower_charge") .. ": "
+        .. clr .. tostring(pct) .. "%" .. "\\n \\n" .. gray
+end
+
+local function hook_tooltip()
+    if not (ui_item and ui_item.build_desc_header) then return end
+    local orig = ui_item.build_desc_header
+    ui_item.build_desc_header = function(obj, sec, str)
+        local s = orig(obj, sec, str)
+        if sec == SECTION and obj and db.actor then
+            local ok, line = pcall(charge_line, obj)
+            if ok and line then s = line .. (s or "") end
+        end
+        return s
+    end
+end
+
+-- ---------------------------------------------------------------- торговля
+local stock_next = {}
+
+local function trader_flag(npc)
+    local prof = nil
+    pcall(function() prof = npc:profile_name() end)
+    if prof and TRADERS[prof] then return TRADERS[prof] end
+    local sid = nil
+    pcall(function() sid = get_object_story_id(npc:id()) end)
+    return sid and TRADERS[sid] or nil
+end
+
+local function restock(npc)
+    if not (npc and db.actor) then return end
+    local id = npc:id()
+    local tg = time_global()
+    if (stock_next[id] or 0) > tg then return end
+    stock_next[id] = tg + 10000
+    local flag = trader_flag(npc)
+    if not (flag and load_var(db.actor, flag, false)) then return end
+    local key = "vfq_pur1_stock_" .. tostring(id)
+    local t0 = load_ctime(db.actor, key)
+    if t0 and game.get_game_time():diffSec(t0) < 24 * 3600 then return end
+    save_ctime(db.actor, key, game.get_game_time())
+    local has = nil
+    pcall(function() has = npc:object(SECTION) end)
+    if not has then
+        alife_create_item(SECTION, npc)
+        printf("[pur1] торговцу %s положен прибор", tostring(id))
+    end
+end
+
+local function hook_trade()
+    if not (trade_manager and trade_manager.update) then return end
+    local orig = trade_manager.update
+    trade_manager.update = function(npc, force_refresh, ...)
+        local r = orig(npc, force_refresh, ...)
+        pcall(restock, npc)
+        return r
+    end
+end
+
+-- Мутатор af_bat из мода перков превращает артефакты друг в друга; прибор
+-- так терять нельзя -- дописываемся в его список неприкасаемых.
+local function on_first_update()
+    active, last_check, prev_gt = false, 0, nil
+    stock_next, cache = {}, {}
+    pcall(function()
+        perk_based_artefacts.artefact_props.af_bat.ignore_artefacts[SECTION] = true
+    end)
+end
+
+function on_game_start()
+    hook_tooltip()
+    hook_trade()
+    RegisterScriptCallback("actor_on_update", on_update)
+    RegisterScriptCallback("actor_on_first_update", on_first_update)
+end
