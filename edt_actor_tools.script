@@ -1,0 +1,115 @@
+-- Actor-only flight and owned equipment restoration. No monster collision API.
+local C=edt_world_common.api
+local A={};api=A
+local flight=nil
+local held={}
+local restore=nil
+local input_hooks={}
+local aliases={kFWD='forward',kBACK='back',kL_STRAFE='left',kR_STRAFE='right',kJUMP='up',kCROUCH='down',kACCEL='fast'}
+local defaults={[17]='forward',[31]='back',[30]='left',[32]='right',[57]='up',[29]='down',[42]='fast'}
+local function kind(dik)
+    if dik_to_bind and key_bindings then
+        local binding=dik_to_bind(dik)
+        for name,value in pairs(aliases) do if key_bindings[name]~=nil and binding==key_bindings[name] then return value end end
+        return nil
+    end
+    return defaults[dik]
+end
+local function dialog_open()
+    for name in pairs(_GUIs or {}) do if not (_GUIs_keyfree and _GUIs_keyfree[name]) then return true end end
+    return false
+end
+local function busy()
+    return not db.actor or not db.actor:alive() or (device and device():is_paused())
+        or (actor_menu and actor_menu.is_hud_free and not actor_menu.is_hud_free())
+        or dialog_open()
+        or (edt_vehicle_pilot and edt_vehicle_pilot.api.active())
+        or (edt_helicopter_input and edt_helicopter_input.active())
+        or (db.actor.get_attached_vehicle and db.actor:get_attached_vehicle()~=nil)
+end
+function A.input(dik,pressed)
+    if not flight then return false end
+    if busy() then held={};return false end
+    local name=kind(dik);if not name then return false end
+    held[name]=pressed and true or nil
+    return true
+end
+local function hooks()
+    if type(level_input)~='table' then return end
+    for _,event in ipairs({'key_press','key_release','key_hold'}) do
+        local key='on_'..event
+        if level_input[key]~=input_hooks[key] or not input_hooks[key] then
+            local previous=level_input[key]
+            local pressed=event~='key_release'
+            local hook=function(dik,a,disabled,...)
+                if not disabled and A.input(dik,pressed) then return true end
+                if previous then return previous(dik,a,disabled,...) end
+                return false
+            end
+            input_hooks[key]=hook;level_input[key]=hook
+        end
+    end
+end
+function A.noclip(enabled)
+    if not enabled then flight=nil;held={};return true end
+    if not db.actor or not db.actor.set_actor_position then return false,'actor_position_unavailable' end
+    hooks();held={}
+    flight={id=db.actor:id(),identity=db.actor:name(),level=level.name(),position=vector():set(db.actor:position()),last=time_global()}
+    return true
+end
+function A.active() return flight~=nil end
+function A.stow()
+    local actor=db.actor
+    local slot=actor and actor.active_slot and actor:active_slot() or 0
+    if slot==0 and restore and actor:id()==restore.id and actor:name()==restore.identity and level.name()==restore.level then slot=restore.slot end
+    if slot>0 and slot<65535 and actor.activate_slot then actor:activate_slot(0) end
+    return slot
+end
+function A.restore_slot(slot)
+    slot=tonumber(slot)
+    if db.actor and slot and slot>0 and slot<65535 and db.actor.activate_slot then
+        restore={slot=slot,id=db.actor:id(),identity=db.actor:name(),level=level.name(),at=time_global()+150}
+    end
+end
+function A.cancel_restore() restore=nil end
+function A.update()
+    if restore and time_global()>=restore.at then
+        local job=restore;restore=nil
+        if db.actor and db.actor:id()==job.id and db.actor:name()==job.identity and level.name()==job.level
+            and db.actor:alive() and not (db.actor.get_attached_vehicle and db.actor:get_attached_vehicle())
+            and not (edt_vehicle_pilot and edt_vehicle_pilot.api.active())
+            and not (edt_helicopter_input and edt_helicopter_input.active()) then
+            -- No restore_weapon(): slot blocks are counters owned by other systems.
+            db.actor:activate_slot(job.slot)
+        end
+    end
+    if not flight then return end
+    hooks()
+    local actor=db.actor;local now=time_global();local dt=math.max(0,math.min(.08,(now-flight.last)/1000));flight.last=now
+    if not actor or actor:id()~=flight.id or actor:name()~=flight.identity or level.name()~=flight.level or not actor:alive() then A.noclip(false);return end
+    if busy() then held={};flight.position=vector():set(actor:position());return end
+    if dt<=0 then return end
+    local dir=device().cam_dir
+    if not dir or not C.finite(dir.x) or not C.finite(dir.y) or not C.finite(dir.z) then return end
+    local actual=actor:position();local before=flight.position
+    if (actual.x-before.x)^2+(actual.y-before.y)^2+(actual.z-before.z)^2>400 then flight.position=vector():set(actual) end
+    local horizontal=math.sqrt(dir.x*dir.x+dir.z*dir.z)
+    local rx,rz=horizontal>.001 and dir.z/horizontal or 1,horizontal>.001 and -dir.x/horizontal or 0
+    local forward=(held.forward and 1 or 0)-(held.back and 1 or 0)
+    local sideways=(held.right and 1 or 0)-(held.left and 1 or 0)
+    local vertical=(held.up and 1 or 0)-(held.down and 1 or 0)
+    local x,y,z=dir.x*forward+rx*sideways,dir.y*forward+vertical,dir.z*forward+rz*sideways
+    local length=math.sqrt(x*x+y*y+z*z);local speed=(held.fast and 15 or 5)*dt/math.max(1,length)
+    local p=flight.position;p.x=p.x+x*speed;p.y=p.y+y*speed;p.z=p.z+z*speed
+    local ok,why=pcall(actor.set_actor_position,actor,vector():set(p),true,false)
+    if not ok then A.noclip(false);C.say(C.tr('edt_msg_noclip_unavailable','NoClip unavailable')..' '..tostring(why)) end
+end
+function on_game_start()
+    A.noclip(false);restore=nil;hooks()
+    RegisterScriptCallback('actor_on_update',A.update)
+    RegisterScriptCallback('on_key_press',function(k) A.input(k,true) end)
+    RegisterScriptCallback('on_key_hold',function(k) A.input(k,true) end)
+    RegisterScriptCallback('on_key_release',function(k) A.input(k,false) end)
+    RegisterScriptCallback('on_before_load_input',function() A.noclip(false);restore=nil end)
+    RegisterScriptCallback('on_before_level_changing',function() A.noclip(false);restore=nil end)
+end

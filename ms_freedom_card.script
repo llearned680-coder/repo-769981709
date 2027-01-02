@@ -1,0 +1,251 @@
+-- ======================================================================
+-- ms_freedom_card.script  [MSFIX-1]
+-- Карточка-напоминание "Собачья вахта" в стиле pih_prompt.
+-- Рисуется инструментами pih_ui (pih_themes / pih_mcm - тема и прозрачность).
+-- Появляется через 5 с после выдачи задания/загрузки, висит 30 реальных
+-- секунд, затем исчезает. Повтор каждые 10 реальных минут.
+-- Пока открыт инвентарь/диалог/PDA, отсчет 30 с стоит на паузе.
+-- ======================================================================
+
+local FIRST_DELAY_MS = 5000
+local SHOW_MS        = 30000
+local PERIOD_MS      = 10 * 60 * 1000
+local FADE_IN_MS     = 700
+local FADE_OUT_MS    = 900
+local DATA_MS        = 500
+
+local CARD_W = 292      -- виртуальный экран 1024x768
+local TOP    = 22
+local MARGIN = 14
+
+local floor, max, min = math.floor, math.max, math.min
+
+local W, E = nil, nil
+local attached = false
+local next_show, shown_ms, alpha, last_t = nil, 0, 0, nil
+local data, data_t = nil, 0
+local next_attach = 0
+
+local function theme()
+	local id = pih_mcm and pih_mcm.get_config and pih_mcm.get_config("theme")
+	local th = pih_themes and pih_themes.get and pih_themes.get(id)
+	return th or {
+		accent = { 255, 170, 0 }, text = { 255, 236, 200 }, sub = { 201, 150, 60 },
+		plate = { bg = { 5, 5, 5, 218 } },
+	}
+end
+
+local function opacity()
+	local v = pih_mcm and pih_mcm.get_config and pih_mcm.get_config("opacity")
+	return (type(v) == "number" and v > 0) and min(v, 100) / 100 or 1
+end
+
+local function build()
+	local ui = pih_ui
+	W = ui.new_window()
+	E = {}
+	-- порядок создания = порядок отрисовки
+	E.glow = ui.new_part(W, "pih_glow")
+	E.bg = ui.new_box(W)
+	E.head = ui.new_part(W, "pih_grad_r")
+	E.frame = ui.new_frame(W)
+	E.bar = ui.new_part(W, "pih_solid")
+	E.br = {
+		ui.new_part(W, "pih_br_tl"), ui.new_part(W, "pih_br_tr"),
+		ui.new_part(W, "pih_br_bl"), ui.new_part(W, "pih_br_br"),
+	}
+	E.icon = ui.new_part(W, "pih_diamond")
+	E.sep = ui.new_part(W, "pih_solid")
+	E.track = ui.new_part(W, "pih_solid")
+	E.fill = ui.new_part(W, "pih_solid")
+	E.chip = ui.new_box(W)
+	E.dot = ui.new_part(W, "pih_circle")
+	E.sep2 = ui.new_part(W, "pih_solid")
+	E.life = ui.new_part(W, "pih_solid")
+	E.caption = ui.new_shadowed(W)
+	E.title = ui.new_shadowed(W)
+	E.left = ui.new_shadowed(W)
+	E.value = ui.new_shadowed(W)
+	E.status = ui.new_shadowed(W)
+	E.info, E.quote = {}, {}
+	for i = 1, 6 do
+		E.info[i] = ui.new_shadowed(W)
+		E.quote[i] = ui.new_shadowed(W)
+	end
+end
+
+-- перенос по словам (строки игры в CP1251, пробел - один байт)
+local function wrap(font, str, width, limit)
+	local lines, cur = {}, ""
+	for word in string.gmatch(str or "", "%S+") do
+		local try = (cur == "") and word or (cur .. " " .. word)
+		if cur ~= "" and pih_ui.text_w(font, try) > width then
+			lines[#lines + 1] = cur
+			cur = word
+		else
+			cur = try
+		end
+	end
+	if cur ~= "" then lines[#lines + 1] = cur end
+	while #lines > limit do
+		local tail = table.remove(lines)
+		lines[#lines] = lines[#lines] .. " " .. tail
+	end
+	return lines
+end
+
+local function paint(d, am, life)
+	local ui = pih_ui
+	local _, _, rx = ui.refresh_metrics()
+	local th = theme()
+	local a = am * opacity()
+	local acc = { th.accent[1], th.accent[2], th.accent[3], 255 }
+	local txt = { th.text[1], th.text[2], th.text[3], 255 }
+	local sub = { th.sub[1], th.sub[2], th.sub[3], 255 }
+	local red = { 235, 92, 70, 255 }
+	local green = { 140, 205, 110, 255 }
+	local bg = th.plate and th.plate.bg
+	if not bg or (bg[4] or 0) < 60 then bg = { 5, 5, 5, 200 } end
+	local shadow = GetARGB(floor(200 * a), 0, 0, 0)
+
+	local pad = 13 * rx
+	local inner = CARD_W - pad * 2
+
+	d.info_lines = d.info_lines or wrap("s", d.info, inner, 6)
+	d.quote_lines = d.quote_lines or wrap("s", d.quote, inner, 6)
+	local LH = 16
+	local h = 128 + #d.info_lines * LH + 10 + #d.quote_lines * LH + 14
+
+	local slide = (1 - am) * 40 * rx      -- выезжает из-за правого края
+	local x2 = 1024 - MARGIN * rx + slide
+	local x1 = x2 - CARD_W
+	local y1, y2 = TOP, TOP + h
+
+	ui.part_set(E.glow, x1 - 30 * rx, y1 - 22, x2 + 30 * rx, y2 + 22, ui.argb(acc, a * 0.20))
+	ui.box_set(E.bg, x1, y1, x2, y2, 6, ui.argb(bg, a))
+	ui.part_set(E.head, x1 + 3 * rx, y1 + 1, x2 - 6 * rx, y1 + 44, ui.argb(acc, a * 0.16))
+	ui.frame_set(E.frame, x1, y1, x2, y2, 1, ui.argb(acc, a * 0.32))
+	ui.part_set(E.bar, x1, y1 + 6, x1 + 3 * rx, y2 - 6, ui.argb(acc, a))
+
+	local bw, bh, o = 13 * rx, 13, 3
+	ui.part_set(E.br[1], x1 - o * rx, y1 - o, x1 - o * rx + bw, y1 - o + bh, ui.argb(acc, a))
+	ui.part_set(E.br[2], x2 + o * rx - bw, y1 - o, x2 + o * rx, y1 - o + bh, ui.argb(acc, a))
+	ui.part_set(E.br[3], x1 - o * rx, y2 + o - bh, x1 - o * rx + bw, y2 + o, ui.argb(acc, a))
+	ui.part_set(E.br[4], x2 + o * rx - bw, y2 + o - bh, x2 + o * rx, y2 + o, ui.argb(acc, a))
+
+	local L, R = x1 + pad, x2 - pad
+	ui.part_set(E.icon, R - 12 * rx, y1 + 16, R, y1 + 28, ui.argb(acc, a * 0.9))
+	ui.shadowed_set(E.caption, d.caption, L, y1 + 6, R - 16 * rx, y1 + 20, "s", ui.argb(sub, a), "left", shadow)
+	ui.shadowed_set(E.title, d.title, L, y1 + 20, R - 16 * rx, y1 + 44, "l", ui.argb(acc, a), "left", shadow)
+	ui.part_set(E.sep, L, y1 + 47, R, y1 + 48, ui.argb(acc, a * 0.45))
+
+	-- последние 3 игровых часа: красный пульс
+	local val_a = a
+	if d.urgent then val_a = a * (0.75 + 0.25 * math.sin(time_global() / 260)) end
+	ui.shadowed_set(E.left, d.left_label, L, y1 + 53, L + inner * 0.55, y1 + 79, "s", ui.argb(txt, a), "left", shadow)
+	ui.shadowed_set(E.value, d.left_value, L + inner * 0.45, y1 + 53, R, y1 + 79, "xl",
+		ui.argb(d.urgent and red or acc, val_a), "right", shadow)
+
+	ui.part_set(E.track, L, y1 + 82, R, y1 + 86, ui.argb(txt, a * 0.14))
+	ui.part_set(E.fill, L, y1 + 82, L + inner * d.fraction, y1 + 86, ui.argb(d.urgent and red or acc, a))
+
+	local sc = d.on_post and green or sub
+	ui.box_set(E.chip, L, y1 + 94, R, y1 + 116, 5, ui.argb(sc, a * 0.16))
+	ui.part_set(E.dot, L + 7 * rx, y1 + 101, L + 15 * rx, y1 + 109, ui.argb(sc, a))
+	ui.shadowed_set(E.status, d.status, L + 21 * rx, y1 + 94, R - 3 * rx, y1 + 116, "s",
+		ui.argb(d.on_post and green or txt, a), "left", shadow)
+
+	local y = y1 + 124
+	for i = 1, 6 do
+		local s = d.info_lines[i]
+		if s then
+			ui.shadowed_set(E.info[i], s, L, y, R + 4, y + LH, "s", ui.argb(txt, a * 0.95), "left", shadow)
+			y = y + LH
+		else
+			ui.shadowed_hide(E.info[i])
+		end
+	end
+	ui.part_set(E.sep2, L, y + 4, L + inner * 0.35, y + 5, ui.argb(acc, a * 0.45))
+	y = y + 10
+	for i = 1, 6 do
+		local s = d.quote_lines[i]
+		if s then
+			ui.shadowed_set(E.quote[i], s, L, y, R + 4, y + LH, "s", ui.argb(sub, a * 0.82), "left", shadow)
+			y = y + LH
+		else
+			ui.shadowed_hide(E.quote[i])
+		end
+	end
+
+	-- тонкая полоса: сколько карточка еще провисит
+	ui.part_set(E.life, x1 + 8 * rx, y2 - 4, x1 + 8 * rx + (CARD_W - 16 * rx) * life, y2 - 2, ui.argb(acc, a * 0.7))
+end
+
+local function detach()
+	if attached and W then
+		pih_ui.detach_window(W)
+		attached = false
+	end
+end
+
+function hide()
+	detach()
+	next_show, shown_ms, alpha, last_t, data = nil, 0, 0, nil, nil
+end
+
+local function actor_on_update()
+	if not (pih_ui and pih_ui.new_box and ms_freedom_watch) then return end
+	local now = time_global()
+
+	if now >= data_t or (data_t - now) > DATA_MS then
+		data_t = now + DATA_MS
+		local fresh = ms_freedom_watch.card_data()
+		if fresh and data and fresh.info == data.info and fresh.quote == data.quote then
+			fresh.info_lines, fresh.quote_lines = data.info_lines, data.quote_lines
+		end
+		data = fresh
+		if not data then hide() end
+	end
+	if not data then return end
+
+	next_show = next_show or (now + FIRST_DELAY_MS)
+	-- time_global() начался заново
+	if next_show - now > PERIOD_MS then next_show = now + FIRST_DELAY_MS end
+
+	local dt = last_t and max(0, min(now - last_t, 100)) or 0
+	last_t = now
+	if now < next_show then return end
+
+	local visible = pih_ui.hud_allowed()
+	if visible then shown_ms = shown_ms + dt end
+
+	if shown_ms >= SHOW_MS then
+		detach()
+		-- интервал считается от начала прошлого показа
+		next_show = now + PERIOD_MS - SHOW_MS
+		shown_ms, alpha = 0, 0
+		return
+	end
+
+	if not visible then
+		detach()
+		alpha = 0
+		return
+	end
+
+	if not W then build() end
+	if not attached or now >= next_attach then
+		next_attach = now + 500
+		attached = pih_ui.attach_window(W)
+	end
+
+	alpha = min(1, alpha + dt / FADE_IN_MS)
+	local fade = min(alpha, (SHOW_MS - shown_ms) / FADE_OUT_MS, 1)
+	local eased = 1 - (1 - fade) * (1 - fade)
+	paint(data, eased, 1 - shown_ms / SHOW_MS)
+end
+
+function on_game_start()
+	RegisterScriptCallback("actor_on_update", actor_on_update)
+	RegisterScriptCallback("actor_on_net_destroy", hide)
+end

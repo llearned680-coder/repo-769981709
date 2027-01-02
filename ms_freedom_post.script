@@ -1,0 +1,347 @@
+-- ======================================================================
+-- ms_freedom_post.script  (мод my_story, задание "Свободовский Шепот")
+--   * охрана жестко держит свои позиции;
+--   * запретная зона вокруг поста (20 м);
+--   * враждебный игрок: провал задания, снятие ограничений, огонь с места.
+-- ======================================================================
+
+local ZONE_RADIUS = 20
+local ZONE_CENTER = vector():set(-6.8, -6.14, 82.3)
+local RESPAWN_BLOCK_RADIUS = 50       -- смарты ближе этого не возрождают отряды
+local LEASH_DIST = 0.6                -- допустимое смещение охранника, м
+local HOSTILE_SPOT_DIST = 30          -- видят врага и узнают в нем врага
+local HOSTILE_CLOSE_DIST = 15         -- узнают даже без прямой видимости
+local FIRE_DIST = 60
+local SCAN_MS = 500
+local LEVEL_NAME = "l07_military"
+local FIRE_STATE = "ms_guard_fire"
+
+-- Позиции и вершины совпадают с точками спавна
+HOMES = {
+    { pos = vector():set(-4.8, -6.14, 82.5), lvid = 287019 },
+    { pos = vector():set(-6.8, -6.14, 82.3), lvid = 284815 },
+    { pos = vector():set(-8.8, -6.14, 82.1), lvid = 283504 },
+}
+
+local pending = {}      -- id -> время, не раньше которого обработать
+local next_scan = 0
+local kept_online = {}
+local last_seen = {}
+
+-- ---------------------------------------------------------------- базовое
+
+local function var(name)
+    return db.actor and load_var(db.actor, name)
+end
+
+function guard_index(id)
+    if not (db.actor and id) then return nil end
+    for i = 1, 3 do
+        if id == var("ms_guard_" .. i) then return i end
+    end
+    return nil
+end
+
+function is_hostile()
+    return var("ms_fw_hostile") and true or false
+end
+
+local function any_guard_alive()
+    for i = 1, 3 do
+        local id = var("ms_guard_" .. i)
+        local se = id and alife_object(id)
+        if se and se:alive() then return true end
+    end
+    return false
+end
+
+function zone_active()
+    if not db.actor or not var("ms_guard_1") then return false end
+    if is_hostile() or var("ms_guards_retreating") or var("ms_final_scene_done") then return false end
+    if has_alife_info("ms_mod_complete_final") then return false end
+    return any_guard_alive()
+end
+
+local function on_post_level()
+    return level and level.name and level.name() == LEVEL_NAME
+end
+
+-- ---------------------------------------------------------- запретная зона
+
+local function is_companion(se_obj, squad)
+    local list = axr_companions and axr_companions.companion_squads
+    if list and squad and list[squad.id] ~= nil then return true end
+    local obj = level.object_by_id(se_obj.id)
+    return obj ~= nil and obj:has_info("npcx_is_companion")
+end
+
+local function is_task_target(id, squad_id)
+    local tm = task_manager and task_manager.get_task_manager()
+    if not (tm and tm.task_info) then return false end
+    for _, task in pairs(tm.task_info) do
+        local target = tonumber(task.current_target)
+        if target and (target == id or target == squad_id) then return true end
+    end
+    return false
+end
+
+local function is_story_name(se_obj)
+    local sec = se_obj:section_name() or ""
+    if sec:find("^ms_") or sec:find("^my_story") then return true end
+    local name = se_obj:name() or ""
+    return name:find("^ms_") ~= nil or name:find("^my_story") ~= nil
+end
+
+local function get_squad(se_obj)
+    local gid = se_obj.group_id
+    -- [FIX 65535] у одиночек group_id = 65535: alife_object(65535) спамит в лог
+    if gid and gid ~= 65535 then
+        return alife_object(gid)
+    end
+    return nil
+end
+
+local function is_protected(se_obj, squad)
+    local id = se_obj.id
+    if id == 0 or id == db.actor:id() then return true end
+    if guard_index(id) or id == var("ms_liman_tower_id") then return true end
+    if get_object_story_id(id) or is_story_name(se_obj) then return true end
+    if squad and (get_object_story_id(squad.id) or is_story_name(squad)) then return true end
+    if is_companion(se_obj, squad) then return true end
+    if is_task_target(id, squad and squad.id) then return true end
+    return false
+end
+
+local function in_zone(se_obj)
+    return se_obj.position ~= nil
+        and se_obj.position:distance_to_sqr(ZONE_CENTER) <= ZONE_RADIUS * ZONE_RADIUS
+        and simulation_objects.is_on_the_same_level(se_obj, alife():actor())
+end
+
+local function remove_entity(id, remove_dead)
+    if not id or id <= 0 or id >= 65534 then return end
+    local se_obj = alife_object(id)
+    if not se_obj then return end
+    if not (IsStalker(se_obj) or IsMonster(se_obj)) then return end
+    if not remove_dead and not se_obj:alive() then return end
+    if not in_zone(se_obj) then return end
+
+    local squad = get_squad(se_obj)
+    if is_protected(se_obj, squad) then return end
+
+    -- Последний боец отряда: снимаем отряд целиком, иначе только того, кто в зоне
+    if squad and SIMBOARD and squad.npc_count and squad:npc_count() <= 1 then
+        SIMBOARD:remove_squad(squad)
+    else
+        safe_release_manager.release(se_obj)
+    end
+end
+
+-- Разовая зачистка в момент выставления поста
+function clear_zone()
+    if not (db.actor and on_post_level()) then return end
+    for id = 1, 65534 do
+        local se_obj = alife():object(id)
+        if se_obj and (IsStalker(se_obj) or IsMonster(se_obj)) and in_zone(se_obj) then
+            remove_entity(id, true)
+        end
+    end
+end
+
+local function scan_zone(tg)
+    level.iterate_nearest(ZONE_CENTER, ZONE_RADIUS, function(obj)
+        if obj:id() ~= db.actor:id() and (IsStalker(obj) or IsMonster(obj)) and obj:alive() then
+            pending[obj:id()] = pending[obj:id()] or tg
+        end
+        return false
+    end)
+end
+
+local function process_pending(tg)
+    for id, due in pairs(pending) do
+        if tg >= due then
+            pending[id] = nil
+            remove_entity(id, false)
+        end
+    end
+end
+
+local function server_entity_on_register(se_obj)
+    if not (db.actor and se_obj) then return end
+    local id = se_obj.id
+    if not id or id <= 0 or id >= 65534 then return end
+    -- только запоминаем: отряд и story_id назначаются чуть позже
+    if var("ms_guard_1") then
+        pending[id] = time_global() + 300
+    end
+end
+
+local function on_try_respawn(smart, flags)
+    if not (on_post_level() and zone_active()) then return end
+    if smart.is_on_actor_level and smart.position
+        and smart.position:distance_to_sqr(ZONE_CENTER) <= RESPAWN_BLOCK_RADIUS * RESPAWN_BLOCK_RADIUS then
+        flags.disabled = true
+    end
+end
+
+-- ------------------------------------------------------------- враждебность
+
+local function actor_faction_hostile()
+    local comm = db.actor:character_community()
+    if not comm then return false end
+    comm = string.gsub(comm, "^actor_", "")
+    return game_relations.is_factions_enemies("freedom", comm)
+end
+
+local function make_enemy(npc)
+    npc:force_set_goodwill(-5000, db.actor)
+    npc:set_relation(game_object.enemy, db.actor)
+    npc:make_object_visible_somewhen(db.actor)
+end
+
+function set_hostile()
+    if not db.actor or is_hostile() then return end
+    save_var(db.actor, "ms_fw_hostile", true)
+    save_var(db.actor, "ms_guard_relaxed", nil)
+    pending = {}
+
+    if ms_freedom_dialogue_ui then ms_freedom_dialogue_ui.abort() end
+    if has_alife_info("ms_freedom_dialogue_ui_active") then
+        db.actor:disable_info_portion("ms_freedom_dialogue_ui_active")
+    end
+
+    local tm = task_manager.get_task_manager()
+    if tm.task_info["ms_find_freedom_documents"] then
+        tm:set_task_failed("ms_find_freedom_documents")
+    end
+    ms_freedom_watch.fail("hostile")
+
+    for i = 1, 3 do
+        local id = var("ms_guard_" .. i)
+        local npc = id and level.object_by_id(id)
+        if npc and npc:alive() then make_enemy(npc) end
+    end
+end
+
+local function check_hostility()
+    if is_hostile() or var("ms_guards_retreating") or var("ms_final_scene_done") then return end
+    local faction = actor_faction_hostile()
+    for i = 1, 3 do
+        local id = var("ms_guard_" .. i)
+        local npc = id and level.object_by_id(id)
+        if npc and npc:alive() and (faction or npc:relation(db.actor) >= game_object.enemy) then
+            local dist = npc:position():distance_to(db.actor:position())
+            if dist <= HOSTILE_CLOSE_DIST or (dist <= HOSTILE_SPOT_DIST and npc:see(db.actor)) then
+                set_hostile()
+                return
+            end
+        end
+    end
+end
+
+-- --------------------------------------------------------------- охранники
+
+-- Держим на посту: движение выключено, смещенного возвращаем на точку
+function hold_position(npc, i)
+    local home = HOMES[i]
+    if not home then return end
+    if npc:movement_enabled() then npc:movement_enabled(false) end
+    local pos = npc:position()
+    local dx, dz = pos.x - home.pos.x, pos.z - home.pos.z
+    if dx * dx + dz * dz > LEASH_DIST * LEASH_DIST or math.abs(pos.y - home.pos.y) > 1.5 then
+        npc:set_npc_position(home.pos)
+    end
+end
+
+-- Огонь с места через state_mgr (боевой планировщик увел бы бойца в укрытие)
+function engage(npc)
+    local id = npc:id()
+    if npc:relation(db.actor) < game_object.enemy then make_enemy(npc) end
+
+    local tg = time_global()
+    local dist = npc:position():distance_to(db.actor:position())
+    if npc:see(db.actor) then last_seen[id] = tg end
+
+    local wpn = npc:active_item() or npc:best_weapon()
+    if wpn and IsWeapon(wpn) and wpn:get_ammo_in_magazine() == 0 then
+        wpn:set_ammo_elapsed(20)
+    end
+
+    local can_fire = db.actor:alive() and dist <= FIRE_DIST
+        and (dist < 6 or (last_seen[id] ~= nil and tg - last_seen[id] < 1500))
+    state_mgr.set_state(npc, can_fire and FIRE_STATE or "threat", nil, nil,
+        { look_object = db.actor }, { fast_set = true })
+end
+
+local function keep_guards_online()
+    for i = 1, 3 do
+        local id = var("ms_guard_" .. i)
+        if id and not kept_online[id] and alife_object(id) then
+            alife():set_switch_offline(id, false)
+            alife():set_switch_online(id, true)
+            kept_online[id] = true
+        end
+    end
+end
+
+-- ----------------------------------------------------------------- колбэки
+
+local function actor_on_update()
+    local tg = time_global()
+    if tg < next_scan then return end
+    next_scan = tg + SCAN_MS
+
+    if not (db.actor and on_post_level() and var("ms_guard_1")) then
+        pending = {}
+        return
+    end
+
+    keep_guards_online()
+    check_hostility()
+
+    if zone_active() then
+        scan_zone(tg)
+        process_pending(tg)
+    else
+        pending = {}
+    end
+end
+
+local function npc_on_eval_danger(npc, flags)
+    -- тревога (выстрелы, трупы) не должна уводить часового с поста
+    if npc and guard_index(npc:id()) and not var("ms_guards_retreating") then
+        flags.ret_value = false
+    end
+end
+
+local function npc_on_before_hit(npc, shit, bone_id, flags)
+    if not (npc and shit and db.actor and guard_index(npc:id())) then return end
+    -- часовые неуязвимы для всех, кроме игрока: пост не должен пасть "сам"
+    local who = shit.draftsman
+    if who and who:id() ~= db.actor:id() then
+        flags.ret_value = false
+    end
+end
+
+local function register_fire_state()
+    if state_lib and state_lib.states and not state_lib.states[FIRE_STATE] then
+        state_lib.states[FIRE_STATE] = {
+            weapon = "fire",
+            movement = move.stand,
+            mental = anim.danger,
+            bodystate = move.standing,
+            animstate = nil,
+            animation = nil,
+            fast_set = true,
+        }
+    end
+end
+
+function on_game_start()
+    register_fire_state()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("server_entity_on_register", server_entity_on_register)
+    RegisterScriptCallback("on_try_respawn", on_try_respawn)
+    RegisterScriptCallback("npc_on_eval_danger", npc_on_eval_danger)
+    RegisterScriptCallback("npc_on_before_hit", npc_on_before_hit)
+end

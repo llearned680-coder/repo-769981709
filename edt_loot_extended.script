@@ -1,0 +1,214 @@
+edt_loot_extended = edt_loot_extended or {}
+local ext = edt_loot_extended
+local cats = {"all","weapons","ammo","medical","food","artefacts","tools","other"}
+local conds = {0,25,50,75,100}
+local costs = {0,1000,5000,10000,25000}
+local opts = {cat=1,cond=1,cost=1,weight=false}
+local pickup_pending = {}
+local rows, journal = {}, {}
+local registered, retry = false,0
+local function tr(id, fallback)
+    if game and game.translate_string then
+        local ok, v = pcall(game.translate_string, id)
+        if ok and v and v ~= "" and v ~= id then return v end
+    end
+    return fallback or id
+end
+local function say(msg)
+    if ui_debug_launcher and ui_debug_launcher.send_output then
+        if pcall(ui_debug_launcher.send_output,"~[EDT] "..tostring(msg)) then return end
+    end
+    printf("[EDT][LOOT] %s",tostring(msg))
+end
+local function config()
+    local c=axr_main and axr_main.config
+    return c and c.r_value and c.w_value and c.save and c or nil
+end
+local function cap(v,arr)
+    v=math.floor(tonumber(v) or 1)
+    return (v>=1 and v<=#arr) and v or 1
+end
+local function save()
+    local c=config()
+    if not c then return end
+    for _,k in ipairs({"cat","cond","cost"}) do c:w_value("edt_smart_loot_v16",k,opts[k]) end
+    c:w_value("edt_smart_loot_v16","weight",opts.weight)
+    pcall(function()c:save()end)
+end
+local function load()
+    local c=config()
+    if not c then return end
+    opts.cat=cap(c:r_value("edt_smart_loot_v16","cat",2,1),cats)
+    opts.cond=cap(c:r_value("edt_smart_loot_v16","cond",2,1),conds)
+    opts.cost=cap(c:r_value("edt_smart_loot_v16","cost",2,1),costs)
+    opts.weight=c:r_value("edt_smart_loot_v16","weight",1,false) and true or false
+end
+function ext.record(kind,action,result)
+    local line=string.format("t=%s %s %s %s",tostring(time_global and time_global() or 0),tostring(kind),tostring(action),tostring(result))
+    journal[#journal+1]=line
+    if #journal>40 then table.remove(journal,1) end
+end
+local function isitem(typ,sec)
+    if not IsItem then return false end
+    local ok,v=pcall(IsItem,typ,sec)
+    return ok and v==true
+end
+local function item_class(item)
+    local ok,sec=pcall(function()return item:section()end)
+    if not ok or not sec then return "other",nil end
+    local k_ok,kind=pcall(function()return ini_sys:r_string_ex(sec,"kind")end)
+    kind=k_ok and tostring(kind or "") or ""
+    if IsWeapon and IsWeapon(item) then return "weapons",sec end
+    if (IsArtefact and IsArtefact(item)) or kind=="i_arty" or kind=="i_arty_cont" or kind=="i_arty_junk" then return "artefacts",sec end
+    if isitem("ammo",sec) or kind=="w_ammo" then return "ammo",sec end
+    if kind=="i_medical" or kind=="i_drug" or kind=="i_medkit" or isitem("med",sec) then return "medical",sec end
+    if kind=="i_food" or kind=="i_drink" or kind=="i_consumable" or isitem("food",sec) then return "food",sec end
+    if kind=="i_repair" or kind=="i_tool" or kind=="i_kit" or kind=="i_upgrade" or isitem("tool",sec) then return "tools",sec end
+    return "other",sec
+end
+local function protected(sec)
+    if not sec or isitem("quest",sec) or isitem("money",sec) or isitem("release",sec) then return true end
+    local ok_cash,cash=pcall(function()return ini_sys:line_exist(sec,"money_amount")end)
+    if ok_cash and cash then return true end
+    local ok,v=pcall(function()return ini_sys:r_bool_ex(sec,"quest_item",false)end)
+    if ok and v then return true end
+    ok,v=pcall(function()return ini_sys:r_string_ex(sec,"story_id")end)
+    return ok and v and v~="" and true or false
+end
+local function finite(v) return type(v)=="number" and v==v and v>-math.huge and v<math.huge end
+local function pending_weight(actor)
+    local total=0;local now=time_global()
+    for id,entry in pairs(pickup_pending) do
+        local obj=level.object_by_id(id)
+        local ok,arrived=pcall(function() local parent=obj and obj:parent();return parent and parent:id()==actor:id() end)
+        if entry.actor~=actor or now-entry.at>=3000 or not obj or obj:name()~=entry.name or ok and arrived then pickup_pending[id]=nil
+        else total=total+entry.weight end
+    end
+    return total
+end
+local function weight_ok(item)
+    if not opts.weight then return true end
+    if not (db and db.actor) then return false end
+    local ok,current,maxw,w=pcall(function()
+        return db.actor:get_total_weight(),db.actor:get_actor_max_walk_weight(),item:weight()
+    end)
+    return ok and finite(current) and finite(maxw) and finite(w) and w>=0
+        and not pickup_pending[item:id()] and (current+pending_weight(db.actor)+w<=maxw+0.001) or false
+end
+-- Native transfer_item is queued. Reserve accepted weight until ownership changes.
+function ext.pickup_requested(item)
+    if not opts.weight or not (item and db and db.actor) then return end
+    local ok,w=pcall(function() return item:weight() end)
+    if ok and finite(w) and w>=0 then pickup_pending[item:id()]={actor=db.actor,name=item:name(),weight=w,at=time_global()} end
+end
+function ext.allow(item)
+    if not item then return false end
+    local cls,sec=item_class(item)
+    if protected(sec) then return false end
+    if cats[opts.cat]~="all" and cats[opts.cat]~=cls then return false end
+    if cls=="weapons" and conds[opts.cond]>0 then
+        local ok,v=pcall(function()return item:condition()end)
+        if not ok or not v or v<conds[opts.cond]/100 then return false end
+    end
+    if costs[opts.cost]>0 then
+        local ok,v=pcall(function()return ini_sys:r_float_ex(sec,"cost",0)end)
+        if not ok or not v or tonumber(v)<costs[opts.cost] then return false end
+    end
+    return weight_ok(item)
+end
+function ext.wallet_allowed()
+    return opts.cat == 1 -- money is not a member of a specific item category
+end
+function ext.monster_loot_allowed()
+    -- ui_mutant_loot creates drops; unlike existing stalker items they cannot be
+    -- prefiltered. Preserve whole-mutant loot only for unrestricted profiles.
+    return opts.cat==1 and opts.cond==1 and opts.cost==1 and not opts.weight
+end
+local function names()
+    if rows.cat then rows.cat.name=tr("edt_lx_category","Loot category")..": "..tr("edt_lx_cat_"..cats[opts.cat],cats[opts.cat]) end
+    if rows.cond then rows.cond.name=tr("edt_lx_condition","Minimum weapon condition")..": "..conds[opts.cond].."%" end
+    if rows.cost then rows.cost.name=tr("edt_lx_price","Minimum item value")..": "..costs[opts.cost] end
+    if rows.weight then rows.weight.name=tr("edt_lx_weight","Respect carry limit")..": "..tr(opts.weight and "edt_state_on" or "edt_state_off",tostring(opts.weight)) end
+end
+local function change(which,values)
+    opts[which]=opts[which]%#values+1
+    save();names()
+    if edt_debug_tools and edt_debug_tools.edt_loot_filters_changed then pcall(edt_debug_tools.edt_loot_filters_changed) end
+    ext.record("setting",which,tostring(values[opts[which]]))
+    say(tr("edt_lx_changed","Loot setting updated")..": "..which.."="..tostring(values[opts[which]]))
+end
+local function cycle_cat() change("cat",cats) end
+local function cycle_cond() change("cond",conds) end
+local function cycle_cost() change("cost",costs) end
+local function toggle_weight()
+    opts.weight=not opts.weight
+    pickup_pending={}
+    save();names()
+    if edt_debug_tools and edt_debug_tools.edt_loot_filters_changed then pcall(edt_debug_tools.edt_loot_filters_changed) end
+    ext.record("setting","weight",tostring(opts.weight))
+    say(tr("edt_lx_weight","Respect carry limit")..": "..tostring(opts.weight))
+end
+ext.classify=item_class
+ext.protected=protected
+local function select_box() return edt_stash_tools.api.select() end
+local function transfer_to_box() return edt_stash_tools.api.transfer() end
+local function stash_manager() return edt_stash_manager.api.open() end
+local function stash_filter() return edt_stash_tools.api.open() end
+local function dump_journal()
+    printf("[EDT][JOURNAL] last=%s",#journal)
+    for i=1,#journal do printf("[EDT][JOURNAL] %s",journal[i]) end
+    say(string.format(tr("edt_lx_journal_done","Journal: %d entries written to xray log."),#journal))
+end
+local function status()
+    say(string.format("[EDT][LOOT] category=%s weapon_condition=%d min_cost=%d weight=%s stash=%s",
+        cats[opts.cat],conds[opts.cond],costs[opts.cost],tostring(opts.weight),tostring(edt_stash_tools.api.selected() and edt_stash_tools.api.selected().id or "none")))
+end
+local definitions={
+    {"cat","lootx_category",cycle_cat}, {"cond","lootx_weapon_threshold",cycle_cond},
+    {"cost","lootx_min_cost",cycle_cost}, {"weight","lootx_weight",toggle_weight},
+    {"stash_select","lootx_stash_select",select_box,"edt_lx_select_stash"},
+    {"stash_manager","lootx_stash_manager",stash_manager,"edt_pocket_title"},
+    {"stash_filter","lootx_stash_filter",stash_filter,"edt_stash_filter_title"},
+    {"stash_transfer","lootx_stash_transfer",transfer_to_box,"edt_lx_transfer_stash"},
+    {"journal","lootx_journal",dump_journal,"edt_lx_journal"},
+    {"status","lootx_status",status,"edt_lx_status"},
+}
+local function register_rows()
+    if not (ui_debug_launcher and ui_debug_launcher.content) then return false end
+    if not ui_debug_launcher.content.action and ui_debug_launcher.prepare then pcall(ui_debug_launcher.prepare) end
+    if not ui_debug_launcher.content.action then return false end
+    local action=ui_debug_launcher.content.action
+    for _,def in ipairs(definitions) do
+        local row
+        for _,pane in pairs(ui_debug_launcher.content) do
+            for _,e in ipairs(pane) do if e and e._edt_ext_id==def[2] then row=e;break end end
+            if row then break end
+        end
+        if not row then
+            row={name="",functor={def[3]},hide_ui=0,_edt_ext_id=def[2]}
+            table.insert(action,row)
+        end
+        rows[def[1]]=row
+        if def[4] then row.name=tr(def[4],def[4]) end
+    end
+    names()
+    registered=true
+
+    return true
+end
+ext.ensure_menu=register_rows
+function on_game_start()
+    pickup_pending={}
+    RegisterScriptCallback("actor_on_first_update",function() pickup_pending={} end)
+    load()
+    RegisterScriptCallback("actor_on_update",function()
+        if registered then return end
+        local now=time_global and time_global() or 0
+        if now>=retry then retry=now+1000;if register_rows() and edt_debug_tools and edt_debug_tools.rebuild_unified_menu then edt_debug_tools.rebuild_unified_menu() end end
+    end)
+    RegisterScriptCallback("on_localization_change",function()
+        for _,d in ipairs(definitions) do if d[4] and rows[d[1]] then rows[d[1]].name=tr(d[4],d[4]) end end
+        names()
+    end)
+    printf("[EDT][LOOT] Smart loot module initialized")
+end

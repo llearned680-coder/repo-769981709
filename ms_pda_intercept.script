@@ -1,0 +1,695 @@
+-- = ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+-- СЮЖЕТНЫЙ МОД: МНОГОКАНАЛЬНЫЙ ПЕРЕХВАТ ПДА - V8 (ROBUST DAY CHECK)
+-- = ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+
+local chat_history = {}      
+local message_queue = {}     
+local current_hour = -1      
+local next_msg_time = 0
+local pda_hijacked = false
+local ui_chat = nil
+local freedom_expired = false
+
+-- [MS-PATCH: pda_hold] Канал не переключается, пока игрок смотрит перехват.
+local HOLD_MAX_MIN = 30          -- макс. удержание (игровые минуты нового часа)
+local HOLD_MAX_FREEDOM_MIN = 15  -- то же перед каналом 06:00 (Свобода)
+local HOLD_SAFETY_MIN = 10       -- запас до конца часа
+local FIRST_MSG_DELAY_SEC = 3    -- совпадает с задержкой в switch_pda_channel
+local MSG_MAX_DELAY_SEC = 11     -- совпадает с math.random(6000, 11000)
+local hold_active = false
+local hold_left = 0
+
+-- [MS-PATCH: pda_link] Экран подключения к каналу перед перехватом.
+-- Пока связь не установлена, сообщения копятся в очереди и не доставляются.
+local LINK_DURATION_MS = 5000   -- длительность анимации подключения
+local LINK_SUCCESS_MS = 1600           -- показ "Канал подключён" перед перепиской
+local LINK_EVERY_OPEN = false -- false: подключаемся один раз за ночь
+
+local session_link = false -- используется только при LINK_EVERY_OPEN = true
+
+local function is_linked()
+    if LINK_EVERY_OPEN then return session_link end
+    return load_var(db.actor, "ms_pda_link_day") == ms_utils.game_day()
+end
+
+local function complete_link()
+    session_link = true
+    save_var(db.actor, "ms_pda_link_day", ms_utils.game_day())
+    -- Фиксируем факт подключения игрока к перехвату
+    if not load_var(db.actor, "ms_pda_session_started") then
+        save_var(db.actor, "ms_pda_session_started", true)
+    end
+    next_msg_time = time_global() + LINK_SUCCESS_MS + 1500
+end
+
+
+local CHANNELS_DATA = {
+    [0] = { prefix = "bandit", participants = { [1] = { name = "st_ms_ch_name_bandit_1", icon = "ui_inGame2_Nile", color = "%c[255,255,160,160]" }, [2] = { name = "st_ms_ch_name_bandit_2", icon = "ui_inGame2_bandit_2", color = "%c[255,200,150,150]" }, [3] = { name = "st_ms_ch_name_bandit_3", icon = "ui_inGame2_bandit_1a_mask", color = "%c[255,180,140,140]" } }, sequence = { 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2 } },
+    [1] = { prefix = "rookie", participants = { [1] = { name = "st_ms_ch_name_rookie_1", icon = "ui_inGame2_neutral_2_mask", color = "%c[255,100,255,100]" }, [2] = { name = "st_ms_ch_name_rookie_2", icon = "ui_inGame2_bandit_2", color = "%c[255,150,250,150]" }, [3] = { name = "st_ms_ch_name_rookie_3", icon = "ui_inGame2_neutral_a", color = "%c[255,200,255,200]" } }, sequence = { 1, 2, 3, 1, 2, 3, 1, 3, 1, 1, 2, 3 } },
+    [2] = { prefix = "spam", participants = { [1] = { name = "st_ms_ch_name_spam_1", icon = "ui_inGame2_bandit_4", color = "%c[255,255,255,0]" }, [2] = { name = "st_ms_ch_name_spam_2", icon = "ui_inGame2_merc_trade", color = "%c[255,255,50,50]" }, [3] = { name = "st_ms_ch_name_spam_3", icon = "ui_inGame2_Kardan", color = "%c[255,50,150,255]" }, [4] = { name = "st_ms_ch_name_spam_4", icon = "ui_inGame2_Gavaets", color = "%c[255,200,200,200]" }, [5] = { name = "st_ms_ch_name_spam_5", icon = "ui_inGame2_neutral_2_mask", color = "%c[255,255,255,255]" }, [6] = { name = "st_ms_ch_name_spam_6", icon = "ui_inGame2_Boroda", color = "%c[255,255,200,0]" }, [7] = { name = "st_ms_ch_name_spam_7", icon = "ui_inGame2_ecolog_orange", color = "%c[255,200,255,100]" }, [8] = { name = "st_ms_ch_name_spam_8", icon = "ui_inGame2_zhorik_guard", color = "%c[255,255,100,0]" }, [9] = { name = "st_ms_ch_name_spam_9", icon = "ui_inGame2_Sich", color = "%c[255,100,255,255]" }, [10] = { name = "st_ms_ch_name_spam_10", icon = "ui_inGame2_nimble", color = "%c[255,150,150,150]" } }, sequence = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 } },
+    [3] = { prefix = "drunk", participants = { [1] = { name = "st_ms_ch_name_drunk_1", icon = "ui_inGame2_Gonta", color = "%c[255,255,200,100]" }, [2] = { name = "st_ms_ch_name_drunk_2", icon = "ui_inGame2_neutral_2", color = "%c[255,200,255,200]" } }, sequence = { 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2 } },
+    [4] = { prefix = "mono", participants = { [1] = { name = "st_ms_ch_name_mono_1", icon = "ui_inGame2_monolith_tech", color = "%c[255,255,50,255]" }, [2] = { name = "st_ms_ch_name_mono_2", icon = "ui_inGame2_monolit_4", color = "%c[255,200,0,0]" } }, sequence = { 1, 2, 1, 2, 1, 2, 1, 2 } },
+    [5] = { prefix = "dev", participants = { [1] = { name = "st_ms_ch_name_dev_1", icon = "ui_inGame2_Azot", color = "%c[255,100,170,255]" }, [2] = { name = "st_ms_ch_name_dev_2", icon = "ui_inGame2_Lotsman", color = "%c[255,255,255,0]" }, [3] = { name = "st_ms_ch_name_dev_3", icon = "ui_inGame2_neutral_2_mask", color = "%c[255,255,150,80]" }, [4] = { name = "st_ms_ch_name_dev_4", icon = "ui_inGame2_Garik", color = "%c[255,190,140,255]" } }, sequence = { 3, 1, 3, 2, 4, 3, 1, 3, 2, 4, 1, 3, 2, 1, 3, 4 } },
+    [6] = { prefix = "freedom", participants = { [1] = { name = "st_ms_ch_name_lukash", icon = "ui_inGame2_lukash", color = "%c[255,150,255,150]" }, [2] = { name = "st_ms_ch_name_screw", icon = "ui_inGame2_freedom_tech", color = "%c[255,200,255,100]" }, [3] = { name = "st_ms_ch_name_cap", icon = "ui_inGame2_Freedom_2", color = "%c[255,100,255,100]" } }, sequence = { 1, 2, 3, 1, 2, 1, 2, 1 } },
+}
+
+local function fail_monitor_quest(reason_text_id)
+    if has_alife_info("st_ms_pda_monitor_failed") or has_alife_info("st_ms_freedom_infil_start") then 
+        return 
+    end
+
+    db.actor:give_info_portion("st_ms_pda_monitor_failed")
+
+    local tm = task_manager.get_task_manager()
+    if tm then
+        if tm.task_info["ms_pda_monitor_quest"] then
+            tm:set_task_failed("ms_pda_monitor_quest")
+        elseif tm.task_info["ms_pda_monitor_task"] then
+            tm:set_task_failed("ms_pda_monitor_task")
+        end
+    end
+
+    if pda_hijacked then
+        restore_pda_logs()
+    end
+
+    xr_sound.set_sound_play(db.actor:id(), "pda_task")
+
+    local system_sender = game.translate_string("st_ms_system_sender")
+    local fail_msg = game.translate_string(reason_text_id)
+    db.actor:give_game_news(system_sender, fail_msg, "ui_inGame2_Radiopomehi", 0, 9000)
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", on_actor_update)
+end
+
+function on_actor_update()
+    if not has_alife_info("st_ms_liman_scene_done") then return end
+    
+    -- Если квест уже завершен успехом или уже зафиксирован провал — выходим
+    if has_alife_info("st_ms_freedom_infil_start") or has_alife_info("st_ms_pda_monitor_failed") then
+        if pda_hijacked then restore_pda_logs() end
+        return
+    end
+
+    -- ПРАВИЛЬНАЯ ПРОВЕРКА ДНЯ
+    local saved_day = load_var(db.actor, "st_ms_liman_scene_day")
+    if not saved_day then
+        -- Если день не сохранен, значит сюжет закончился только что. Сохраняем "сегодня"
+        save_var(db.actor, "st_ms_liman_scene_day", ms_utils.game_day())
+        return
+    end
+
+    local current_day = ms_utils.game_day()
+    local hour = level.get_time_hours()
+
+    -- Если текущий день всё еще равен дню завершения квеста — блокируем (дожидаемся следующих суток)
+    if current_day <= saved_day then 
+        return 
+    end
+
+    -- [ПРОВЕРКА ПРОВАЛА: ПРОПУСК СУТОК]
+    -- Если игрок проспал или прогулял больше одних суток
+    if current_day > (saved_day + 1) then
+        fail_monitor_quest("st_ms_pda_monitor_fail_skipped")
+        return
+    end
+
+    -- [ПРОВЕРКА ПРОВАЛА: ПРОСПАЛ ВСЮ НОЧЬ]
+    -- Сеансы идут с 00:00 до 07:00 (канал Свободы завершается к 07:00).
+    -- Если уже 7 утра и более (hour >= 7), а игрок ночью ни разу не заглянул в перехват:
+    local session_started = load_var(db.actor, "ms_pda_session_started")
+    if hour >= 7 and not session_started then
+        fail_monitor_quest("st_ms_pda_monitor_fail_skipped")
+        return
+    end
+
+    -- [ПРОВЕРКА ПРОВАЛА: ДЕДЛАЙН В ПОЛДЕНЬ]
+    -- Если игрок был на ночных каналах, но пропустил/не принял канал Свободы к 12:00:
+    if hour >= 12 and not has_alife_info("st_ms_freedom_infil_start") then
+        fail_monitor_quest("st_ms_pda_monitor_fail_noon")
+        return
+    end
+
+    -- [MS-PATCH: pda_hold]
+    if hour ~= current_hour then
+        if can_hold_channel(hour) then
+            if not hold_active then
+                hold_active = true
+                local news = CHANNELS_DATA[hour] and "st_ms_pda_hold_news" or "st_ms_pda_hold_news_end"
+                db.actor:give_game_news(game.translate_string("st_ms_system_sender"), game.translate_string(news), "ui_inGame2_Radiopomehi", 0, 6000)
+            end
+            if CHANNELS_DATA[hour] then
+                hold_left = math.max(0, hold_limit_minutes(hour) - level.get_time_minutes())
+            else
+                -- 07:00: эфир окончен. Неполученное пропадает, как и раньше; полученное можно дочитать.
+                message_queue = {}
+                hold_left = 0
+            end
+        else
+            switch_pda_channel(hour)
+        end
+    end
+
+    -- Наличие данных определяется по показанному каналу, а не по часам
+    local has_channel_data = CHANNELS_DATA[current_hour] ~= nil
+    if current_hour == 6 and freedom_expired then has_channel_data = false end
+
+    local tg = time_global()
+    if is_linked() and #message_queue > 0 and tg >= next_msg_time then
+        local msg = table.remove(message_queue, 1)
+        
+        -- Запоминаем текущее игровое время (часы и минуты) для этого сообщения
+        msg.h = level.get_time_hours()
+        msg.m = level.get_time_minutes()
+        
+        table.insert(chat_history, msg)
+        xr_sound.set_sound_play(db.actor:id(), "pda_news")
+        if ui_chat then ui_chat:RefreshChat() end
+        
+        if #message_queue > 0 then
+            next_msg_time = tg + math.random(6000, 11000)
+        elseif current_hour == 6 then
+            CreateTimeEvent("ms_freedom_auto_close", "logic", 10, function()
+                freedom_expired = true
+                if pda_hijacked then restore_pda_logs() end
+                return true
+            end)
+        end
+    end
+
+    local pda_menu = ActorMenu.get_pda_menu()
+    if pda_menu and pda_menu:IsShown() and pda_menu:GetActiveSection() == "eptLogs" and has_channel_data then
+        if not pda_hijacked then hijack_pda_logs(pda_menu) end
+    else
+        if pda_hijacked then restore_pda_logs() end
+    end
+
+    if pda_hijacked and ui_chat then
+        ui_chat:UpdateHoldButton(hold_active, CHANNELS_DATA[hour] ~= nil, hold_left)
+    end
+end
+
+-- [MS-PATCH: pda_hold]
+function hold_limit_minutes(next_hour)
+    local data = CHANNELS_DATA[next_hour]
+    if not data then return 60 end
+    local need_sec = FIRST_MSG_DELAY_SEC + (#data.sequence - 1) * MSG_MAX_DELAY_SEC
+    local need_min = math.ceil(need_sec * level.get_time_factor() / 60)
+    local cap = (next_hour == 6) and HOLD_MAX_FREEDOM_MIN or HOLD_MAX_MIN
+    return math.max(0, math.min(cap, 60 - need_min - HOLD_SAFETY_MIN))
+end
+
+function can_hold_channel(hour)
+    if not pda_hijacked or #chat_history == 0 or not CHANNELS_DATA[current_hour] then return false end
+    if current_hour == 6 and freedom_expired then return false end
+    -- только следующий час: любой скачок времени (сон, перемотка) переключает сразу
+    if hour ~= (current_hour + 1) % 24 then return false end
+    if has_alife_info("sleep_active") then return false end
+    local pda_menu = ActorMenu.get_pda_menu()
+    if not (pda_menu and pda_menu:IsShown() and pda_menu:GetActiveSection() == "eptLogs") then return false end
+    return level.get_time_minutes() < hold_limit_minutes(hour)
+end
+
+function force_switch_channel()
+    if hold_active then
+        switch_pda_channel(level.get_time_hours())
+    end
+end
+
+function switch_pda_channel(hour)
+    hold_active = false
+    hold_left = 0
+    RemoveTimeEvent("ms_freedom_auto_close", "logic")
+    if hour == 6 then freedom_expired = false end
+    current_hour = hour
+    chat_history = {}
+    message_queue = {}
+    local data = CHANNELS_DATA[hour]
+    if data then
+        for i, p_idx in ipairs(data.sequence) do
+            local person = data.participants[p_idx]
+            local msg_id = "st_ms_ch_msg_" .. data.prefix .. "_" .. i
+            table.insert(message_queue, { sender = game.translate_string(person.name), text = game.translate_string(msg_id), icon = person.icon, color = person.color })
+        end
+        next_msg_time = time_global() + 3000
+    end
+    if ui_chat then ui_chat:RefreshChat() end
+end
+
+function hijack_pda_logs(pda_menu)
+    pda_hijacked = true
+    
+    -- Фиксируем факт подключения игрока к перехвату
+    session_link = false -- [MS-PATCH: pda_link] нужно только для LINK_EVERY_OPEN
+
+    if ui_pda_logs_tab and ui_pda_logs_tab.get_ui then
+        local logs_ui = ui_pda_logs_tab.get_ui()
+        if logs_ui then logs_ui:Show(false) end
+    end
+    if not ui_chat then ui_chat = UIMultiChannelChat() end
+    pda_menu:AttachChild(ui_chat)
+    ui_chat:Show(true)
+    ui_chat:RefreshChat()
+end
+
+function restore_pda_logs()
+    pda_hijacked = false
+    local pda_menu = ActorMenu.get_pda_menu()
+    if pda_menu and ui_chat then pda_menu:DetachChild(ui_chat) ui_chat = nil end
+    if ui_pda_logs_tab and ui_pda_logs_tab.get_ui then local logs_ui = ui_pda_logs_tab.get_ui() if logs_ui then logs_ui:Show(true) end end
+end
+
+-- [MS-PATCH: pda_hold] финал квеста видит только данные канала 06:00
+function get_message_queue() if current_hour ~= 6 then return {} end return message_queue end
+function get_chat_history() if current_hour ~= 6 then return {} end return chat_history end
+
+function debug_activate_intercept()
+    if db.actor then
+        -- 1. Снимаем блокировку по сюжету
+        db.actor:give_info_portion("st_ms_liman_scene_done")
+        
+        -- Сброс меток провала и сессий для чистого теста
+        db.actor:disable_info_portion("st_ms_pda_monitor_failed")
+        db.actor:disable_info_portion("st_ms_freedom_infil_start")
+        save_var(db.actor, "ms_pda_session_started", nil)
+        save_var(db.actor, "ms_pda_link_day", nil)
+        session_link = false
+        freedom_expired = false
+        
+        -- 2. Ставим вчерашний день, чтобы условие суток сработало немедленно
+        save_var(db.actor, "st_ms_liman_scene_day", ms_utils.game_day() - 1)
+        
+        -- 3. Выдаем задание на мониторинг
+        task_manager.get_task_manager():give_task("ms_pda_monitor_quest")
+        
+        -- 4. Сброс текущего часа для мгновенного обновления логики
+        current_hour = -1
+        hold_active = false
+        
+        printf("--- MS DEBUG: PDA Intercept Started! Current Day: %s, Saved Day: %s ---", ms_utils.game_day(), load_var(db.actor, "st_ms_liman_scene_day"))
+    end
+end
+
+class "UIMultiChannelChat" (CUIScriptWnd)
+function UIMultiChannelChat:__init() super()
+    self:SetWndRect(Frect():set(0, 0, 1024, 768))
+    self:SetAutoDelete(true)
+    self.xml = CScriptXmlInit()
+    self.xml:ParseFile("ui_my_story_dark_chat.xml")
+    self.dialog = self.xml:InitStatic("main_dialog", self)
+    self.xml:InitStatic("main_dialog:bg_full", self.dialog)
+    self.xml:InitStatic("main_dialog:bg_line", self.dialog)
+    self.scroll = self.xml:InitScrollView("main_dialog:chat_scroll", self.dialog)
+    -- [MS-PATCH: pda_link] кнопка = контейнер: плашка + текст строго по центру
+    local box = self.xml:InitStatic("main_dialog:hold_box", self.dialog)
+    self.xml:InitStatic("main_dialog:hold_box:edge", box)
+    self.xml:InitStatic("main_dialog:hold_box:bg", box)
+    self.xml:InitStatic("main_dialog:hold_box:accent", box)
+    local btn = self.xml:Init3tButton("main_dialog:hold_box:btn", box)
+    self.hold_box = box
+    self.btn_hold = btn
+    self.btn_hold_label = nil
+    self:Register(btn, "btn_hold")
+    self:AddCallback("btn_hold", ui_events.BUTTON_CLICKED, self.OnHoldClicked, self)
+    box:Show(false)
+
+    self:BuildLinkScreen()
+end
+
+function UIMultiChannelChat:UpdateHoldButton(active, has_next, minutes_left)
+    if not self.hold_box then return end
+    if not active then
+        if self.btn_hold_label then
+            self.btn_hold_label = nil
+            self.hold_box:Show(false)
+        end
+        return
+    end
+    local label
+    if has_next then
+        label = string.format(game.translate_string("st_ms_pda_hold_btn"), minutes_left)
+    else
+        label = game.translate_string("st_ms_pda_hold_btn_end")
+    end
+    if label ~= self.btn_hold_label then
+        self.btn_hold_label = label
+        self.btn_hold:TextControl():SetText(label)
+        self.hold_box:Show(true)
+    end
+end
+
+function UIMultiChannelChat:OnHoldClicked()
+    force_switch_channel()
+end
+
+function UIMultiChannelChat:RefreshChat()
+    if not self.scroll then return end
+    if self:ApplyView() then return end -- [MS-PATCH: pda_link]
+    self.scroll:Clear()
+    for _, msg in ipairs(chat_history) do 
+        self:AddChatItem(msg.sender, msg.text, msg.icon, msg.color, msg.h, msg.m) 
+    end
+    self.scroll:ScrollToEnd()
+end
+
+function UIMultiChannelChat:AddChatItem(sender, text, icon_tex, color, msg_h, msg_m)
+    local item = self.xml:InitStatic("chat_item", nil)
+    local icon = self.xml:InitStatic("chat_item:icon", item)
+    local text_wnd = self.xml:InitTextWnd("chat_item:text_wnd", item)
+    icon:InitTexture(icon_tex or "ui_inGame2_no_data")
+    icon:SetStretchTexture(true)
+    
+    -- Используем переданное время сообщения, если оно есть, иначе текущее
+    local h = msg_h or level.get_time_hours()
+    local m = msg_m or level.get_time_minutes()
+    local time_str = string.format("%02d:%02d", h, m)
+    
+    text_wnd:SetTextComplexMode(true)
+    text_wnd:SetWndSize(vector2():set(700, 10)) 
+    local full_text = "%c[255,130,130,130]" .. time_str .. " - " .. color .. sender .. "\\n%c[default]" .. text
+    text_wnd:SetText(full_text)
+    text_wnd:AdjustHeightToText()
+    local new_h = math.max(80, text_wnd:GetHeight() + 25)
+    item:SetWndSize(vector2():set(930, new_h))
+    self.scroll:AddWindow(item, true)
+end
+
+
+-- = ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+-- [MS-PATCH: pda_link] ЭКРАН ПОДКЛЮЧЕНИЯ: механизм настройки на канал
+-- = ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+-- центр механизма в координатах окна (середина видимого экрана КПК = 405)
+local LINK_CX, LINK_CY = 405, 270
+local SEG_COUNT = 48
+local BAR_COUNT = 16      -- полосок индикатора с каждой стороны
+local PROGRESS_W = 420
+local PI2 = math.pi * 2
+
+local CHANNEL_FREQ = {
+    [0] = "433.075", [1] = "433.500", [2] = "446.006", [3] = "441.250",
+    [4] = "418.620", [5] = "450.100", [6] = "462.775",
+}
+
+-- { доля анимации, строка статуса, строка журнала }
+local LINK_STAGES = {
+    { 0.00, "st_ms_link_stage_1", "st_ms_link_log_1" },
+    { 0.18, "st_ms_link_stage_2", "st_ms_link_log_2" },
+    { 0.42, "st_ms_link_stage_3", "st_ms_link_log_3" },
+    { 0.66, "st_ms_link_stage_4", "st_ms_link_log_4" },
+    { 0.86, "st_ms_link_stage_5", "st_ms_link_log_5" },
+}
+
+local function clamp01(x)
+    if x < 0 then return 0 elseif x > 1 then return 1 end
+    return x
+end
+
+local function smooth(x)
+    x = clamp01(x)
+    return x * x * (3 - 2 * x)
+end
+
+local function tr(id)
+    return game.translate_string(id)
+end
+
+-- квадрат с центром в (cx, cy); heading = "1" в XML убирает растяжение на 16:9
+local function place(wnd, cx, cy, size)
+    wnd:SetWndSize(vector2():set(size, size))
+    wnd:SetWndPos(vector2():set(cx - size / 2, cy - size / 2))
+end
+
+function UIMultiChannelChat:BuildLinkScreen()
+    local xml = self.xml
+    local root = xml:InitStatic("link", self.dialog)
+    self.link_root = root
+
+    local function static(name)
+        return xml:InitStatic("link:" .. name, root)
+    end
+
+    self.glow = static("glow")
+    self.wave = static("wave")
+
+    self.bars = {}
+    for side = -1, 1, 2 do
+        for i = 1, BAR_COUNT do
+            local bar = static("bar")
+            local y = LINK_CY - BAR_COUNT * 5 + (i - 1) * 10
+            table.insert(self.bars, { wnd = bar, side = side, y = y, i = i, w = 4 })
+        end
+    end
+
+    self.dial = static("dial")
+    self.segs = {}
+    for i = 1, SEG_COUNT do
+        local seg = static("seg")
+        -- положительный heading вращает против часовой стрелки
+        seg:SetHeading(-PI2 * (i - 1) / SEG_COUNT)
+        self.segs[i] = seg
+    end
+    self.gear = static("gear")
+    self.arcs = static("arcs")
+    self.sweep = static("sweep")
+    self.needle = static("needle")
+    self.hub = static("hub")
+
+    static("line_top")
+    static("line_bottom")
+    for i = 1, 8 do static("corner_" .. i) end
+
+    self.txt_title = xml:InitTextWnd("link:title", root)
+    self.txt_sub = xml:InitTextWnd("link:subtitle", root)
+    self.txt_left = xml:InitTextWnd("link:side_left", root)
+    self.txt_right = xml:InitTextWnd("link:side_right", root)
+    self.txt_freq = xml:InitTextWnd("link:freq", root)
+    self.txt_status = xml:InitTextWnd("link:status", root)
+    self.txt_hint = xml:InitTextWnd("link:hint", root)
+
+    static("progress_bg")
+    self.progress = static("progress_fill")
+
+    self.log_lines = {}
+    for i = 1, #LINK_STAGES do
+        local line = xml:InitTextWnd("link:log", root)
+        line:SetWndPos(vector2():set(LINK_CX - PROGRESS_W / 2, 508 + (i - 1) * 17))
+        self.log_lines[i] = line
+    end
+
+    self.txt_title:SetText(tr("st_ms_link_title"))
+    self.txt_sub:SetText(tr("st_ms_link_subtitle"))
+
+    -- кнопка "Подключиться" (плашка) + прозрачная кнопка на самом механизме
+    self.link_box = xml:InitStatic("link:btn_box", root)
+    xml:InitStatic("link:btn_box:edge", self.link_box)
+    xml:InitStatic("link:btn_box:bg", self.link_box)
+    xml:InitStatic("link:btn_box:accent", self.link_box)
+    local btn = xml:Init3tButton("link:btn_box:btn", self.link_box)
+    btn:TextControl():SetText(tr("st_ms_link_btn"))
+    self:Register(btn, "btn_link")
+    self:AddCallback("btn_link", ui_events.BUTTON_CLICKED, self.OnLinkClicked, self)
+
+    local hit = xml:Init3tButton("link:hit", root)
+    self.link_hit = hit
+    self:Register(hit, "btn_link_hit")
+    self:AddCallback("btn_link_hit", ui_events.BUTTON_CLICKED, self.OnLinkClicked, self)
+
+    self.phase = "idle"
+    self.phase_start = time_global()
+    self.last_tick = self.phase_start
+    self.rot = { dial = 0, gear = 0, arcs = 0, sweep = 0 }
+end
+
+-- что показывать: экран подключения или переписку
+function UIMultiChannelChat:ApplyView()
+    local show_link = (self.phase == "success") or not is_linked()
+    self.link_root:Show(show_link)
+    self.scroll:Show(not show_link)
+    return show_link
+end
+
+function UIMultiChannelChat:OnLinkClicked()
+    if self.phase ~= "idle" or is_linked() then return end
+    self.phase = "linking"
+    self.phase_start = time_global()
+    self.link_box:Show(false)
+    self.link_hit:Show(false)
+    xr_sound.set_sound_play(db.actor:id(), "pda_news")
+end
+
+function UIMultiChannelChat:Update()
+    CUIScriptWnd.Update(self)
+    if not (self.link_root and self.link_root:IsShown()) then return end
+
+    local tg = time_global()
+    local dt = math.min(tg - self.last_tick, 100) / 1000
+    self.last_tick = tg
+    local t = tg - self.phase_start
+
+    local p = 0
+    if self.phase == "linking" then
+        p = clamp01(t / LINK_DURATION_MS)
+        if p >= 1 then
+            self.phase = "success"
+            self.phase_start = tg
+            t = 0
+            complete_link()
+            xr_sound.set_sound_play(db.actor:id(), "pda_task")
+        end
+    end
+
+    if self.phase == "success" then
+        p = 1
+        if t >= LINK_SUCCESS_MS then
+            self.phase = "idle"
+            self:RefreshChat()
+            return
+        end
+    end
+
+    self:AnimateMechanism(p, t, tg, dt)
+    self:AnimateTexts(p, t, tg)
+end
+
+function UIMultiChannelChat:AnimateMechanism(p, t, tg, dt)
+    local linking = self.phase == "linking"
+    local success = self.phase == "success"
+    local pulse = 0.5 + 0.5 * math.sin(tg / 420)
+    -- разгон и торможение за время подключения
+    local boost = linking and math.sin(math.pi * p) or 0
+
+    local rot = self.rot
+    rot.dial = (rot.dial - dt * (0.05 + 0.55 * boost)) % PI2
+    rot.gear = (rot.gear + dt * (0.12 + 2.20 * boost)) % PI2
+    rot.arcs = (rot.arcs - dt * (0.35 + 4.50 * boost)) % PI2
+    rot.sweep = (rot.sweep - dt * (0.60 + 3.40 * boost)) % PI2
+    self.dial:SetHeading(rot.dial)
+    self.gear:SetHeading(rot.gear)
+    self.arcs:SetHeading(rot.arcs)
+    self.sweep:SetHeading(rot.sweep)
+
+    -- стрелка: ищет частоту и затухающими колебаниями встаёт вертикально
+    local needle = 0.07 * math.sin(tg / 310) + 0.03 * math.sin(tg / 97)
+    if linking then
+        local k = (1 - p) * (1 - p)
+        needle = k * (2.6 * math.sin(p * 17) + 1.4 * math.sin(p * 41)) + (1 - p) * needle
+    elseif success then
+        needle = 0
+    end
+    self.needle:SetHeading(needle)
+
+    local r, g, b = 238, 154, 19
+    if success then r, g, b = 150, 196, 112 end
+
+    self.dial:SetTextureColor(GetARGB(190, 176, 166, 140))
+    self.gear:SetTextureColor(GetARGB(linking and 235 or 170, 132, 122, 98))
+    self.arcs:SetTextureColor(GetARGB(120 + 110 * boost + (success and 110 or 0), r, g, b))
+    self.sweep:SetTextureColor(GetARGB(linking and 60 + 120 * boost or 40, r, g, b))
+    self.needle:SetTextureColor(GetARGB(235, success and r or 205, success and g or 72, success and b or 48))
+    self.hub:SetTextureColor(GetARGB(success and 255 or 180 + 60 * pulse, success and r or 214, success and g or 204, success and b or 180))
+    self.glow:SetTextureColor(GetARGB(success and 90 or 26 + 22 * pulse + 40 * boost, r, g, b))
+
+    local lit = math.floor(p * SEG_COUNT)
+    local chase = math.floor(tg / 70) % SEG_COUNT + 1
+    for i = 1, SEG_COUNT do
+        local color
+        if success or i <= lit then
+            color = GetARGB(235, r, g, b)
+        elseif linking and i == lit + 1 then
+            color = GetARGB(255, 255, 228, 170)
+        elseif not linking and (chase - i) % SEG_COUNT < 5 then
+            color = GetARGB(150 - ((chase - i) % SEG_COUNT) * 28, r, g, b)
+        else
+            color = GetARGB(70, 120, 112, 92)
+        end
+        self.segs[i]:SetTextureColor(color)
+    end
+
+    -- расходящаяся волна: слабая в ожидании, яркая при подключении
+    local w = success and clamp01(t / 900) or ((tg % 2600) / 2600)
+    place(self.wave, LINK_CX, LINK_CY, 150 + 330 * smooth(w))
+    self.wave:SetTextureColor(GetARGB((1 - w) * (success and 220 or 55), r, g, b))
+
+    -- боковые индикаторы сигнала
+    for n, bar in ipairs(self.bars) do
+        local noise = math.abs(math.sin(tg / (170 + bar.i * 13) + n * 1.7))
+        local target
+        if success then
+            target = 70 - math.abs(bar.i - BAR_COUNT / 2) * 5
+        elseif linking then
+            target = 8 + noise * (30 + 70 * boost)
+        else
+            target = 3 + noise * 16
+        end
+        bar.w = bar.w + (target - bar.w) * math.min(1, dt * 9)
+        local x = bar.side < 0 and (LINK_CX - 170 - bar.w) or (LINK_CX + 170)
+        bar.wnd:SetWndPos(vector2():set(x, bar.y))
+        bar.wnd:SetWndSize(vector2():set(math.max(1, bar.w), 4))
+        bar.wnd:SetTextureColor(GetARGB(success and 220 or (linking and 170 or 90), r, g, b))
+    end
+end
+
+function UIMultiChannelChat:AnimateTexts(p, t, tg)
+    local linking = self.phase == "linking"
+    local success = self.phase == "success"
+    local freq = CHANNEL_FREQ[current_hour] or "433.075"
+
+    local stage = 1
+    for i, s in ipairs(LINK_STAGES) do
+        if p >= s[1] then stage = i end
+    end
+
+    if success then
+        self.txt_status:SetText(tr("st_ms_link_done"))
+        self.txt_status:SetTextColor(GetARGB(255, 160, 210, 120))
+        self.txt_hint:SetText(tr("st_ms_link_done_hint"))
+        self.txt_freq:SetText(string.format(tr("st_ms_link_freq"), freq))
+        self.txt_left:SetText(tr("st_ms_link_signal") .. "\\n100%")
+        self.txt_right:SetText(tr("st_ms_link_noise") .. "\\n-92 dB")
+    elseif linking then
+        self.txt_status:SetText(tr(LINK_STAGES[stage][2]))
+        self.txt_status:SetTextColor(GetARGB(255, 238, 178, 80))
+        self.txt_hint:SetText(string.format("%d%%", math.floor(p * 100)))
+        local shown = freq
+        if p < 0.62 then
+            shown = string.format("%03d.%03d", math.random(400, 470), math.random(0, 999))
+        end
+        self.txt_freq:SetText(string.format(tr("st_ms_link_freq"), shown))
+        self.txt_left:SetText(tr("st_ms_link_signal") .. "\\n" .. math.floor(8 + 90 * smooth(p)) .. "%")
+        self.txt_right:SetText(tr("st_ms_link_noise") .. "\\n-" .. math.floor(31 + 60 * smooth(p)) .. " dB")
+    else
+        self.txt_status:SetText(tr("st_ms_link_idle"))
+        self.txt_status:SetTextColor(GetARGB(math.floor(170 + 85 * math.abs(math.sin(tg / 600))), 205, 196, 176))
+        self.txt_hint:SetText(tr("st_ms_link_idle_hint"))
+        self.txt_freq:SetText(string.format(tr("st_ms_link_freq"), "---.---"))
+        self.txt_left:SetText(tr("st_ms_link_signal") .. "\\n--")
+        self.txt_right:SetText(tr("st_ms_link_noise") .. "\\n--")
+    end
+
+    local width = math.floor(PROGRESS_W * smooth(p))
+    self.progress:Show(width > 0)
+    if width > 0 then
+        self.progress:SetWndSize(vector2():set(width, 4))
+    end
+    if success then
+        self.progress:SetTextureColor(GetARGB(255, 150, 196, 112))
+    else
+        self.progress:SetTextureColor(GetARGB(255, 238, 154, 19))
+    end
+
+    for i, line in ipairs(self.log_lines) do
+        local s = LINK_STAGES[i]
+        local visible = success or (linking and p >= s[1])
+        line:Show(visible)
+        if visible then
+            local finished = success or (LINK_STAGES[i + 1] ~= nil and p >= LINK_STAGES[i + 1][1])
+            local mark = finished and tr("st_ms_link_ok") or string.rep(".", 1 + math.floor(tg / 250) % 3)
+            line:SetText("> " .. tr(s[3]) .. "  " .. mark)
+            line:SetTextColor(finished and GetARGB(200, 140, 150, 112) or GetARGB(255, 214, 196, 150))
+        end
+    end
+end
