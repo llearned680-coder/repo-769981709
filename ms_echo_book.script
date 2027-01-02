@@ -1,0 +1,410 @@
+-- ======================================================================
+-- MY STORY: ТЕТРАДЬ К ФОНОАВТОГРАФУ (секция ms_echo_book), 5 страниц
+-- ======================================================================
+-- Те же эффекты, что у наставления ms_pleth_manual (затемнение, киношные
+-- полосы, бумага, переворот листа, звуки ms\\book\\), плюс страницы с
+-- карандашными рисунками поверх бумаги.
+-- ======================================================================
+local ui_book = nil
+
+local INFO_READ     = "ms_echo_book_read"       -- книгу открывали
+local INFO_FINISHED = "ms_echo_book_finished"   -- дочитали до последней страницы
+
+local SND_DIR      = "ms\\book\\"
+local snd_refs     = {}
+local snd_exists   = {}
+
+-- геометрия (виртуальные 1024x768)
+local PAGE_W, PAGE_H = 560, 590
+local PAGE_X, PAGE_Y = 232, 88
+local BAR_H          = 72
+
+-- тайминги (секунды)
+local T_OPEN_DIM   = 1.3
+local T_OPEN_ALL   = 2.5
+local T_FLIP       = 0.75
+local T_CLOSE_ALL  = 1.9
+
+-- содержимое: обложка + 3 страницы
+local PAGES = {
+    { cover = true, title = "st_ms_eb_cover_title", body = "st_ms_eb_cover_body" },
+    { draw = "ms_draw1_img", title = "st_ms_eb_h2", body = "st_ms_eb_p2" },
+    { title = "st_ms_eb_h3", body = "st_ms_eb_p3" },
+    { draw = "ms_draw2_img", title = "st_ms_eb_h4", body = "st_ms_eb_p4" },
+    { draw = "ms_draw3_img", title = "st_ms_eb_h5", body = "st_ms_eb_p5", tall = true },
+}
+
+-- ---------------- вспомогательные -------------------------------------
+local function tr(id)
+    return game.translate_string(id)
+end
+
+local function clamp01(x)
+    if x < 0 then return 0 elseif x > 1 then return 1 end
+    return x
+end
+
+local function smooth(x)
+    x = clamp01(x)
+    return x * x * (3 - 2 * x)
+end
+
+local function a255(k)
+    return math.floor(255 * clamp01(k) + 0.5)
+end
+
+local function sound_ok(name)
+    local v = snd_exists[name]
+    if v ~= nil then return v end
+    local ok, res = pcall(function() return getFS():exist("$game_sounds$", SND_DIR .. name .. ".ogg") end)
+    v = (ok and res ~= nil and res ~= false) and true or false
+    snd_exists[name] = v
+    return v
+end
+
+local function play(name, vol)
+    pcall(function()
+        if not db.actor then return end
+        if not sound_ok(name) then return end
+        local s = sound_object(SND_DIR .. name)
+        s.volume = vol or 0.9
+        s:play_at_pos(db.actor, db.actor:position(), 0, sound_object.s2d)
+        snd_refs[name] = s
+    end)
+end
+
+-- ---------------- ПКМ-меню предмета -----------------------------------
+function get_read_text(obj)
+    return tr("st_ms_echo_book_read_btn")
+end
+
+function on_read_click(obj)
+    if ui_book and ui_book:IsShown() then return end
+
+    if not ui_book then
+        ui_book = ms_echo_book_ui()
+    end
+
+    if ui_book then
+        if db.actor and not has_alife_info(INFO_READ) then
+            db.actor:give_info_portion(INFO_READ)
+        end
+        ui_book:Reset()
+        ui_book:ShowDialog(true)
+        ui_book:Begin()
+    end
+end
+
+-- Корректно закрыть и отпустить окно
+function release_window()
+    local wnd = ui_book
+    ui_book = nil
+    snd_refs = {}
+    if wnd then
+        pcall(function()
+            if wnd:IsShown() then wnd:HideDialog() end
+        end)
+    end
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_net_destroy", release_window)
+    RegisterScriptCallback("main_menu_on_quit", release_window)
+end
+
+-- ---------------- окно книги ------------------------------------------
+class "ms_echo_book_ui" (CUIScriptWnd)
+
+function ms_echo_book_ui:__init() super()
+    self.state = "idle"
+    self.t0 = 0
+    self.page = 1
+    self.target = 1
+    self.dir = 1
+    self.swapped = true
+    self.dim_a, self.bar_k, self.paper_a, self.text_a, self.flash_a, self.pw = 0, 0, 0, 0, 0, 1
+    self:InitControls()
+end
+
+function ms_echo_book_ui:Mk(x, y, w, h, tex)
+    local s = CUIStatic()
+    s:SetAutoDelete(true)
+    self:AttachChild(s)
+    s:InitTexture(tex)
+    s:SetStretchTexture(true)
+    s:SetWndPos(vector2():set(x, y))
+    s:SetWndSize(vector2():set(w, h))
+    return s
+end
+
+function ms_echo_book_ui:MkText(x, y, w, h, font, align)
+    local t = CUITextWnd()
+    self:AttachChild(t)
+    t:SetWndPos(vector2():set(x, y))
+    t:SetWndSize(vector2():set(w, h))
+    t:SetFont(font)
+    t:SetTextComplexMode(true)
+    t:SetTextAlignment(align or 0)
+    t:SetTextColor(GetARGB(0, 38, 28, 20))
+    t:SetText("")
+    return t
+end
+
+function ms_echo_book_ui:InitControls()
+    self:SetWndRect(Frect():set(0, 0, 1024, 768))
+
+    local black = "ui_inGame2_white_rect"   -- [v9] ванильная белая плашка (красим SetTextureColor); "ui\\ui_pda_offline" в игре нет      -- тёмная текстура, под чёрный тон
+    local paper = "ui\\ui_ms_paper"          -- мятая бумага (в комплекте патча)
+
+    -- 1. затемнение (с запасом по краям - для широких экранов)
+    self.dim = self:Mk(-512, -384, 2048, 1536, black)
+    self.dim:SetTextureColor(GetARGB(0, 8, 5, 4))
+
+    -- 2. «киношные» полосы
+    self.bar_top = self:Mk(-512, -400, 2048, 400 + BAR_H, black)
+    self.bar_top:SetTextureColor(GetARGB(0, 0, 0, 0))
+    self.bar_bot = self:Mk(-512, 768 - BAR_H, 2048, 400 + BAR_H, black)
+    self.bar_bot:SetTextureColor(GetARGB(0, 0, 0, 0))
+
+    -- 3. бумага (тень и рваный край - внутри самой текстуры)
+    self.paper = self:Mk(PAGE_X - 24, PAGE_Y - 24, PAGE_W + 24 * 2, PAGE_H + 24 * 2, paper)
+    self.paper:SetTextureColor(GetARGB(0, 255, 255, 255))
+
+    -- 3b. карандашный рисунок (на странице с рисунком)
+    self.drawing = self:Mk(PAGE_X + 90, PAGE_Y + 66, 380, 380, "ms_draw1_img")
+    self.drawing:Show(false)
+
+    -- 4. тексты
+    local f_title = GetFontLetterica25()
+    local f_body  = GetFontLetterica18Russian()
+    local f_small = GetFontLetterica16Russian()
+    self.t_title = self:MkText(PAGE_X + 40, PAGE_Y + 26, PAGE_W - 80, 64, f_title, 0)
+    self.t_body  = self:MkText(PAGE_X + 40, PAGE_Y + 96, PAGE_W - 80, PAGE_H - 150, f_body, 0)
+    self.t_num   = self:MkText(PAGE_X, PAGE_Y + PAGE_H - 38, PAGE_W, 24, f_small, 2)
+    self.t_hint  = self:MkText(0, 768 - BAR_H + 24, 1024, 24, f_small, 2)
+    self.f_title, self.f_body = f_title, f_body
+    -- рукописный шрифт для обложки (если его нет в сборке - обычный заголовочный)
+    local gf = rawget(_G, "GetFontGraffiti32Russian")
+    self.f_cover = (gf and gf()) or f_title
+
+    -- 5. вспышка тени при перелистывании (поверх всего)
+    self.flash = self:Mk(-512, -384, 2048, 1536, black)
+    self.flash:SetTextureColor(GetARGB(0, 0, 0, 0))
+end
+
+function ms_echo_book_ui:Reset()
+    self.state = "idle"
+    self.page = 1
+    self.target = 1
+    self.swapped = true
+    self.dim_a, self.bar_k, self.paper_a, self.text_a, self.flash_a, self.pw = 0, 0, 0, 0, 0, 1
+    self:ShowPage()
+    self:Apply()
+end
+
+function ms_echo_book_ui:Begin()
+    self.state = "opening"
+    self.t0 = time_global()
+    play("book_open", 0.9)
+end
+
+-- Подставить содержимое текущей страницы
+function ms_echo_book_ui:ShowPage()
+    local p = PAGES[self.page]
+    if not p then return end
+    if p.cover then
+        self.t_title:SetFont(self.f_cover)
+        self.t_title:SetTextAlignment(2)
+        self.t_title:SetWndPos(vector2():set(PAGE_X + 40, PAGE_Y + 70))
+        self.t_title:SetWndSize(vector2():set(PAGE_W - 80, 150))
+        self.t_body:SetTextAlignment(2)
+        self.t_body:SetWndPos(vector2():set(PAGE_X + 40, PAGE_Y + 250))
+        self.t_num:SetText("")
+    else
+        self.t_title:SetFont(self.f_title)
+        self.t_title:SetTextAlignment(0)
+        self.t_title:SetWndPos(vector2():set(PAGE_X + 40, PAGE_Y + 26))
+        self.t_title:SetWndSize(vector2():set(PAGE_W - 80, 64))
+        self.t_body:SetTextAlignment(0)
+        self.t_body:SetWndPos(vector2():set(PAGE_X + 40, PAGE_Y + 96))
+        self.t_num:SetText("- " .. tostring(self.page - 1) .. " -")
+    end
+    if p.draw then
+        self.drawing:InitTexture(p.draw)
+        self.drawing:SetStretchTexture(true)
+        -- третий рисунок вытянут по вертикали (лист из блокнота 1025x1440)
+        local w, h = 380, 380
+        if p.tall then w, h = 300, 420 end
+        self.drawing:SetWndPos(vector2():set(PAGE_X + (PAGE_W - w) / 2, PAGE_Y + 62))
+        self.drawing:SetWndSize(vector2():set(w, h))
+        self.drawing:Show(true)
+        self.t_body:SetWndPos(vector2():set(PAGE_X + 40, PAGE_Y + (p.tall and 488 or 456)))
+        self.t_body:SetWndSize(vector2():set(PAGE_W - 80, 96))
+    else
+        self.drawing:Show(false)
+        self.t_body:SetWndSize(vector2():set(PAGE_W - 80, PAGE_H - 150))
+    end
+    self.t_title:SetText(tr(p.title))
+    self.t_body:SetText(tr(p.body))
+
+    -- подсказка клавиш зависит от страницы: обложка / середина / последняя
+    local hint = "st_ms_book_hint"
+    if self.page <= 1 then
+        hint = "st_ms_book_hint_cover"
+    elseif self.page >= #PAGES then
+        hint = "st_ms_book_hint_last"
+    end
+    self.t_hint:SetText(tr(hint))
+end
+
+-- Применить текущие значения анимации к виджетам
+function ms_echo_book_ui:Apply()
+    self.dim:SetTextureColor(GetARGB(math.floor(self.dim_a), 8, 5, 4))
+    local bh = BAR_H * self.bar_k
+    self.bar_top:SetWndPos(vector2():set(-512, -400 + bh - BAR_H))
+    self.bar_bot:SetWndPos(vector2():set(-512, 768 - bh))
+    local ba = a255(self.bar_k)
+    self.bar_top:SetTextureColor(GetARGB(ba, 0, 0, 0))
+    self.bar_bot:SetTextureColor(GetARGB(ba, 0, 0, 0))
+
+    local pa = a255(self.paper_a)
+    self.paper:SetTextureColor(GetARGB(pa, 255, 255, 255))
+
+    -- ширина страницы при «перевороте»; якорь - корешок (слева) или правый край
+    local w = PAGE_W * self.pw
+    local x = PAGE_X
+    if self.dir < 0 then x = PAGE_X + PAGE_W - w end
+    self.paper:SetWndPos(vector2():set(x - 24 * self.pw, PAGE_Y - 24))
+    self.paper:SetWndSize(vector2():set(w + 24 * 2 * self.pw, PAGE_H + 24 * 2))
+
+    -- чернила: тёмные, заголовок - оранжевый (как на референсе)
+    local ta = a255(self.text_a)
+    self.drawing:SetTextureColor(GetARGB(ta, 255, 255, 255))
+    self.t_title:SetTextColor(GetARGB(ta, 205, 112, 35))
+    self.t_body:SetTextColor(GetARGB(ta, 46, 42, 38))
+    self.t_num:SetTextColor(GetARGB(a255(self.text_a * 0.8), 80, 70, 60))
+    self.t_hint:SetTextColor(GetARGB(a255(self.text_a * self.paper_a * 0.9), 176, 168, 148))
+    self.flash:SetTextureColor(GetARGB(math.floor(self.flash_a), 0, 0, 0))
+end
+
+function ms_echo_book_ui:Update()
+    CUIScriptWnd.Update(self)
+    local st = self.state
+    if st == "idle" or st == "reading" then return end
+
+    local el = (time_global() - self.t0) / 1000
+
+    if st == "opening" then
+        self.dim_a = 250 * smooth(el / T_OPEN_DIM)
+        self.bar_k = smooth(el / 1.0)
+        self.paper_a = smooth((el - 1.1) / 0.9)
+        self.text_a = smooth((el - 1.7) / 0.8)
+        if el >= T_OPEN_ALL then
+            self.dim_a, self.bar_k, self.paper_a, self.text_a = 250, 1, 1, 1
+            self.state = "reading"
+        end
+
+    elseif st == "flip" then
+        local k = el / T_FLIP
+        if k < 0.5 then
+            self.pw = 1 - smooth(k / 0.5) * 0.94
+            self.text_a = clamp01(1 - k / 0.22)
+        else
+            if not self.swapped then
+                self.swapped = true
+                self.page = self.target
+                self:ShowPage()
+            end
+            self.pw = 0.06 + smooth((k - 0.5) / 0.5) * 0.94
+            self.text_a = clamp01((k - 0.78) / 0.22)
+        end
+        self.flash_a = math.sin(math.pi * clamp01(k)) * 95
+        if k >= 1 then
+            self.pw, self.text_a, self.flash_a = 1, 1, 0
+            self.state = "reading"
+        end
+
+    elseif st == "closing" then
+        local fade = smooth(el / 0.6)
+        self.text_a = 1 - fade
+        self.paper_a = 1 - smooth(el / 0.7)
+        self.flash_a = 0
+        self.dim_a = 250 * (1 - smooth((el - 0.55) / 1.2))
+        self.bar_k = 1 - smooth((el - 0.55) / 1.0)
+        if el >= T_CLOSE_ALL then
+            self.dim_a, self.bar_k, self.paper_a, self.text_a = 0, 0, 0, 0
+            self.state = "idle"
+            self:Apply()
+            if self:IsShown() then self:HideDialog() end
+            return
+        end
+    end
+
+    self:Apply()
+end
+
+function ms_echo_book_ui:GoTo(idx, dir)
+    if self.state ~= "reading" then return end
+    if idx < 1 or idx > #PAGES then return end
+    self.target = idx
+    self.dir = dir
+    self.swapped = false
+    self.state = "flip"
+    self.t0 = time_global()
+    play("page_flip", 0.85)
+    if idx == #PAGES and db.actor and not has_alife_info(INFO_FINISHED) then
+        db.actor:give_info_portion(INFO_FINISHED)
+    end
+end
+
+function ms_echo_book_ui:Next()
+    if self.state ~= "reading" then return end
+    if self.page >= #PAGES then
+        self:Close()
+    else
+        self:GoTo(self.page + 1, 1)
+    end
+end
+
+function ms_echo_book_ui:Prev()
+    if self.state ~= "reading" then return end
+    if self.page > 1 then self:GoTo(self.page - 1, -1) end
+end
+
+function ms_echo_book_ui:Close()
+    if self.state == "closing" or self.state == "idle" then return end
+    self.state = "closing"
+    self.t0 = time_global()
+    self.dir = 1
+    self.pw = 1
+    play("book_close", 0.9)
+end
+
+function ms_echo_book_ui:OnKeyboard(dik, keyboard_action)
+    CUIScriptWnd.OnKeyboard(self, dik, keyboard_action)
+    if keyboard_action == ui_events.WINDOW_KEY_PRESSED then
+        if dik == DIK_keys.DIK_ESCAPE or dik == DIK_keys.MOUSE_2 then
+            self:Close()
+        elseif dik == DIK_keys.MOUSE_1 then
+            -- [PATCH v6] ЛКМ приходит как клавиша MOUSE_1 (OnMouseAction у CUIScriptWnd не вызывается)
+            self:Next()
+        elseif dik == DIK_keys.DIK_RIGHT or dik == DIK_keys.DIK_D or dik == DIK_keys.DIK_SPACE
+            or dik == DIK_keys.DIK_RETURN or dik == DIK_keys.DIK_NEXT then
+            self:Next()
+        elseif dik == DIK_keys.DIK_LEFT or dik == DIK_keys.DIK_A or dik == DIK_keys.DIK_BACK
+            or dik == DIK_keys.DIK_PRIOR then
+            self:Prev()
+        end
+    end
+    return true
+end
+
+function ms_echo_book_ui:OnMouseAction(x, y, event)
+    CUIScriptWnd.OnMouseAction(self, x, y, event)
+    if event == ui_events.WINDOW_LBUTTON_DOWN then
+        self:Next()
+    elseif event == ui_events.WINDOW_RBUTTON_DOWN then
+        self:Close()
+    end
+    return true
+end

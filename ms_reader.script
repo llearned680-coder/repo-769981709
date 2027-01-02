@@ -1,0 +1,804 @@
+-- ======================================================================
+-- MY STORY: ОБЩЕЕ ОКНО ПРОСМОТРА (карты, фото, рисунки, КПК)      [PATCH v5]
+-- ======================================================================
+-- Единая «читальная» анимация - такая же, как у книги-наставления:
+--   * экран плавно уходит в тёмный тон;
+--   * сверху и снизу выезжают «киношные» чёрные полосы;
+--   * лист «раскрывается» (сжимается к корешку и разворачивается обратно),
+--     затем проступает изображение/текст;
+--   * внизу - подсказка с клавишами (ЛКМ, Пробел, стрелки, Esc);
+--   * закрытие - обратная анимация.
+--
+-- Использование из других скриптов:
+--   ms_reader.open_image({ tex = "ms_photo_main_img", x = 128, y = 0, w = 768, h = 768, info = "..." })
+--   ms_reader.open_pages({ pages = { {title = "id", body = "id"}, ... }, theme = "pda", info = "...", finish_info = "..." })
+--
+-- Окно удерживается ссылкой только пока оно нужно; ссылка отпускается в
+-- actor_on_net_destroy / main_menu_on_quit (чтобы не было «Unhandled exception»
+-- при выходе из игры). Все строки - через таблицу переводов (UTF-8 литералы
+-- в скриптах дают кракозябры).
+-- ======================================================================
+
+local reader = nil
+
+local SND_DIR    = "ms\\book\\"
+local snd_refs   = {}
+local snd_exists = {}
+
+-- тайминги (секунды)
+local T_OPEN_ALL  = 2.3
+local T_FLIP      = 0.75
+local T_CLOSE_ALL = 1.7
+local BAR_H       = 72
+local DIM_MAX     = 238
+
+-- ---------------- вспомогательные -------------------------------------
+local function tr(id)
+    return game.translate_string(id)
+end
+
+local function clamp01(x)
+    if x < 0 then return 0 elseif x > 1 then return 1 end
+    return x
+end
+
+local function smooth(x)
+    x = clamp01(x)
+    return x * x * (3 - 2 * x)
+end
+
+local function a255(k)
+    return math.floor(255 * clamp01(k) + 0.5)
+end
+
+local function sound_ok(name)
+    local v = snd_exists[name]
+    if v ~= nil then return v end
+    local ok, res = pcall(function() return getFS():exist("$game_sounds$", SND_DIR .. name .. ".ogg") end)
+    v = (ok and res ~= nil and res ~= false) and true or false
+    snd_exists[name] = v
+    return v
+end
+
+local function play(name, vol)
+    pcall(function()
+        if not db.actor then return end
+        if not sound_ok(name) then return end
+        local s = sound_object(SND_DIR .. name)
+        s.volume = vol or 0.9
+        s:play_at_pos(db.actor, db.actor:position(), 0, sound_object.s2d)
+        snd_refs[name] = s
+    end)
+end
+
+-- ---------------- публичный API ---------------------------------------
+function on_game_start()
+    RegisterScriptCallback("actor_on_net_destroy", release_window)
+    RegisterScriptCallback("main_menu_on_quit", release_window)
+end
+
+-- Корректно закрыть и отпустить окно
+function release_window()
+    local wnd = reader
+    reader = nil
+    snd_refs = {}
+    if wnd then
+        pcall(function()
+            if wnd:IsShown() then wnd:HideDialog() end
+        end)
+    end
+end
+
+local function get_reader()
+    if not reader then
+        reader = ms_reader_ui()
+    end
+    return reader
+end
+
+function is_open()
+    return reader ~= nil and reader:IsShown()
+end
+
+-- Одна картинка (карта, фото, чертёж, рисунок)
+-- opts: tex (id текстуры), x, y, w, h (виртуальные 1024x768), info (инфопоршень при просмотре)
+function open_image(opts)
+    if not opts or not opts.tex then return end
+    local r = get_reader()
+    if r:IsShown() then return end
+    if opts.info and db.actor and not has_alife_info(opts.info) then
+        db.actor:give_info_portion(opts.info)
+    end
+    r:Setup("image", opts)
+    r:ShowDialog(true)
+    r:Begin()
+end
+
+-- Несколько страниц текста (КПК, записки)
+-- opts: pages = { {title = "str_id", body = "str_id"}, ... }, theme = "pda" | "paper",
+--       info (при открытии), finish_info (на последней странице), header (str_id)
+function open_pages(opts)
+    if not opts or not opts.pages or #opts.pages == 0 then return end
+    local r = get_reader()
+    if r:IsShown() then return end
+    if opts.info and db.actor and not has_alife_info(opts.info) then
+        db.actor:give_info_portion(opts.info)
+    end
+    r:Setup("pages", opts)
+    r:ShowDialog(true)
+    r:Begin()
+end
+
+-- ---------------- окно -------------------------------------------------
+class "ms_reader_ui" (CUIScriptWnd)
+
+function ms_reader_ui:__init() super()
+    self.kind = "image"
+    self.opts = {}
+    self.state = "idle"
+    self.t0 = 0
+    self.page = 1
+    self.target = 1
+    self.dir = 1
+    self.swapped = true
+    self.dim_a, self.bar_k, self.card_a, self.text_a, self.flash_a, self.pw = 0, 0, 0, 0, 0, 1
+    self.cx, self.cy, self.cw, self.ch = 128, 0, 768, 768
+    self.imgs = {}
+    self.cur_img = nil
+    self:InitControls()
+end
+
+function ms_reader_ui:Mk(x, y, w, h, tex)
+    local s = CUIStatic()
+    s:SetAutoDelete(true)
+    self:AttachChild(s)
+    s:InitTexture(tex)
+    s:SetStretchTexture(true)
+    s:SetWndPos(vector2():set(x, y))
+    s:SetWndSize(vector2():set(w, h))
+    return s
+end
+
+function ms_reader_ui:MkText(x, y, w, h, font, align)
+    local t = CUITextWnd()
+    self:AttachChild(t)
+    t:SetWndPos(vector2():set(x, y))
+    t:SetWndSize(vector2():set(w, h))
+    t:SetFont(font)
+    t:SetTextComplexMode(true)
+    t:SetTextAlignment(align or 0)
+    t:SetTextColor(GetARGB(0, 220, 220, 220))
+    t:SetText("")
+    return t
+end
+
+-- [PATCH v6] проверка наличия текстуры (чтобы не падать, если мод с текстурой не установлен)
+local tex_cache = {}
+local function tex_exists(name)
+    local v = tex_cache[name]
+    if v ~= nil then return v end
+    local ok, res = pcall(function() return getFS():exist("$game_textures$", name .. ".dds") end)
+    v = (ok and res ~= nil and res ~= false) and true or false
+    tex_cache[name] = v
+    return v
+end
+
+-- палитра оформления КПК (в духе EFT: тёплый тёмный металл + янтарный акцент)
+local PAL = {
+    panel_edge = { 62, 56, 46 },
+    panel      = { 17, 16, 14 },
+    header     = { 27, 25, 21 },
+    accent     = { 238, 154, 19 },
+    in_bg      = { 32, 30, 26 },
+    in_bar     = { 238, 154, 19 },
+    out_bg     = { 24, 35, 29 },
+    out_bar    = { 140, 205, 150 },
+    text       = { 214, 210, 198 },
+    dim        = { 132, 128, 118 },
+}
+local OUT_TAG   = "140,205,150"   -- цвет имени «Я» в строках переписки (по нему определяется исходящее сообщение)
+local MAX_BUB   = 10
+local MAX_DOTS  = 12
+
+local function trim(s)
+    return (string.gsub(string.gsub(s, "^%s+", ""), "%s+$", ""))
+end
+
+-- «Сообщение» отделяется пустой строкой: "\n \n"
+local function split_messages(s)
+    local out, pos = {}, 1
+    while true do
+        local a, b = string.find(s, "\n[ \t]*\n", pos)
+        if not a then
+            local last = trim(string.sub(s, pos))
+            if last ~= "" then out[#out + 1] = last end
+            break
+        end
+        local part = trim(string.sub(s, pos, a - 1))
+        if part ~= "" then out[#out + 1] = part end
+        pos = b + 1
+    end
+    return out
+end
+
+local function plain_len(s)
+    local t = string.gsub(s, "%%c%[[^%]]*%]", "")
+    return #t
+end
+
+function ms_reader_ui:InitControls()
+    self:SetWndRect(Frect():set(0, 0, 1024, 768))
+
+    local black = "ui_inGame2_white_rect"   -- [v9] ванильная белая плашка (красим SetTextureColor); "ui\\ui_pda_offline" в игре нет
+
+    -- 1. затемнение (с запасом по краям - для широких экранов)
+    self.dim = self:Mk(-512, -384, 2048, 1536, black)
+    self.dim:SetTextureColor(GetARGB(0, 8, 5, 4))
+
+    -- 2. «киношные» полосы
+    self.bar_top = self:Mk(-512, -400, 2048, 400 + BAR_H, black)
+    self.bar_top:SetTextureColor(GetARGB(0, 0, 0, 0))
+    self.bar_bot = self:Mk(-512, 768 - BAR_H, 2048, 400 + BAR_H, black)
+    self.bar_bot:SetTextureColor(GetARGB(0, 0, 0, 0))
+
+    -- 3. мягкая тень под листом и сам лист (картинки создаются по требованию)
+    self.shadow = self:Mk(0, 0, 10, 10, black)
+    self.shadow:SetTextureColor(GetARGB(0, 0, 0, 0))
+
+    -- панель КПК / бумаги для текстовых страниц
+    self.panel_edge = self:Mk(0, 0, 10, 10, "ui_inGame2_white_rect")
+    self.panel_edge:SetTextureColor(GetARGB(0, PAL.panel_edge[1], PAL.panel_edge[2], PAL.panel_edge[3]))
+    self.panel = self:Mk(0, 0, 10, 10, black)
+    self.panel:SetTextureColor(GetARGB(0, PAL.panel[1], PAL.panel[2], PAL.panel[3]))
+    self.paper = self:Mk(0, 0, 10, 10, "ui\\ui_ms_paper")
+    self.paper:SetTextureColor(GetARGB(0, 255, 255, 255))
+
+    -- [PATCH v6] оформление КПК: узор (если стоит текстура Field Store), шапка, уголки, подвал
+    self.pattern = nil
+    if tex_exists("ui\\ui_fs_pattern") then
+        self.pattern = self:Mk(0, 0, 10, 10, "ui\\ui_fs_pattern")
+        self.pattern:SetTextureColor(GetARGB(0, 255, 255, 255))
+        self.pattern:Show(false)
+    end
+    self.hdr = self:Mk(0, 0, 10, 10, black)
+    self.hdr:SetTextureColor(GetARGB(0, PAL.header[1], PAL.header[2], PAL.header[3]))
+    self.hdr_line = self:Mk(0, 0, 10, 10, black)
+    self.hdr_line:SetTextureColor(GetARGB(0, PAL.accent[1], PAL.accent[2], PAL.accent[3]))
+    self.hdr_mark = self:Mk(0, 0, 10, 10, black)     -- короткий яркий отрезок в начале линии
+    self.hdr_mark:SetTextureColor(GetARGB(0, 255, 200, 90))
+    self.ftr_line = self:Mk(0, 0, 10, 10, black)
+    self.ftr_line:SetTextureColor(GetARGB(0, 70, 64, 52))
+    self.cb = {}
+    for i = 1, 8 do
+        local c = self:Mk(0, 0, 10, 10, black)
+        c:SetTextureColor(GetARGB(0, PAL.accent[1], PAL.accent[2], PAL.accent[3]))
+        self.cb[i] = c
+    end
+    self.dots = {}
+    for i = 1, MAX_DOTS do
+        local d = self:Mk(0, 0, 8, 8, black)
+        d:SetTextureColor(GetARGB(0, 255, 255, 255))
+        self.dots[i] = d
+    end
+
+    -- пузыри сообщений: фон + цветная полоса + текст
+    self.f_title = GetFontLetterica25()
+    self.f_body  = GetFontLetterica18Russian()
+    self.f_small = GetFontLetterica16Russian()
+    self.bub = {}
+    for i = 1, MAX_BUB do
+        local b = {}
+        b.bg  = self:Mk(0, 0, 10, 10, black)
+        b.bg:SetTextureColor(GetARGB(0, 30, 28, 24))
+        b.bar = self:Mk(0, 0, 4, 10, black)
+        b.bar:SetTextureColor(GetARGB(0, 255, 255, 255))
+        b.txt = self:MkText(0, 0, 100, 20, self.f_small, 0)
+        b.bg:Show(false); b.bar:Show(false); b.txt:Show(false)
+        b.out = false
+        self.bub[i] = b
+    end
+
+    -- 4. тексты
+    self.t_title = self:MkText(0, 0, 100, 40, self.f_title, 0)
+    self.t_body  = self:MkText(0, 0, 100, 100, self.f_body, 0)
+    self.t_num   = self:MkText(0, 0, 100, 24, self.f_small, 2)
+    self.t_sub   = self:MkText(0, 0, 100, 20, self.f_small, 0)
+    self.t_date  = self:MkText(0, 0, 100, 24, self.f_small, 2)
+    self.t_hint  = self:MkText(0, 768 - BAR_H + 24, 1024, 24, self.f_small, 2)
+
+    -- 5. вспышка тени при перелистывании (поверх всего)
+    self.flash = self:Mk(-512, -384, 2048, 1536, black)
+    self.flash:SetTextureColor(GetARGB(0, 0, 0, 0))
+end
+
+-- Получить (или создать) статик картинки
+function ms_reader_ui:GetImg(tex)
+    local s = self.imgs[tex]
+    if not s then
+        s = self:Mk(0, 0, 10, 10, tex)
+        s:SetTextureColor(GetARGB(0, 255, 255, 255))
+        s:Show(false)
+        self.imgs[tex] = s
+    end
+    return s
+end
+
+function ms_reader_ui:Setup(kind, opts)
+    self.kind = kind
+    self.opts = opts
+    self.state = "idle"
+    self.page = 1
+    self.target = 1
+    self.swapped = true
+    self.dir = 1
+    self.dim_a, self.bar_k, self.card_a, self.text_a, self.flash_a, self.pw = 0, 0, 0, 0, 0, 1
+
+    if self.cur_img then self.cur_img:Show(false) end
+    self.cur_img = nil
+    self.t_title:SetText("")
+    self.t_body:SetText("")
+    self.t_num:SetText("")
+    self.t_sub:SetText("")
+    self.t_date:SetText("")
+    self:HideBubbles()
+
+    if kind == "image" then
+        self.cx, self.cy = opts.x or 128, opts.y or 0
+        self.cw, self.ch = opts.w or 768, opts.h or 768
+        self.cur_img = self:GetImg(opts.tex)
+        self.cur_img:Show(true)
+        self.t_hint:SetText(tr("st_ms_reader_hint_close"))
+        self.panel:Show(false)
+        self.panel_edge:Show(false)
+        self.paper:Show(false)
+        self:ShowPdaDecor(false)
+    else
+        local pda = (opts.theme ~= "paper")
+        if pda then
+            self.cw, self.ch = 680, 596
+            self.cx, self.cy = 172, 80
+        else
+            self.cw, self.ch = 640, 616
+            self.cx, self.cy = 192, 62
+        end
+        self.panel:Show(pda)
+        self.panel_edge:Show(pda)
+        self.paper:Show(not pda)
+        self:ShowPdaDecor(pda)
+        self:ShowPage()
+    end
+    self:Apply()
+end
+
+function ms_reader_ui:ShowPdaDecor(on)
+    self.hdr:Show(on); self.hdr_line:Show(on); self.hdr_mark:Show(on); self.ftr_line:Show(on)
+    if self.pattern then self.pattern:Show(on) end
+    for i = 1, #self.cb do self.cb[i]:Show(on) end
+    for i = 1, #self.dots do self.dots[i]:Show(false) end
+    self.t_sub:Show(on); self.t_date:Show(on)
+end
+
+function ms_reader_ui:HideBubbles()
+    self.n_bub = 0
+    for i = 1, #self.bub do
+        local b = self.bub[i]
+        b.bg:Show(false); b.bar:Show(false); b.txt:Show(false)
+    end
+end
+
+function ms_reader_ui:Begin()
+    self.state = "opening"
+    self.t0 = time_global()
+    play("book_open", 0.9)
+end
+
+-- Подставить содержимое текущей страницы
+function ms_reader_ui:ShowPage()
+    if self.kind ~= "pages" then return end
+    local pages = self.opts.pages
+    local p = pages[self.page]
+    if not p then return end
+    local pda = (self.opts.theme ~= "paper")
+    local x, y, w, h = self.cx, self.cy, self.cw, self.ch
+
+    if pda then
+        self:ShowPagePda(p, x, y, w, h)
+    else
+        self.t_title:SetFont(self.f_title)
+        self.t_title:SetTextAlignment(0)
+        self.t_title:SetWndPos(vector2():set(x + 34, y + 26))
+        self.t_title:SetWndSize(vector2():set(w - 68, 36))
+        self.t_body:SetFont(self.f_body)
+        self.t_body:SetTextAlignment(0)
+        self.t_body:SetWndPos(vector2():set(x + 34, y + 78))
+        self.t_body:SetWndSize(vector2():set(w - 68, h - 140))
+        self.t_num:SetWndPos(vector2():set(x, y + h - 38))
+        self.t_num:SetWndSize(vector2():set(w, 24))
+        self.t_title:SetText(p.title and tr(p.title) or "")
+        self.t_body:SetText(p.body and tr(p.body) or "")
+        self.t_num:SetText("- " .. tostring(self.page) .. " / " .. tostring(#pages) .. " -")
+    end
+
+    if #pages == 1 then
+        self.t_hint:SetText(tr("st_ms_reader_hint_close"))
+    elseif self.page >= #pages then
+        self.t_hint:SetText(tr("st_ms_reader_hint_last"))
+    else
+        self.t_hint:SetText(tr("st_ms_reader_hint_pages"))
+    end
+end
+
+-- [PATCH v6] страница КПК: шапка, переписка «пузырями», индикатор страниц
+function ms_reader_ui:ShowPagePda(p, x, y, w, h)
+    local pages = self.opts.pages
+    local PAD = 26
+
+    -- шапка
+    self.t_title:SetFont(self.f_title)
+    self.t_title:SetTextAlignment(0)
+    self.t_title:SetWndPos(vector2():set(x + PAD, y + 9))
+    self.t_title:SetWndSize(vector2():set(w * 0.62, 34))
+    self.t_title:SetText(p.title and tr(p.title) or "")
+
+    self.t_sub:SetFont(self.f_small)
+    self.t_sub:SetTextAlignment(0)
+    self.t_sub:SetWndPos(vector2():set(x + PAD, y + 41))
+    self.t_sub:SetWndSize(vector2():set(w * 0.62, 20))
+    self.t_sub:SetText(tr("st_ms_reader_pda_sub"))
+
+    self.t_date:SetFont(self.f_body)
+    self.t_date:SetTextAlignment(2)
+    self.t_date:SetWndPos(vector2():set(x + w - PAD - 260, y + 11))
+    self.t_date:SetWndSize(vector2():set(260, 24))
+    self.t_date:SetText(p.date and tr(p.date) or "")
+
+    self.t_num:SetFont(self.f_small)
+    self.t_num:SetTextAlignment(2)
+    self.t_num:SetWndPos(vector2():set(x + w - PAD - 260, y + 41))
+    self.t_num:SetWndSize(vector2():set(260, 20))
+    self.t_num:SetText(tostring(self.page) .. " / " .. tostring(#pages))
+
+    self.t_body:SetText("")
+
+    -- сообщения
+    local msgs = split_messages(p.body and tr(p.body) or "")
+    if #msgs > MAX_BUB then
+        -- лишнее склеиваем в последний пузырь
+        for i = MAX_BUB + 1, #msgs do msgs[MAX_BUB] = msgs[MAX_BUB] .. "\n" .. msgs[i] end
+        for i = #msgs, MAX_BUB + 1, -1 do msgs[i] = nil end
+    end
+    self.n_bub = #msgs
+
+    local body_top = y + 78
+    local body_bot = y + h - 58
+    local avail = body_bot - body_top
+    local max_bw = math.floor(w * 0.80)
+    local PADV, PADH = 9, 16
+    local LINE_H = 20
+    local info = {}
+    local total = 0
+    for i, m in ipairs(msgs) do
+        local b = self.bub[i]
+        local chars = plain_len(m)
+        local bw = math.max(210, math.min(max_bw, math.floor(chars * 8.4 + PADH * 2 + 10)))
+        local tw = bw - PADH * 2 - 4
+        b.txt:SetFont(self.f_small)
+        b.txt:SetTextAlignment(0)
+        b.txt:SetWndSize(vector2():set(tw, LINE_H))
+        b.txt:SetText(m)
+        local th = 0
+        pcall(function()
+            b.txt:AdjustHeightToText()
+            th = b.txt:GetHeight()
+        end)
+        if not th or th < LINE_H - 2 then
+            -- запасная оценка, если движок не вернул высоту
+            th = LINE_H * math.max(1, math.ceil(chars * 8.2 / tw))
+        end
+        b.out = (string.find(m, OUT_TAG, 1, true) ~= nil)
+        info[i] = { bw = bw, tw = tw, th = th, bh = th + PADV * 2 }
+        total = total + info[i].bh
+    end
+    local gap = 11
+    if #msgs > 1 and total + gap * (#msgs - 1) > avail then
+        gap = math.max(3, math.floor((avail - total) / (#msgs - 1)))
+    end
+
+    local cy = body_top
+    for i, m in ipairs(msgs) do
+        local b, f = self.bub[i], info[i]
+        local bx
+        if b.out then bx = x + w - PAD - f.bw else bx = x + PAD end
+        b.bx, b.by, b.bw, b.bh = bx, cy, f.bw, f.bh
+        b.txt:SetWndPos(vector2():set(bx + PADH + 4, cy + PADV))
+        b.txt:SetWndSize(vector2():set(f.tw, f.th))
+        b.bg:SetWndPos(vector2():set(bx, cy))
+        b.bg:SetWndSize(vector2():set(f.bw, f.bh))
+        b.bar:SetWndSize(vector2():set(4, f.bh))
+        b.bar:SetWndPos(vector2():set(b.out and (bx + f.bw - 4) or bx, cy))
+        b.bg:Show(true); b.bar:Show(true); b.txt:Show(true)
+        cy = cy + f.bh + gap
+    end
+    for i = #msgs + 1, MAX_BUB do
+        local b = self.bub[i]
+        b.bg:Show(false); b.bar:Show(false); b.txt:Show(false)
+    end
+
+    -- индикатор страниц (точки)
+    local n = math.min(#pages, MAX_DOTS)
+    local step = 18
+    local sx = x + (w - (n * step - 10)) / 2
+    for i = 1, MAX_DOTS do
+        local d = self.dots[i]
+        if i <= n then
+            d:SetWndPos(vector2():set(sx + (i - 1) * step, y + h - 36))
+            d:Show(true)
+        else
+            d:Show(false)
+        end
+    end
+end
+
+-- Применить текущие значения анимации к виджетам
+function ms_reader_ui:Apply()
+    self.dim:SetTextureColor(GetARGB(math.floor(self.dim_a), 8, 5, 4))
+    local bh = BAR_H * self.bar_k
+    self.bar_top:SetWndPos(vector2():set(-512, -400 + bh - BAR_H))
+    self.bar_bot:SetWndPos(vector2():set(-512, 768 - bh))
+    local ba = a255(self.bar_k)
+    self.bar_top:SetTextureColor(GetARGB(ba, 0, 0, 0))
+    self.bar_bot:SetTextureColor(GetARGB(ba, 0, 0, 0))
+
+    local ca = a255(self.card_a)
+
+    -- ширина листа при «развороте»; якорь - корешок (слева) или правый край
+    local w = self.cw * self.pw
+    local x = self.cx
+    if self.dir < 0 then x = self.cx + self.cw - w end
+    local y, h = self.cy, self.ch
+
+    -- тень листа
+    local sh = 14
+    self.shadow:SetWndPos(vector2():set(x - sh + 6, y - sh + 10))
+    self.shadow:SetWndSize(vector2():set(w + sh * 2, h + sh * 2))
+    self.shadow:SetTextureColor(GetARGB(math.floor(ca * 0.55), 0, 0, 0))
+
+    if self.kind == "image" then
+        if self.cur_img then
+            self.cur_img:SetWndPos(vector2():set(x, y))
+            self.cur_img:SetWndSize(vector2():set(w, h))
+            self.cur_img:SetTextureColor(GetARGB(ca, 255, 255, 255))
+        end
+    else
+        local pda = (self.opts.theme ~= "paper")
+        local ta = a255(self.text_a)
+        if pda then
+            self:ApplyPda(x, y, w, h, ca, ta)
+        else
+            local m = 24
+            self.paper:SetWndPos(vector2():set(x - m * self.pw, y - m))
+            self.paper:SetWndSize(vector2():set((w + m * 2 * self.pw), h + m * 2))
+            self.paper:SetTextureColor(GetARGB(ca, 255, 255, 255))
+            self.shadow:SetTextureColor(GetARGB(0, 0, 0, 0))
+            self.t_title:SetTextColor(GetARGB(ta, 205, 112, 35))
+            self.t_body:SetTextColor(GetARGB(ta, 46, 42, 38))
+            self.t_num:SetTextColor(GetARGB(a255(self.text_a * 0.8), 80, 70, 60))
+        end
+    end
+
+    self.t_hint:SetTextColor(GetARGB(a255(self.text_a * self.card_a * 0.85), 176, 168, 148))
+    self.flash:SetTextureColor(GetARGB(math.floor(self.flash_a), 0, 0, 0))
+end
+
+-- [PATCH v6] отрисовка КПК
+function ms_reader_ui:ApplyPda(x, y, w, h, ca, ta)
+    self.shadow:SetTextureColor(GetARGB(math.floor(ca * 0.75), 0, 0, 0))
+
+    -- корпус
+    self.panel_edge:SetWndPos(vector2():set(x - 3, y - 3))
+    self.panel_edge:SetWndSize(vector2():set(w + 6, h + 6))
+    self.panel_edge:SetTextureColor(GetARGB(ca, PAL.panel_edge[1], PAL.panel_edge[2], PAL.panel_edge[3]))
+    self.panel:SetWndPos(vector2():set(x, y))
+    self.panel:SetWndSize(vector2():set(w, h))
+    self.panel:SetTextureColor(GetARGB(ca, PAL.panel[1], PAL.panel[2], PAL.panel[3]))
+
+    if self.pattern then
+        self.pattern:SetWndPos(vector2():set(x, y))
+        self.pattern:SetWndSize(vector2():set(w, h))
+        self.pattern:SetTextureColor(GetARGB(math.floor(ca * 0.16), 255, 255, 255))
+    end
+
+    -- шапка
+    local HH = 70
+    self.hdr:SetWndPos(vector2():set(x, y))
+    self.hdr:SetWndSize(vector2():set(w, HH))
+    self.hdr:SetTextureColor(GetARGB(ca, PAL.header[1], PAL.header[2], PAL.header[3]))
+    self.hdr_line:SetWndPos(vector2():set(x, y + HH))
+    self.hdr_line:SetWndSize(vector2():set(w, 2))
+    self.hdr_line:SetTextureColor(GetARGB(math.floor(ca * 0.55), PAL.accent[1], PAL.accent[2], PAL.accent[3]))
+    self.hdr_mark:SetWndPos(vector2():set(x, y + HH))
+    self.hdr_mark:SetWndSize(vector2():set(math.min(120, w), 2))
+    self.hdr_mark:SetTextureColor(GetARGB(ca, 255, 196, 80))
+
+    -- подвал
+    self.ftr_line:SetWndPos(vector2():set(x + 24 * self.pw, y + h - 52))
+    self.ftr_line:SetWndSize(vector2():set(math.max(1, w - 48 * self.pw), 1))
+    self.ftr_line:SetTextureColor(GetARGB(ca, 70, 64, 52))
+
+    -- уголки (янтарные, как в окнах EFT)
+    local L, T = 22, 2
+    local o = 9
+    local x0, y0, x1, y1 = x - o, y - o, x + w + o, y + h + o
+    local c = self.cb
+    local function seg(i, sx, sy, sw, sh_) c[i]:SetWndPos(vector2():set(sx, sy)); c[i]:SetWndSize(vector2():set(sw, sh_)) end
+    seg(1, x0, y0, L, T);       seg(2, x0, y0, T, L)
+    seg(3, x1 - L, y0, L, T);   seg(4, x1 - T, y0, T, L)
+    seg(5, x0, y1 - T, L, T);   seg(6, x0, y1 - L, T, L)
+    seg(7, x1 - L, y1 - T, L, T); seg(8, x1 - T, y1 - L, T, L)
+    for i = 1, 8 do
+        c[i]:SetTextureColor(GetARGB(ca, PAL.accent[1], PAL.accent[2], PAL.accent[3]))
+    end
+
+    -- индикатор страниц
+    local n = (self.opts.pages and #self.opts.pages) or 0
+    for i = 1, math.min(n, MAX_DOTS) do
+        local d = self.dots[i]
+        if i == self.page then
+            d:SetTextureColor(GetARGB(ca, PAL.accent[1], PAL.accent[2], PAL.accent[3]))
+        else
+            d:SetTextureColor(GetARGB(ca, 78, 72, 60))
+        end
+    end
+
+    -- тексты шапки
+    self.t_title:SetTextColor(GetARGB(ta, PAL.accent[1], PAL.accent[2], PAL.accent[3]))
+    self.t_sub:SetTextColor(GetARGB(a255(self.text_a * 0.9), PAL.dim[1], PAL.dim[2], PAL.dim[3]))
+    self.t_date:SetTextColor(GetARGB(ta, 232, 228, 216))
+    self.t_num:SetTextColor(GetARGB(a255(self.text_a * 0.85), PAL.dim[1], PAL.dim[2], PAL.dim[3]))
+
+    -- пузыри: фон плавно проступает, текст появляется, когда лист уже раскрыт
+    local show_txt = (self.text_a > 0.5)
+    for i = 1, (self.n_bub or 0) do
+        local b = self.bub[i]
+        if b.bg:IsShown() then
+            if b.out then
+                b.bg:SetTextureColor(GetARGB(a255(self.text_a * 0.95), PAL.out_bg[1], PAL.out_bg[2], PAL.out_bg[3]))
+                b.bar:SetTextureColor(GetARGB(ta, PAL.out_bar[1], PAL.out_bar[2], PAL.out_bar[3]))
+            else
+                b.bg:SetTextureColor(GetARGB(a255(self.text_a * 0.95), PAL.in_bg[1], PAL.in_bg[2], PAL.in_bg[3]))
+                b.bar:SetTextureColor(GetARGB(ta, PAL.in_bar[1], PAL.in_bar[2], PAL.in_bar[3]))
+            end
+            b.txt:SetTextColor(GetARGB(ta, PAL.text[1], PAL.text[2], PAL.text[3]))
+            b.txt:Show(show_txt)
+        end
+    end
+end
+
+function ms_reader_ui:Update()
+    CUIScriptWnd.Update(self)
+    local st = self.state
+    if st == "idle" or st == "reading" then return end
+
+    local el = (time_global() - self.t0) / 1000
+
+    if st == "opening" then
+        self.dim_a = DIM_MAX * smooth(el / 1.2)
+        self.bar_k = smooth(el / 1.0)
+        self.card_a = smooth((el - 0.7) / 0.6)
+        -- лист «раскрывается»: от узкой полоски к полной ширине
+        self.pw = 0.06 + 0.94 * smooth((el - 0.7) / 1.0)
+        self.text_a = smooth((el - 1.5) / 0.7)
+        if el >= T_OPEN_ALL then
+            self.dim_a, self.bar_k, self.card_a, self.text_a, self.pw = DIM_MAX, 1, 1, 1, 1
+            self.state = "reading"
+        end
+
+    elseif st == "flip" then
+        local k = el / T_FLIP
+        if k < 0.5 then
+            self.pw = 1 - smooth(k / 0.5) * 0.94
+            self.text_a = clamp01(1 - k / 0.22)
+        else
+            if not self.swapped then
+                self.swapped = true
+                self.page = self.target
+                self:ShowPage()
+            end
+            self.pw = 0.06 + smooth((k - 0.5) / 0.5) * 0.94
+            self.text_a = clamp01((k - 0.78) / 0.22)
+        end
+        self.flash_a = math.sin(math.pi * clamp01(k)) * 95
+        if k >= 1 then
+            self.pw, self.text_a, self.flash_a = 1, 1, 0
+            self.state = "reading"
+        end
+
+    elseif st == "closing" then
+        self.text_a = 1 - smooth(el / 0.5)
+        self.card_a = 1 - smooth((el - 0.2) / 0.7)
+        self.pw = 1 - 0.94 * smooth((el - 0.2) / 0.7)
+        self.flash_a = 0
+        self.dim_a = DIM_MAX * (1 - smooth((el - 0.55) / 1.0))
+        self.bar_k = 1 - smooth((el - 0.55) / 0.9)
+        if el >= T_CLOSE_ALL then
+            self.dim_a, self.bar_k, self.card_a, self.text_a, self.pw = 0, 0, 0, 0, 1
+            self.state = "idle"
+            self:Apply()
+            if self:IsShown() then self:HideDialog() end
+            return
+        end
+    end
+
+    self:Apply()
+end
+
+function ms_reader_ui:GoTo(idx, dir)
+    if self.state ~= "reading" or self.kind ~= "pages" then return end
+    if idx < 1 or idx > #self.opts.pages then return end
+    self.target = idx
+    self.dir = dir
+    self.swapped = false
+    self.state = "flip"
+    self.t0 = time_global()
+    play("page_flip", 0.85)
+    if idx == #self.opts.pages and self.opts.finish_info and db.actor and not has_alife_info(self.opts.finish_info) then
+        db.actor:give_info_portion(self.opts.finish_info)
+    end
+end
+
+function ms_reader_ui:Next()
+    if self.state ~= "reading" then return end
+    if self.kind == "image" or self.page >= #self.opts.pages then
+        self:Close()
+    else
+        self:GoTo(self.page + 1, 1)
+    end
+end
+
+function ms_reader_ui:Prev()
+    if self.state ~= "reading" or self.kind ~= "pages" then return end
+    if self.page > 1 then self:GoTo(self.page - 1, -1) end
+end
+
+function ms_reader_ui:Close()
+    if self.state == "closing" or self.state == "idle" then return end
+    self.state = "closing"
+    self.t0 = time_global()
+    self.dir = 1
+    self.pw = 1
+    play("book_close", 0.9)
+end
+
+function ms_reader_ui:OnKeyboard(dik, keyboard_action)
+    CUIScriptWnd.OnKeyboard(self, dik, keyboard_action)
+    if keyboard_action == ui_events.WINDOW_KEY_PRESSED then
+        if dik == DIK_keys.DIK_ESCAPE or dik == DIK_keys.MOUSE_2 then
+            -- ПКМ / Esc - закрыть
+            self:Close()
+        elseif dik == DIK_keys.MOUSE_1 then
+            -- [PATCH v6] ЛКМ: у CUIScriptWnd клики приходят в OnKeyboard (dik = MOUSE_1), а не в OnMouseAction -
+            -- поэтому раньше листание левой кнопкой не работало
+            self:Next()
+        elseif self.kind == "image" then
+            -- одиночная картинка: любая клавиша закрывает
+            self:Close()
+        elseif dik == DIK_keys.DIK_RIGHT or dik == DIK_keys.DIK_D or dik == DIK_keys.DIK_SPACE
+            or dik == DIK_keys.DIK_RETURN or dik == DIK_keys.DIK_NEXT then
+            self:Next()
+        elseif dik == DIK_keys.DIK_LEFT or dik == DIK_keys.DIK_A or dik == DIK_keys.DIK_BACK
+            or dik == DIK_keys.DIK_PRIOR then
+            self:Prev()
+        end
+    end
+    return true
+end
+
+function ms_reader_ui:OnMouseAction(x, y, event)
+    CUIScriptWnd.OnMouseAction(self, x, y, event)
+    if event == ui_events.WINDOW_LBUTTON_DOWN then
+        self:Next()
+    elseif event == ui_events.WINDOW_RBUTTON_DOWN then
+        self:Close()
+    end
+    return true
+end
