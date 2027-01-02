@@ -1,0 +1,353 @@
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+-- Author: Orleon
+-- Last Edit: 09.05.2023
+-- Mutant Parts Quality Gradation for STALKER Anomaly 1.5.2
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+local get_cfg = zzz_mutant_part_quality_mcm.get_cfg
+
+local cost_mult_by_qualities = {
+	["verylow"]		= 0.8,
+	["low"]			= 1.4,
+	["med"]			= 2.4,
+	["high"]		= 3.6,
+	["veryhigh"]	= 4.8
+}
+local part_qualities = {
+	["verylow"]		= 0.75,
+	["low"]			= 0.60,
+	["med"]			= 0.50,
+	["high"]		= 0.30,
+	["veryhigh"]	= 0.15
+}
+local part_qualities_kit = {
+	["verylow"]		= 0.20,
+	["low"]			= 0.35,
+	["med"]			= 0.55,
+	["high"]		= 0.65,
+	["veryhigh"]	= 0.70
+}
+
+part_ids = {}
+local part_kinds = {
+	["i_mutant_part"] = true,
+	["i_mutant_belt"] = true
+}
+
+if get_cfg("enable_raw_meat") then
+	part_kinds["i_mutant_raw"] = true
+end
+
+local mutant_loot_mode = false
+function toggle_mutant_loot_mode()
+	mutant_loot_mode = not mutant_loot_mode
+end
+
+function KitHuntEquipped()
+	if (not mutant_loot_mode) then
+		return false
+	end
+	
+	local backpack = db.actor:item_in_slot(13)
+	if (backpack and backpack:section() == "kit_hunt") then
+		return true
+	end
+	return false
+end
+
+function get_quality()
+	local key
+	local t = KitHuntEquipped() and part_qualities_kit or part_qualities
+	while true do
+		key = random_key_table(t)
+		if (math.random() <= t[key]) then
+			return key
+		end
+	end
+end
+
+function register_new_part(obj)
+	local id = obj:id()
+	if (part_ids[id]) then
+		return
+	end
+	
+	local kind = ini_sys:r_string_ex(obj:section(), "kind") or "unknown"
+	if (part_kinds[kind]) then
+		part_ids[id] = get_quality()
+	end
+end
+
+function register_new_part_from_box(box)
+	local function iterate(owner, obj)
+		local id = obj:id()
+		local kind = ini_sys:r_string_ex(obj:section(), "kind") or "unknown"
+		if (part_kinds[kind]) and (not part_ids[id]) then
+			part_ids[id] = get_quality()
+		end
+	end
+	
+	if (IsInvbox(box)) then
+		box:iterate_inventory_box(iterate, box)
+	else
+		box:iterate_inventory(iterate, box)
+	end
+end
+
+function actor_on_item_take(obj)
+	register_new_part(obj)
+end
+
+function physic_object_on_use_callback(box)
+	if (not IsInvbox(box)) then
+		return
+	end
+	CreateTimeEvent("mutant_part_quality", "search_mutant_parts_from_box", 0.2, function()
+		register_new_part_from_box(box)
+		return true
+	end)
+end
+
+function npc_on_use(obj, who)
+	if (who:id() == AC_ID) and IsStalker(obj) and (not obj:alive()) then
+		CreateTimeEvent("mutant_part_quality", "search_mutant_parts_from_npc", 0.2, function()
+			register_new_part_from_box(obj)
+			return true
+		end)
+	end
+end
+
+function ActorMenu_on_trade_started()
+	local npc = mob_trade.GetTalkingNpc()
+	if (npc) then
+		CreateTimeEvent("mutant_part_quality", "search_mutant_parts_from_npc", 0.2, function()
+			register_new_part_from_box(npc)
+			return true
+		end)
+	end
+end
+
+function on_get_item_cost(kind, obj, profile, calculated_cost, ret)
+	local id = obj:id()
+	if (not part_ids[id]) then
+		return
+	end
+	
+	local quality = part_ids[id]
+	local quality_mult = cost_mult_by_qualities[quality]
+	local cost = (calculated_cost * quality_mult) - calculated_cost
+	
+	ret.new_cost = ret.new_cost and ret.new_cost + cost or calculated_cost + cost
+	ret.new_cost = ret.new_cost <= 0 and 1 or ret.new_cost
+end
+
+local function on_option_change()
+	for key, val in pairs(cost_mult_by_qualities) do
+		cost_mult_by_qualities[key] = get_cfg(key .. "_mult")
+	end
+	for key, val in pairs(part_qualities) do
+		part_qualities[key] = get_cfg(key) / 100
+	end
+	for key, val in pairs(part_qualities_kit) do
+		part_qualities_kit[key] = get_cfg(key .. "_kit") / 100
+	end
+end
+
+function actor_on_first_update()
+	on_option_change()
+	for id, val in pairs(part_ids) do
+		local se_obj = alife_object(id)
+		if (se_obj) then
+			if (not part_kinds["i_mutant_raw"]) then
+				local kind = ini_sys:r_string_ex(se_obj:section_name(), "kind") or "unknown"
+				if (kind == "i_mutant_raw") then
+					part_ids[id] = nil
+				end
+			end
+		else
+			part_ids[id] = nil
+		end
+	end
+end
+
+function actor_on_item_use(obj)
+	local id = obj:id()
+	if (part_ids[id]) then
+		part_ids[id] = nil
+	end
+end
+
+function server_entity_on_unregister(se_obj)
+	local id = se_obj.id
+	if (part_ids[id]) then
+		part_ids[id] = nil
+	end
+end
+
+local function save_state(m_data)
+	m_data.mutant_part_quality_storage = part_ids
+end
+
+local function load_state(m_data)
+	part_ids = m_data.mutant_part_quality_storage or {}
+end
+
+function on_game_start()
+	RegisterScriptCallback("save_state", save_state)
+	RegisterScriptCallback("load_state", load_state)
+	RegisterScriptCallback("server_entity_on_unregister", server_entity_on_unregister)
+	RegisterScriptCallback("actor_on_item_use", actor_on_item_use)
+	RegisterScriptCallback("actor_on_item_take", actor_on_item_take)
+	RegisterScriptCallback("physic_object_on_use_callback", physic_object_on_use_callback)
+	RegisterScriptCallback("npc_on_use", npc_on_use)
+	RegisterScriptCallback("ActorMenu_on_trade_started", ActorMenu_on_trade_started)
+	RegisterScriptCallback("on_get_item_cost", on_get_item_cost)
+	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+	RegisterScriptCallback("on_option_change", on_option_change)
+end
+
+
+local gc = game.translate_string
+local clr_2  = utils_xml.get_color("ui_gray_1")
+local clr_by_quality = {
+	["verylow"]		= utils_xml.get_color("d_red"),
+	["low"]			= utils_xml.get_color("d_orange"),
+	["med"]			= utils_xml.get_color("yellow"),
+	["high"]		= utils_xml.get_color("d_green"),
+	["veryhigh"]	= utils_xml.get_color("d_cyan")
+}
+local BuildDescHeaderOriginal = ui_item.build_desc_header
+ui_item.build_desc_header = function(obj, sec, str)
+	local id = obj:id()
+	if (not part_ids[id]) then
+		return BuildDescHeaderOriginal(obj, sec, str)
+	end
+	str = BuildDescHeaderOriginal(obj, sec, str)
+	if (not str) then return "" end
+	
+	local quality = part_ids[id]
+	local clr = clr_by_quality[quality]
+	local _str = clr .. " • " .. clr_2 .. gc("st_desc_mutant_part_quality") .. ": " .. clr .. gc("st_desc_mutant_part_quality_" .. quality) .. "\\n \\n" .. clr_2
+	
+	str = _str .. str
+	return str
+end
+
+local UIMutantLootOnLootOriginal = ui_mutant_loot.UIMutantLoot.Loot
+ui_mutant_loot.UIMutantLoot.Loot = function(self, loot_all)
+	toggle_mutant_loot_mode()
+	UIMutantLootOnLootOriginal(self, loot_all)
+	CreateTimeEvent("mutant_part_quality", "toggle_mutant_loot_mode", 0.2, function()
+		toggle_mutant_loot_mode()
+		return true
+	end)
+end
+
+local PickerToggleOriginal = ui_inventory.UIInventory.Picker_Toggle
+ui_inventory.UIInventory.Picker_Toggle = function(self, bag, idx, update_mode, force_hide)
+	if force_hide then
+		self:Picker_Update(true)
+		return
+	end
+	
+	-- This is needed to avoid resetting picker when we click on item property
+	-- (300 ms should be fine because low time scope might not be enough)
+	local no_hide = self.item_props.action_moment and (time_continual() < self.item_props.action_moment + 300)
+	
+	-- Avoid hiding picker if we are scrolling a pad
+	for bag,cc in pairs(self.CC) do
+		if cc:IsShown() and cc.pad:IsShown() and cc.pad:IsCursorOverWindow() then
+			no_hide = true
+			break
+		end
+	end
+	
+	local cc = self.CC["picker"]
+	
+	if (update_mode) then
+		if (not cc:IsShown()) then
+			return
+		end
+		
+		bag = cc.parent.bag
+		idx = cc.parent.idx
+		if not (bag and idx) then
+			return
+		end
+		
+		no_hide = true
+	else
+		if no_hide then
+			self:Print(nil, "Picker_Toggle(%s, %s) | clicked item property -> continue", bag, idx)
+			return
+		end
+		
+		-- Interacting with picker: hide if clicking outside
+		if cc:IsShown() then
+			if cc:IsCursorOverWindow() then
+				self:Print(nil, "Picker_Toggle(%s, %s) | dealing with picker -> continue", bag, idx)
+				return
+
+			elseif (cc.hold.ico:IsShown()) then
+				self:Print(nil, "Picker_Toggle(%s, %s) | was holding cell -> continue", bag, idx)
+				return
+			else
+				self:Print(nil, "Picker_Toggle(%s, %s) | clicking outside picker area -> hide", bag, idx)
+				self:Picker_Update(true)
+				return
+			end
+		end
+		
+		-- Nothing to interact with
+		if not (bag and idx) then
+			self:Print(nil, "Picker_Toggle(%s, %s) | nothing to deal with -> hide", bag, idx)
+			self:Picker_Update(true)
+			return
+		end
+
+		-- Interacting with picker cell
+		if (bag == "picker") then
+			self:Print(nil, "Picker_Toggle(%s, %s) | dealing with picker -> continue", bag, idx)
+			return
+		end
+	end
+	
+	-- Interacting with cell 
+	local ci = self.CC[bag].cell[idx]
+	if not (ci and ci:HasChild() and ( cc:IsCursorOverWindow() or ci:IsCursorOverWindow() or no_hide )) then
+		self:Print(nil, "Picker_Toggle(%s, %s) | cell has no childs or not focused-> hide", bag, idx)
+		self:Picker_Update(true)
+		return
+	end
+	
+	local obj = level.object_by_id(ci.ID)
+	if (not obj) then
+		self:Print(nil, "Picker_Toggle(%s, %s) | cell has no object -> hide", bag, idx)
+		self:Picker_Update(true)
+		return
+	end
+	
+	if (not part_ids[obj:id()]) then
+		PickerToggleOriginal(self, bag, idx, update_mode, force_hide)
+		return
+	end
+	
+	-- Prepare picker
+	local t = {}
+	t[#t+1] = obj
+	for id,_ in pairs(ci.childs) do
+		t[#t+1] = level.object_by_id(id)
+	end
+
+	if self.mode == "trade" then
+		cc.trade_profile = dup_table( self.CC[bag].trade_profile )
+	end
+	cc:Reinit(t)
+	cc:Show(true)
+	cc.parent.bag = bag
+	cc.parent.idx = idx
+	
+	-- For closing picker if player clicked M1 in outer areas
+	self.tg_m1 = time_global()
+end

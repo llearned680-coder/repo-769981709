@@ -1,0 +1,220 @@
+--[[
+	Item Info Tooltip controlled appearance.
+	11/11/2022
+	This work is licensed under a Creative Commons Attribution-NonCommercial-ShareAlike 3.0 Unported License
+	Author: Flueno
+--]]
+
+
+
+local enabled = true
+
+local mod_hold_to_hide = 1
+local mod_hold_or_click_to_show = 4
+local default_mod = mod_hold_to_hide
+
+local mod 	= mod_hold_to_hide -- current mod, could be change at runtime
+local use_m2= false -- M2 instead of M1 in non-main-inventory uis
+local hold_key = DIK_keys.DIK_LMENU
+local trigger_key = DIK_keys.DIK_LMENU -- DIK_LMENU /  DIK_LCONTROL /  DIK_SPACE /  DIK_CAPITAL
+local use_alternative_key_listener = not (hold_key == DIK_keys.DIK_LMENU or hold_key == DIK_keys.DIK_LCONTROL)
+local toggle_mode = false
+
+local enabled_delay_control = false
+local default_delay = 350
+local delay = default_delay
+local delay_short = 110
+local delay_on_gui_show = 1100
+local last_gui_shown_name = nil
+local last_gui_shown_ts = 0
+local last_tt_request_ts = 0
+
+local last_selected_id = nil    -- track non-clickable stuff. Register clicks that happened near a
+local m1_was_clicked = false 	-- valid tooltip-draw request
+
+local alter_tooltip_at = { -- keys for delays, flags for mod alterations
+	["UIInventory"] 	= true,
+	["UIWorkshop"] 		= true,
+	["UIItemSheet"] 	= true, -- details ui
+	["UIRepair"] 		= true,
+	["UIMutantLoot"] 	= true,
+	["UICook"] 			= true,
+	["UIRecipe"] 		= true,
+	["UICompanionInv"] 	= true, -- ?
+
+}
+local utils
+
+
+-- utils_ui.UIInfoUpgr:Update(upgr, prereq, installed)
+local base_udate = utils_ui.UIInfoItem.Update
+function utils_ui.UIInfoItem:Update(obj, sec, flags)
+	if not enabled or not alter_tooltip_at[last_gui_shown_name] then base_udate(self, obj, sec, flags) return end
+
+	-- binding inside gameobject:update call in order to react on forbidden in on_key_press keys
+	if use_alternative_key_listener and toggle_mode then utils.on_key_clicked(trigger_key, flip_modes) end
+
+	if not (obj or sec) then base_udate(self, obj, sec, flags) return end
+	--last_tt_request_ts = time_global()
+
+	if mod_hold_or_click_to_show == mod and not utils.is_inventory_displayed() then listen_to_mouse_click() end
+	local key_pressed = (key_state(hold_key) == 1)
+
+	if mod_hold_to_hide == mod then
+		if key_pressed or not first_show_delay_passed() then
+			self:Show(false)
+			self:Reset()
+		else
+			base_udate(self, obj, sec, flags)
+		end
+
+	elseif mod_hold_or_click_to_show == mod then
+		local oid = obj and obj:id() or sec
+		if key_pressed or m1_was_clicked or (last_selected_id and oid == last_selected_id) then
+			base_udate(self, obj, sec, flags)
+		else
+			self:Show(false)
+			self:Reset()
+		end
+	end
+end
+
+
+-- track selected item
+local on_item_click_delegatee = ui_inventory.UIInventory.On_CC_Mouse1
+function ui_inventory.UIInventory:On_CC_Mouse1(bag, idx)
+	on_item_click_delegatee(self, bag, idx)
+	if mod_hold_or_click_to_show == mod then
+		--local obj = self.CC[bag]:GetObj(idx) -- get id here?
+		if self.CC[bag] and self.CC[bag]:GetObj(idx) then
+			last_selected_id = self.CC[bag]:GetObj(idx):id()
+		end
+	end
+end
+
+-- some alternative to M1 click outside ot main inventory gui since not every thing is even clickable
+function listen_to_mouse_click()
+	local m_key = use_m2 and DIK_keys.MOUSE_2 or DIK_keys.MOUSE_1
+	utils.on_key_clicked(m_key, function()
+		--if (time_global() - last_tt_request_ts) < 50 then m1_was_clicked = true end
+		m1_was_clicked = true
+	end)
+end
+
+-- reset tracked item on tooltip hide
+local ontooltipreset_delegatee = utils_ui.UIInfoItem.Show
+function utils_ui.UIInfoItem:Show(state)
+	if not state and self:IsShown() then
+		last_selected_id = nil
+		m1_was_clicked = false
+	end
+	ontooltipreset_delegatee(self, state)
+end
+
+function flip_modes()
+	if enabled and toggle_mode and utils.is_any_displayed(alter_tooltip_at) then
+		if mod_hold_to_hide == mod then
+			mod = mod_hold_or_click_to_show
+			for name, _f in pairs(alter_tooltip_at) do set_delay_at(name, delay_short) end
+		elseif mod_hold_or_click_to_show == mod then
+			mod = mod_hold_to_hide
+			for name, _f in pairs(alter_tooltip_at) do set_delay_at(name, delay) end
+		end
+	end
+end
+
+function on_key_press(key)-- only Alt Ctrl Shift
+	if enabled and toggle_mode and not use_alternative_key_listener and (trigger_key == key) and ui_mcm then
+		ui_mcm.simple_press("tt_control", trigger_key, function() flip_modes() end)
+	end
+end
+
+
+function first_show_delay_passed()
+	local now = time_global()
+	return delay_on_gui_show == 0 or "UIInventory" ~= last_gui_shown_name or (now > last_gui_shown_ts + delay_on_gui_show)
+end
+
+function on_GUI_show(name, path)
+	if not (enabled_delay_control or enabled) then return end
+	if not (alter_tooltip_at[name]) then return end
+
+	last_gui_shown_name = name
+	last_gui_shown_ts = time_global()
+
+	-- only UIItemSheet seems to be showed/closed on top of the shown UIInventory. Otherwise - reset to default
+	if not (name == "UIItemSheet" and utils.is_displayed("UIInventory")) then
+		if alter_tooltip_at[name] then mod = default_mod end
+	end
+	local contextual_delay = (mod_hold_or_click_to_show == mod) and delay_short or delay
+	contextual_delay = alter_tooltip_at[name] and contextual_delay or delay
+	set_delay(contextual_delay)
+	last_selected_id = nil
+	m1_was_clicked = false
+end
+
+function on_GUI_hide(name, path)
+	if not (enabled) then return end
+	last_selected_id = nil
+	m1_was_clicked = false
+	-- only UIItemSheet seems to be showed/closed on top of the shown UIInventory. Adjusting..
+	if name == "UIItemSheet" and utils.is_displayed("UIInventory") then
+		last_gui_shown_name = "UIInventory"
+		local contextual_delay = (mod_hold_or_click_to_show == mod) and delay_short or delay
+		set_delay(contextual_delay)
+	end
+	if alter_tooltip_at[name] then
+		last_gui_shown_ts = 0
+		if name == last_gui_shown_name then last_gui_shown_name = nil end
+	end
+end
+
+local tooltip_owner_names = {"item_info", "upgr_info", "hint_wnd"}
+function set_delay_at(name, delay)
+	if not enabled_delay_control then return end
+	local gui_ref = utils.get_gui_ref(name)
+	if gui_ref then
+		for _i,t_name in pairs(tooltip_owner_names) do
+			if gui_ref[t_name] then gui_ref[t_name].delay = delay end
+		end
+	end
+end
+
+function set_delay(delay)
+	if not enabled_delay_control then return end
+	for name, _f in pairs(alter_tooltip_at) do set_delay_at(name, delay) end
+end
+
+function on_option_change()
+	if ui_mcm then
+		enabled = ui_mcm.get("tooltip_control/enabled")
+		mod = ui_mcm.get("tooltip_control/tcontrol_mode") or mod_hold_to_hide
+		hold_key = ui_mcm.get("tooltip_control/hold_key") or DIK_keys.DIK_LMENU
+		trigger_key = ui_mcm.get("tooltip_control/trigger_key") or DIK_keys.DIK_LMENU
+		toggle_mode = ui_mcm.get("tooltip_control/toggle_mode") or false
+		use_alternative_key_listener = not (trigger_key == DIK_keys.DIK_LMENU or trigger_key == DIK_keys.DIK_LCONTROL)
+		default_mod = mod
+		local wasEnabledBeforeChange = enabled_delay_control
+		enabled_delay_control = ui_mcm.get("tooltip_control/enabled_delay") or false
+		if wasEnabledBeforeChange and not enabled_delay_control then
+			-- revert to state as if mod were never enabled
+			delay = default_delay
+			set_delay(delay)
+		end
+		--use_m2 = ui_mcm.get("tooltip_control/use_m2")
+		delay_on_gui_show = ui_mcm.get("tooltip_control/tooltip_gui_show_delay") or delay_on_gui_show
+		delay = ui_mcm.get("tooltip_control/tooltip_delay") or default_delay
+		delay_short = ui_mcm.get("tooltip_control/tooltip_click_delay") or 110
+	end
+end
+
+
+function on_game_start()
+	RegisterScriptCallback("on_option_change", on_option_change)
+	on_option_change()
+	RegisterScriptCallback("GUI_on_show", on_GUI_show)
+	RegisterScriptCallback("GUI_on_hide", on_GUI_hide)
+	RegisterScriptCallback("on_key_press",on_key_press)
+	utils = tooltip_control_utils
+end
+

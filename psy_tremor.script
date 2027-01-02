@@ -1,0 +1,128 @@
+-- Psy Tremor
+-- Low psy health = shaky hands while aiming down sights.
+-- Plays a looping camera effector (tremor.anm) and sets its strength from psy health.
+
+local ID  = 99231                       -- effector id (Weapon Sway uses 99215)
+local ANM = "psy_tremor\\tremor.anm"
+
+-- fixed values, not in MCM (edit here if you ever want to)
+local MIN_PART   = 0.35    -- share of full strength you get as soon as the tremor starts
+local FADE       = 0.3     -- how fast it blends in and out (0.05 slow .. 1 instant)
+local TICK_MS    = 100     -- how often the strength is updated
+
+local enabled, strength, scope_mult, threshold, debug_on
+local zoomed = false
+local playing = false
+local power = 0
+local next_tick = 0
+local error_logged = false
+
+local function cfg(key)
+	local v = psy_tremor_mcm.get_config(key)
+	if v == nil then v = psy_tremor_mcm.defaults[key] end
+	return v
+end
+
+function load_config()
+	enabled   = cfg("enabled")
+	strength  = (tonumber(cfg("strength")) or 20) / 100       -- MCM slider is 1..100
+	scope_mult = (tonumber(cfg("scope_pct")) or 100) / 100    -- MCM slider is a percent of Strength
+	threshold = (tonumber(cfg("start_pct")) or 50) / 100      -- MCM slider is a percent
+	debug_on  = cfg("debugx")
+end
+
+-- GAMMA keeps psy health in Arszi's psy mod, without it use the engine value
+local function psy_health()
+	if arszi_psy and arszi_psy.get_psy_health then
+		local ok, v = pcall(arszi_psy.get_psy_health)
+		if ok and type(v) == "number" then return v end
+	end
+	return db.actor.psy_health
+end
+
+local function stop()
+	if playing then
+		level.remove_cam_effector(ID)
+		playing = false
+	end
+	power = 0
+end
+
+-- 0 above the start value, then MIN_PART of full strength rising to full at 0 psy health
+local function wanted_power(wpn)
+	local psy = psy_health()
+	if not psy or threshold <= 0 or psy >= threshold then return 0 end
+	local t = (threshold - psy) / threshold
+	local p = strength * (MIN_PART + (1 - MIN_PART) * t)
+	if wpn:weapon_is_scope() then p = p * scope_mult end
+	return p
+end
+
+local function tick()
+	local now = time_global()
+	if now < next_tick then return end
+	next_tick = now + TICK_MS
+
+	local target = 0
+	if enabled and zoomed then
+		local wpn = db.actor:active_item()
+		if wpn and IsWeapon(wpn) and not IsMelee(wpn) then
+			target = wanted_power(wpn)
+		end
+	end
+
+	if debug_on and zoomed then
+		local msg = string.format("psy %.2f | target %.3f | applied %.3f", psy_health() or -1, target, power)
+		pcall(actor_menu.set_msg, 1, msg, "green")
+	end
+
+	if target == 0 and not playing then power = 0 return end   -- nothing to do
+
+	power = power + (target - power) * FADE                    -- ease in/out
+	if power < 0.004 then stop() return end
+
+	if playing and level.check_cam_effector(ID) then
+		level.set_cam_effector_factor(ID, power)
+	else
+		-- file, id, cyclic, callback, fov, hud_affect (weapon + hands move too), power
+		level.add_cam_effector(ANM, ID, true, "", 0, true, power)
+		playing = true
+	end
+end
+
+-- a script error must never crash the game: log it once and carry on
+local function safe_tick()
+	local ok, err = pcall(tick)
+	if not ok and not error_logged then
+		error_logged = true
+		printf("[psy_tremor] error: %s", tostring(err))
+	end
+end
+
+local function on_zoom_in(wpn)
+	zoomed = true
+	if debug_on then printf("[psy_tremor] zoom in") end
+end
+
+local function on_zoom_out(wpn)
+	zoomed = false
+	stop()
+	if debug_on then printf("[psy_tremor] zoom out") end
+end
+
+local function on_first_update()
+	load_config()
+	zoomed = false
+	stop()
+end
+
+function on_game_start()
+	load_config()
+	RegisterScriptCallback("actor_on_weapon_zoom_in", on_zoom_in)
+	RegisterScriptCallback("actor_on_weapon_zoom_out", on_zoom_out)
+	RegisterScriptCallback("actor_on_update", safe_tick)
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+	RegisterScriptCallback("on_option_change", load_config)
+	RegisterScriptCallback("actor_on_net_destroy", on_zoom_out)
+	RegisterScriptCallback("actor_on_before_death", on_zoom_out)
+end

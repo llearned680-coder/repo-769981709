@@ -1,0 +1,548 @@
+-- =============================================================================================
+-- skills_pda_ui.script                                                           v1.0.0
+-- The window of the PDA tab "Skills & Perks". One class, three layouts (skills_pda.script locks it to layout 2, the MCM choice was removed):
+--
+--   1  "Terminal"  three columns: skills | perks | details / overview   (amber)
+--   2  "Dossier"   tabs Overview / Skills / Perks, list + details       (cyan)
+--   3  "Matrix"    card grid with paging, details on the right          (green)
+--
+-- All geometry lives in configs\ui\ui_skills_pda.xml (nodes v1_*, v2_*, v3_*); this file only
+-- creates the widgets, fills them with data from skills_pda.script and handles the clicks.
+-- =============================================================================================
+local T = game.translate_string
+local fmt = string.format
+local floor = math.floor
+
+local GAP = 6     -- gap between grid cells
+local PAD = 8     -- padding inside a grid group
+
+local VARIANTS = {
+	[1] = {
+		skills = "list", traits = "list",
+		pages = {
+			overview = { "info", "skills", "traits" },
+			skills   = { "detail", "skills", "traits" },
+			traits   = { "detail", "skills", "traits" },
+		},
+	},
+	[2] = {
+		skills = "list", traits = "list",
+		pages = {
+			overview = { "info" },
+			skills   = { "skills", "detail" },
+			traits   = { "traits", "detail" },
+		},
+	},
+	[3] = {
+		skills = "grid", traits = "grid",
+		pages = {
+			overview = { "info" },
+			skills   = { "skills", "detail", "pager" },
+			traits   = { "traits", "detail", "pager" },
+		},
+	},
+}
+
+local INFO_STATICS = {
+	"title", "t_skills_h", "t_skills", "t_traits_h", "t_traits", "t_how_h", "t_how",
+	"chip1", "chip2", "chip3", "chip4", "lbl1", "lbl2", "lbl3", "lbl4",
+}
+
+-- text colour tags understood by complex_mode statics: %c[a,r,g,b]
+local CLR_OK   = "%c[255,130,210,100]"
+local CLR_WARN = "%c[255,237,137,30]"
+local CLR_BAD  = "%c[255,224,84,70]"
+local CLR_DIM  = "%c[255,150,156,160]"
+local CLR_END  = "%c[default]"
+
+local function tint(wnd, a, r, g, b)
+	pcall(function() wnd:SetTextureColor(GetARGB(a, r, g, b)) end)
+end
+
+local function enable(wnd, on)
+	pcall(function() wnd:Enable(on) end)
+end
+
+function create(variant)
+	return SkillsPdaTab(variant)
+end
+
+class "SkillsPdaTab" (CUIScriptWnd)
+
+function SkillsPdaTab:__init(variant) super()
+	self.variant = variant
+	self.cfg = VARIANTS[variant]
+	self.P = "v" .. variant .. "_"
+	self.page = "overview"
+	self.skills, self.traits = {}, {}          -- id -> widget record
+	self.skill_order, self.trait_order = {}, {}
+	self.data_s, self.data_t = {}, {}          -- id -> data record (refreshed)
+	self.sel_skill, self.sel_trait = nil, nil
+	self.grid_page = { skills = 0, traits = 0 }
+	self.grid_cap = { skills = 1, traits = 1 }
+
+	self:SetWndRect(Frect():set(0, 0, 1024, 768))
+	self.xml = CScriptXmlInit()
+	self.xml:ParseFile("ui_skills_pda.xml")
+	self:Build()
+	self:AllowMovement(true)
+end
+
+-- the set of skills / perks changed (another mod was enabled): the window must be rebuilt
+function SkillsPdaTab:IsStale()
+	return #skills_pda.get_skills() ~= self.n_skills or #skills_pda.get_traits() ~= self.n_traits
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- construction
+-- ---------------------------------------------------------------------------------------------
+function SkillsPdaTab:Build()
+	local x, P = self.xml, self.P
+
+	self.root = x:InitStatic(P .. "root", self)
+	x:InitFrame(P .. "bg", self.root)
+
+	-- header: title, free perk points, progress to the next point
+	self.hdr = x:InitStatic(P .. "hdr", self.root)
+	x:InitStatic(P .. "hdr:title", self.hdr)
+	self.hdr_pts = x:InitStatic(P .. "hdr:pts", self.hdr)
+	self.hdr_bar = x:InitProgressBar(P .. "hdr:bar", self.hdr)
+	self.hdr_bar_txt = x:InitStatic(P .. "hdr:bar_txt", self.hdr)
+	x:InitStatic(P .. "div", self.root)
+
+	-- navigation
+	self.nav = x:InitStatic(P .. "nav", self.root)
+	self.nav_btn = {}
+	for _, k in ipairs({ "overview", "skills", "traits" }) do
+		local b = x:Init3tButton(P .. "nav:btn_" .. k, self.nav)
+		self:Register(b, "nav_" .. k)
+		self:AddCallback("nav_" .. k, ui_events.BUTTON_CLICKED, function() self:SetPage(k) end, self)
+		self.nav_btn[k] = b
+	end
+	self.nav_mark = x:InitStatic(P .. "nav:mark", self.nav)
+
+	-- groups (shown / hidden per page)
+	self.g = {}
+	self.g.info = x:InitStatic(P .. "info", self.root)
+	self.g.skills = x:InitStatic(P .. "skills", self.root)
+	self.g.traits = x:InitStatic(P .. "traits", self.root)
+	self.g.detail = x:InitStatic(P .. "detail", self.root)
+	if self.cfg.skills == "grid" or self.cfg.traits == "grid" then
+		self.g.pager = x:InitStatic(P .. "pager", self.root)
+	end
+
+	self:BuildInfo()
+	self:BuildSkills()
+	self:BuildTraits()
+	self:BuildDetail()
+	if self.g.pager then self:BuildPager() end
+
+	self.hint = utils_ui.UIHint(self)
+end
+
+function SkillsPdaTab:BuildInfo()
+	local x, P, g = self.xml, self.P, self.g.info
+	x:InitFrame(P .. "info:bg", g)
+	for _, n in ipairs(INFO_STATICS) do
+		x:InitStatic(P .. "info:" .. n, g)
+	end
+	self.info_val = {}
+	for i = 1, 4 do
+		self.info_val[i] = x:InitStatic(P .. "info:val" .. i, g)
+	end
+end
+
+function SkillsPdaTab:BuildSkills()
+	local x, P, g = self.xml, self.P, self.g.skills
+	local list = skills_pda.get_skills()
+	self.n_skills = #list
+	x:InitFrame(P .. "skills:bg", g)
+	local is_list = (self.cfg.skills == "list")
+	if is_list then
+		self.s_scroll = x:InitScrollView(P .. "skills:scroll", g)
+		self.s_scroll:Clear()
+	end
+
+	for _, s in ipairs(list) do
+		local e = { id = s.id }
+		local cont
+		if is_list then
+			cont = x:InitStatic(P .. "skills:row", nil)
+		else
+			cont = x:InitStatic(P .. "skills:cell", g)
+		end
+		e.wnd = cont
+		e.btn = x:InitCheck(P .. "skills:btn", cont)
+		e.icon = x:InitStatic(P .. "skills:icon", cont)
+		e.icon:InitTexture("ui_skills_icon_" .. s.id)
+		e.name = x:InitStatic(P .. "skills:name", cont)
+		e.lvl = x:InitStatic(P .. "skills:lvl", cont)
+		e.bar = x:InitProgressBar(P .. "skills:bar", cont)
+		if is_list then
+			e.pct = x:InitStatic(P .. "skills:pct", cont)
+			self.s_scroll:AddWindow(cont, true)
+			cont:SetAutoDelete(true)
+		end
+
+		local cb = "sk_" .. s.id
+		self:Register(e.btn, cb)
+		local id = s.id
+		self:AddCallback(cb, ui_events.BUTTON_CLICKED, function() self:SelectSkill(id) end, self)
+
+		self.skills[s.id] = e
+		self.skill_order[#self.skill_order + 1] = s.id
+	end
+	if not is_list then self:ComputeGrid("skills") end
+end
+
+function SkillsPdaTab:BuildTraits()
+	local x, P, g = self.xml, self.P, self.g.traits
+	local list = skills_pda.get_traits()
+	self.n_traits = #list
+	x:InitFrame(P .. "traits:bg", g)
+	local is_list = (self.cfg.traits == "list")
+	if is_list then
+		self.t_scroll = x:InitScrollView(P .. "traits:scroll", g)
+		self.t_scroll:Clear()
+	end
+
+	for _, t in ipairs(list) do
+		local e = { id = t.id }
+		local cont
+		if is_list then
+			cont = x:InitStatic(P .. "traits:row", nil)
+		else
+			cont = x:InitStatic(P .. "traits:cell", g)
+		end
+		e.wnd = cont
+		e.btn = x:InitCheck(P .. "traits:btn", cont)
+		e.icon = x:InitStatic(P .. "traits:icon", cont)
+		e.icon:InitTexture(skills_pda.get_trait_icon(t.id))
+		if is_list then
+			e.name = x:InitStatic(P .. "traits:name", cont)
+			e.name:TextControl():SetText(t.name)
+		end
+		e.ico = x:InitStatic(P .. "traits:ico", cont)
+		e.ico:Show(false)
+		if is_list then
+			self.t_scroll:AddWindow(cont, true)
+			cont:SetAutoDelete(true)
+		end
+
+		local cb = "tr_" .. tostring(t.id)
+		self:Register(e.btn, cb)
+		local id = t.id
+		self:AddCallback(cb, ui_events.BUTTON_CLICKED, function() self:SelectTrait(id) end, self)
+
+		self.traits[t.id] = e
+		self.trait_order[#self.trait_order + 1] = t.id
+	end
+	if not is_list then self:ComputeGrid("traits") end
+end
+
+function SkillsPdaTab:BuildDetail()
+	local x, P, g = self.xml, self.P, self.g.detail
+	x:InitFrame(P .. "detail:bg", g)
+	self.d = {}
+	local d = self.d
+	d.icon_skill = x:InitStatic(P .. "detail:icon_skill", g)
+	d.icon_trait = x:InitStatic(P .. "detail:icon_trait", g)
+	d.title = x:InitStatic(P .. "detail:title", g)
+	d.sub = x:InitStatic(P .. "detail:sub", g)
+	d.bar = x:InitProgressBar(P .. "detail:bar", g)
+	d.bar_txt = x:InitStatic(P .. "detail:bar_txt", g)
+	d.desc = x:InitStatic(P .. "detail:desc", g)
+	d.empty = x:InitStatic(P .. "detail:empty", g)
+	d.btn = x:Init3tButton(P .. "detail:btn_learn", g)
+	self:Register(d.btn, "btn_learn")
+	self:AddCallback("btn_learn", ui_events.BUTTON_CLICKED, self.OnLearn, self)
+	d.desc_y = d.desc:GetWndPos().y
+end
+
+function SkillsPdaTab:BuildPager()
+	local x, P, g = self.xml, self.P, self.g.pager
+	self.pg_prev = x:Init3tButton(P .. "pager:prev", g)
+	self.pg_next = x:Init3tButton(P .. "pager:next", g)
+	self.pg_txt = x:InitStatic(P .. "pager:txt", g)
+	self:Register(self.pg_prev, "pg_prev")
+	self:Register(self.pg_next, "pg_next")
+	self:AddCallback("pg_prev", ui_events.BUTTON_CLICKED, function() self:ChangeGridPage(-1) end, self)
+	self:AddCallback("pg_next", ui_events.BUTTON_CLICKED, function() self:ChangeGridPage(1) end, self)
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- grid layout (variant 3)
+-- ---------------------------------------------------------------------------------------------
+function SkillsPdaTab:ComputeGrid(kind)
+	local order = (kind == "skills") and self.skill_order or self.trait_order
+	local map = (kind == "skills") and self.skills or self.traits
+	local group = self.g[kind]
+	local first = map[order[1]]
+	if not first then
+		self.grid_cols = self.grid_cols or {}
+		self.grid_cols[kind] = 1
+		return
+	end
+	local cw, ch = first.wnd:GetWidth(), first.wnd:GetHeight()
+	local gw, gh = group:GetWidth(), group:GetHeight()
+	local cols = math.max(1, floor((gw - 2 * PAD + GAP) / (cw + GAP)))
+	local rows = math.max(1, floor((gh - 2 * PAD + GAP) / (ch + GAP)))
+	self.grid_cols = self.grid_cols or {}
+	self.grid_cols[kind] = cols
+	self.grid_cap[kind] = cols * rows
+	self.grid_cw = self.grid_cw or {}
+	self.grid_cw[kind] = { cw, ch }
+end
+
+function SkillsPdaTab:LayoutGrid(kind)
+	if (kind == "skills" and self.cfg.skills ~= "grid") or (kind == "traits" and self.cfg.traits ~= "grid") then return end
+	local order = (kind == "skills") and self.skill_order or self.trait_order
+	local map = (kind == "skills") and self.skills or self.traits
+	local cols, cap = self.grid_cols[kind] or 1, self.grid_cap[kind] or 1
+	local size = self.grid_cw and self.grid_cw[kind] or { 80, 80 }
+	local pg = self.grid_page[kind]
+	for i, id in ipairs(order) do
+		local e = map[id]
+		local idx = i - 1
+		local on = (floor(idx / cap) == pg)
+		e.shown = on
+		e.wnd:Show(on)
+		if on then
+			local k = idx % cap
+			local col, row = k % cols, floor(k / cols)
+			e.wnd:SetWndPos(vector2():set(PAD + col * (size[1] + GAP), PAD + row * (size[2] + GAP)))
+		end
+	end
+	self:RefreshPager()
+end
+
+function SkillsPdaTab:ChangeGridPage(delta)
+	local kind = self.page
+	if kind ~= "skills" and kind ~= "traits" then return end
+	local order = (kind == "skills") and self.skill_order or self.trait_order
+	local pages = math.max(1, math.ceil(#order / (self.grid_cap[kind] or 1)))
+	local np = self.grid_page[kind] + delta
+	if np < 0 then np = 0 end
+	if np > pages - 1 then np = pages - 1 end
+	self.grid_page[kind] = np
+	self:LayoutGrid(kind)
+end
+
+function SkillsPdaTab:RefreshPager()
+	if not self.pg_txt then return end
+	local kind = self.page
+	if kind ~= "skills" and kind ~= "traits" then return end
+	local order = (kind == "skills") and self.skill_order or self.trait_order
+	local pages = math.max(1, math.ceil(#order / (self.grid_cap[kind] or 1)))
+	self.pg_txt:TextControl():SetText(fmt("%s %d / %d", T("st_sp_page"), self.grid_page[kind] + 1, pages))
+	enable(self.pg_prev, self.grid_page[kind] > 0)
+	enable(self.pg_next, self.grid_page[kind] < pages - 1)
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- selection / pages
+-- ---------------------------------------------------------------------------------------------
+function SkillsPdaTab:SelectSkill(id)
+	self.sel_skill = id
+	self:SetPage("skills")
+end
+
+function SkillsPdaTab:SelectTrait(id)
+	self.sel_trait = id
+	self:SetPage("traits")
+end
+
+function SkillsPdaTab:SetPage(page)
+	self.page = page
+	if page == "skills" and not self.sel_skill then self.sel_skill = self.skill_order[1] end
+	if page == "traits" and not self.sel_trait then self.sel_trait = self.trait_order[1] end
+
+	local vis = {}
+	for _, n in ipairs(self.cfg.pages[page]) do vis[n] = true end
+	for name, w in pairs(self.g) do
+		w:Show(vis[name] and true or false)
+	end
+
+	-- grid: re-layout the visible grid (cells of the hidden grid stay hidden with their group)
+	if page == "skills" then self:LayoutGrid("skills") end
+	if page == "traits" then self:LayoutGrid("traits") end
+	if self.cfg.skills == "grid" and page ~= "skills" then self:LayoutGrid("skills") end
+	if self.cfg.traits == "grid" and page ~= "traits" then self:LayoutGrid("traits") end
+	if page == "skills" or page == "traits" then self:RefreshPager() end
+
+	self:RefreshAll()
+end
+
+function SkillsPdaTab:Reset()
+	self:SetPage("overview")
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- refresh
+-- ---------------------------------------------------------------------------------------------
+function SkillsPdaTab:RefreshAll()
+	self.pts = skills_pda.get_points()
+	self.data_s, self.data_t = {}, {}
+	for _, s in ipairs(skills_pda.get_skills()) do self.data_s[s.id] = s end
+	for _, t in ipairs(skills_pda.get_traits()) do self.data_t[t.id] = t end
+
+	self:RefreshHeader()
+	self:RefreshSkills()
+	self:RefreshTraits()
+	self:RefreshInfo()
+	self:RefreshDetail()
+	self:RefreshNav()
+end
+
+function SkillsPdaTab:RefreshHeader()
+	local p = self.pts
+	local clr = (p.avail > 0) and CLR_WARN or CLR_DIM
+	self.hdr_pts:TextControl():SetText(fmt("%s%s %d%s", clr, T("st_sp_pts"), p.avail, CLR_END))
+	self.hdr_bar:SetProgressPos(p.progress)
+	self.hdr_bar_txt:TextControl():SetText(fmt("%s: %d%%", T("st_sp_progress"), floor(p.progress * 100)))
+end
+
+function SkillsPdaTab:RefreshNav()
+	local b = self.nav_btn[self.page]
+	if not b then return end
+	local pos = b:GetWndPos()
+	self.nav_mark:SetWndPos(vector2():set(pos.x, self.nav_mark:GetWndPos().y))
+	self.nav_mark:SetWndSize(vector2():set(b:GetWidth(), self.nav_mark:GetHeight()))
+end
+
+function SkillsPdaTab:RefreshSkills()
+	for id, e in pairs(self.skills) do
+		local s = self.data_s[id]
+		if s then
+			e.name:TextControl():SetText(s.name)
+			e.lvl:TextControl():SetText(fmt("%s %d", T("st_sp_lvl_short"), s.level))
+			e.bar:SetProgressPos(s.progress)
+			if e.pct then e.pct:TextControl():SetText(fmt("%d%%", floor(s.progress * 100))) end
+		end
+		e.btn:SetCheck(self.page == "skills" and self.sel_skill == id)
+	end
+end
+
+function SkillsPdaTab:RefreshTraits()
+	for id, e in pairs(self.traits) do
+		local t = self.data_t[id]
+		if t then
+			if t.enabled then
+				e.ico:InitTexture("ui_ut_traits_listbtn_check")
+				e.ico:Show(true)
+				tint(e.icon, 255, 255, 255, 255)
+			elseif t.locked then
+				e.ico:InitTexture("ui_ut_traits_listbtn_lock")
+				e.ico:Show(true)
+				tint(e.icon, 255, 85, 85, 85)
+			else
+				e.ico:Show(false)
+				tint(e.icon, 255, 190, 190, 190)
+			end
+		end
+		e.btn:SetCheck(self.page == "traits" and self.sel_trait == id)
+	end
+end
+
+function SkillsPdaTab:RefreshInfo()
+	local p = self.pts
+	self.info_val[1]:TextControl():SetText(tostring(self.n_skills or 0))
+	self.info_val[2]:TextControl():SetText(tostring(p.total))
+	self.info_val[3]:TextControl():SetText(tostring(p.avail))
+	self.info_val[4]:TextControl():SetText(fmt("%d / %d", p.enabled, p.trait_count))
+end
+
+function SkillsPdaTab:RefreshDetail()
+	local d = self.d
+	local mode = nil
+	if self.page == "skills" and self.sel_skill and self.data_s[self.sel_skill] then
+		mode = "skill"
+	elseif self.page == "traits" and self.sel_trait and self.data_t[self.sel_trait] then
+		mode = "trait"
+	end
+
+	d.empty:Show(mode == nil)
+	d.icon_skill:Show(mode == "skill")
+	d.icon_trait:Show(mode == "trait")
+	d.title:Show(mode ~= nil)
+	d.sub:Show(mode ~= nil)
+	d.bar:Show(mode == "skill")
+	d.bar_txt:Show(mode == "skill")
+	d.desc:Show(mode ~= nil)
+	d.btn:Show(mode == "trait")
+	if not mode then return end
+
+	if mode == "skill" then
+		local s = self.data_s[self.sel_skill]
+		d.icon_skill:InitTexture("ui_skills_icon_" .. s.id)
+		d.title:TextControl():SetText(s.name)
+		d.sub:TextControl():SetText(fmt("%s%s %d%s", CLR_WARN, T("st_sp_lvl"), s.level, CLR_END))
+		d.bar:SetProgressPos(s.progress)
+		d.bar_txt:TextControl():SetText(fmt("%s: %d / %d", T("st_sp_xp"), floor(s.exp), floor(s.need)))
+		d.desc:SetWndPos(vector2():set(d.desc:GetWndPos().x, d.desc_y))
+		d.desc:TextControl():SetText(skills_pda.skill_description(s.id))
+	else
+		local t = self.data_t[self.sel_trait]
+		d.icon_trait:InitTexture(skills_pda.get_trait_icon(t.id))
+		d.title:TextControl():SetText(t.name)
+
+		local status, can = nil, false
+		if t.enabled then
+			status = CLR_OK .. T("st_sp_status_learned") .. CLR_END
+		elseif t.locked then
+			status = CLR_BAD .. T("st_sp_status_locked") .. " " .. tostring(t.req_name) .. CLR_END
+		elseif self.pts.avail <= 0 then
+			status = CLR_DIM .. T("st_sp_status_nopts") .. CLR_END
+		else
+			status = CLR_WARN .. T("st_sp_status_available") .. CLR_END
+			can = true
+		end
+		d.sub:TextControl():SetText(status)
+		-- no progress bar for perks: the text moves up
+		d.desc:SetWndPos(vector2():set(d.desc:GetWndPos().x, d.desc_y - 32))
+		d.desc:TextControl():SetText(t.desc)
+
+		local label = "st_btn_learn"
+		if t.enabled then
+			label = "st_btn_learn_learned"
+		elseif t.locked then
+			label = "st_btn_learn_locked"
+		end
+		d.btn:TextControl():SetText(T(label))
+		enable(d.btn, can)
+	end
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- actions
+-- ---------------------------------------------------------------------------------------------
+function SkillsPdaTab:OnLearn()
+	if self.page ~= "traits" or not self.sel_trait then return end
+	local ok, reason = skills_pda.learn_trait(self.sel_trait)
+	if ok then
+		local t = self.data_t[self.sel_trait]
+		skills_pda.notify("st_sp_learned_msg", "green")
+	else
+		skills_pda.notify(reason or "st_sp_err_no_points", "red")
+	end
+	self:RefreshAll()
+end
+
+-- tooltips for the grid cells (they carry no text of their own)
+function SkillsPdaTab:Update()
+	CUIScriptWnd.Update(self)
+	if self.hint then
+		local kind = self.page
+		if (kind == "skills" and self.cfg.skills == "grid") or (kind == "traits" and self.cfg.traits == "grid") then
+			local map = (kind == "skills") and self.skills or self.traits
+			local data = (kind == "skills") and self.data_s or self.data_t
+			for id, e in pairs(map) do
+				if e.shown and e.wnd:IsCursorOverWindow() and data[id] then
+					self.hint:Update(data[id].name)
+					return
+				end
+			end
+		end
+		self.hint:Update()
+	end
+end
