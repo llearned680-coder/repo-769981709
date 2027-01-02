@@ -1,0 +1,197 @@
+--[[
+	This script handles the serialization of data using the marshal library
+--]]
+local m_data = {}
+
+m_data.se_object = {}
+m_data.game_object = {}
+m_data.actor_contacts = {}
+
+local function on_pstor_load_all(obj,packet)
+	local id = obj:id()
+	local state = get_game_object_state(obj)
+	if (state and db.storage[id]) then
+		if (state.pstor_all) then
+			db.storage[id].pstor = state.pstor_all
+			state.pstor_all = nil
+		end 
+
+		if (state.pstor_ctime) then
+			db.storage[id].pstor_ctime = state.pstor_ctime
+			state.pstor_ctime = nil
+		end
+	end
+end
+
+local function server_entity_on_unregister(se_obj, typ)
+	local id = se_obj.id
+	if (m_data.se_object[id]) then
+		m_data.se_object[id] = nil
+	end
+	if (m_data.game_object[id]) then
+		m_data.game_object[id] = nil
+	end
+end
+
+local function actor_on_first_update()
+	alife_first_update() 
+	on_after_load_state()
+end
+
+function on_game_start()
+	if not (USE_MARSHAL) then return end
+	RegisterScriptCallback("on_pstor_load_all",on_pstor_load_all)
+	RegisterScriptCallback("actor_on_first_update",actor_on_first_update)
+end
+
+function on_before_load_state()
+	local prev_version = m_data.GAME_VERSION
+	local new_version = GAME_VERSION
+	if prev_version and (prev_version ~= new_version) then
+		if m_data.comp_mule and m_data.comp_mule.assigned_items then
+			m_data.companion_assigned_items = dup_table(m_data.comp_mule.assigned_items)
+			m_data.comp_mule = nil
+		end
+	end
+end
+
+function on_after_load_state()
+	local prev_version = m_data.GAME_VERSION
+	local new_version = GAME_VERSION
+	if prev_version and (prev_version ~= new_version) then
+		if m_data.npc_pda then
+			for id, info in pairs(m_data.npc_pda) do
+				local se_pda = alife_object(id)
+				if se_pda and info then
+					local sec = se_pda:section_name()
+					local p_id = se_pda.parent_id
+					alife_release(se_pda)
+					if p_id then
+						local se_parent = p_id == AC_ID and db.actor or alife_object(p_id)
+						if se_parent then
+							local se_pda_new = alife_create_item(sec, se_parent)
+							if se_pda_new then
+								se_save_var( se_pda_new.id, se_pda_new:name(), "info", dup_table(info) )
+							end
+						end
+					end
+				end
+			end
+			m_data.npc_pda = nil
+		end
+		
+		if m_data.item_parts_state then
+			for id, data in pairs(m_data.item_parts_state) do
+				local se_item = alife_object(id)
+				if se_item and data then
+					se_save_var( se_item.id, se_item:name(), "parts", dup_table(data) )
+				end
+			end
+			m_data.item_parts_state = nil
+		end
+		
+		if m_data.disguise_unpatched_outfit then
+			for id, state in pairs(m_data.disguise_unpatched_outfit) do
+				local se_item = alife_object(id)
+				if se_item and state then
+					se_save_var( se_item.id, se_item:name(), "unpatched", true )
+				end
+			end
+			m_data.disguise_unpatched_outfit = nil
+		end
+		
+		local to_replace = {
+			["detector_anomaly"] = true,
+			["detector_radio"] = true,
+			["detector_geiger"] = true,
+		}
+		local sim = alife()
+		for i=1,65534 do
+			local se_obj = sim:object(i)
+			local sec = se_obj and se_obj:section_name()
+			if sec and to_replace[sec] then
+				local p_id = se_obj.parent_id
+				alife_release(se_obj)
+				if p_id then
+					local se_parent = p_id == AC_ID and db.actor or alife_object(p_id)
+					alife_create_item(sec, se_parent)
+				end
+			end
+		end
+	end
+end
+
+function CALifeStorageManager_before_save(fname)
+	if not (USE_MARSHAL) then return end
+
+	-- [Резервная блокировка]
+	if db.actor and load_var(db.actor, "ms_block_saves_active") then
+		return 
+	end
+
+	m_data.GAME_VERSION = GAME_VERSION
+	SendScriptCallback("save_state",m_data)
+	for id,t in pairs(db.storage) do
+		if (m_data.game_object[id]) then
+			if (t.pstor and not is_empty(t.pstor)) then
+				m_data.game_object[id].pstor_all = t.pstor
+			end
+			if (t.pstor_ctime and not is_empty(t.pstor_ctime)) then 
+				m_data.game_object[id].pstor_ctime = t.pstor_ctime
+			end
+		end
+	end
+	for id,tbl in pairs(m_data.game_object) do 
+		for k,v in pairs(tbl) do
+			if (type(v) == "table" and is_empty(v)) then 
+				m_data.game_object[id][k] = nil
+			end
+		end
+	end
+	local data = marshal.encode(m_data)
+	if not (data) then return end
+	local path = getFS():update_path('$game_saves$', '')
+	lfs.mkdir(path) 
+	path = path .. fname:sub(0,-6):lower() .. ".scoc"
+	local savegame = io.open(path,"wb")
+	if not (io.type(savegame) == "file") then
+		printe("!Error: Unable to write to %s",path)
+		return 
+	end
+	savegame:write(data)
+	savegame:close()
+end 
+
+function CALifeStorageManager_save(fname) end 
+function CALifeStorageManager_load(fname)
+	if not (USE_MARSHAL) then return end 
+	local path = fname:sub(0,-6) .. ".scoc"
+	local savegame = io.open(path,"rb")
+	if not (io.type(savegame) == "file") then return end
+	local data = savegame:read("*all")
+	savegame:close()
+	if not (data and data ~= "") then return end
+	m_data = marshal.decode(data)
+	on_before_load_state()
+	SendScriptCallback("load_state",m_data)
+end
+function get_state() return m_data end
+function decode(t) return marshal.decode(t) end
+function get_game_object_state(obj,create_if_dont_exist)
+	local id = obj:id()
+	if not (m_data.game_object[id]) then
+		if not (create_if_dont_exist) then return end
+		m_data.game_object[id] = {}
+		m_data.game_object[id].name = obj:name()
+	end
+	return m_data.game_object[id]
+end	
+function get_se_obj_state(se_obj,create_if_dont_exist)
+	local id = se_obj.id
+	if not (m_data.se_object[id]) then
+		if not (create_if_dont_exist) then return end
+		m_data.se_object[id] = {}
+		m_data.se_object[id].name = se_obj:name()
+	end
+	return m_data.se_object[id]
+end

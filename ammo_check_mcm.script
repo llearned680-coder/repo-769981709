@@ -1,0 +1,330 @@
+-- settings--
+use_clr = false
+hide_counter = true
+hide_ammo_icon = true
+
+-- locals --
+local clr00_Red = GetARGB(0xff, 0xff, 0x00, 0x00)
+local clr01_RedOrange = GetARGB(0xff, 0xff, 0x40, 0x00)
+local clr02_Orange = GetARGB(0xff, 0xff, 0x80, 0x00)
+local clr03_Amber = GetARGB(0xff, 0xff, 0xc0, 0x00)
+local clr04_LemonGlacier = GetARGB(0xff, 0xff, 0xff, 0x00)
+local clr05_LaserLemon = GetARGB(0xff, 0xff, 0xff, 0x80)
+local clr06_White = GetARGB(0xff, 0xff, 0xff, 0xff)
+
+-- the misalignment of the colors and the text means 2x the info without 2x the text.
+local messages = {
+    {m = "st_ac_near_empty", c = clr00_Red}, -- <1/10
+    {m = "st_ac_near_empty", c = clr01_RedOrange}, -- <2/10
+    {m = "st_ac_less_half", c = clr01_RedOrange}, -- <3/10
+    {m = "st_ac_less_half", c = clr02_Orange}, -- <4/10
+    {m = "st_ac_about_half", c = clr02_Orange}, -- <5/10
+    {m = "st_ac_about_half", c = clr03_Amber}, -- <6/10
+    {m = "st_ac_more_half", c = clr03_Amber}, -- <7/10
+    {m = "st_ac_more_half", c = clr04_LemonGlacier}, -- <8/10
+    {m = "st_ac_nearly_full", c = clr04_LemonGlacier}, -- <9/10
+    {m = "st_ac_nearly_full", c = clr05_LaserLemon}, -- <10/10
+    {m = "st_ac_full", c = clr06_White} -- full
+}
+
+function ac_print_dbg(msg, ...)
+    printf("![AC] " .. msg, ...)
+end
+
+function null_function()
+    return false
+end
+
+function l_round(value)
+    local min = math.floor(value + 0.5)
+    return min
+end
+
+function on_game_start()
+    -- aliases--
+    gc = game.translate_string
+
+    if magazine_binder then
+        print_dbg = magazine_binder.print_dbg
+        get_data = magazine_binder.get_data
+        set_data = magazine_binder.set_data
+        is_supported_weapon = magazine_binder.is_supported_weapon
+        is_jammed_weapon = magazines.is_jammed_weapon
+        print_dbg("MagsRedux installed. Working in integrated mode.")
+    else
+        print_dbg = ac_print_dbg -- Use own print function.
+        get_data = null_function -- Should not be called, just in case.
+        set_data = null_function -- Should not be called, just in case.
+        is_supported_weapon = null_function -- Always returns false, meaning none of the weapons are supported, fall back on vanilla ammo handling.
+        is_jammed_weapon = null_function -- Sadly, standalone mode does not report weapon jams for now.
+        print_dbg("MagsRedux not found. Working in standalone mode.")
+    end
+
+    RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
+    RegisterScriptCallback("on_option_change", on_option_change)
+    RegisterScriptCallback("actor_on_update", ac_on_update)
+end
+
+-- Script Callbacks --
+
+function on_mcm_load()
+    -- LuaFormatter off
+    ch_options = {
+        id = "rax_ammo_check",
+        sh = true,
+        gr = {
+            {id = "ammo_check", type = "slide", link = "ui_options_slider_player", text = "ui_mm_title_rax_ammo_check", size = {512, 50}, spacing = 20},
+            {id = "usecolor", type = "check", val = 1, def = false},
+            {id = "hidecounter", type = "check", val = 1, def = true},
+            {id = "hideicon", type = "check", val = 1, def = true}
+        }
+    }
+    -- LuaFormatter on
+    return ch_options
+end
+
+function actor_on_first_update()
+    on_option_change()
+end
+
+function on_option_change()
+    if ui_mcm then
+        hide_counter = ui_mcm.get("rax_ammo_check/hidecounter")
+        use_clr = ui_mcm.get("rax_ammo_check/usecolor")
+        hide_ammo_icon = ui_mcm.get("rax_ammo_check/hideicon")
+    end
+
+    pos = ActorMenu.get_maingame().m_ui_hud_states.m_ui_weapon_cur_ammo:GetWndPos()
+    pos.x = ((hide_counter and pos.x > 0) or ((not hide_counter) and pos.x < 0)) and (-1 * pos.x) or pos.x
+    ActorMenu.get_maingame().m_ui_hud_states.m_ui_weapon_cur_ammo:SetWndPos(pos)
+
+    pos = ActorMenu.get_maingame().m_ui_hud_states.m_ui_weapon_icon:GetWndPos()
+    pos.x = ((hide_ammo_icon and pos.x > 0) or ((not hide_ammo_icon) and pos.x < 0)) and (-1 * pos.x) or pos.x
+    ActorMenu.get_maingame().m_ui_hud_states.m_ui_weapon_icon:SetWndPos(pos)
+end
+
+-- [[AC-FIX BEGIN]] --------------------------------------------------------------------------------
+-- Main function (v2, reliability fix) --
+--
+-- WHY THE OLD VERSION "SOMETIMES DID NOTHING":
+--   1. it returned silently when weapon:get_state() ~= 0. A weapon has many more states than "idle":
+--        0 idle | 1 showing | 2 hiding | 3 hidden | 4 BORE (idle fidget animation, plays every few seconds!)
+--        5 fire | 6 fire2 | 7 reload | 8 MISFIRE | 9 MAGEMPTY | 10 switch
+--      so the key did nothing during the bore animation, right after shooting, with a jammed weapon
+--      (the "jammed" message could never be shown) and after the last shot ("empty" could never be shown).
+--   2. any runtime error was swallowed by pcall and printed only in debug mode.
+--   3. a missing max_mag_size (nil) or an ammo section without a name crashed the function.
+--
+-- WHAT IT DOES NOW:
+--   * states 0, 4, 8, 9 are accepted
+--   * if the weapon is busy (showing / firing / reloading / switching) the key press is BUFFERED
+--     and the check runs as soon as the weapon becomes ready (up to PENDING_WINDOW_MS)
+--   * presses during an already running check are ignored (no double hide_weapon)
+--   * every failure is logged with "![AC]" and nothing is swallowed
+local PENDING_WINDOW_MS = 1200 -- ms, how long a key press waits for a busy weapon
+local RESTORE_DELAY_S = 1.5 -- s, how long the weapon stays lowered before the message appears
+local READY_STATES = {[0] = true, [4] = true, [8] = true, [9] = true} -- idle, bore, misfire, mag empty
+local DROP_STATES = {[2] = true, [3] = true} -- hiding, hidden: nothing to check
+
+local pending_until = 0 -- time_global() until which a buffered key press is retried
+local busy_until = 0 -- time_global() until which a running check blocks new ones
+
+local function ac_log_err(fmt, ...)
+    printf("![AC] " .. fmt, ...)
+end
+
+-- readable name of an ammo section, never errors
+local function ammo_name(section)
+    if not section then
+        return nil
+    end
+    local n = SYS_GetParam(0, section, "inv_name_short") or SYS_GetParam(0, section, "inv_name")
+    if n then
+        return game.translate_string(n)
+    end
+    return nil
+end
+
+-- returns message, color (or nil when there is nothing to report)
+local function build_message(weapon)
+    local weaponId = weapon:id()
+    local sec = weapon:section()
+
+    -- if magazine weapon
+    local currentAmmo = weapon:get_ammo_in_magazine()
+    if (currentAmmo == nil) then
+        return nil
+    end
+
+    local supported = is_supported_weapon(sec)
+    local message, clr = "", nil
+    local top_round = nil
+
+    if (is_jammed_weapon(weapon)) then
+        message = game.translate_string("st_ac_jammed")
+        clr = use_clr and clr00_Red or nil
+    elseif currentAmmo == 0 then
+        if supported and get_data(weaponId) == nil then
+            message = game.translate_string("st_ac_noMag")
+        else
+            message = game.translate_string("st_ac_empty")
+        end
+        clr = use_clr and clr00_Red or nil
+    else
+        local max_ammo = 0
+        local mag_data = supported and get_data(weaponId) or nil
+
+        if mag_data then
+            print_dbg("checking for section %s", tostring(mag_data.section))
+            max_ammo = SYS_GetParam(2, mag_data.section, "max_mag_size")
+            local ok, r = pcall(function()
+                local loaded = mag_data.loaded
+                local retain = magazines_mcm and magazines_mcm.get_config("retain_round")
+                return (retain and loaded[#loaded - 1]) or stack.peek(loaded)
+            end)
+            if ok then
+                top_round = r
+            end
+        else
+            -- vanilla ammo handling (also used when Mags Redux has no data for the weapon)
+            local ok, r = pcall(function()
+                local ammo_type = weapon:get_ammo_type()
+                local ammo_table = utils_item.get_ammo(nil, weaponId)
+                print_dbg("Top round index %s, ammo table has %s entries", tostring(ammo_type), #ammo_table)
+                return ammo_table[ammo_type + 1]
+            end)
+            if ok then
+                top_round = r
+            end
+            max_ammo = SYS_GetParam(2, sec, "ammo_mag_size")
+        end
+
+        -- never divide by nil / 0
+        max_ammo = tonumber(max_ammo) or 0
+        if max_ammo <= 0 then
+            max_ammo = tonumber(SYS_GetParam(2, sec, "ammo_mag_size")) or 0
+        end
+        if max_ammo <= 0 then
+            max_ammo = currentAmmo
+        end
+
+        local curAmmoPerc = currentAmmo / max_ammo
+
+        if currentAmmo == max_ammo + 1 then
+            message = game.translate_string("st_ac_plus1")
+            clr = use_clr and clr03_Amber or nil
+        elseif (curAmmoPerc > 1) then
+            message = game.translate_string("st_ac_overfull")
+            local ok, c = pcall(utils_xml.get_color, "d_purple", true) -- always colored this is an error.
+            clr = ok and c or nil
+        elseif (currentAmmo == 1 and SYS_GetParam(2, sec, "ammo_mag_size", 0) == 2) then
+            message = game.translate_string("st_ac_just_one")
+            clr = use_clr and clr03_Amber or nil
+        else
+            local idx = l_round((curAmmoPerc * 10) + .5) -- gives an interger value n for the decile of curAmmoPerc and 11 for full.
+            if idx < 1 then
+                idx = 1
+            elseif idx > 11 then
+                idx = 11
+            end
+            print_dbg("IDX is %s %s %s %s", idx, curAmmoPerc, currentAmmo, max_ammo)
+            message = game.translate_string(messages[idx].m)
+            clr = use_clr and messages[idx].c or nil
+        end
+
+        local name = ammo_name(top_round)
+        if name then
+            message = message .. ", " .. name
+        end
+    end
+
+    return message, clr
+end
+
+-- returns "done" (check started), "wait" (weapon busy, retry later) or "skip" (nothing to check)
+local function try_check()
+    local actor = db.actor
+    if not actor or not actor:alive() then
+        return "skip"
+    end
+
+    local weapon = actor:active_item()
+
+    -- ends if no weapon is in hand etc.
+    if (weapon == nil or (not IsWeapon(weapon)) or IsItem("fake_ammo_wpn", nil, weapon)) then
+        return "skip"
+    end
+
+    local state = weapon:get_state()
+    if DROP_STATES[state] then
+        return "skip"
+    end
+    if not READY_STATES[state] then
+        return "wait"
+    end
+
+    local message, clr = build_message(weapon)
+    if not message then
+        return "skip"
+    end
+
+    busy_until = time_global() + (RESTORE_DELAY_S * 1000) + 750
+
+    actor:hide_weapon()
+    disable_info("sleep_active")
+
+    RemoveTimeEvent("ammo_check", "restore Weapon")
+    CreateTimeEvent("ammo_check", "restore Weapon", RESTORE_DELAY_S, function()
+        busy_until = 0
+        if db.actor then
+            db.actor:restore_weapon()
+        end
+        actor_menu.set_msg(1, message, 2, clr)
+        return true
+    end)
+
+    return "done"
+end
+
+function checkAmmo()
+    local now = time_global()
+    if busy_until - now > 10000 then
+        busy_until = 0 -- time_global() was restarted
+    end
+    if now < busy_until then
+        return -- a check is already running
+    end
+
+    local result = try_check()
+    if result == "wait" then
+        pending_until = now + PENDING_WINDOW_MS
+        print_dbg("weapon busy, key press buffered")
+    else
+        pending_until = 0
+    end
+end
+
+-- retries a buffered key press until the weapon becomes ready
+function ac_on_update()
+    if pending_until == 0 then
+        return
+    end
+
+    local now = time_global()
+    if now > pending_until or pending_until - now > PENDING_WINDOW_MS + 100 or now < busy_until then
+        pending_until = 0
+        return
+    end
+
+    local ok, result = pcall(try_check)
+    if not ok then
+        pending_until = 0
+        ac_log_err("retry error: %s", tostring(result))
+        return
+    end
+
+    if result ~= "wait" then
+        pending_until = 0
+    end
+end
+-- [[AC-FIX END]] ----------------------------------------------------------------------------------

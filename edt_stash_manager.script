@@ -1,0 +1,278 @@
+-- Named stash links and a two-way inventory browser. Transfers keep item IDs.
+api={}
+local C=edt_world_common.api
+local A=edt_stash_tools.api
+local R=edt_stash_remote.api
+local entries={}
+local job=nil
+local active=nil
+local KEY='edt_stash_book_v111'
+local function escape(s) return tostring(s):gsub('%%','%%25'):gsub('\t','%%09'):gsub('\r','%%0D'):gsub('\n','%%0A') end
+local function unescape(s) return (s:gsub('%%(%x%x)',function(h) return string.char(tonumber(h,16)) end)) end
+local function encode(rows)
+ local lines={}
+ for _,row in ipairs(rows) do
+  local fields={row.id,row.name,row.section,row.level,row.label,row.enabled and '1' or '0'}
+  for i,v in ipairs(fields) do fields[i]=escape(v) end
+  lines[#lines+1]=table.concat(fields,'\t')
+ end
+ return table.concat(lines,'\n')
+end
+local function persist(rows)
+ local text=encode(rows)
+ local read,old=pcall(load_var,db.actor,KEY,'');if not read then return false end
+ local ok=pcall(save_var,db.actor,KEY,text)
+ local checked,value=pcall(load_var,db.actor,KEY,nil)
+ if ok and checked and value==text then return true end
+ pcall(save_var,db.actor,KEY,old);return false
+end
+local function copy(rows)
+ local out={};for i,row in ipairs(rows) do local r={};for k,v in pairs(row) do r[k]=v end;out[i]=r end;return out
+end
+function api.list() return copy(entries) end
+function api.load()
+ entries={};job=nil
+ if A.load then A.load() end
+ local text=db.actor and load_var(db.actor,KEY,'') or ''
+ for line in tostring(text):gmatch('[^\n]+') do
+  local fields={};for word in (line..'\t'):gmatch('(.-)\t') do fields[#fields+1]=unescape(word) end
+  local id=tonumber(fields[1])
+  if #fields==6 and id and id>=0 and id<65535 then
+   entries[#entries+1]={id=id,name=fields[2],section=fields[3],level=fields[4],label=fields[5],enabled=fields[6]=='1'}
+  end
+ end
+ local old=A.selected();if #entries==0 and old then api.remember(old) end
+end
+function api.remember(row,label)
+ if not row then return false,'edt_stash_none' end
+ local next_rows=copy(entries);local index
+ for i,r in ipairs(next_rows) do if r.id==row.id and r.name==row.name then index=i;break end end
+ local r={id=row.id,name=row.name,section=row.section,level=row.level,label=label or (index and next_rows[index].label) or row.level..' # '..row.id,enabled=true}
+ if r.name:find('[\t\r\n]') or r.section:find('[\t\r\n]') then return false,'edt_stash_unavailable' end
+ next_rows[index or #next_rows+1]=r
+ if not persist(next_rows) then return false,'edt_stash_storage' end
+ entries=next_rows;return true
+end
+function api.edit(index,label,enabled,remove)
+ if job then return false,'edt_stash_busy' end
+ local next_rows=copy(entries);local row=next_rows[index];if not row then return false,'edt_stash_none' end
+ if remove then table.remove(next_rows,index)
+ else
+  label=tostring(label or ''):gsub('[\r\n\t]',' '):sub(1,80)
+  if label:match('^%s*$') then return false,'edt_pocket_name_required' end
+  row.label=label;row.enabled=enabled==true
+ end
+ if not persist(next_rows) then return false,'edt_stash_storage' end
+ entries=next_rows;return true
+end
+local function same(obj,row) return obj and obj:name()==row.name and obj:section()==row.section end
+local function owner(obj,id) local p=obj and obj:parent();return p and p:id()==id end
+local function allowed(obj)
+ return not edt_loot_extended.protected(obj:section())
+end
+local function blocked()
+ local a=db.actor;local ids={}
+ for slot=0,16 do local obj=a:item_in_slot(slot);if obj then ids[obj:id()]=true end end
+ local obj=a:active_item();if obj then ids[obj:id()]=true end
+ for i=0,a:belt_count()-1 do obj=a:item_on_belt(i);if obj then ids[obj:id()]=true end end
+ return ids
+end
+local function inventory(source,box)
+ local out={};local excluded=source=='actor' and blocked() or {}
+ local from=source=='actor' and db.actor or box
+ local function collect(_,obj)
+  if obj and owner(obj,from:id()) and not excluded[obj:id()] and allowed(obj) then
+   out[#out+1]={id=obj:id(),name=obj:name(),section=obj:section(),label=C.tr(ini_sys:r_string_ex(obj:section(),'inv_name') or obj:section(),obj:section())}
+  end
+ end
+ if source=='actor' then from:iterate_inventory(collect,from) else from:iterate_inventory_box(collect,from) end
+ table.sort(out,function(a,b) return a.label==b.label and a.id<b.id or a.label<b.label end)
+ return out
+end
+function api.contents(index,source)
+ local row=entries[index];if not row then return nil,'edt_stash_none' end
+ if source=='actor' then return inventory('actor') end
+ local box,why=R.acquire(row);if not box then return nil,why end
+ return inventory(source,box)
+end
+function api.busy() return job~=nil or A.busy() end
+function api.start(index,source,item_id,all)
+ if api.busy() then return false,'edt_stash_busy' end
+ local targets={}
+ if all then for _,row in ipairs(entries) do if row.enabled then targets[#targets+1]=row end end
+ elseif entries[index] then targets[1]=entries[index] end
+ if #targets==0 then return false,'edt_stash_none' end
+ local items
+ if source=='actor' then
+  items=inventory('actor');local filter=A.filter();local selected={}
+  for _,row in ipairs(items) do local obj=level.object_by_id(row.id)
+   if same(obj,row) and (not item_id or row.id==item_id) and (item_id or filter[A.classify(obj)]) then selected[#selected+1]=row end
+  end
+  items=selected
+ end
+ job={targets=copy(targets),source=source,selected=item_id,items=items,target=1,index=1,pending=nil,moved=0,failed=0,skipped=0,actor_id=db.actor:id(),actor_name=db.actor:name(),level=level.name()}
+ return true
+end
+function api.cancel() if job then job.cancelled=true end end
+local function end_job(j)
+ local message=string.format(C.tr('edt_pocket_done','Moved %d; skipped %d; errors %d'),j.moved,j.skipped,j.failed)
+ if active then active.status:SetText(message);active.dirty=true end
+ job=nil;R.release()
+end
+function api.update()
+ local j=job;if not j then return end
+ if not db.actor or j.actor_id~=db.actor:id() or j.actor_name~=db.actor:name() or j.level~=level.name() then job=nil;R.release();return end
+ local row=j.targets[j.target]
+ if not row then end_job(j);return end
+ local box,why=R.acquire(row)
+ if not box then
+  if why=='edt_pocket_wait' then return end
+  j.failed=j.failed+1;j.target=j.target+1;j.index=j.source=='actor' and j.target or 1
+  if j.source~='actor' then j.items=nil end
+  return
+ end
+ if j.pending then
+  local sent=j.pending;local obj=level.object_by_id(sent.id)
+  if not same(obj,sent) then j.failed=j.failed+1;j.pending=nil
+  elseif owner(obj,sent.to) then
+   j.moved=j.moved+1;j.pending=nil
+   if SendScriptCallback then
+    if j.source=='actor' then
+     pcall(SendScriptCallback,'ActorMenu_on_item_after_move',box:id(),obj,'loot',(EDDListType and EDDListType.iActorBag) or 1)
+     pcall(SendScriptCallback,'actor_on_item_put_in_box',box,obj)
+    else
+     pcall(SendScriptCallback,'ActorMenu_on_item_after_move',box:id(),obj,'loot',(EDDListType and EDDListType.iDeadBodyBag) or 2)
+     pcall(SendScriptCallback,'actor_on_item_take_from_box',box,obj)
+    end
+   end
+  elseif time_global()-sent.at>=3000 then j.failed=j.failed+1;j.pending=nil
+  else return end
+ end
+ if j.cancelled then end_job(j);return end
+ if not j.items then
+  j.items=inventory('stash',box)
+  if j.selected then local out={};for _,r in ipairs(j.items) do if r.id==j.selected then out[1]=r end end;j.items=out end
+ end
+ local item=j.items[j.index]
+ if not item then
+  if not R.release() then j.cancelled=true;return end
+  j.target=j.target+1
+  if j.source=='actor' then j.index=j.target else j.index=1;j.items=nil end
+  return
+ end
+ local obj=level.object_by_id(item.id);local from=j.source=='actor' and db.actor or box;local to=j.source=='actor' and box or db.actor
+ local excluded=j.source=='actor' and blocked() or {}
+ local flags={ret_value=true}
+ if same(obj,item) and owner(obj,from:id()) and not excluded[item.id] and allowed(obj) then
+  if SendScriptCallback then
+   local ok=pcall(SendScriptCallback,'ActorMenu_on_item_before_move',flags,box:id(),obj,'loot',j.source=='actor' and ((EDDListType and EDDListType.iActorBag) or 1) or ((EDDListType and EDDListType.iDeadBodyBag) or 2))
+   if not ok then flags.ret_value=false end
+  end
+  obj=level.object_by_id(item.id)
+  if flags.ret_value~=false and same(obj,item) and owner(obj,from:id()) and allowed(obj) and not (j.source=='actor' and blocked()[item.id]) then
+   local ok=pcall(from.transfer_item,from,obj,to)
+   if ok then j.pending={id=item.id,name=item.name,section=item.section,to=to:id(),at=time_global()} else j.failed=j.failed+1 end
+  else j.skipped=j.skipped+1 end
+ else j.skipped=j.skipped+1 end
+ j.index=j.index+(j.source=='actor' and #j.targets or 1)
+end
+class 'EDTStashManager' (CUIScriptWnd)
+function EDTStashManager:__init() super()
+ self:SetWndRect(Frect():set(0,0,1024,768));self:AllowMovement(false)
+ local x=CScriptXmlInit();x:ParseFile('ui_edt_stash_manager.xml');self.xml=x
+ local p=x:InitStatic('panel',self);x:InitStatic('panel:frame',p)
+ for _,key in ipairs({'title','hint'}) do x:InitTextWnd('panel:'..key,p):SetText(C.tr('edt_pocket_'..key,key)) end
+ self.selector=x:InitComboBox('panel:selector',p);self.name_field=x:InitEditBox('panel:name',p)
+ self.enabled=x:InitCheck('panel:enabled',p);self.enabled:TextControl():SetText(C.tr('edt_pocket_enabled','Include in distribute all'))
+ self.status=x:InitTextWnd('panel:status',p)
+ self.side=x:InitComboBox('panel:side',p);self.side:AddItem(C.tr('edt_pocket_actor','My inventory'),0);self.side:AddItem(C.tr('edt_pocket_stash','Stash contents'),1);self.side:SetCurrentIdx(0)
+ self.list=x:InitListBox('panel:items',p);self.list:ShowSelectedItem(true)
+ self.buttons={}
+ for _,key in ipairs({'remember','rename','forget','filter','move','deposit','move_all','take_all','refresh','close'}) do
+  local action=key;local b=x:Init3tButton('panel:'..key,p);b:TextControl():SetText(C.tr('edt_pocket_'..key,key))
+  self.buttons[key]=b
+  self:Register(b,key);self:AddCallback(key,ui_events.BUTTON_CLICKED,function() self:Action(action) end,self)
+ end
+ for key,field in pairs({selector=self.selector,side=self.side}) do
+  self:Register(field,key);self:AddCallback(key,ui_events.LIST_ITEM_SELECT,self.Select,self)
+ end
+ self:Refresh()
+end
+function EDTStashManager:Refresh()
+ local chosen=self.selector:GetCurrentIdx();self.selector:ClearList()
+ for i,row in ipairs(entries) do self.selector:AddItem(row.label..' | '..row.level..' # '..row.id,i-1) end
+ self.selector:SetCurrentIdx(math.max(0,math.min(#entries-1,chosen)));self:Select()
+end
+function EDTStashManager:Select()
+ if job then return end
+ R.release()
+ local row=entries[self.selector:GetCurrentIdx()+1]
+ self.list:RemoveAll();self.item_rows={}
+ self.name_field:SetText(row and row.label or '');self.enabled:SetCheck(row and row.enabled or false)
+ self.dirty=true;self.next_refresh=0
+end
+function EDTStashManager:Action(action)
+ if action=='close' then self:Close();return end
+ local index=self.selector:GetCurrentIdx()+1;local ok,why=true,nil
+ if action=='remember' then
+  ok=A.select();if ok then ok,why=api.remember(A.selected(),self.name_field:GetText()~='' and self.name_field:GetText() or nil) end;self:Refresh()
+ elseif action=='rename' or action=='forget' then ok,why=api.edit(index,self.name_field:GetText(),self.enabled:GetCheck(),action=='forget');self:Refresh()
+ elseif action=='filter' then A.open()
+ elseif action=='refresh' then self:Select()
+ else
+  local item=self.item_rows and self.item_rows[self.list:GetSelectedIndex()+1]
+  if action=='move' and not item then ok=false;why='edt_pocket_select_item'
+  else
+   if action=='move_all' then ok,why=api.edit(index,self.name_field:GetText(),self.enabled:GetCheck(),false) end
+   if ok then ok,why=api.start(index,action=='take_all' and 'stash' or (action=='deposit' or action=='move_all') and 'actor' or self.side:GetCurrentIdx()==0 and 'actor' or 'stash',action=='move' and item.id or nil,action=='move_all') end
+  end
+ end
+ if not ok then self.status:SetText(C.tr(why or 'edt_stash_unavailable',why or 'Unavailable'))
+ elseif action=='move' or action=='deposit' or action=='move_all' or action=='take_all' then self.status:SetText(C.tr('edt_stash_started','Transfer started')) end
+end
+function EDTStashManager:Update()
+ CUIScriptWnd.Update(self)
+ if not db.actor or not db.actor:alive() or self.level_name~=level.name() then self:Close();return end
+ if (job~=nil)~=self.locked then
+  self.locked=job~=nil
+  for _,field in ipairs({self.selector,self.side,self.name_field,self.enabled}) do field:Enable(not self.locked) end
+  for key,button in pairs(self.buttons) do if key~='close' then button:Enable(not self.locked) end end
+  if not self.locked then self:Select() end
+ end
+ if job or not self.dirty or time_global()<(self.next_refresh or 0) then return end
+ self.next_refresh=time_global()+250
+ local ok,items,why=pcall(api.contents,self.selector:GetCurrentIdx()+1,self.side:GetCurrentIdx()==0 and 'actor' or 'stash')
+ if not ok then printf('[EDT][STASH] browser failed: %s',tostring(items));self.status:SetText(C.tr('edt_stash_unavailable','Stash unavailable'));return end
+ if not items then self.waiting=true;self.status:SetText(C.tr(why,why));return end
+ self.list:RemoveAll();self.item_rows=items
+ for _,row in ipairs(items) do self.list:AddTextItem(row.label..' # '..row.id) end
+ if self.waiting then self.status:SetText(C.tr('edt_pocket_ready','Connected'));self.waiting=false end
+ self.dirty=false
+end
+function EDTStashManager:Close()
+ self:HideDialog();api.cancel();if not job then R.release() end
+ if Unregister_UI then Unregister_UI('EDTStashManager') end;active=nil;GUI=nil
+end
+function EDTStashManager:OnKeyboard(key,event)
+ if event==ui_events.WINDOW_KEY_PRESSED and key==DIK_keys.DIK_ESCAPE then self:Close();return true end
+ return CUIScriptWnd.OnKeyboard(self,key,event)
+end
+function api.open()
+ if active then active:Close() end
+ active=EDTStashManager();active.level_name=level.name();GUI=active;active:ShowDialog(true)
+ if Register_UI then Register_UI('EDTStashManager','edt_stash_manager','GUI') end
+ return true
+end
+function on_game_start()
+ RegisterScriptCallback('actor_on_first_update',api.load)
+ RegisterScriptCallback('actor_on_update',function()
+  local ok,why=pcall(api.update)
+  if not ok then
+   printf('[EDT][STASH] job failed: %s',tostring(why));job=nil;R.release()
+   if active then active.status:SetText(C.tr('edt_stash_unavailable','Stash unavailable')) end
+  end
+ end)
+ RegisterScriptCallback('on_before_level_changing',function() job=nil;if active then active:Close() end;R.release() end)
+ RegisterScriptCallback('on_before_load_input',function() job=nil;if active then active:Close() end end)
+ RegisterScriptCallback('on_before_save_input',function(flags) if job and flags then flags.ret=true end end)
+end

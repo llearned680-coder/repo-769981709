@@ -1,0 +1,1593 @@
+edt_npc_appearance = edt_npc_appearance or {}
+local ext = edt_npc_appearance
+local catalog = (edt_npc_00_visual_catalog and edt_npc_00_visual_catalog.catalog) or {}
+
+local ORIG_VISUAL = "edt_v16_npc_original_visual"
+local ORIG_OVERRIDE = "edt_v16_npc_original_visual_override"
+local CUR_TIER = "edt_v16_npc_visual_tier"
+local CUR_VARIANT = "edt_v16_npc_visual_variant"
+local STRICT_COSMETIC = "edt_v16_npc_strict_cosmetic_v1"
+
+local rows = {}
+local registered, retry_at = false, 0
+local transactions = {}
+local pending_flag_restores = {}
+local clone_transactions = {}
+local applied_registry = {}
+local next_process_at = 0
+local browser_selection = {}
+local browser_signature = {}
+local catalog_cache = {}
+
+local TX_QUEUE_DELAY = 250
+local TX_OFFLINE_SETTLE = 300
+local TX_PACKET_SETTLE = 300
+local TX_VERIFY_DELAY = 150
+local TX_OFFLINE_TIMEOUT = 4500
+local TX_FORCE_OFFLINE_DELAY = 700 
+local TX_SPAWN_TIMEOUT = 6500
+local TX_TOTAL_TIMEOUT = 12000
+local TX_TICK = 50
+local CLONE_PREP_TIMEOUT = 3500
+local CLONE_SPAWN_TIMEOUT = 6500
+local CLONE_OLD_OFFLINE_TIMEOUT = 4500
+local CLONE_TOTAL_TIMEOUT = 15000
+local CLONE_NEW_STABLE_DELAY = 350
+local CLONE_OLD_RELEASE_GRACE = 250
+local CLONE_REUSE_COOLDOWN = 500
+local last_clone_commit_at = 0
+
+local function tr(id, fallback)
+    if game and game.translate_string then
+        local ok, v = pcall(game.translate_string, id)
+        if ok and v and v ~= "" and v ~= id then return v end
+    end
+    return fallback or id
+end
+
+local function say(msg)
+    if ui_debug_launcher and ui_debug_launcher.send_output then
+        if pcall(ui_debug_launcher.send_output, "~[EDT] " .. tostring(msg)) then return end
+    end
+    printf("[EDT][APPEARANCE] %s", tostring(msg))
+end
+
+local function record(action, result)
+    if edt_loot_extended and edt_loot_extended.record then
+        pcall(edt_loot_extended.record, "appearance", action, result)
+    end
+end
+
+local function target()
+    if edt_npc_extended and edt_npc_extended.get_selected_npc then
+        local ok, npc = pcall(edt_npc_extended.get_selected_npc)
+        if ok then return npc end
+    end
+    return nil
+end
+
+local function name(npc)
+    if edt_npc_extended and edt_npc_extended.get_object_name then
+        local ok, v = pcall(edt_npc_extended.get_object_name, npc)
+        if ok and v then return v end
+    end
+    return "NPC"
+end
+
+local function section(npc)
+    if edt_npc_extended and edt_npc_extended.get_object_section then
+        local ok, v = pcall(edt_npc_extended.get_object_section, npc)
+        if ok then return v end
+    end
+    return nil
+end
+
+local function community(npc)
+    local ok, v = pcall(character_community, npc)
+    return ok and v and tostring(v) or nil
+end
+
+local function current_visual(npc)
+    if not npc then return nil end
+    local ok, v = pcall(function() return npc:get_visual_name() end)
+    return ok and v and tostring(v) or nil
+end
+
+local function object_id(obj)
+    if not obj then return nil end
+    local ok, id = pcall(function() return obj:id() end)
+    return ok and id or nil
+end
+
+local function is_story_or_task(npc)
+    if not npc then return true end
+    local id = object_id(npc)
+
+    -- Standalone sim_default NPCs created by Object Spawner may have no squad.
+    -- Anomaly's is_non_story() returns false in that case as well, so only use the
+    -- helper when a real squad exists. Explicit object/squad story IDs stay authoritative.
+    if edt_npc_extended and edt_npc_extended.is_story_npc then
+        local ok, yes = pcall(edt_npc_extended.is_story_npc, npc)
+        if ok and yes then return true end
+    end
+    if id and get_object_story_id then
+        local ok, sid = pcall(get_object_story_id, id)
+        if ok and sid then return true end
+    end
+    local squad = nil
+    if get_object_squad then
+        local ok_s, sq = pcall(get_object_squad, npc)
+        if ok_s then squad = sq end
+    end
+    if squad then
+        if get_object_story_id then
+            local ok_sid, sid = pcall(get_object_story_id, squad.id)
+            if ok_sid and sid then return true end
+        end
+        if dialogs_axr_companion and type(dialogs_axr_companion.is_non_story) == "function" then
+            local ok_native, non_story = pcall(dialogs_axr_companion.is_non_story, nil, npc)
+            if ok_native and non_story == false then return true end
+        end
+    end
+    if id and edt_npc_extended and edt_npc_extended.is_task_related then
+        local ok, yes = pcall(edt_npc_extended.is_task_related, id)
+        if ok and yes then return true end
+    end
+    return false
+end
+
+local function is_companion(npc)
+    if not npc then return false end
+    if edt_npc_extended and edt_npc_extended.is_companion then
+        local ok, yes = pcall(edt_npc_extended.is_companion, npc)
+        if ok then return yes == true end
+    end
+    local ok, yes = pcall(function() return npc:has_info("npcx_is_companion") end)
+    return ok and yes == true
+end
+
+local function is_generic_sim_npc(npc)
+    local sec = tostring(section(npc) or "")
+    if sec:find("sim_default_", 1, true) ~= nil then return true end
+
+    -- custom spawn section while keeping a sim_default character profile.
+    -- Treat that as the same ordinary simulation NPC, but keep the story/task
+    -- guards in editable() authoritative.
+    local id = object_id(npc)
+    local se = id and alife_object and alife_object(id) or nil
+    if se then
+        local ok_p, profile = pcall(function() return se:profile_name() end)
+        if ok_p and profile and tostring(profile):find("sim_default_", 1, true) ~= nil then return true end
+        if utils_stpk and utils_stpk.get_stalker_data then
+            local ok_d, data = pcall(utils_stpk.get_stalker_data, se)
+            if ok_d and type(data) == "table" then
+                local cp = tostring(data.character_profile or "")
+                local sc = tostring(data.specific_character or "")
+                if cp:find("sim_default_", 1, true) ~= nil or sc:find("sim_default_", 1, true) ~= nil then return true end
+            end
+        end
+    end
+    return false
+end
+
+local function npc_busy(npc)
+    if not npc then return true, "target" end
+    local ok_t, talking = pcall(function() return npc:is_talking() end)
+    if ok_t and talking then return true, "talking" end
+    if state_mgr and state_mgr.is_npc_in_combat then
+        local ok_c, combat = pcall(state_mgr.is_npc_in_combat, npc)
+        if ok_c and combat then return true, "combat" end
+    end
+    return false, nil
+end
+
+local function editable(npc)
+    if not npc then return false, tr("edt_na_need_target", "Aim at a living stalker or remember one first.") end
+    local alive_ok, alive = pcall(function() return npc:alive() end)
+    if not alive_ok or not alive then return false, tr("edt_na_need_target", "Aim at a living stalker or remember one first.") end
+    if is_story_or_task(npc) then return false, tr("edt_na_blocked_story", "Appearance changes are blocked for story, story-squad and task NPCs.") end
+    if not is_generic_sim_npc(npc) then return false, tr("edt_na_blocked_generic", "For safety, appearance editing is limited to generic sim_default NPCs.") end
+    local busy, why = npc_busy(npc)
+    if busy then
+        if why == "combat" then return false, tr("edt_na_blocked_combat", "Appearance restart is blocked while this NPC is in combat.") end
+        if why == "talking" then return false, tr("edt_na_blocked_talking", "Appearance restart is blocked while this NPC is talking.") end
+    end
+    local comm = community(npc)
+    if not (comm and catalog[comm]) then return false, tr("edt_na_no_catalog", "No safe same-faction visual catalog is available for this NPC.") end
+    return true, comm
+end
+
+local function tiers_for(comm)
+    local t = {}
+    for tier, arr in pairs(catalog[comm] or {}) do
+        if type(tier) == "number" and type(arr) == "table" and #arr > 0 then t[#t+1] = tier end
+    end
+    table.sort(t)
+    return t
+end
+
+local function locate_visual(comm, visual)
+    if not (comm and visual and catalog[comm]) then return nil, nil end
+    for tier, arr in pairs(catalog[comm]) do
+        for i, v in ipairs(arr) do
+            if tostring(v):lower() == tostring(visual):lower() then return tonumber(tier), i end
+        end
+    end
+    return nil, nil
+end
+
+local function load_num(npc, key)
+    if not load_var then return nil end
+    local ok, v = pcall(load_var, npc, key, nil)
+    return ok and tonumber(v) or nil
+end
+
+local function save_num(npc, key, v)
+    if save_var then pcall(save_var, npc, key, v) end
+end
+
+local function visual_exists(visual)
+    if not visual or visual == "" then return false end
+    if not (getFS and getFS()) then return true end
+    local ok, found = pcall(function()
+        return getFS():exist("$game_meshes$", tostring(visual) .. ".ogf")
+    end)
+    return ok and found ~= nil and found ~= false
+end
+
+local function trim(v)
+    return tostring(v or ""):gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function equipment_signature(visual)
+    if not (visual and death_manager and death_manager.get_outfit_by_npc_visual) then return nil, nil, false end
+    local ok, tbl = pcall(death_manager.get_outfit_by_npc_visual, visual)
+    if not ok or type(tbl) ~= "table" or not tbl[1] then return nil, nil, false end
+    local outfit = trim(tbl[1])
+    local helmet = trim(tbl[2])
+    if outfit == "" then return nil, nil, false end
+    return outfit, helmet, true
+end
+
+local function base_visual(comm, tier)
+    local arr = comm and catalog[comm] and catalog[comm][tonumber(tier)] or nil
+    return arr and arr[1] or nil
+end
+
+local function community_from_section(sec)
+    sec = tostring(sec or "")
+    local token = sec:match("^sim_default_([^_]+)")
+    if token == "military" then return "army" end
+    if token == "duty" then return "dolg" end
+    if token == "merc" then return "killer" end
+    if token and catalog[token] then return token end
+    return nil
+end
+
+local function server_community(se)
+    if not se then return nil end
+    local ok, sec = pcall(function() return se:section_name() end)
+    return ok and community_from_section(sec) or nil
+end
+
+local function persistent_pstor(id, create)
+    if db and db.storage and db.storage[id] then
+        db.storage[id].pstor = db.storage[id].pstor or {}
+        return db.storage[id].pstor
+    end
+    local md = alife_storage_manager and alife_storage_manager.get_state and alife_storage_manager.get_state() or nil
+    if not (md and md.game_object) then return nil end
+    local gs = md.game_object[id] or md.game_object[tostring(id)]
+    if not gs and create then
+        gs = {}
+        md.game_object[id] = gs
+    end
+    if gs then
+        if create then gs.pstor_all = gs.pstor_all or {} end
+        return gs.pstor_all
+    end
+    return nil
+end
+
+local function persist_marker(id, key, value)
+    local p = persistent_pstor(id, value ~= nil)
+    if p then p[key] = value end
+end
+
+local function runtime_visual_state(se)
+    if not (se and alife_storage_manager and alife_storage_manager.get_se_obj_state) then return nil, nil end
+    local ok, st = pcall(alife_storage_manager.get_se_obj_state, se)
+    if not ok or type(st) ~= "table" then return nil, nil end
+    local v = st.visual
+    if v == nil or v == "" then v = nil end
+    return st, v and tostring(v) or nil
+end
+
+local function saved_original_override(npc)
+    if not (npc and load_var) then return nil end
+    local ok, v = pcall(load_var, npc, ORIG_OVERRIDE, nil)
+    return ok and v and v ~= "" and tostring(v) or nil
+end
+
+local function set_runtime_visual_override(se, value)
+    local st = runtime_visual_state(se)
+    if not st then return false, "state_missing" end
+    st.visual = value and tostring(value) or nil
+    return true
+end
+
+local function preserve_original(npc)
+    if not (npc and save_var and load_var) then return end
+    local ok, orig = pcall(load_var, npc, ORIG_VISUAL, nil)
+    if not (ok and orig and orig ~= "") then
+        local vis = current_visual(npc)
+        if vis then pcall(save_var, npc, ORIG_VISUAL, vis) end
+    end
+
+    -- an error. It will be mirrored to the EDT-selected visual while edited and
+    -- restored on Reset. This is the key compatibility path for NPCs.
+    local id = object_id(npc)
+    local se = id and alife_object and alife_object(id) or nil
+    local _, override = runtime_visual_state(se)
+    if override and not saved_original_override(npc) then
+        pcall(save_var, npc, ORIG_OVERRIDE, override)
+        printf("[EDT][APPEARANCE] captured external state.visual id=%s visual=%s", tostring(id), tostring(override))
+    end
+end
+
+local function stpk_visual(se)
+    if not (se and utils_stpk and utils_stpk.get_stalker_data) then return nil end
+    local ok, data = pcall(utils_stpk.get_stalker_data, se)
+    if not ok or not data then return nil end
+    return data.visual_name and tostring(data.visual_name) or nil
+end
+
+local function write_stpk_visual(se, visual)
+    if not (se and visual and utils_stpk and utils_stpk.get_stalker_data and utils_stpk.set_stalker_data) then
+        return false, "stpk_api"
+    end
+    if se.online then return false, "not_offline" end
+    local ok_d, data = pcall(utils_stpk.get_stalker_data, se)
+    if not ok_d or not data then return false, "get_stalker_data" end
+    data.visual_name = tostring(visual)
+    local ok_s, err_s = pcall(utils_stpk.set_stalker_data, data, se)
+    if not ok_s then return false, tostring(err_s or "set_stalker_data") end
+    local ok_v, verify = pcall(utils_stpk.get_stalker_data, se)
+    if not ok_v or not verify or tostring(verify.visual_name or ""):lower() ~= tostring(visual):lower() then
+        return false, "verify_packet"
+    end
+    return true
+end
+
+local function has_edt_marker(npc, id)
+    if applied_registry[id] then return true end
+    if load_var and npc then
+        local ok, v = pcall(load_var, npc, ORIG_VISUAL, nil)
+        if ok and v and v ~= "" then return true end
+    end
+    local p = persistent_pstor(id, false)
+    return p and (p[ORIG_VISUAL] ~= nil or p[CUR_TIER] ~= nil or p[CUR_VARIANT] ~= nil) or false
+end
+
+local function capture_runtime_override(npc, se)
+    local _, current = runtime_visual_state(se)
+    local original = saved_original_override(npc)
+    if current and not original and save_var then
+        pcall(save_var, npc, ORIG_OVERRIDE, current)
+        original = current
+    end
+    if current or original then
+        printf("[EDT][APPEARANCE] state.visual compatibility id=%s current=%s original=%s", tostring(object_id(npc) or (se and se.id)), tostring(current or "-"), tostring(original or "-"))
+    end
+    return true, current, original
+end
+
+local function can_switch_offline(se)
+    if not se then return false end
+    if not se.can_switch_offline then return true end
+    local ok, yes = pcall(function() return se:can_switch_offline() end)
+    return not ok or yes == true
+end
+
+local function can_switch_online(se)
+    if not se then return false end
+    if not se.can_switch_online then return true end
+    local ok, yes = pcall(function() return se:can_switch_online() end)
+    return not ok or yes == true
+end
+
+local function prefetch(visual)
+    if game and game.prefetch_model and visual then pcall(game.prefetch_model, visual) end
+end
+
+local function tx_live(id)
+    return level and level.object_by_id and level.object_by_id(id) or nil
+end
+
+local function tx_se(id)
+    return alife_object and alife_object(id) or nil
+end
+
+-- For squad NPCs keep the original server ID. A clone with a new ID would
+-- invalidate squad membership and the commander's identity in other scripts.
+local function squad_snapshot(npc, se)
+    local id = object_id(npc)
+    local group_id = se and tonumber(se.group_id) or nil
+    if not group_id or group_id == 65535 then return nil end
+    local squad = tx_se(group_id)
+    if not squad then return nil, "squad_missing" end
+    local count, member = 0, false
+    local ok_members = pcall(function()
+        for k in squad:squad_members() do
+            count = count + 1
+            if tonumber(k.id) == tonumber(id) then member = true end
+        end
+    end)
+    if not ok_members or not member then return nil, "squad_member_missing" end
+    local leader = nil
+    local ok_leader = pcall(function() leader = squad:commander_id() end)
+    if not ok_leader or not leader then return nil, "squad_leader_unknown" end
+    return {id=group_id, leader=tonumber(leader), count=count}
+end
+
+local function squad_matches(id, snapshot)
+    if not snapshot then return true end
+    local se = tx_se(id)
+    if not se or tonumber(se.group_id) ~= snapshot.id then return false end
+    local squad = tx_se(snapshot.id)
+    if not squad then return false end
+    local present, leader = false, nil
+    local ok = pcall(function()
+        leader = tonumber(squad:commander_id())
+        for k in squad:squad_members() do
+            if tonumber(k.id) == tonumber(id) then present = true end
+        end
+    end)
+    return ok and present and leader == snapshot.leader
+end
+
+local function set_switch_flags(id, allow_online, allow_offline)
+    local sim = alife and alife() or nil
+    if not sim then return false, "alife_missing" end
+    local ok1, err1 = pcall(function() sim:set_switch_online(id, allow_online and true or false) end)
+    if not ok1 then return false, "set_switch_online:" .. tostring(err1) end
+    local ok2, err2 = pcall(function() sim:set_switch_offline(id, allow_offline and true or false) end)
+    if not ok2 then return false, "set_switch_offline:" .. tostring(err2) end
+    return true
+end
+
+local function request_soft_offline(id)
+    -- Stock Anomaly pattern (utils_obj.switch_offline): disable online, allow offline.
+    return set_switch_flags(id, false, true)
+end
+
+local function request_soft_online(id)
+    -- Stock Anomaly pattern (utils_obj.switch_online): allow online, forbid offline
+    -- until the object has actually respawned.
+    return set_switch_flags(id, true, false)
+end
+
+local function restore_normal_switching(id)
+    -- Both directions enabled = return control to normal A-Life switching rules.
+    return set_switch_flags(id, true, true)
+end
+
+local function restore_transaction_flags(tx)
+    if not tx then return false, "missing_transaction" end
+    local saved = tx.switch_flags or {online=true, offline=true}
+    return set_switch_flags(tx.id, saved.online, saved.offline)
+end
+
+local function finish_success(tx, npc)
+    local id = tx.id
+    local ok_flags, why_flags = restore_transaction_flags(tx)
+    if not ok_flags then
+        printf("! [EDT][APPEARANCE] could not restore normal A-Life flags id=%s reason=%s", tostring(id), tostring(why_flags))
+    end
+    local comm = tx.community or (npc and community(npc)) or server_community(tx_se(id))
+    if tx.is_reset then
+        save_num(npc, CUR_TIER, nil)
+        save_num(npc, CUR_VARIANT, nil)
+        if save_var then
+            pcall(save_var, npc, STRICT_COSMETIC, nil)
+            pcall(save_var, npc, ORIG_OVERRIDE, nil)
+        end
+        applied_registry[id] = nil
+        record("transaction_reset", "id=" .. tostring(id) .. " visual=" .. tostring(tx.visual))
+        say(string.format(tr("edt_na_reset_done", "Original appearance restored without leaving the location: %s."), npc and name(npc) or tostring(id)))
+    else
+        save_num(npc, CUR_TIER, tx.tier)
+        save_num(npc, CUR_VARIANT, tx.variant or 1)
+        if save_var then pcall(save_var, npc, STRICT_COSMETIC, nil) end
+        applied_registry[id] = {community=comm, tier=tx.tier, variant=tx.variant or 1, visual=tx.visual, strict=false, original=tx.original_live}
+        record("transaction_done", string.format("id=%s faction=%s tier=%s variant=%s visual=%s", tostring(id), tostring(comm), tostring(tx.tier), tostring(tx.variant or 1), tostring(tx.visual)))
+        say(string.format(tr("edt_na_applied", "Appearance changed: tier=%s. NPC restarted in place and returned automatically."), tostring(tx.tier)))
+    end
+    printf("[EDT][APPEARANCE] transaction complete id=%s same_id=true visual=%s tier=%s variant=%s elapsed=%sms", tostring(id), tostring(tx.visual), tostring(tx.tier or "-"), tostring(tx.variant or 1), tostring((time_global and time_global() or tx.started) - tx.started))
+    transactions[id] = nil
+end
+
+local function finish_failure(tx, reason)
+    local se = tx_se(tx.id)
+    if se and se.online then
+        pcall(restore_transaction_flags, tx)
+    elseif se then
+        -- If a rollback timed out, leave the same object able to return online.
+        pending_flag_restores[tx.id] = tx.switch_flags
+        pcall(request_soft_online, tx.id)
+    end
+    printf("! [EDT][APPEARANCE] transaction failed id=%s phase=%s reason=%s packet_written=%s", tostring(tx.id), tostring(tx.phase), tostring(reason), tostring(tx.packet_written == true))
+    record("transaction_failed", string.format("id=%s phase=%s reason=%s", tostring(tx.id), tostring(tx.phase), tostring(reason)))
+    say(string.format(tr("edt_na_transaction_failed", "NPC appearance restart failed safely: %s."), tostring(reason)))
+    transactions[tx.id] = nil
+end
+
+local function begin_visual_transaction(npc, visual, tier, variant, is_reset, comm)
+    if not (npc and visual) then return false, "bad_args" end
+    local id = object_id(npc)
+    if not id then return false, "bad_id" end
+    if transactions[id] then return false, "busy" end
+    if not visual_exists(visual) then return false, "mesh_missing" end
+
+    local se = tx_se(id)
+    if not se then return false, "server_object" end
+    if not se.online then return false, "already_offline" end
+    local live = tx_live(id)
+    if not live or object_id(live) ~= id then return false, "live_mismatch" end
+    local squad, squad_error = squad_snapshot(npc, se)
+    if not squad then return false, squad_error or "squad_missing" end
+    local was_online, was_offline = true, true
+    if se.can_switch_online then pcall(function() was_online = se:can_switch_online() end) end
+    if se.can_switch_offline then pcall(function() was_offline = se:can_switch_offline() end) end
+
+    local ok_override, override_before, original_override = capture_runtime_override(npc, se)
+    if not ok_override then return false, override_before end
+
+    local server_before = stpk_visual(se) or current_visual(npc)
+    prefetch(visual)
+    transactions[id] = {
+        id = id,
+        visual = tostring(visual),
+        tier = tonumber(tier),
+        variant = tonumber(variant) or 1,
+        community = comm or community(npc),
+        is_reset = is_reset and true or false,
+        original_live = current_visual(npc),
+        original_server = server_before,
+        runtime_override_before = override_before,
+        runtime_override_original = original_override,
+        runtime_override_mode = (override_before ~= nil or original_override ~= nil),
+        phase = "queued",
+        started = time_global and time_global() or 0,
+        phase_at = time_global and time_global() or 0,
+        destroy_seen = false,
+        spawn_seen = false,
+        packet_written = false,
+        online_retry = 0,
+        force_offline_attempted = false,
+        force_offline_at = nil,
+        squad = squad,
+        switch_flags = {online=was_online == true, offline=was_offline == true},
+    }
+    printf("[EDT][APPEARANCE] transaction queued id=%s visual=%s tier=%s variant=%s reset=%s same_id=true", tostring(id), tostring(visual), tostring(tier or "-"), tostring(variant or 1), tostring(is_reset == true))
+    return true
+end
+
+local function request_rollback(tx, reason, now)
+    local se = tx_se(tx.id)
+    if not se then finish_failure(tx, reason .. ":server_missing"); return end
+    tx.failure_reason = reason
+    if tx.runtime_override_mode then
+        local ok_ro, why_ro = set_runtime_visual_override(se, tx.runtime_override_before)
+        if not ok_ro then printf("! [EDT][APPEARANCE] rollback state.visual restore failed id=%s reason=%s", tostring(tx.id), tostring(why_ro)) end
+    end
+    if tx.packet_written and not se.online and tx.original_server and visual_exists(tx.original_server) then
+        local ok, why = write_stpk_visual(se, tx.original_server)
+        if ok then
+            tx.visual = tx.original_server
+            tx.packet_written = false
+            tx.phase = "rollback_online_wait"
+            tx.phase_at = now
+            printf("! [EDT][APPEARANCE] transaction rollback packet restored id=%s visual=%s cause=%s", tostring(tx.id), tostring(tx.original_server), tostring(reason))
+            return
+        end
+        printf("! [EDT][APPEARANCE] rollback packet write failed id=%s reason=%s", tostring(tx.id), tostring(why))
+    end
+    if not se.online then
+        tx.phase = "rollback_online_wait"
+        tx.phase_at = now
+        return
+    end
+    finish_failure(tx, reason)
+end
+
+local function process_transaction(tx, now)
+    if not tx or transactions[tx.id] ~= tx then return end
+    local rolling_back = tx.phase == "rollback_online_wait" or tx.phase == "rollback_wait_spawn"
+    if tx.failure_reason == "cancelled_by_user" and not rolling_back then
+        request_rollback(tx, "cancelled_by_user", now)
+        return
+    end
+    if not rolling_back and now - tx.started > TX_TOTAL_TIMEOUT then
+        request_rollback(tx, "total_timeout", now)
+        return
+    end
+
+    local se = tx_se(tx.id)
+    if not se then finish_failure(tx, "server_missing"); return end
+
+    if tx.phase == "queued" then
+        if now - tx.phase_at < TX_QUEUE_DELAY then return end
+        local npc = tx_live(tx.id)
+        if not npc then finish_failure(tx, "target_disappeared_before_restart"); return end
+        if is_story_or_task(npc) or not squad_matches(tx.id, tx.squad) then finish_failure(tx, "squad_or_target_changed"); return end
+        local busy, why = npc_busy(npc)
+        if busy then finish_failure(tx, "target_busy_" .. tostring(why)); return end
+        if not se.online then finish_failure(tx, "unexpected_offline"); return end
+        local ok, err = request_soft_offline(tx.id)
+        if not ok then finish_failure(tx, "soft_offline:" .. tostring(err)); return end
+        tx.phase = "wait_offline"
+        tx.phase_at = now
+        tx.offline_seen_at = nil
+        printf("[EDT][APPEARANCE] transaction phase id=%s phase=wait_offline", tostring(tx.id))
+        return
+    end
+
+    if tx.phase == "wait_offline" then
+        local live = tx_live(tx.id)
+        if not se.online and not live then
+            tx.offline_seen_at = tx.offline_seen_at or now
+            if (tx.destroy_seen or now - tx.offline_seen_at >= TX_OFFLINE_SETTLE) and now - tx.offline_seen_at >= TX_OFFLINE_SETTLE then
+                tx.phase = "write_packet"
+                tx.phase_at = now
+            end
+            return
+        end
+
+        
+        -- ALife set_switch_online(false)/set_switch_offline(true) request while
+        -- they are inside the switch distance. Stock Anomaly's own
+        -- xr_effects.change_visual handles the same case by calling the server
+        -- object's switch_offline() once and only writing the STPK packet after
+        -- net_destroy. Do the same as a delayed fallback, never in the same frame
+        -- as the initial request and never repeatedly. Keeping the same server ID
+        -- preserves squad membership and commander identity.
+        if not tx.force_offline_attempted and now - tx.phase_at >= TX_FORCE_OFFLINE_DELAY then
+            tx.force_offline_attempted = true
+            tx.force_offline_at = now
+            local allowed = can_switch_offline(se)
+            local ok_force, err_force = pcall(function() se:switch_offline() end)
+            printf("[EDT][APPEARANCE] offline fallback id=%s allowed=%s invoked=%s error=%s",
+                tostring(tx.id), tostring(allowed), tostring(ok_force), tostring(ok_force and "-" or err_force))
+            -- Do not write the packet here. Wait until both server and live object
+            -- report offline so other per-frame addon hooks can finish safely.
+            return
+        end
+
+        if now - tx.phase_at > TX_OFFLINE_TIMEOUT then
+            request_rollback(tx, tx.force_offline_attempted and "offline_timeout_after_force" or "offline_timeout", now)
+        end
+        return
+    end
+
+    if tx.phase == "write_packet" then
+        if se.online or tx_live(tx.id) then
+            request_rollback(tx, "not_stably_offline", now)
+            return
+        end
+        if not squad_matches(tx.id, tx.squad) then request_rollback(tx, "squad_changed_before_write", now); return end
+        local ok, why = write_stpk_visual(se, tx.visual)
+        if not ok then request_rollback(tx, "packet_write:" .. tostring(why), now); return end
+        if tx.runtime_override_mode then
+            local desired_override = tx.is_reset and tx.runtime_override_original or tx.visual
+            local ok_ro, why_ro = set_runtime_visual_override(se, desired_override)
+            if not ok_ro then request_rollback(tx, "runtime_override_write:" .. tostring(why_ro), now); return end
+            printf("[EDT][APPEARANCE] state.visual synchronized id=%s visual=%s reset=%s", tostring(tx.id), tostring(desired_override or "nil"), tostring(tx.is_reset == true))
+        end
+        tx.packet_written = true
+        tx.phase = "wait_online_request"
+        tx.phase_at = now
+        printf("[EDT][APPEARANCE] transaction phase id=%s phase=packet_written visual=%s", tostring(tx.id), tostring(tx.visual))
+        return
+    end
+
+    if tx.phase == "wait_online_request" then
+        if now - tx.phase_at < TX_PACKET_SETTLE then return end
+        if se.online then
+            tx.phase = "wait_spawn"
+            tx.phase_at = now
+            return
+        end
+        local ok, err = request_soft_online(tx.id)
+        if not ok then request_rollback(tx, "soft_online:" .. tostring(err), now); return end
+        tx.online_retry = tx.online_retry + 1
+        tx.phase = "wait_spawn"
+        tx.phase_at = now
+        printf("[EDT][APPEARANCE] transaction phase id=%s phase=wait_spawn request=alife_flags", tostring(tx.id))
+        return
+    end
+
+    if tx.phase == "wait_spawn" then
+        local npc = tx_live(tx.id)
+        if npc and se.online then
+            tx.spawn_seen_at = tx.spawn_seen_at or now
+            if now - tx.spawn_seen_at < TX_VERIFY_DELAY then return end
+            local actual = current_visual(npc)
+            if not squad_matches(tx.id, tx.squad) then
+                request_rollback(tx, "squad_changed_after_spawn", now)
+            elseif actual and tostring(actual):lower() == tostring(tx.visual):lower() then
+                finish_success(tx, npc)
+            else
+                request_rollback(tx, "spawn_visual_mismatch:" .. tostring(actual or "nil"), now)
+            end
+            return
+        end
+        if now - tx.phase_at > TX_SPAWN_TIMEOUT then
+            if not se.online and tx.online_retry < 3 then
+                local ok = request_soft_online(tx.id)
+                if ok then
+                    tx.online_retry = tx.online_retry + 1
+                    tx.phase_at = now
+                    printf("[EDT][APPEARANCE] transaction retry id=%s request=alife_flags count=%s", tostring(tx.id), tostring(tx.online_retry))
+                    return
+                end
+            end
+            request_rollback(tx, "spawn_timeout", now)
+        end
+        return
+    end
+
+    if tx.phase == "rollback_online_wait" then
+        if now - tx.phase_at < TX_PACKET_SETTLE then return end
+        if not se.online then
+            local ok, err = request_soft_online(tx.id)
+            if not ok then
+                finish_failure(tx, "rollback_soft_online:" .. tostring(err))
+                return
+            end
+        end
+        tx.phase = "rollback_wait_spawn"
+        tx.phase_at = now
+        return
+    end
+
+    if tx.phase == "rollback_wait_spawn" then
+        local npc = tx_live(tx.id)
+        if npc and se.online then
+            pcall(restore_transaction_flags, tx)
+            finish_failure(tx, tx.failure_reason or "rolled_back")
+            return
+        end
+        if now - tx.phase_at > TX_SPAWN_TIMEOUT then
+            finish_failure(tx, (tx.failure_reason or "rollback") .. ":rollback_spawn_timeout")
+        end
+    end
+end
+
+local function process_transactions(now)
+    for _, tx in pairs(transactions) do
+        process_transaction(tx, now)
+        return
+    end
+end
+
+
+local function clone_tx_for_id(id)
+    id = tonumber(id)
+    if not id then return nil end
+    for _, tx in pairs(clone_transactions) do
+        if tx and (tx.old_id == id or tx.new_id == id) then return tx end
+    end
+    return nil
+end
+
+local function clone_server_section(se)
+    if not se then return nil end
+    local ok, sec = pcall(function() return se:section_name() end)
+    return ok and sec and tostring(sec) or nil
+end
+
+local function clone_has_squad(npc, se)
+    if get_object_squad and npc then
+        local ok, sq = pcall(get_object_squad, npc)
+        if ok and sq then return true end
+    end
+    if se and se.group_id and tonumber(se.group_id) and tonumber(se.group_id) ~= 65535 then return true end
+    return false
+end
+
+local function clone_release_offline(se)
+    if not se then return true end
+    if se.online then return false, "release_online" end
+    local sim = alife and alife() or nil
+    if not sim then return false, "alife_missing" end
+    pcall(function() if alife_record then alife_record(se, false) end end)
+    local ok, err = pcall(function() sim:release(se, true) end)
+    return ok, ok and nil or tostring(err)
+end
+
+local function clone_set_server_switchable(se, online_ok, offline_ok)
+    if not se then return end
+    if se.can_switch_online then pcall(function() se:can_switch_online(online_ok and true or false) end) end
+    if se.can_switch_offline then pcall(function() se:can_switch_offline(offline_ok and true or false) end) end
+end
+
+local IDENTITY_FIELDS = {
+    "money", "specific_character", "trader_flags", "character_profile", "community_index",
+    "rank", "reputation", "character_name", "dead_body_can_take", "dead_body_closed",
+    "g_team", "g_squad", "g_group", "health", "dynamic_out_restrictions", "dynamic_in_restrictions",
+    "base_out_restrictors", "base_in_restrictors", "equipment_preferences", "weapon_preferences"
+}
+
+local function deep_copy(v, seen)
+    if type(v) ~= "table" then return v end
+    seen = seen or {}
+    if seen[v] then return seen[v] end
+    local out = {}
+    seen[v] = out
+    for k, x in pairs(v) do out[deep_copy(k, seen)] = deep_copy(x, seen) end
+    return out
+end
+
+local function snapshot_storage(id)
+    local md = alife_storage_manager and alife_storage_manager.get_state and alife_storage_manager.get_state() or nil
+    if not md then return nil end
+    local snap = {}
+    if md.game_object then
+        local v = md.game_object[id] or md.game_object[tostring(id)]
+        if type(v) == "table" then snap.game_object = deep_copy(v) end
+    end
+    if md.se_object then
+        local v = md.se_object[id] or md.se_object[tostring(id)]
+        if type(v) == "table" then snap.se_object = deep_copy(v) end
+    end
+    return snap
+end
+
+local function migrate_storage(old_id, new_id, snap)
+    if not snap then return end
+    local md = alife_storage_manager and alife_storage_manager.get_state and alife_storage_manager.get_state() or nil
+    if not md then return end
+    if snap.game_object and md.game_object then
+        local v = deep_copy(snap.game_object)
+        if type(v) == "table" then
+            v.visual = nil
+            v.edt_v16_deferred_visual = nil
+        end
+        md.game_object[new_id] = v
+        md.game_object[tostring(new_id)] = nil
+        md.game_object[old_id] = nil
+        md.game_object[tostring(old_id)] = nil
+    end
+    if snap.se_object and md.se_object then
+        md.se_object[new_id] = deep_copy(snap.se_object)
+        md.se_object[tostring(new_id)] = nil
+        md.se_object[old_id] = nil
+        md.se_object[tostring(old_id)] = nil
+    end
+end
+
+local function copy_identity_packet(old_se, new_se, visual)
+    if not (old_se and new_se and utils_stpk and utils_stpk.get_stalker_data and utils_stpk.set_stalker_data) then
+        return false, "stpk_identity_api"
+    end
+    local ok_old, old_data = pcall(utils_stpk.get_stalker_data, old_se)
+    local ok_new, new_data = pcall(utils_stpk.get_stalker_data, new_se)
+    if not ok_old or type(old_data) ~= "table" then return false, "identity_old_packet" end
+    if not ok_new or type(new_data) ~= "table" then return false, "identity_new_packet" end
+    for _, key in ipairs(IDENTITY_FIELDS) do
+        if old_data[key] ~= nil then new_data[key] = deep_copy(old_data[key]) end
+    end
+    new_data.visual_name = tostring(visual)
+    local ok_set, err = pcall(utils_stpk.set_stalker_data, new_data, new_se)
+    if not ok_set then return false, "identity_write:" .. tostring(err) end
+
+    -- STATE_Read alone is not enough for identity on every stalker profile.
+    -- The engine may regenerate the visible name from the server profile when the
+    -- replacement first goes online. Apply the same server-side setters used by
+    -- Anomaly's Azazel / Warfare identity-transfer code before net-spawn.
+    local profile_name = nil
+    pcall(function() profile_name = old_se:profile_name() end)
+    if profile_name and tostring(profile_name) ~= "" then
+        pcall(function() new_se:set_profile_name(profile_name) end)
+    end
+    if old_data.character_name and tostring(old_data.character_name) ~= "" then
+        pcall(function() new_se:set_character_name(old_data.character_name) end)
+    end
+
+    local ok_v, verify = pcall(utils_stpk.get_stalker_data, new_se)
+    if not ok_v or type(verify) ~= "table" then return false, "identity_verify" end
+    if tostring(verify.visual_name or ""):lower() ~= tostring(visual):lower() then return false, "identity_visual_verify" end
+    -- A packet read can still expose the profile-generated name on some builds.
+    -- Do not fail the transaction here: the authoritative server setter above is
+    -- safer than destroying a just-spawned CGameObject during another mod's update.
+    if old_data.character_name and verify.character_name ~= old_data.character_name then
+        printf("! [EDT][APPEARANCE] identity packet name normalized expected=%s packet=%s", tostring(old_data.character_name), tostring(verify.character_name))
+    end
+    return true, nil, {
+        character_name = old_data.character_name,
+        rank = old_data.rank,
+        reputation = old_data.reputation,
+        health = old_data.health,
+        money = old_data.money,
+        character_profile = old_data.character_profile,
+        specific_character = old_data.specific_character,
+    }
+end
+
+local function clone_create_replacement(old_npc, visual, tier, variant, is_reset, comm)
+    local old_id = object_id(old_npc)
+    local old_se = old_id and tx_se(old_id) or nil
+    if not old_se then return false, "server_object" end
+    if clone_has_squad(old_npc, old_se) then return false, "clone_requires_standalone" end
+    if not old_se.online then return false, "target_offline" end
+    if clone_tx_for_id(old_id) then return false, "busy" end
+    if next(clone_transactions) ~= nil then return false, "another_transaction_busy" end
+    local guard_now = time_global and time_global() or 0
+    if last_clone_commit_at > 0 and guard_now - last_clone_commit_at < CLONE_REUSE_COOLDOWN then return false, "cooldown" end
+
+    local sec = clone_server_section(old_se) or section(old_npc)
+    if not sec or sec == "" then return false, "section_missing" end
+    local pos = old_npc:position()
+    local lvid = old_npc:level_vertex_id()
+    local gvid = old_npc:game_vertex_id()
+    if not (pos and lvid and gvid) then return false, "position_missing" end
+
+    local sim = alife and alife() or nil
+    if not sim then return false, "alife_missing" end
+    local new_se = nil
+    local ok_create, err_create = pcall(function()
+        if alife_create then
+            new_se = alife_create(sec, pos, lvid, gvid)
+        else
+            new_se = sim:create(sec, pos, lvid, gvid)
+        end
+    end)
+    if not ok_create or not new_se then return false, "clone_create:" .. tostring(err_create or "nil") end
+    local new_id = tonumber(new_se.id)
+    if not new_id then
+        pcall(function() if not new_se.online then sim:release(new_se, true) end end)
+        return false, "clone_id"
+    end
+
+    -- Prevent the fresh replacement from going online before its packet is prepared.
+    clone_set_server_switchable(new_se, false, true)
+    local ok_flags, why_flags = set_switch_flags(new_id, false, true)
+    if not ok_flags then
+        if not new_se.online then pcall(function() sim:release(new_se, true) end) end
+        return false, "clone_flags:" .. tostring(why_flags)
+    end
+
+    local old_rank = nil
+    if old_se.rank then pcall(function() old_rank = old_se:rank() end) end
+    local old_visual = current_visual(old_npc)
+    local now = time_global and time_global() or 0
+    local tx = {
+        mode = "clone_swap",
+        old_id = old_id,
+        new_id = new_id,
+        visual = tostring(visual),
+        tier = tonumber(tier),
+        variant = tonumber(variant) or 1,
+        is_reset = is_reset and true or false,
+        community = comm or community(old_npc),
+        original_visual = old_visual,
+        old_rank = old_rank,
+        storage_snapshot = snapshot_storage(old_id),
+        original_runtime_override = saved_original_override(old_npc),
+        old_invulnerable = (function() local ok,v=pcall(function() return old_npc:invulnerable() end); return ok and v == true end)(),
+        phase = "prepare_clone",
+        started = now,
+        phase_at = now,
+        new_spawn_seen = false,
+        old_destroy_seen = false,
+        packet_written = false,
+    }
+    clone_transactions[old_id] = tx
+    printf("[EDT][APPEARANCE] clone queued old_id=%s new_id=%s section=%s visual=%s tier=%s variant=%s", tostring(old_id), tostring(new_id), tostring(sec), tostring(visual), tostring(tier or "-"), tostring(variant or 1))
+    return true, nil, new_id
+end
+
+local function clone_fail(tx, reason)
+    if not tx then return end
+    local old_se = tx_se(tx.old_id)
+    local new_se = tx_se(tx.new_id)
+    if old_se and not old_se.online then
+        clone_set_server_switchable(old_se, true, false)
+        pcall(request_soft_online, tx.old_id)
+    end
+
+    -- Never force an already-online replacement offline from this update callback.
+    -- Western Goods / WPO and similar hooks can still hold the same CGameObject
+    -- pointer for the remainder of the frame. RC5.0.3 destroyed that object here,
+    -- then trader_autoinject touched it and BusyHandsDebug crashed the game.
+    local replacement_live = tx_live(tx.new_id)
+    if new_se then
+        if new_se.online or replacement_live then
+            clone_set_server_switchable(new_se, true, true)
+            pcall(restore_normal_switching, tx.new_id)
+            printf("! [EDT][APPEARANCE] safe abort keeps replacement online old_id=%s new_id=%s reason=%s", tostring(tx.old_id), tostring(tx.new_id), tostring(reason))
+        else
+            clone_set_server_switchable(new_se, false, true)
+            pcall(clone_release_offline, new_se)
+        end
+    end
+    printf("! [EDT][APPEARANCE] clone failed old_id=%s new_id=%s phase=%s reason=%s", tostring(tx.old_id), tostring(tx.new_id), tostring(tx.phase), tostring(reason))
+    record("clone_failed", string.format("old=%s new=%s phase=%s reason=%s", tostring(tx.old_id), tostring(tx.new_id), tostring(tx.phase), tostring(reason)))
+    clone_transactions[tx.old_id] = nil
+end
+
+local function clone_success(tx, new_npc)
+    local new_se = tx_se(tx.new_id)
+    if new_se then
+        clone_set_server_switchable(new_se, true, true)
+        pcall(restore_normal_switching, tx.new_id)
+    end
+    migrate_storage(tx.old_id, tx.new_id, tx.storage_snapshot)
+
+    -- that mechanism synchronized with the edited model. Reset restores the
+    -- original override; normal apply stores the selected visual for future spawns.
+    if tx.original_runtime_override then
+        local desired = tx.is_reset and tx.original_runtime_override or tx.visual
+        local ok_ro, why_ro = set_runtime_visual_override(new_se, desired)
+        if not ok_ro then printf("! [EDT][APPEARANCE] clone state.visual sync failed new_id=%s reason=%s", tostring(tx.new_id), tostring(why_ro)) end
+    end
+    if edt_npc_extended and edt_npc_extended.remap_pinned_target then
+        pcall(edt_npc_extended.remap_pinned_target, tx.old_id, tx.new_id, new_npc)
+    end
+    if save_var and new_npc and tx.original_visual then pcall(save_var, new_npc, ORIG_VISUAL, tx.original_visual) end
+    if tx.is_reset and save_var and new_npc then pcall(save_var, new_npc, ORIG_OVERRIDE, nil) end
+    save_num(new_npc, CUR_TIER, tx.tier)
+    save_num(new_npc, CUR_VARIANT, tx.variant or 1)
+    applied_registry[tx.old_id] = nil
+    applied_registry[tx.new_id] = {community=tx.community, tier=tx.tier, variant=tx.variant or 1, visual=tx.visual, strict=false, original=tx.original_visual}
+    printf("[EDT][APPEARANCE] identity swap complete old_id=%s new_id=%s name=%s rank=%s reputation=%s health=%s visual=%s elapsed=%sms", tostring(tx.old_id), tostring(tx.new_id), tostring(tx.identity and tx.identity.character_name or "-"), tostring(tx.identity and tx.identity.rank or "-"), tostring(tx.identity and tx.identity.reputation or "-"), tostring(tx.identity and tx.identity.health or "-"), tostring(tx.visual), tostring((time_global and time_global() or tx.started) - tx.started))
+    record("clone_done", string.format("old=%s new=%s faction=%s visual=%s", tostring(tx.old_id), tostring(tx.new_id), tostring(tx.community), tostring(tx.visual)))
+    last_clone_commit_at = time_global and time_global() or tx.started
+    clone_transactions[tx.old_id] = nil
+end
+
+local function process_clone_transaction(tx, now)
+    if not tx or clone_transactions[tx.old_id] ~= tx then return end
+    if now - tx.started > CLONE_TOTAL_TIMEOUT then clone_fail(tx, "total_timeout"); return end
+    local old_se = tx_se(tx.old_id)
+    local new_se = tx_se(tx.new_id)
+    -- Once the old server object is deliberately released, its disappearance is the
+    -- expected commit result, not a transaction failure. RC4.8 treated that expected
+    -- state as old_server_missing on the next tick and clone_fail() then offlined the
+    -- already-verified replacement, making the NPC disappear.
+    if not old_se and tx.phase ~= "verify_final" then clone_fail(tx, "old_server_missing"); return end
+    if not new_se then clone_fail(tx, "new_server_missing"); return end
+
+    if tx.phase == "prepare_clone" then
+        if new_se.online or tx_live(tx.new_id) then
+            clone_set_server_switchable(new_se, false, true)
+            pcall(request_soft_offline, tx.new_id)
+            if now - tx.phase_at > CLONE_PREP_TIMEOUT then clone_fail(tx, "new_offline_timeout") end
+            return
+        end
+        local ok_w, why_w, identity = copy_identity_packet(old_se, new_se, tx.visual)
+        if not ok_w then clone_fail(tx, "identity_packet:" .. tostring(why_w)); return end
+        tx.identity = identity
+        tx.packet_written = true
+        if tx.old_rank and new_se.set_rank then pcall(function() new_se:set_rank(tx.old_rank) end) end
+        tx.phase = "spawn_clone"
+        tx.phase_at = now
+        clone_set_server_switchable(new_se, true, false)
+        local ok_o, why_o = request_soft_online(tx.new_id)
+        if not ok_o then clone_fail(tx, "new_online_request:" .. tostring(why_o)); return end
+        printf("[EDT][APPEARANCE] clone phase old_id=%s new_id=%s phase=spawn_clone packet_written=true", tostring(tx.old_id), tostring(tx.new_id))
+        return
+    end
+
+    if tx.phase == "spawn_clone" then
+        local new_npc = tx_live(tx.new_id)
+        if new_npc and new_se.online then
+            local actual = current_visual(new_npc)
+            local new_name = nil
+            pcall(function() new_name = new_npc:character_name() end)
+            if tx.identity and tx.identity.character_name and new_name and tostring(new_name) ~= tostring(tx.identity.character_name) then
+                -- Retry the authoritative server identity setter, but a visible-name
+                -- mismatch is no longer a destructive rollback condition. The visual
+                -- transaction itself is valid and killing the fresh object here is
+                -- unsafe with third-party per-frame NPC hooks.
+                pcall(function() new_se:set_character_name(tx.identity.character_name) end)
+                local retry_name = nil
+                pcall(function() retry_name = new_npc:character_name() end)
+                printf("! [EDT][APPEARANCE] identity live name normalized old_id=%s new_id=%s expected=%s live=%s retry=%s continuing=true", tostring(tx.old_id), tostring(tx.new_id), tostring(tx.identity.character_name), tostring(new_name), tostring(retry_name))
+            end
+            if actual and tostring(actual):lower() == tostring(tx.visual):lower() then
+                local alive_ok, alive = pcall(function() return new_npc:alive() end)
+                if alive_ok and alive == false then clone_fail(tx, "replacement_dead_before_commit"); return end
+                tx.new_verified_at = tx.new_verified_at or now
+                if now - tx.new_verified_at < CLONE_NEW_STABLE_DELAY then return end
+                if tx.old_invulnerable then pcall(function() new_npc:invulnerable(true) end) end
+                tx.phase = "retire_old"
+                tx.phase_at = now
+                tx.old_offline_since = nil
+                clone_set_server_switchable(old_se, false, true)
+                local ok_off, why_off = request_soft_offline(tx.old_id)
+                if not ok_off then clone_fail(tx, "old_offline_request:" .. tostring(why_off)); return end
+                printf("[EDT][APPEARANCE] clone phase old_id=%s new_id=%s phase=retire_old verified=%s stable_ms=%s", tostring(tx.old_id), tostring(tx.new_id), tostring(actual), tostring(now - tx.new_verified_at))
+                return
+            end
+            clone_fail(tx, "new_visual_mismatch:" .. tostring(actual or "nil"))
+            return
+        end
+        if now - tx.phase_at > CLONE_SPAWN_TIMEOUT then clone_fail(tx, "new_spawn_timeout") end
+        return
+    end
+
+    if tx.phase == "retire_old" then
+        if not old_se.online and not tx_live(tx.old_id) then
+            tx.old_offline_since = tx.old_offline_since or now
+            if now - tx.old_offline_since < CLONE_OLD_RELEASE_GRACE then return end
+            -- The replacement was verified before retirement started. Verify it once
+            -- more BEFORE deleting the old server object, then commit immediately.
+            -- After release(old_se) succeeds there is no rollback target anymore, so
+            -- clone_fail() must never be allowed to tear down the good replacement.
+            local new_npc = tx_live(tx.new_id)
+            if not (new_npc and new_se.online) then
+                if now - tx.phase_at > CLONE_OLD_OFFLINE_TIMEOUT then clone_fail(tx, "replacement_missing_before_commit") end
+                return
+            end
+            local actual = current_visual(new_npc)
+            if not actual or tostring(actual):lower() ~= tostring(tx.visual):lower() then
+                clone_fail(tx, "replacement_visual_changed_before_commit:" .. tostring(actual or "nil"))
+                return
+            end
+            local ok_rel, why_rel = clone_release_offline(old_se)
+            if not ok_rel then clone_fail(tx, "old_release:" .. tostring(why_rel)); return end
+            tx.old_released = true
+            tx.phase = "committed"
+            tx.phase_at = now
+            clone_success(tx, new_npc)
+            return
+        end
+        if now - tx.phase_at > CLONE_OLD_OFFLINE_TIMEOUT then clone_fail(tx, "old_offline_timeout") end
+        return
+    end
+
+    -- Compatibility guard for an RC4.8 transaction that reached verify_final inside
+    -- the same runtime before this script was updated. Missing old_se is expected here.
+    if tx.phase == "verify_final" then
+        local new_npc = tx_live(tx.new_id)
+        if new_npc and new_se.online then
+            local actual = current_visual(new_npc)
+            if actual and tostring(actual):lower() == tostring(tx.visual):lower() then
+                clone_success(tx, new_npc)
+            elseif now - tx.phase_at > 2000 then
+                clone_fail(tx, "replacement_visual_mismatch_after_commit:" .. tostring(actual or "nil"))
+            end
+        elseif now - tx.phase_at > 2000 then
+            clone_fail(tx, "replacement_lost_after_old_release")
+        end
+    end
+end
+
+local function process_clone_transactions(now)
+    for _, tx in pairs(clone_transactions) do
+        process_clone_transaction(tx, now)
+        return
+    end
+end
+
+local function apply_visual(npc, visual, tier, variant)
+    if not (npc and visual) then say(tr("edt_na_api_missing", "Visual replacement API is unavailable.")); return false end
+    if not visual_exists(visual) then
+        printf("! [EDT][APPEARANCE] blocked missing mesh: %s.ogf", tostring(visual))
+        say(tr("edt_na_apply_failed", "Selected NPC model is missing; appearance change was blocked.")); return false
+    end
+    preserve_original(npc)
+    local ok, why = clone_create_replacement(npc, visual, tier, variant or 1, false, community(npc))
+    if not ok then
+        printf("! [EDT][APPEARANCE] clone start blocked id=%s reason=%s", tostring(object_id(npc)), tostring(why))
+        say(string.format(tr("edt_na_transaction_failed", "NPC appearance replacement failed safely: %s."), tostring(why)))
+        return false
+    end
+    return true
+end
+
+local function current_selection(npc, comm)
+    local tx = npc and transactions[object_id(npc)] or nil
+    local tier = tx and tx.tier or load_num(npc, CUR_TIER)
+    local vis = current_visual(npc)
+    local found_tier, found_variant = locate_visual(comm, vis)
+    tier = tier or found_tier
+    local tiers = tiers_for(comm)
+    if not tier or not catalog[comm][tier] then tier = tiers[1] end
+    return tier, found_variant or 1, tiers
+end
+
+local function appearance_status()
+    local npc = target()
+    if not npc then say(tr("edt_na_need_target", "Aim at a living stalker or remember one first.")); return end
+    local id = object_id(npc)
+    local comm = community(npc) or "-"
+    local vis = current_visual(npc) or "-"
+    local tier, variant = locate_visual(comm, vis)
+    local outfit, helmet = "-", "-"
+    local so, sh, sok = equipment_signature(vis)
+    if sok then outfit, helmet = so, sh ~= "" and sh or "-" end
+    local safe, why = editable(npc)
+    local tx = id and transactions[id] or nil
+    local story_squad = nil
+    if edt_npc_extended and edt_npc_extended.get_story_squad_id then
+        local ok_ss, ss = pcall(edt_npc_extended.get_story_squad_id, npc)
+        if ok_ss then story_squad = ss end
+    end
+    printf("[EDT][APPEARANCE] id=%s name=%s faction=%s visual=%s tier=%s variant=%s mapped_outfit=%s mapped_helmet=%s editable=%s reason=%s story_squad=%s companion=%s mode=transaction tx=%s tx_phase=%s tx_visual=%s section=%s",
+        tostring(id), tostring(name(npc)), tostring(comm), tostring(vis), tostring(tier or "?"), tostring(variant or "?"), outfit, helmet,
+        tostring(safe), tostring(safe and "ok" or why), tostring(story_squad or "-"), tostring(is_companion(npc)), tostring(tx ~= nil), tostring(tx and tx.phase or "-"), tostring(tx and tx.visual or "-"), tostring(section(npc) or "-"))
+    say(string.format(tr("edt_na_status_done", "Appearance status written to xray log: %s | tier=%s | outfit=%s."), name(npc), tostring(tier or "?"), outfit))
+end
+
+local function next_armor_tier()
+    local npc = target()
+    local ok, comm = editable(npc)
+    if not ok then say(comm); return end
+    local id = object_id(npc)
+    if transactions[id] then say(tr("edt_na_busy", "This NPC already has an appearance restart in progress.")); return end
+    local tier, _, tiers = current_selection(npc, comm)
+    if #tiers == 0 then say(tr("edt_na_no_catalog", "No safe same-faction visual catalog is available for this NPC.")); return end
+    local pos = 1
+    for i, v in ipairs(tiers) do if v == tier then pos = i; break end end
+    pos = pos % #tiers + 1
+    local new_tier = tiers[pos]
+    apply_visual(npc, catalog[comm][new_tier][1], new_tier, 1)
+end
+
+local function next_skin_variant()
+    local npc = target()
+    local ok, why = editable(npc)
+    if not ok then say(why); return end
+    record("cosmetic_blocked", "id=" .. tostring(object_id(npc)))
+    say(tr("edt_na_no_safe_skin", "Cosmetic NPC visual variants remain disabled. Armor-tier switching is available through the safe restart transaction."))
+end
+
+local function reset_appearance()
+    local npc = target()
+    local id = object_id(npc)
+    if not id then say(tr("edt_na_need_target", "Aim at a living stalker or remember one first.")); return end
+    local ok, why = ext.reset_by_id(id)
+    if not ok then say(string.format(tr("edt_na_transaction_failed", "NPC appearance replacement failed safely: %s."), tostring(why))); return end
+end
+
+local function cancel_transaction()
+    local npc = target()
+    if not npc then say(tr("edt_na_need_target", "Aim at a living stalker or remember one first.")); return end
+    local id = object_id(npc)
+    local tx = id and transactions[id] or nil
+    if not tx then say(tr("edt_na_cancel_none", "This NPC has no appearance restart in progress.")); return end
+    if tx.phase == "queued" then
+        transactions[id] = nil
+        record("transaction_cancelled", "id=" .. tostring(id) .. " phase=queued")
+        say(tr("edt_na_cancel_done", "Queued appearance restart cancelled before the NPC was touched."))
+        return
+    end
+    tx.failure_reason = "cancelled_by_user"
+    say(tr("edt_na_cancel_late", "Cancellation requested. EDT will return the NPC online safely before stopping."))
+end
+
+local function save_state(md)
+    -- Runtime transactions are intentionally never serialized.  Stable-Live v6 owns
+    -- appearance persistence and migration; never recreate the legacy ID-only tables.
+    applied_registry = {}
+    if type(md) == "table" then
+        md.edt_v16_deferred_visual = nil
+        md.edt_v16_visual_applied = nil
+    end
+end
+
+local function load_state(md)
+    transactions = {}
+    pending_flag_restores = {}
+    clone_transactions = {}
+    browser_selection = {}
+    browser_signature = {}
+    applied_registry = {}
+    -- Do not mutate legacy save containers here.  The later Stable-Live v6
+    -- load_state callback performs the one-shot, identity-aware migration.
+end
+
+local function on_npc_net_destroy(npc)
+    local id = object_id(npc)
+    local tx = id and transactions[id] or nil
+    if tx then
+        tx.destroy_seen = true
+        tx.destroy_seen_at = time_global and time_global() or tx.phase_at
+        printf("[EDT][APPEARANCE] transaction callback id=%s npc_on_net_destroy phase=%s", tostring(id), tostring(tx.phase))
+    end
+    local ctx = id and clone_tx_for_id(id) or nil
+    if ctx then
+        if id == ctx.old_id then ctx.old_destroy_seen = true end
+        printf("[EDT][APPEARANCE] clone callback id=%s npc_on_net_destroy phase=%s old=%s new=%s", tostring(id), tostring(ctx.phase), tostring(ctx.old_id), tostring(ctx.new_id))
+    end
+end
+
+local function on_npc_net_spawn(npc, se)
+    local id = object_id(npc) or (se and se.id)
+    if id and pending_flag_restores[id] then
+        local flags = pending_flag_restores[id]
+        pending_flag_restores[id] = nil
+        pcall(set_switch_flags, id, flags.online, flags.offline)
+        printf("[EDT][APPEARANCE] restored squad switching after delayed spawn id=%s", tostring(id))
+    end
+    local tx = id and transactions[id] or nil
+    if tx then
+        tx.spawn_seen = true
+        tx.spawn_seen_at = time_global and time_global() or tx.phase_at
+        printf("[EDT][APPEARANCE] transaction callback id=%s npc_on_net_spawn phase=%s", tostring(id), tostring(tx.phase))
+    end
+    local ctx = id and clone_tx_for_id(id) or nil
+    if ctx then
+        if id == ctx.new_id then ctx.new_spawn_seen = true end
+        printf("[EDT][APPEARANCE] clone callback id=%s npc_on_net_spawn phase=%s old=%s new=%s", tostring(id), tostring(ctx.phase), tostring(ctx.old_id), tostring(ctx.new_id))
+    end
+end
+
+-- Public helpers kept for compatibility with diagnostics/recovery tools and RC5.0 editor.
+function ext.get_safe_base_visual(comm, tier) return base_visual(comm, tier) end
+function ext.locate_visual(comm, visual) return locate_visual(comm, visual) end
+function ext.community_from_server(se) return server_community(se) end
+function ext.visual_exists(visual) return visual_exists(visual) end
+function ext.persist_marker(id, key, value) return persist_marker(id, key, value) end
+function ext.get_transaction_phase(id)
+    local ctx = clone_tx_for_id(id)
+    if ctx then return ctx.phase end
+    return transactions[id] and transactions[id].phase or nil
+end
+function ext.has_active_transaction(id)
+    return clone_tx_for_id(id) ~= nil or transactions[id] ~= nil
+end
+function ext.get_selected_npc() return target() end
+function ext.get_live_npc(id) return id and tx_live(id) or nil end
+function ext.get_npc_id(npc) return object_id(npc) end
+function ext.get_npc_name(npc) return name(npc) end
+function ext.get_npc_community(npc) return community(npc) end
+function ext.get_npc_visual(npc) return current_visual(npc) end
+function ext.is_editable(npc) return editable(npc) end
+function ext.get_equipment_signature(visual) return equipment_signature(visual) end
+
+function ext.get_tiers(comm) return tiers_for(comm) end
+function ext.get_visual_entry(comm, tier, variant)
+    tier, variant = tonumber(tier), tonumber(variant) or 1
+    local arr = comm and catalog[comm] and catalog[comm][tier] or nil
+    local visual = arr and arr[variant] or nil
+    if not visual or not visual_exists(visual) then return nil end
+    local outfit, helmet, mapped = equipment_signature(visual)
+    return {tier=tier, variant=variant, visual=tostring(visual), outfit=mapped and outfit or nil, helmet=mapped and helmet or nil}
+end
+function ext.get_variants(comm, tier)
+    local out = {}
+    local arr = comm and catalog[comm] and catalog[comm][tonumber(tier)] or nil
+    for i, visual in ipairs(arr or {}) do
+        if visual_exists(visual) then
+            local outfit, helmet, mapped = equipment_signature(visual)
+            out[#out+1] = {tier=tonumber(tier), variant=i, visual=tostring(visual), outfit=mapped and outfit or nil, helmet=mapped and helmet or nil}
+        end
+    end
+    return out
+end
+function ext.get_current_tier_variant(npc)
+    if not npc then return nil, nil end
+    local comm = community(npc)
+    return locate_visual(comm, current_visual(npc))
+end
+
+function ext.get_catalog_entries(comm)
+    if not (comm and catalog[comm]) then return {} end
+    if catalog_cache[comm] then return catalog_cache[comm] end
+    local out, seen = {}, {}
+    for _, tier in ipairs(tiers_for(comm)) do
+        for variant, visual in ipairs((catalog[comm] and catalog[comm][tier]) or {}) do
+            local key = tostring(visual):lower()
+            if not seen[key] and visual_exists(visual) then
+                seen[key] = true
+                local outfit, helmet, mapped = equipment_signature(visual)
+                out[#out+1] = {
+                    tier = tier,
+                    variant = variant,
+                    visual = tostring(visual),
+                    outfit = mapped and outfit or nil,
+                    helmet = mapped and helmet or nil,
+                }
+            end
+        end
+    end
+    catalog_cache[comm] = out
+    return out
+end
+
+-- An outfit section can have several complete NPC meshes (faces, masks, ranks).
+-- Meshes without a death_outfits mapping stay in their source tier rather than
+-- being presented as an invented wearable item.
+function ext.get_armor_options(comm)
+    local options, seen = {}, {}
+    for _, entry in ipairs(ext.get_catalog_entries(comm)) do
+        local key = entry.outfit and ("outfit:" .. entry.outfit) or ("tier:" .. tostring(entry.tier))
+        if not seen[key] then
+            seen[key] = true
+            entry.armor_key = key
+            options[#options+1] = entry
+        end
+    end
+    return options
+end
+
+function ext.get_appearance_options(comm, armor_key)
+    local options = {}
+    for _, entry in ipairs(ext.get_catalog_entries(comm)) do
+        local key = entry.outfit and ("outfit:" .. entry.outfit) or ("tier:" .. tostring(entry.tier))
+        if key == armor_key then options[#options+1] = entry end
+    end
+    return options
+end
+
+function ext.apply_exact_visual(id, visual, tier, variant)
+    local npc = id and tx_live(id) or nil
+    local ok, comm = editable(npc)
+    if not ok then return false, comm end
+    if next(clone_transactions) ~= nil or next(transactions) ~= nil then return false, "busy" end
+    tier, variant = tonumber(tier), tonumber(variant)
+    local expected = tier and variant and catalog[comm] and catalog[comm][tier] and catalog[comm][tier][variant] or nil
+    if not expected or tostring(expected):lower() ~= tostring(visual or ""):lower() then
+        return false, "not_in_same_faction_catalog"
+    end
+    if not visual_exists(expected) then return false, "mesh_missing" end
+    if tostring(current_visual(npc) or ""):lower() == tostring(expected):lower() then return false, "already_selected" end
+    preserve_original(npc)
+    local old_se = tx_se(id)
+    if clone_has_squad(npc, old_se) then
+        local queued, why = begin_visual_transaction(npc, expected, tier, variant, false, comm)
+        if not queued then return false, why end
+        record("picker_squad_queued", string.format("id=%s squad=%s faction=%s tier=%s variant=%s visual=%s", tostring(id), tostring(old_se and old_se.group_id), tostring(comm), tostring(tier), tostring(variant), tostring(expected)))
+        return true, nil, nil
+    end
+    if is_companion(npc) then return false, "companion_without_squad" end
+    local queued, why, replacement_id = clone_create_replacement(npc, expected, tier, variant, false, comm)
+    if not queued then return false, why end
+    record("picker_clone_queued", string.format("old=%s new=%s faction=%s tier=%s variant=%s visual=%s", tostring(id), tostring(replacement_id), tostring(comm), tostring(tier), tostring(variant), tostring(expected)))
+    return true, nil, replacement_id
+end
+
+function ext.reset_by_id(id)
+    local npc = id and tx_live(id) or nil
+    local ok, why = editable(npc)
+    if not ok then return false, why end
+    if next(clone_transactions) ~= nil or next(transactions) ~= nil then return false, "busy" end
+    local orig = nil
+    if load_var then
+        local ok_o, v = pcall(load_var, npc, ORIG_VISUAL, nil)
+        if ok_o and v and v ~= "" then orig = tostring(v) end
+    end
+    if not orig and applied_registry[id] and applied_registry[id].original then orig = tostring(applied_registry[id].original) end
+    if not orig or orig == "" then return false, "no_original" end
+    if not visual_exists(orig) then return false, "mesh_missing" end
+    local old_se = tx_se(id)
+    if clone_has_squad(npc, old_se) then
+        local queued, why = begin_visual_transaction(npc, orig, nil, 1, true, community(npc))
+        if not queued then return false, why end
+        record("picker_squad_reset_queued", "id=" .. tostring(id) .. " visual=" .. tostring(orig))
+        return true, nil, nil
+    end
+    if is_companion(npc) then return false, "companion_without_squad" end
+    local queued, why_q, replacement_id = clone_create_replacement(npc, orig, nil, 1, true, community(npc))
+    if not queued then return false, why_q end
+    record("picker_clone_reset_queued", "old=" .. tostring(id) .. " new=" .. tostring(replacement_id) .. " visual=" .. tostring(orig))
+    return true, nil, replacement_id
+end
+
+local function browser_key(id, comm)
+    return tostring(id or "nil") .. "@" .. tostring(comm or "nil")
+end
+
+local function get_catalog_for_target(npc)
+    local ok, comm = editable(npc)
+    if not ok then return nil, nil, comm end
+    local entries = ext.get_catalog_entries(comm) or {}
+    if #entries == 0 then return nil, comm, tr("edt_na_no_catalog", "No safe same-faction visual catalog is available for this NPC.") end
+    return entries, comm, nil
+end
+
+local function get_browser_index(npc, entries, comm)
+    local id = object_id(npc)
+    local key = browser_key(id, comm)
+    local visual = current_visual(npc)
+    local sig = key .. ':' .. tostring(visual or '-') .. ':' .. tostring(#entries)
+    local idx = browser_selection[key]
+    if browser_signature[key] ~= sig or not idx or idx < 1 or idx > #entries then
+        idx = 1
+        if visual then
+            for i, entry in ipairs(entries) do
+                if tostring(entry.visual):lower() == tostring(visual):lower() then idx = i break end
+            end
+        end
+        browser_selection[key] = idx
+        browser_signature[key] = sig
+    end
+    return idx, key
+end
+
+local function set_browser_index(key, idx, total)
+    if not key or not total or total < 1 then return 1 end
+    if idx < 1 then idx = total end
+    if idx > total then idx = 1 end
+    browser_selection[key] = idx
+    return idx
+end
+
+local function short_visual_name(v)
+    v = tostring(v or '-')
+    return v:match("([^\\/]+)$") or v
+end
+
+local function browser_preview_message(npc, entry, idx, total, comm)
+    local cur = current_visual(npc) or '-'
+    local outfit = entry.outfit or '-'
+    local helmet = entry.helmet or '-'
+    local live_mark = tostring(cur):lower() == tostring(entry.visual or ''):lower() and ' [LIVE]' or ''
+    return string.format("%s [#%d/%d] faction=%s | T%d V%d | model=%s%s | outfit=%s | helmet=%s",
+        tostring(name(npc) or 'NPC'), tonumber(idx) or 1, tonumber(total) or 0, tostring(comm or '?'),
+        tonumber(entry.tier) or 0, tonumber(entry.variant) or 1, tostring(short_visual_name(entry.visual)), live_mark, tostring(outfit), tostring(helmet))
+end
+
+local function browser_status()
+    local npc = target()
+    local entries, comm, why = get_catalog_for_target(npc)
+    if not entries then say(why); return end
+    local idx = get_browser_index(npc, entries, comm)
+    local entry = entries[idx]
+    say(browser_preview_message(npc, entry, idx, #entries, comm))
+end
+
+local function browser_step(delta)
+    local npc = target()
+    local entries, comm, why = get_catalog_for_target(npc)
+    if not entries then say(why); return end
+    local idx, key = get_browser_index(npc, entries, comm)
+    idx = set_browser_index(key, idx + delta, #entries)
+    local entry = entries[idx]
+    say(browser_preview_message(npc, entry, idx, #entries, comm))
+end
+
+local function browser_prev() browser_step(-1) end
+local function browser_next() browser_step(1) end
+
+local function browser_apply()
+    local npc = target()
+    local entries, comm, why = get_catalog_for_target(npc)
+    if not entries then say(why); return end
+    local idx = get_browser_index(npc, entries, comm)
+    local entry = entries[idx]
+    local id = object_id(npc)
+    if not id then say(tr("edt_na_need_target", "Aim at a living stalker or remember one first.")); return end
+    if transactions[id] then say(tr("edt_na_busy", "This NPC already has an appearance restart in progress.")); return end
+    local ok, reason = ext.apply_exact_visual(id, entry.visual, entry.tier, entry.variant)
+    if not ok then
+        printf("! [EDT][APPEARANCE] browser apply blocked id=%s reason=%s", tostring(id), tostring(reason))
+        say(string.format(tr("edt_na_browser_apply_failed", "Selected model was not applied: %s."), tostring(reason)))
+        return
+    end
+    say(string.format(tr("edt_na_browser_apply_started", "Applying selected model [%s]. NPC will briefly disappear and return automatically."), tostring(short_visual_name(entry.visual))))
+end
+
+
+
+-- RC4.9: picker module owns the appearance UI. No legacy cycle/browser rows are injected here.
+
+function on_game_start()
+    RegisterScriptCallback("save_state", save_state)
+    RegisterScriptCallback("load_state", load_state)
+    RegisterScriptCallback("npc_on_net_destroy", on_npc_net_destroy)
+    RegisterScriptCallback("npc_on_net_spawn", on_npc_net_spawn)
+    RegisterScriptCallback("actor_on_update", function()
+        local now = time_global and time_global() or 0
+        if now >= next_process_at then
+            next_process_at = now + TX_TICK
+            process_transactions(now)
+            process_clone_transactions(now)
+        end
+    end)
+    printf("[EDT][APPEARANCE] backend initialized squad=same-id-transaction standalone=identity-clone-swap gamma_state_visual_compat=true gamma_offline_fallback=delayed_single_switch generic_profile_fallback=true story_guard=true single_transaction=true live_set_visual=false direct_switch_calls=fallback_only forced_location_reload=false")
+end
