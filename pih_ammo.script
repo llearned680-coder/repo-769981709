@@ -1,0 +1,484 @@
+-- ======================================================================================
+--  PRO HUD INDICATORS  (pih)  |  pih_ammo.script  |  ammo check widget
+--
+--  Replaces the VANILLA text of the "Check ammo" mod (ammo_check.script / ammo_check_mcm.script)
+--  with a themed HUD widget: magazine gauge (10 steps) + status text + top round name.
+--
+--  HOW IT WORKS (the ammo check scripts are NOT edited, NOT overridden, NOT patched on disk):
+--    ammo_check_mcm.checkAmmo() shows its result with   actor_menu.set_msg(1, text, 2, clr)
+--    This file wraps actor_menu.set_msg once. When the call comes from the ammo check scripts the text is
+--    drawn by this widget instead and the vanilla message is NOT shown. Every other set_msg call (any other
+--    mod, the vanilla game, the PIH toast bridge) is passed through unchanged.
+--
+--  Caller detection:  debug.getinfo() -> the calling chunk is ammo_check*.script.
+--  Fallback (no debug library / unknown chunk names): ammo_check_mcm.checkAmmo is timestamped, the first
+--    set_msg(1, ...) within 4 s after it is treated as the ammo check message.
+--
+--  No MCM options: the widget follows the existing PIH options (enabled, theme, accent, scale, opacity,
+--  x_off, y_off). With PIH disabled the vanilla message is shown as before.
+--  Source is pure ASCII on purpose, all texts come from the game string tables of the ammo check mod.
+-- ======================================================================================
+
+local floor, max, min = math.floor, math.max, math.min
+local find, sub, gsub = string.find, string.sub, string.gsub
+local ui = pih_ui
+
+-- [[PIH-AMMO CONFIG BEGIN]]
+local MIN_DURATION = 2500   -- ms, the widget stays at least this long (vanilla message lives 2 s)
+local Y_SHIFT      = 0.09   -- widget center = prompt center (theme.pos.y) + Y_SHIFT of screen height
+local DEBUG        = false  -- printf() diagnostics into the game log
+-- [[PIH-AMMO CONFIG END]]
+
+local SEG = 10
+
+local function cfg(k) return pih_mcm.get_config(k) end
+local function T(id) return game.translate_string(id) end
+local function dbg(fmt, ...)
+	if DEBUG then printf("[PIH-AMMO] " .. fmt, ...) end
+end
+
+local COL_BAD  = { 240, 84, 72 }
+local COL_WARN = { 255, 188, 58 }
+
+local ACCENTS = {
+	amber  = { 255, 176, 32 }, cyan = { 0, 214, 255 }, green = { 110, 235, 130 },
+	red    = { 240, 80, 70 },  white = { 240, 240, 240 }, purple = { 180, 120, 255 },
+}
+
+-- status strings of the ammo check mod (configs/text/*/ui_st_ammocheck.xml) -> gauge level 0..10
+local STATUS = {
+	{ id = "st_ac_noMag",      lv = 0,  tone = "bad" },
+	{ id = "st_ac_jammed",     lv = 0,  tone = "bad" },
+	{ id = "st_ac_empty",      lv = 0,  tone = "bad" },
+	{ id = "st_ac_near_empty", lv = 1,  tone = "warn" },
+	{ id = "st_ac_less_half",  lv = 3 },
+	{ id = "st_ac_just_one",   lv = 5 },
+	{ id = "st_ac_about_half", lv = 5 },
+	{ id = "st_ac_more_half",  lv = 7 },
+	{ id = "st_ac_nearly_full", lv = 9 },
+	{ id = "st_ac_full",       lv = 10 },
+	{ id = "st_ac_plus1",      lv = 10 },
+	{ id = "st_ac_overfull",   lv = 10, tone = "bad" },
+}
+
+local W, SL = nil, nil
+local shown = false
+local attach_next = 0
+local cur = nil               -- message that is on screen
+local t_last = 0
+local errors, disabled, retry_at, err_logged = 0, false, 0, 0
+
+local installed = false       -- actor_menu.set_msg wrapped (once per process)
+local orig_set_msg = nil
+local fallback_done = false   -- ammo_check_mcm.checkAmmo timestamp wrapper installed
+local armed_until = 0
+
+-- ----------------------------------------------------------------------------- ui build
+local function build()
+	ui.refresh_metrics()
+	W = ui.new_window()
+	SL = {
+		glow  = ui.new_part(W, "pih_glow"),
+		bg    = ui.new_box(W),
+		bd    = ui.new_frame(W),
+		bar   = ui.new_part(W, "pih_solid"),
+		tmr   = ui.new_part(W, "pih_solid"),
+		seg   = {},
+		brk   = {},
+		title = ui.new_shadowed(W),
+		sub   = ui.new_shadowed(W),
+	}
+	for i = 1, SEG do SL.seg[i] = ui.new_part(W, "pih_solid") end
+	for i = 1, 8 do SL.brk[i] = ui.new_part(W, "pih_solid") end
+end
+
+local function slots_hide()
+	if not SL then return end
+	ui.part_hide(SL.glow) ui.box_hide(SL.bg) ui.frame_hide(SL.bd)
+	ui.part_hide(SL.bar) ui.part_hide(SL.tmr)
+	for i = 1, SEG do ui.part_hide(SL.seg[i]) end
+	for i = 1, 8 do ui.part_hide(SL.brk[i]) end
+	ui.shadowed_hide(SL.title) ui.shadowed_hide(SL.sub)
+end
+
+local function show_wnd(now)
+	if not W then build() end
+	now = now or time_global()
+	if shown and now < attach_next and (attach_next - now) <= 1000 then return end
+	if ui.attach_window(W) then
+		shown = true
+		attach_next = now + 500
+	end
+end
+
+local function hide_wnd()
+	if shown and W then
+		ui.detach_window(W)
+	end
+	shown = false
+	attach_next = 0
+	slots_hide()
+end
+
+local function reset_all()
+	if shown and W then
+		pcall(ui.detach_window, W)
+	end
+	W, SL = nil, nil
+	shown = false
+	attach_next = 0
+	cur = nil
+	armed_until = 0
+end
+
+-- ----------------------------------------------------------------------------- message parsing
+-- "<status>[, <top round name>]"  ->  entry of STATUS, ammo name
+local function parse(text)
+	local best, best_len, best_tr = nil, -1, nil
+	for i = 1, #STATUS do
+		local e = STATUS[i]
+		local tr = T(e.id)
+		if type(tr) == "string" and tr ~= "" then
+			local n = #tr
+			if n > best_len and (text == tr or sub(text, 1, n + 2) == tr .. ", ") then
+				best, best_len, best_tr = e, n, tr
+			end
+		end
+	end
+	if not best then return nil, text, "" end
+	local rest = ""
+	if #text > best_len then rest = sub(text, best_len + 3) end
+	return best, best_tr, rest
+end
+
+-- ARGB number (GetARGB / utils_xml.get_color) or table -> { r, g, b }
+local function decode_clr(c)
+	if c == nil then return nil end
+	if type(c) == "table" then
+		local r = c.R or c.r or c[1]
+		local g = c.G or c.g or c[2]
+		local b = c.B or c.b or c[3]
+		if r and g and b then return { r, g, b } end
+		return nil
+	end
+	if type(c) == "number" then
+		local b = c % 256
+		local g = floor(c / 256) % 256
+		local r = floor(c / 65536) % 256
+		return { r, g, b }
+	end
+	return nil
+end
+
+local function push(msg, tm, clr)
+	local text = T(tostring(msg))
+	if type(text) ~= "string" then return false end
+	text = gsub(text, "%%c%[[^%]]*%]", "")
+	text = gsub(text, "\\n", " ")
+	if text == "" then return false end
+
+	local e, title, name = parse(text)
+	local dur = max((tm or 3) * 1000, MIN_DURATION)
+	cur = {
+		text = text,
+		title = title,
+		sub = name,
+		lv = e and e.lv or nil,
+		tone = e and e.tone or nil,
+		clr = decode_clr(clr),
+		born = time_global(),
+		dur = dur,
+		L = nil,
+		sig = nil,
+	}
+	dbg("shown: '%s' lv=%s", text, tostring(cur.lv))
+	return true
+end
+
+-- ----------------------------------------------------------------------------- layout / paint
+local function pick_accent(th, m)
+	if m.clr then return m.clr end
+	if m.tone == "bad" then return COL_BAD end
+	if m.tone == "warn" then return COL_WARN end
+	local a = cfg("accent")
+	if a and ACCENTS[a] then return ACCENTS[a] end
+	return th.accent
+end
+
+local function layout(m, th, s, rx)
+	local sig = th.id .. "|" .. tostring(s) .. "|" .. tostring(rx) .. "|" .. m.text
+	if m.L and m.sig == sig then return m.L end
+	m.sig = sig
+	local L = {}
+	local tfont = (th.fontAction == "s") and "s" or "m"
+	L.tfont = tfont
+	local title = m.title
+	if th.upperAction then title = ui.ucase(title) end
+	local subt = m.sub or ""
+	if th.upperName then subt = ui.ucase(subt) end
+
+	L.hasg = (m.lv ~= nil)
+	L.pad = 12 * s * rx
+	L.gap = 11 * s * rx
+	L.segw = 4 * s * rx
+	L.segg = 2 * s * rx
+	L.gaugeW = L.hasg and (SEG * L.segw + (SEG - 1) * L.segg) or 0
+	L.lht = ({ s = 16, m = 19 })[tfont] * s
+	L.lhs = 16 * s
+
+	local maxtw = 360 * s * rx
+	title = ui.fit_text(tfont, title, maxtw)
+	subt = ui.fit_text("s", subt, maxtw)
+	L.title, L.sub = title, subt
+
+	local tw = ui.text_w(tfont, title)
+	if subt ~= "" then tw = max(tw, ui.text_w("s", subt)) end
+	local lead = L.hasg and (L.gaugeW + L.gap) or 0
+	L.tw = tw
+	L.w = max(L.pad * 2 + lead + tw, 170 * s * rx)
+	L.block = L.lht + ((subt ~= "") and L.lhs or 0)
+	L.h = max(th.h * s, L.block + 16 * s)
+	L.hmax = min(L.h - 14 * s, 22 * s)
+	m.L = L
+	return L
+end
+
+local function paint(m, th, s, rx, now)
+	local L = layout(m, th, s, rx)
+	local age = now - m.born
+	local remain = m.dur - age
+	local am = 1
+	if age < 220 then am = age / 220 elseif remain < 300 then am = max(0, remain / 300) end
+	local ease = 1 - (1 - am) * (1 - am)
+	local op = (cfg("opacity") or 100) / 100
+	local a = ease * op
+
+	local acc = pick_accent(th, m)
+	local colc = { acc[1], acc[2], acc[3], 255 }
+
+	local cx = 512 + (cfg("x_off") or 0)
+	local cy = 768 * min(0.9, th.pos.y + Y_SHIFT) + (cfg("y_off") or 0) + (1 - ease) * 10 * s
+	local x1, x2 = cx - L.w / 2, cx + L.w / 2
+	local y1, y2 = cy - L.h / 2, cy + L.h / 2
+
+	local pl = th.plate
+	local rad = 0
+	if pl.shape == "pill" then rad = min(L.h / 2, 18 * s) elseif pl.shape == "round" then rad = (pl.radius or 0) * s end
+
+	if th.glow then
+		ui.part_set(SL.glow, x1 - 26 * s * rx, y1 - 20 * s, x2 + 26 * s * rx, y2 + 20 * s, ui.argb(colc, a * 0.22))
+	else
+		ui.part_hide(SL.glow)
+	end
+
+	if pl.shape == "none" or not pl.bg then
+		ui.box_hide(SL.bg)
+	else
+		ui.box_set(SL.bg, x1, y1, x2, y2, rad, ui.argb(pl.bg, a))
+	end
+
+	if pl.border and pl.shape == "rect" then
+		local bc = pl.border
+		if bc == "accent" then bc = { colc[1], colc[2], colc[3], pl.borderA or 255 } end
+		ui.frame_set(SL.bd, x1, y1, x2, y2, pl.borderW or 1, ui.argb(bc, a))
+	else
+		ui.frame_hide(SL.bd)
+	end
+
+	-- decoration: left bar / corner brackets
+	for i = 1, 8 do ui.part_hide(SL.brk[i]) end
+	ui.part_hide(SL.bar)
+	if th.deco == "bar_left" and rad < 1 then
+		ui.part_set(SL.bar, x1, y1, x1 + 3 * s * rx, y2, ui.argb(colc, a))
+	elseif th.deco == "brackets" then
+		local tx, ty = 1.5 / ui.get_sx(), 1.5 / ui.get_sy()
+		local arm, armx = 8 * s, 8 * s * rx
+		local c = ui.argb(colc, a)
+		local B = SL.brk
+		ui.part_set(B[1], x1, y1, x1 + armx, y1 + ty, c)
+		ui.part_set(B[2], x1, y1, x1 + tx, y1 + arm, c)
+		ui.part_set(B[3], x2 - armx, y1, x2, y1 + ty, c)
+		ui.part_set(B[4], x2 - tx, y1, x2, y1 + arm, c)
+		ui.part_set(B[5], x1, y2 - ty, x1 + armx, y2, c)
+		ui.part_set(B[6], x1, y2 - arm, x1 + tx, y2, c)
+		ui.part_set(B[7], x2 - armx, y2 - ty, x2, y2, c)
+		ui.part_set(B[8], x2 - tx, y2 - arm, x2, y2, c)
+	end
+
+	-- remaining time line
+	if pl.shape ~= "none" then
+		local frac = max(0, min(1, remain / m.dur))
+		local t1 = x1 + max(rad, 2) * rx
+		local t2 = x2 - max(rad, 2) * rx
+		ui.part_set(SL.tmr, t1, y2 - 2.2 * s, t1 + (t2 - t1) * frac, y2 - 0.2 * s, ui.argb(colc, a * 0.85))
+	else
+		ui.part_hide(SL.tmr)
+	end
+
+	-- magazine gauge: 10 rising bars, the filled ones show the magazine level
+	if L.hasg then
+		local gx = x1 + L.pad
+		local gb = cy + L.hmax / 2
+		local on = ui.argb(colc, a)
+		local ec = (m.tone == "bad") and { colc[1], colc[2], colc[3], 80 } or { 255, 255, 255, 46 }
+		local off = ui.argb(ec, a)
+		for i = 1, SEG do
+			local h = L.hmax * (0.35 + 0.65 * (i - 1) / (SEG - 1))
+			local sx1 = gx + (i - 1) * (L.segw + L.segg)
+			ui.part_set(SL.seg[i], sx1, gb - h, sx1 + L.segw, gb, (i <= m.lv) and on or off)
+		end
+	else
+		for i = 1, SEG do ui.part_hide(SL.seg[i]) end
+	end
+
+	-- texts
+	local shadow = th.shadow and GetARGB(floor(190 * a), 0, 0, 0) or nil
+	local tx = x1 + L.pad + (L.hasg and (L.gaugeW + L.gap) or 0)
+	local top = y1 + (L.h - L.block) / 2 - 1 * s
+	local tcol
+	if m.clr or m.tone then
+		tcol = ui.argb(colc, a)
+	else
+		local tc = th.text
+		tcol = ui.argb({ tc[1], tc[2], tc[3], 255 }, a)
+	end
+	ui.shadowed_set(SL.title, L.title, tx, top, x2 - L.pad, top + L.lht, L.tfont, tcol, "left", shadow)
+	if L.sub ~= "" then
+		local sc = th.sub
+		ui.shadowed_set(SL.sub, L.sub, tx, top + L.lht, x2 - L.pad, top + L.lht + L.lhs, "s",
+			ui.argb({ sc[1], sc[2], sc[3], 255 }, a), "left", shadow)
+	else
+		ui.shadowed_hide(SL.sub)
+	end
+end
+
+local function step(now)
+	if cur and now < cur.born then cur = nil end -- time_global() restarted: new session
+	if now < t_last then reset_all() end
+	t_last = now
+
+	if not cur then
+		if shown then hide_wnd() end
+		return
+	end
+	if now - cur.born >= cur.dur or not cfg("enabled") then
+		cur = nil
+		hide_wnd()
+		return
+	end
+	if not ui.hud_allowed() then
+		if shown then hide_wnd() end
+		return
+	end
+
+	show_wnd(now)
+	if not SL then return end
+	ui.refresh_metrics()
+	local th = pih_themes.get(cfg("theme"))
+	local s = (cfg("scale") or 100) / 100
+	paint(cur, th, s, ui.get_rx(), now)
+end
+
+-- ----------------------------------------------------------------------------- set_msg hook
+-- true  = the caller is the ammo check mod, false = somebody else, nil = cannot tell
+-- Level 1 = this function, 2 = the set_msg wrapper, 3.. = callers. The first frame that belongs to a
+-- .script chunk decides (C frames such as pcall are skipped).
+local function caller_is_ammo_check()
+	local d = _G.debug
+	if type(d) ~= "table" or type(d.getinfo) ~= "function" then return nil end
+	for lvl = 3, 6 do
+		local info = d.getinfo(lvl, "S")
+		if not info then return nil end
+		local src = tostring(info.short_src or "")
+		local full = tostring(info.source or "")
+		if sub(full, 1, 1) == "@" then src = src .. "|" .. full end
+		if find(src, "ammo_check", 1, true) then return true end
+		if find(src, ".script", 1, true) then return false end
+	end
+	return nil
+end
+
+local function set_msg_wrapper(typ, msg, tm, clr, ...)
+	if msg ~= nil and cfg("enabled") then
+		local who = caller_is_ammo_check()
+		local mine = (who == true)
+		if who == nil and typ == 1 and armed_until > 0 then
+			local now = time_global()
+			if now <= armed_until then
+				mine = true
+			end
+			armed_until = 0
+		end
+		if mine then
+			local ok, res = pcall(push, msg, tm, clr)
+			if ok and res then return end
+			if not ok then printf("[PIH-AMMO] push error: %s", tostring(res)) end
+		end
+	end
+	return orig_set_msg(typ, msg, tm, clr, ...)
+end
+
+local function install_hook()
+	if installed then return end
+	local am = _G.actor_menu
+	if type(am) ~= "table" or type(am.set_msg) ~= "function" then return end
+	orig_set_msg = am.set_msg
+	am.set_msg = set_msg_wrapper
+	installed = true
+	dbg("actor_menu.set_msg wrapped")
+end
+
+-- fallback for builds where the caller cannot be identified: timestamp every ammo check start
+local function install_fallback()
+	if fallback_done then return end
+	local ok, mod = pcall(function() return _G.ammo_check_mcm end)
+	if not ok or type(mod) ~= "table" or type(mod.checkAmmo) ~= "function" then return end
+	local orig_check = mod.checkAmmo
+	mod.checkAmmo = function(...)
+		armed_until = time_global() + 4000
+		return orig_check(...)
+	end
+	fallback_done = true
+	dbg("ammo_check_mcm.checkAmmo timestamp installed")
+end
+
+-- ----------------------------------------------------------------------------- callbacks
+function actor_on_update()
+	local now = time_global()
+	if disabled then
+		if now < retry_at and (retry_at - now) <= 6000 then return end
+		disabled = false
+		errors = 0
+	end
+	local ok, err = pcall(step, now)
+	if ok then
+		errors = 0
+		return
+	end
+	errors = errors + 1
+	err_logged = err_logged + 1
+	if err_logged <= 10 or err_logged % 100 == 0 then
+		printf("[PIH-AMMO] widget error: %s", tostring(err))
+	end
+	if errors >= 3 then
+		reset_all()
+		disabled = true
+		retry_at = now + 1500
+	end
+end
+
+local function on_first_update()
+	reset_all()
+	pcall(install_hook)
+	pcall(install_fallback)
+end
+
+function on_game_start()
+	reset_all()
+	t_last = 0
+	pcall(install_hook)
+	RegisterScriptCallback("actor_on_update", actor_on_update)
+	RegisterScriptCallback("actor_on_first_update", on_first_update)
+	RegisterScriptCallback("actor_on_net_destroy", reset_all)
+	RegisterScriptCallback("on_before_level_changing", reset_all)
+end
